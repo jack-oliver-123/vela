@@ -7,10 +7,11 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "echo \"lint not configured yet\"",
-    "test": "echo \"test not configured yet\"",
+    "test": "vitest run",
     "build": "tsc --noEmit"
   },
   "dependencies": {
-    "@vela/protocol": "workspace:*"
+    "@vela/protocol": "workspace:*",
+    "yaml": "^2.9.1"
   }
 }

@@ -1,0 +1,96 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadConfig } from './config.js';
+import { createCheckpoint, rollbackCheckpoint } from './checkpoint.js';
+import { getDiff } from './diff.js';
+import { runGit } from './git.js';
+import { findAvailablePort } from './ports.js';
+
+const cleanup: string[] = [];
+
+afterEach(() => {
+  for (const path of cleanup.splice(0)) {
+    rmSync(path, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+function tempDir(prefix: string): string {
+  const path = mkdtempSync(join(tmpdir(), prefix));
+  cleanup.push(path);
+  return path;
+}
+
+async function initRepo(): Promise<string> {
+  const path = tempDir('vela-repo-');
+  await runGit(path, ['init', '-b', 'main']);
+  await runGit(path, ['config', 'user.email', 'test@example.com']);
+  await runGit(path, ['config', 'user.name', 'Test']);
+  writeFileSync(join(path, 'README.md'), '# test\n');
+  await runGit(path, ['add', '.']);
+  await runGit(path, ['commit', '-m', 'init']);
+  return path;
+}
+
+describe('worktree-win config', () => {
+  it('merges local config and hashes normalized content', () => {
+    const root = tempDir('vela-config-');
+    writeFileSync(
+      join(root, '.vela.yaml'),
+      'version: 1\nworktree:\n  sharedDirectories: [node_modules]\nisolation:\n  ports:\n    VELAD_PORT: { base: 47810 }\n',
+    );
+    writeFileSync(
+      join(root, '.vela.local.yaml'),
+      'worktree:\n  copyFiles: [.env.local]\n',
+    );
+    const loaded = loadConfig(root);
+    expect(loaded.config.worktree.sharedDirectories).toEqual(['node_modules']);
+    expect(loaded.config.worktree.copyFiles).toEqual(['.env.local']);
+    expect(loaded.config.isolation.ports.VELAD_PORT?.base).toBe(47810);
+    expect(loaded.hash).toHaveLength(64);
+  });
+
+  it('rejects build output directories in sharedDirectories', () => {
+    const root = tempDir('vela-config-bad-');
+    writeFileSync(
+      join(root, '.vela.yaml'),
+      'worktree:\n  sharedDirectories: [target]\n',
+    );
+    expect(() => loadConfig(root)).toThrow(/Refusing to share build output/);
+  });
+});
+
+describe('worktree-win ports', () => {
+  it('finds a free port near the preferred base', async () => {
+    const port = await findAvailablePort(45000, 0, 1, 100);
+    expect(port).toBeGreaterThanOrEqual(45000);
+  });
+});
+
+describe('worktree-win diff and checkpoint', () => {
+  it('captures tracked and untracked changes, then restores a checkpoint', async () => {
+    const repo = await initRepo();
+    writeFileSync(join(repo, 'README.md'), '# test\nchanged\n');
+    writeFileSync(join(repo, 'new.txt'), 'hello\nworld\n');
+    const diff = await getDiff(repo, 'HEAD');
+    expect(diff.files.map((file) => file.path).sort()).toEqual([
+      'README.md',
+      'new.txt',
+    ]);
+    expect(diff.additions).toBeGreaterThanOrEqual(3);
+
+    const checkpoint = await createCheckpoint({
+      worktreePath: repo,
+      taskId: 'task1',
+      turnIndex: 0,
+      summary: 'before edits',
+    });
+    writeFileSync(join(repo, 'README.md'), '# test\nafter\n');
+    await rollbackCheckpoint({ worktreePath: repo, gitRef: checkpoint.gitRef });
+    const restored = await getDiff(repo, 'HEAD');
+    expect(restored.files.find((file) => file.path === 'README.md')?.patch).toContain(
+      'changed',
+    );
+  });
+});

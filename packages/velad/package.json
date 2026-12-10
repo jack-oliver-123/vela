@@ -5,15 +5,19 @@
   "type": "module",
   "main": "./src/index.ts",
   "scripts": {
-    "dev": "echo \"Implement velad Fastify server (see docs/vela-v0.1-detailed-design.md)\"",
+    "dev": "tsx src/main.ts",
     "typecheck": "tsc --noEmit",
     "lint": "echo \"lint not configured yet\"",
-    "test": "echo \"test not configured yet\"",
+    "test": "vitest run",
     "build": "tsc --noEmit"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "^2.13.2",
+    "@fastify/websocket": "^11.3.8",
     "@vela/protocol": "workspace:*",
+    "@vela/vela-agent": "workspace:*",
     "@vela/worktree-win": "workspace:*",
-    "@vela/vela-agent": "workspace:*"
+    "fastify": "^5.12.8",
+    "yaml": "^2.9.1"
   }
 }
