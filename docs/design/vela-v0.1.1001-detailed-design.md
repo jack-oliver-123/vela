@@ -25,7 +25,7 @@
 | §1.1 运行时进程模型 | 浏览器客户端 + Windows `velad` | 桌面壳 1003；WSL `velad` 1005 |
 | §1.2 单实例与鉴权 | 锁文件、Token、Origin、健康守护 | Tauri 保活与托盘 1003 |
 | §2 SQLite 数据库 | DDL 与 WAL 在 1001 建库生效 | `env_kind='wsl'` 1005；`usage_ledger` 成本账本 1005（1001 建表不写入） |
-| §3.1 REST 契约 | 冻结路径、DTO 与错误形状，按路线图实现子集 | 多仓/Junction/Elicitation/Verify/Rollback 1002；`doctor` 1003；`sleep`/`compact` 1004 |
+| §3.1 REST 契约 | 冻结路径、DTO 与错误形状，按路线图实现子集 | 多仓/Junction/Elicitation/Verify/Rollback 1002；`doctor` 1003 基础版 / 1004 MCP 检查 / 1005 WSL 检查；`sleep`/`compact` 1004 |
 | §3.2 WS 事件流 | 冻结 9 类事件形状、`events.seq`、`after_seq`、`sync.complete` | 9 类事件完整覆盖、五态、刷新/断线/重启对账 1002 |
 | §4.1 Worktree 创建 | 单仓、短路径 Worktree、停止与清理边界 | 多仓、Worktree/Local、Junction、`copyFiles`、槽位端口、DB Schema 注入 1002 |
 | §4.2 Job Object | 仅保留停止与安全清理边界 | Job Object 与进程树回收 1003；1001/1002 不做 Node 侧替代实现 |
@@ -33,8 +33,8 @@
 | §5.1 ACP 适配边界 | 冻结边界，只接单个外部 ACP Agent | ACP v1/v2 能力协商 1002；自研内核 1004 |
 | §5.2 Policy Evaluator | L3 硬拒绝、基础允许/拒绝、反静默与分表 | 四级矩阵、三选项、超时恢复 1002 |
 | §6 自研内核 | 不实现 | 自研 Vela Agent 内核 1004 |
-| §7 前端 | 单侧栏、对话流、工具折叠、审批卡、基础 Diff | 命令面板与应用内快捷键 1002；桌面全局快捷键 1003；WSL 切换器 1005 |
-| §8 PoC | PoC-3、PoC-4 | PoC-2 属 1002；PoC-1、PoC-5 属 1003 |
+| §7 前端 | 单侧栏、对话流、工具折叠、审批卡、基础 Diff | 命令面板与应用内快捷键 1002；桌面全局快捷键 1003；WSL 切换器 1005；Shell：1001 无；1002 只读日志与命令输出（非交互）；1004 可交互终端 |
+| §8 PoC | PoC-3（PoC-4 的 5×50 并发压测归 1002） | PoC-2 属 1002；PoC-1、PoC-5 属 1003 |
 
 ### 0.2 1001 必须冻结的接口
 
@@ -226,7 +226,7 @@ CREATE TABLE usage_ledger (
 | 审批与提问 | `POST /permissions/:reqId/decide`、`POST /elicitations/:reqId/respond` | 回传 `allow_once / allow_session / deny` 或 Elicitation 选项 | 
 | 审查与交付 | `GET /tasks/:id/diff`、`POST /tasks/:id/verify`、`POST /tasks/:id/rollback`、`POST /tasks/:id/git/commit` | 三态合并 Diff、触发 `fast/full` 验收、Checkpoint 回滚、一键提交 | 
 
-**版本归属**：本表是跨版本路径契约，不是 1001 的交付清单。1001 的实现入口以 `packages/velad/src/server.ts` 的 `createServer()` 为准；路线图要求 1001 交付健康检查、仓库注册/信任、任务创建/提示/取消/删除、归一化事件读取、Diff、提交与审批回传，代码中已存在的 checkpoints / verify / rollback / ide 入口不计入 1001 DoD，其完整验收归 v0.1.1002。1001 不实现 `POST /doctor`、`POST /tasks/:id/sleep`、`POST /tasks/:id/compact`，它们分别归 v0.1.1003 与 v0.1.1004。1001 冻结路径、DTO 与错误形状，后续版本不得改名或改变语义。
+**版本归属**：本表是跨版本路径契约，不是 1001 的交付清单。1001 的实现入口以 `packages/velad/src/server.ts` 的 `createServer()` 为准；路线图要求 1001 交付健康检查、仓库注册/信任、任务创建/提示/取消/删除、归一化事件读取、Diff、提交与审批回传，代码中已存在的 checkpoints / verify / rollback / ide 入口不计入 1001 DoD，其完整验收归 v0.1.1002。`POST /doctor` 归 1003 基础、1004 MCP 检查、1005 WSL 检查；`sleep`/`compact` 归 1004。1001 冻结路径、DTO 与错误形状，后续版本不得改名或改变语义。
 
 ### 3.2 WebSocket 增量事件流（`GET /ws?after_seq=<n>&task_id=<optional>`）
 
@@ -362,17 +362,17 @@ CREATE TABLE usage_ledger (
 
 ## 7. 前端状态管理与高性能渲染详设（`apps/web`）
 
-**版本归属**：1001 交付单侧栏、对话流、工具折叠、审批卡与基础 Diff/提交；命令面板、应用内快捷键与虚拟滚动优化归 v0.1.1002；桌面系统级快捷键归 v0.1.1003；Windows/WSL 环境切换器归 v0.1.1005。1001 的可见操作入口不依赖桌面壳。
+**版本归属**：1001 交付单侧栏、对话流、工具折叠、审批卡与基础 Diff/提交；命令面板、应用内快捷键与虚拟滚动优化归 v0.1.1002；桌面系统级快捷键归 v0.1.1003；Windows/WSL 环境切换器归 v0.1.1005；Shell：1001 无；1002 只读日志与命令输出（非交互）；1004 可交互终端。1001 的可见操作入口不依赖桌面壳。
 
 ### 7.1 Pinia Store 职责切分
 
 * `useRuntimeStore`：管理当前连接环境（`Windows 本地` / `WSL:<distro>`）、WebSocket 连接态（`connected / reconnecting`）、全局 `last_seq` 与 `velad` 健康状态。
 
-* `useWorkspaceStore`：管理已注册仓库列表、五态任务列表、待审批总数角标（驱动双段胶囊 `Agents` 琥珀角标与 Windows 任务栏角标）。
+* `useWorkspaceStore`：管理已注册仓库列表、五态任务列表、待审批总数角标（驱动双段胶囊 `Agents` 琥珀角标；Windows 任务栏角标归 v0.1.1003）。
 
 * `useSessionStore`：按 `taskId` 缓存归一化事件流，聚合连续 `message.delta` 与配对 `tool.call + tool.result` 为轻量渲染项（RenderItem），绝不把原始高频 JSON 帧直接塞进 Vue 响应式深代理（使用 `shallowRef`）。
 
-* `useReviewStore`：管理当前任务的合并 Diff 文件树、行级批注暂存队列（`draftComments[]`）、`Verify` 日志与证据截图列表。
+* `useReviewStore`：管理当前任务的合并 Diff 文件树、行级批注暂存队列（`draftComments[]`）、`Verify` 日志与证据截图列表（Verify 属 1002，证据型 Artifacts 属 1005）。
 
 ### 7.2 60fps 流式渲染与交互保障
 
@@ -384,7 +384,7 @@ CREATE TABLE usage_ledger (
 
 ## 8. 关键技术风险与 PoC 清单（按版本）
 
-**版本归属**：PoC-3、PoC-4 是 v0.1.1001 的前置验证；PoC-2 归 v0.1.1002；PoC-1、PoC-5 归 v0.1.1003。1001/1002 不得以 Node 侧替代实现代替 PoC-1，受管 Worktree 正式发布门槛见 §4.2。
+**版本归属**：PoC-3 是 1001 前置；PoC-4 的 WAL 建库在 1001 生效，并发压测归 1002；PoC-2 归 v0.1.1002；PoC-1、PoC-5 归 v0.1.1003。1001/1002 不得以 Node 侧替代实现代替 PoC-1，受管 Worktree 正式发布门槛见 §4.2。
 
 在正式铺开业务代码前，按下表在对应版本完成极小 PoC（均可在独立临时脚本验证）：
 
@@ -393,5 +393,5 @@ CREATE TABLE usage_ledger (
 | **PoC-1** | v0.1.1003 | Windows 进程树强杀防 `EBUSY` | 在 Job Object 内起一个 Maven/Vite 子进程链，调用 `TerminateJobObject` 后立刻删目录 | 子孙进程 `java.exe` / `node.exe` 全部退出，删除目录 0 次 `EBUSY` |
 | **PoC-2** | v0.1.1002 | Junction 共享 `node_modules` 兼容性 | 对真实 Vue 3 + Vite 项目建 Directory Junction 共享 `node_modules` 并启动 `pnpm dev` + `pnpm typecheck` | Vite HMR 与 TypeScript 路径解析无报错、无重复实例化冲突 |
 | **PoC-3** | v0.1.1001 | 真实 ACP 子进程双工通信 | 用 `@agentclientprotocol/sdk` 在 Windows 下拉起 1 个真实 ACP Agent（如 Gemini CLI / Claude Agent）跑 `initialize → session/new → prompt → permission` | 全链路 UTF-8 无乱码，审批回调与中断正常 |
-| **PoC-4** | v0.1.1001 | SQLite WAL 高并发事件写入 | 模拟 5 个任务同时以 `50 events/s` 写入 `events` 表，同时并发执行 `after_seq` 查询 | 0 次 `SQLITE_BUSY`，单次写入延迟 `< 5ms` |
+| **PoC-4** | v0.1.1002 | SQLite WAL 高并发事件写入 | 模拟 5 个任务同时以 `50 events/s` 写入 `events` 表，同时并发执行 `after_seq` 查询 | 0 次 `SQLITE_BUSY`，单次写入延迟 `< 5ms` |
 | **PoC-5** | v0.1.1003 | WebView2 并发流式 60fps | Tauri 2 窗口内模拟 5 路流式输出 + 2,000 行 Diff 切换，观察内存与帧率 | 滚动保持 60fps，空载常驻内存 `< 250MB` |
