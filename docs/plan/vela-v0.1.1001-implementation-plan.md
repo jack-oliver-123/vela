@@ -95,7 +95,7 @@
 | ACP 编排 | ACP v1/v2 能力协商、`session/load` / `session/resume` 时显式重传 `systemPrompt`、`mcpServers` 和 `additionalDirectories`、结构化 Elicitation、`@` 文件引用、`/` 本地命令、附件粘贴 | FR-3.1–3.3 |
 | 事件与状态 | 五态任务、按 `after_seq` 每批 200 条补历史、`sync.complete` 切实时、15 秒心跳与退避重连、刷新/断线零丢失 | FR-4.1–4.3 |
 | 安全审批 | 四级裁决档位与规则矩阵、审批三选项、超时恢复、Flight Recorder 基础审计、三类轮转日志、未读角标与可选浏览器通知 | FR-4.2、FR-8.1 |
-| 审查闭环 | Diff/Verify/Shell 工作台、Diff 文件树与大文件按需加载、行级批注打包回传、隐藏 Git Checkpoint 回滚、`Open in IDE`、复制路径 | FR-5.1、5.2、5.6、6.1 |
+| 审查闭环 | Diff/Verify/Shell 工作台（1002 的 Shell 仅只读日志与命令输出，不是可交互终端；可交互 Shell 属 1004）、Diff 文件树与大文件按需加载、行级批注打包回传、隐藏 Git Checkpoint 回滚、`Open in IDE`、复制路径 | FR-5.1、5.2、5.6、6.1 |
 | 验收门禁 | `.vela.yaml` `fast/full` + `when` 路径过滤、流式日志回显 | FR-5.3（P0 部分） |
 | 前端与发布 | 应用内命令面板与键盘交互、长转录虚拟滚动与贴底、帧级消息合批、Web 发布入口 | FR-4.x、NFR-6 |
 | 性能与回归 | 5 路流式、2,000 行 Diff、SQLite WAL 并发、多任务 Web 回归 | NFR |
@@ -106,9 +106,10 @@
 - 自研 Vela Agent 内核、多厂商模型路由、`/status`、`/compact`、统一 MCP Client（v0.1.1004）。
 - Tauri 2 桌面壳、系统托盘、原生 Toast、任务栏角标（v0.1.1003）；WSL 双环境（v0.1.1005）。
 - Mission Control 宽屏看板、`Vela | Agents` 双模式、多任务并行看板（v0.1.1004）。
-- `.vela/hooks/` 自愈、证据型 Artifacts、Markdown 记忆库、成本账本（v0.1.1005）；Automations、Design Mode（v0.1.1006）。
+- `.vela/hooks/` 自愈、Markdown 记忆库、成本账本、Artifacts 画布/证据型产物（v0.1.1005）；Automations、Design Mode（v0.1.1006）。
 - 多引擎注册市场（v0.1.1004）；合并前语义冲突检查（v0.1.1005）；跨 Agent Handoff、多模型竞速（v0.1.1006）。
-- `vela doctor` 环境体检（基础版属 v0.1.1003）。
+- Push/PR/MR（v0.1.1005）、Steer & Queue（v0.1.1004）、统一规范与技能库（v0.1.1006）。
+- `vela doctor` 环境体检（基础版属 v0.1.1003；MCP 检查属 v0.1.1004；WSL 检查属 v0.1.1005）。
 - 完整 Web 闭环：多仓、Worktree/Local、Junction、槽位端口、ACP v1/v2、Elicitation、五态、完整续传、四级矩阵、三选项审批、Flight Recorder、工作台、批注、Checkpoint、Verify、发布入口、性能与多任务回归（v0.1.1002）。
 - Herdr 只读观察（v0.1.1002 可选 PoC）。
 
@@ -197,7 +198,7 @@
 
 | 编号 | 任务 | 交付物 | 验证方式 | 归属版本 |
 | ----- | ----- | ----- | ----- | ----- |
-| M4-1 | 双栏工作台 | `ResizablePanelGroup`、`Diff/Verify/Shell` 三 Tab | 拖拽与快捷键 `Ctrl+\` | v0.1.1001（基础 Diff 面板）；三 Tab、拖拽与快捷键 → v0.1.1002 |
+| M4-1 | 双栏工作台 | `ResizablePanelGroup`、`Diff/Verify/Shell` 三 Tab（1002 的 Shell 仅只读日志与命令输出，不是可交互终端；可交互 Shell 属 1004） | 拖拽与快捷键 `Ctrl+\` | v0.1.1001（基础 Diff 面板）；三 Tab、拖拽与快捷键 → v0.1.1002 |
 | M4-2 | Diff 面板 | 文件树、统计、懒加载、大文件折叠 | 1001 基础列表正确；2,000 行夹具不卡顿 → v0.1.1002 | v0.1.1001（基础文件列表与 Diff）；文件树、统计、懒加载、大文件折叠 → v0.1.1002 |
 | M4-3 | 行级批注 | 行号锚点、暂存队列、Markdown 打包回传 | 打包格式快照测试 + 回传后面板清空 | v0.1.1002 |
 | M4-4 | Verify 面板 | 执行 `fast/full`、`when` 过滤、`verify.result` 流式日志 | 改前端不跑后端命令 | v0.1.1002 |
@@ -230,7 +231,7 @@
 | `packages/protocol` | 纯类型、枚举、DTO、类型守卫 | 不引数据库/网络框架，不出现 Node API |
 | `packages/worktree-win` | 短路径（1001）、Junction（1002）、Job Object（1003）、三态 Diff（1001）、Checkpoint（1002） | 不读写 SQLite，不装配 HTTP |
 | `packages/velad` | 路由、鉴权、事件账本、策略、ACP 编排、验收执行（Verify 执行属 1002） | 不直接拼 Windows 平台命令（走 `worktree-win`） |
-| `packages/cli` | 启停、状态、最小体检（基础版 `vela doctor` 属 1003） | 不重复实现 daemon 业务 |
+| `packages/cli` | 启停、状态、最小体检（基础版 `vela doctor` 属 1003；MCP 检查属 1004；WSL 检查属 1005） | 不重复实现 daemon 业务 |
 | `apps/web` | UI、状态、渲染 | 不直连 ACP、不读本地文件、不引 Node API |
 
 `packages/vela-agent` 与 `apps/desktop` 分别为 v0.1.1004 / v0.1.1003 的交付物，v0.1.1001 保持占位。
