@@ -62,7 +62,7 @@ flowchart TD
 
    * L0 直接放行并落盘 `tool.call` / `tool.result` 事件（前端折叠为灰字行）。
 
-   * L1/L2 写入 `permission.request` 事件并将任务置为 `NEEDS_YOU`，触发 Windows Toast 与看板暖奶油审批卡片。
+   * L1/L2 写入 `permission.request` 事件并将任务置为 `NEEDS_YOU`，触发站内未读提醒与暖奶油审批卡片（V0.3 桌面端对应 Windows Toast 与角标）。
 
    * L3 直接落盘带规则名与原因的硬拦截事件，严禁静默卡死。
 
@@ -82,6 +82,8 @@ flowchart TD
 | ----- | ----- | ----- | 
 | **M1 底座隔离** | `protocol` + `worktree-win` + `velad`（SQLite WAL + `.vela.yaml` 解析 + 槽位端口） | 通过 CLI 在真实 Java/TS 仓库并发起 3 个 Worktree，端口不撞、杀任务无 `EBUSY` 残留 | 
 | **M2 ACP 编排与安全** | `velad` ACP v1/v2 Adapter + 归一化 `events(seq)` + Policy Evaluator + Checkpoint + 三态 Diff | 接入 1 个外部 ACP Agent，完整跑通流式输出、L1/L2 审批卡片、L3 硬拦截与一键回滚 | 
-| **M3 自研内核与 MCP** | `vela-agent`（多厂商路由 + 三层上下文治理 + KV-Cache 前缀 + `/status` / `/compact` + 统一 MCP Client） | 同一套控制面无感切换自研内核与外部 Agent，`/status` 可见缓存命中率，Serena MCP 可一键启用 | 
-| **M4 纸感前端闭环** | `apps/web`（Vue 3 + `shadcn-vue` + `DESIGN.md`：单侧栏、`Vela | Agents`、总览看板、双栏 Diff 批注） | 在浏览器内跑完“派任务 → 看板原地审批 → 双栏写 2 条 Diff 批注回传 → 验收提交”全闭环 | 
-| **M5 桌面封装与压测** | `apps/desktop`（Tauri 2 托盘/无边框顶栏/保活拉起 `velad`）+ WSL 双环境切换 + `vela doctor` | 关窗重开事件不丢、5 并发流式 60fps、空载内存 `< 250MB`，V0.1 DoD 五项全绿 | 
+| **M3 纸感前端闭环** | `apps/web`（Vue 3 + `shadcn-vue` + `DESIGN.md`：单侧栏、对话流、工具折叠、审批卡、双栏 Diff 批注） | 浏览器内跑完“建任务 → 流式输出 → 审批 → 2 条 Diff 批注回传 → 验收提交”全闭环 |
+| **M4 审查与交付闭环** | 三态 Diff、行级批注打包、Checkpoint 回滚、`fast / full` 验收面板、一键 Commit、`Open in IDE` | 在真实仓库完成“批注回传 → Agent 二次修改 → 验收通过 → 提交” |
+| **M5 端到端验收与硬化** | 断线续传回归、L3 安全回归、20 轮建删零 `EBUSY`、性能与日志基线 | V0.1 DoD 全绿（`ROADMAP.md` 三条 + 工程基线） |
+
+> **V0.1 范围边界**：上表 M1–M5 即 `ROADMAP.md` 的 V0.1 最小闭环。自研 `vela-agent` 内核与统一 MCP Client 属 **V0.2**（原 M3 内容）；Tauri 2 桌面壳、WSL 双环境与 `vela doctor` 属 **V0.3**（原 M5 内容）。PRD 中的 P0 仅表示版本内优先级，不代表进入 V0.1。
