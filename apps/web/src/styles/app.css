@@ -1,0 +1,45 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+:root {
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  font-family: 'Inter', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+button,
+textarea,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+::selection {
+  background: #f2d9b1;
+  color: var(--text-primary);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hairline) transparent;
+}

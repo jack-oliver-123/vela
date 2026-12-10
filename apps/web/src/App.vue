@@ -1,0 +1,132 @@
+<script setup lang="ts">
+import { FolderOpen, PanelLeftOpen, Plus, RotateCw } from 'lucide-vue-next';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import ChatPanel from './components/ChatPanel.vue';
+import Onboarding from './components/Onboarding.vue';
+import ReviewPanel from './components/ReviewPanel.vue';
+import Sidebar from './components/Sidebar.vue';
+import StatusDot from './components/StatusDot.vue';
+import TaskDialog from './components/TaskDialog.vue';
+import Button from './components/ui/Button.vue';
+import { useRuntimeStore } from './stores/runtime';
+import { useWorkspaceStore } from './stores/workspace';
+
+const workspace = useWorkspaceStore();
+const runtime = useRuntimeStore();
+const sidebarCollapsed = ref(false);
+const reviewOpen = ref(localStorage.getItem('vela:review-open') !== 'false');
+const taskDialogOpen = ref(false);
+
+const activeTask = computed(() => workspace.activeTask);
+const activeRepo = computed(() =>
+  workspace.repos.find((repo) => repo.id === activeTask.value?.repoId),
+);
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+}
+
+function toggleReview() {
+  reviewOpen.value = !reviewOpen.value;
+  localStorage.setItem('vela:review-open', String(reviewOpen.value));
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
+    event.preventDefault();
+    toggleSidebar();
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key === '\\') {
+    event.preventDefault();
+    toggleReview();
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKeydown);
+  await workspace.refresh();
+  runtime.connect();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  runtime.disconnect();
+});
+</script>
+
+<template>
+  <div class="flex h-full min-h-0 overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <Sidebar
+      v-if="!sidebarCollapsed"
+      @collapse="toggleSidebar"
+      @create="taskDialogOpen = true"
+    />
+    <main class="flex min-w-0 flex-1 flex-col">
+      <header class="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-3">
+        <Button
+          v-if="sidebarCollapsed"
+          variant="ghost"
+          size="icon"
+          title="展开侧栏 (Ctrl+B)"
+          @click="toggleSidebar"
+        >
+          <PanelLeftOpen :size="15" :stroke-width="1.5" />
+        </Button>
+        <div class="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+          <FolderOpen :size="13" :stroke-width="1.5" class="text-[var(--text-muted)]" />
+          <span class="max-w-[240px] truncate">{{ activeRepo?.name || 'Vela' }}</span>
+          <span v-if="activeTask" class="text-[var(--text-muted)]">/</span>
+          <span v-if="activeTask" class="max-w-[280px] truncate">{{ activeTask.title }}</span>
+        </div>
+        <div class="ml-auto flex items-center gap-2">
+          <button
+            class="flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+            :title="runtime.health ? `pid ${runtime.health.pid} · port ${runtime.health.port}` : 'velad 未连接'"
+            @click="runtime.refreshHealth()"
+          >
+            <span
+              class="size-1.5 rounded-full"
+              :style="{ backgroundColor: runtime.connected ? 'var(--status-ready)' : 'var(--status-needs-you)' }"
+            />
+            {{ runtime.connected ? 'velad connected' : runtime.reconnecting ? '正在重连…' : 'offline' }}
+            <RotateCw :size="10" :stroke-width="1.5" />
+          </button>
+        </div>
+      </header>
+
+      <div
+        v-if="runtime.error || workspace.error"
+        class="shrink-0 border-b border-[#F5C2CC] bg-[#FFF7F8] px-4 py-2 text-[12px] text-[#A61B3B]"
+      >
+        {{ runtime.error || workspace.error }}
+      </div>
+
+      <Onboarding v-if="!workspace.repos.length && !workspace.loading" />
+      <div v-else-if="workspace.loading && !workspace.tasks.length" class="flex flex-1 items-center justify-center text-[12px] text-[var(--text-muted)]">
+        正在读取本地工作区…
+      </div>
+      <div v-else-if="!activeTask" class="flex flex-1 flex-col items-center justify-center px-6 text-center">
+        <img src="/icons/icon-64.png" alt="" class="mb-4 size-10 rounded-xl opacity-80" />
+        <h2 class="text-[17px] font-semibold">准备开始一个任务</h2>
+        <p class="mt-2 max-w-[440px] text-[13px] leading-6 text-[var(--text-secondary)]">
+          Vela 会创建隔离 Worktree，把全部 ACP 输出归一化为可续传事件；你只需审查 Diff、审批风险操作并交付。
+        </p>
+        <Button variant="primary" size="lg" class="mt-4" @click="taskDialogOpen = true">
+          <Plus :size="14" :stroke-width="1.5" /> 新建任务
+        </Button>
+      </div>
+      <div v-else class="flex min-h-0 flex-1">
+        <ChatPanel
+          :task="activeTask"
+          :review-open="reviewOpen"
+          @toggle-review="toggleReview"
+        />
+        <ReviewPanel
+          v-if="reviewOpen"
+          :task="activeTask"
+          @close="toggleReview"
+        />
+      </div>
+    </main>
+    <TaskDialog v-model:open="taskDialogOpen" />
+  </div>
+</template>
