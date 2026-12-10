@@ -1,0 +1,20 @@
+{
+  "name": "@vela/cli",
+  "version": "0.1.1001",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "vela": "./src/index.ts"
+  },
+  "scripts": {
+    "doctor": "echo \"Run vela doctor checks (see ROADMAP.md V0.2)\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo \"lint not configured yet\"",
+    "test": "echo \"test not configured yet\"",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@vela/protocol": "workspace:*",
+    "@vela/velad": "workspace:*"
+  }
+}

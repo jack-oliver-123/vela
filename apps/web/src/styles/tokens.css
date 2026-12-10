@@ -1,0 +1,23 @@
+/* Vela 纸感温润极简语义变量（严格对齐 DESIGN.md） */
+:root {
+  --bg-canvas: #FFFFFF;
+  --bg-sidebar: #F7F7F6;
+  --bg-drawer: #FAFAFA;
+  --bg-subtle: #F2F1EE;
+  --bg-approval: #FDF8F0;
+
+  --border-hairline: #E8E6E1;
+  --border-approval: #F2D9B1;
+
+  --text-primary: #1F1E1C;
+  --text-secondary: #6B6862;
+  --text-muted: #9C9890;
+  --action-primary: #1F1E1C;
+
+  --status-needs-you: #D97706;
+  --status-working: #4F46E5;
+  --status-verifying: #0891B2;
+  --status-ready: #059669;
+  --status-failed: #E11D48;
+  --status-sleeping: #8C8881;
+}

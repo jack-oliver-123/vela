@@ -1,0 +1,21 @@
+{
+  "name": "vela",
+  "version": "0.1.1001",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:velad": "pnpm --filter @vela/velad dev",
+    "dev:web": "pnpm --filter @vela/web dev",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "vela:doctor": "pnpm --filter @vela/cli doctor"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}

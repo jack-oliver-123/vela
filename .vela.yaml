@@ -1,0 +1,26 @@
+version: 1
+
+worktree:
+  sharedDirectories:
+    - node_modules
+  copyFiles:
+    - .env.local
+
+isolation:
+  ports:
+    VELAD_PORT: { base: 47810 }
+    WEB_PORT: { base: 15173 }
+  env:
+    VITE_VELAD_URL: "http://127.0.0.1:${VELAD_PORT}"
+
+verify:
+  fast:
+    - name: "Monorepo 类型检查"
+      when: ["apps/**", "packages/**"]
+      run: "pnpm -r typecheck"
+      timeoutSec: 120
+  full:
+    - name: "Monorepo 全量测试与构建"
+      when: ["apps/**", "packages/**"]
+      run: "pnpm -r test && pnpm -r build"
+      timeoutSec: 300

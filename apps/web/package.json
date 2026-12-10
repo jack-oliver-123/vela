@@ -1,0 +1,16 @@
+{
+  "name": "@vela/web",
+  "version": "0.1.1001",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo \"Initialize Vite + Vue 3 + shadcn-vue here (see DESIGN.md)\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo \"lint not configured yet\"",
+    "test": "echo \"test not configured yet\"",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@vela/protocol": "workspace:*"
+  }
+}

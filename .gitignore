@@ -1,0 +1,13 @@
+node_modules/
+dist/
+build/
+target/
+.vela.local.yaml
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db

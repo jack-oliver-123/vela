@@ -1,0 +1,56 @@
+# AGENTS.md — Vela Engineering Contract
+
+> **角色**：Vela 仓库的机器可读工程宪法。根文件严格控制在 150 行内，遵循最小 Token 预算原则。  
+> **治理红线**：Coding Agent **严禁擅自删改或弱化本文件中的任何硬性约束**；如需新增或调整规则，只能提出建议由人类审阅合入。
+
+## 1. 项目定位与技术栈锁定
+
+- **产品**：Vela — 面向个人全栈开发者的 Local-first ADE（Windows 优先：Web + Windows 11 Tauri 2 桌面端）。
+- **核心架构**：`velad`（本地无头守护进程，仅监听 `127.0.0.1`）+ **双引擎统一 ACP 协议**（自研 Vela Agent 内核 + 外部 ACP Agents）。
+- **锁定技术栈**：TypeScript Monorepo（`pnpm` workspaces）、Vue 3 + **`shadcn-vue`**（Reka UI + Tailwind CSS）+ Lucide Icons + TanStack Virtual + Shiki / Monaco Diff、Fastify、SQLite（WAL）、`@agentclientprotocol/sdk`、Tauri 2。
+- **V0.1 明确不做**：移动端/远程 Relay、自研代码编辑器、自研多语言 LSP 引擎（统一借力 Serena MCP）、向量数据库个人记忆（坚持 Markdown-first）。
+
+## 2. 常用命令（以仓库 `package.json` 为准）
+
+- 安装依赖：`pnpm install`
+- 类型检查：`pnpm -r typecheck`
+- 代码规范：`pnpm -r lint`
+- 单元测试：`pnpm -r test`
+- 全量构建：`pnpm -r build`
+- 环境体检：`pnpm vela doctor`
+
+## 3. 不可逾越的工程红线
+
+1. **Windows 专项底线**：
+   - 所有子进程与 JSON-RPC stdio 强制 UTF-8，严禁依赖系统默认 GBK。
+   - 受管 Worktree 必须落盘在短路径 `%USERPROFILE%\.vela\wt\<short-id>`，并绑定进程树回收（Windows Job Object）防 `EBUSY`。
+   - `sharedDirectories` 优先用 Directory Junction；**严禁**将编译产物目录（如 `target/`、`build/`）设为共享。
+2. **协议与状态真相源**：
+   - 前端与核心状态机只能消费 `velad` 归一化后的内部事件流（`events.seq`），**严禁**在前端组件中直接耦合 ACP v1/v2 原始报文。
+   - Diff 与 Checkpoint 严格以真实 Git Worktree 为真相源，不强依赖 ACP Client 侧文件回调。
+3. **安全与审批铁律**：
+   - `operator_policies`（全局 L3 `Deny`）与 `session_grants`（会话临时放行）必须物理分表；审批响应绝不可修改全局策略。
+   - Policy Evaluator 返回 `Ask` 或 `Deny` 时必须显式透传命中规则名与原因，**严禁静默拦截导致会话假死**。
+   - 未经用户信任的外部仓库，默认冻结 `.vela.yaml` / `.vela/hooks/` 可执行命令与第三方 `SKILL.md`。
+4. **自研内核缓存铁律**：
+   - `System Prompt → 固定排序工具 Schema → 仓库 AGENTS.md` 必须保持 Append-Only 稳定前缀；动态时间与任务状态一律追加在最新 `user` 消息尾部。
+5. **UI 与视觉红线**：
+   - 前端改动必须遵守 `DESIGN.md`：单侧栏可收起、无边框内联工具折叠、仅基于 `shadcn-vue` 源码定制；**严禁**引入 Aceternity UI 炫技动效、紫色霓虹渐变或双重侧边栏。
+
+## 4. 按需查阅文档（Progressive Disclosure）
+
+- 完整需求、架构契约与数据模型：`docs/vela-v0.1-prd.md`
+- Monorepo 包边界、依赖拓扑与 V0.1 切片计划：`docs/ARCHITECTURE.md`
+- V0.1 详细设计（DDL / REST & WS 契约 / 隔离与内核详设）：`docs/vela-v0.1-detailed-design.md`
+- 分版本演进路线与各版 DoD：`ROADMAP.md`
+- 视觉 Token、排版与组件禁忌：`DESIGN.md`（凡改前端/样式必读）
+- 活跃避坑清单：`LESSONS.md`（每次开工前必速览）
+- 仓库工作区与验收配置：`.vela.yaml`
+
+## 5. 工作流与交付纪律
+
+1. **先读错题再动工**：开启非琐碎任务前先扫一遍 `LESSONS.md`；涉及 3 步以上或多文件改动先给简明计划再写代码。
+2. **最小改动半径**：优先修改已有文件与复用现有抽象，不顺手重构无关代码。
+3. **验证先于“完成”**：未运行对应 `typecheck` / `test` / `build` 前，禁止宣称完成；状态汇报仅用客观二值结果（“已通过”或“未通过 + 报错”），禁止“大约 95% 完成”类模糊表述。
+4. **错误必须响亮**：禁止吞掉异常返回空值掩盖故障；无法验证时直说未验证并给出验证步骤。
+5. **自我改进闭环（Self-Improvement Loop）**：只要被用户指出错误或返工，**在继续任务前**先按规则更新 `LESSONS.md`（存在同类则累加 `[xN]`，达到 `[x3]` 时提醒用户晋升为 Lint/单测或本文件规则）。

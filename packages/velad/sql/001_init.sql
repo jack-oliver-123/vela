@@ -1,0 +1,110 @@
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS repositories (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  root_path           TEXT NOT NULL UNIQUE,
+  env_kind            TEXT NOT NULL CHECK (env_kind IN ('windows', 'wsl')),
+  wsl_distro          TEXT,
+  default_base_ref    TEXT NOT NULL DEFAULT 'origin/main',
+  trusted_config_hash TEXT,
+  trusted_at          INTEGER,
+  created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id                  TEXT PRIMARY KEY,
+  repo_id             TEXT NOT NULL REFERENCES repositories(id),
+  mode                TEXT NOT NULL CHECK (mode IN ('vela', 'agents')),
+  exec_mode           TEXT NOT NULL CHECK (exec_mode IN ('worktree', 'local')),
+  sandbox_tier        TEXT NOT NULL CHECK (sandbox_tier IN ('readOnly', 'workspaceWrite', 'externalSandbox')),
+  engine_id           TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  branch_name         TEXT,
+  base_ref            TEXT,
+  worktree_path       TEXT,
+  slot                INTEGER,
+  ports_json          TEXT NOT NULL DEFAULT '{}',
+  state               TEXT NOT NULL CHECK (state IN ('WORKING','NEEDS_YOU','VERIFYING','READY_FOR_REVIEW','SLEEPING_DONE')),
+  unread_attention    INTEGER NOT NULL DEFAULT 0,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_updated ON tasks(state, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_slot ON tasks(slot) WHERE slot IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  engine_id           TEXT NOT NULL,
+  external_session_id TEXT,
+  model_id            TEXT,
+  reasoning_effort    TEXT CHECK (reasoning_effort IN ('low', 'medium', 'high')),
+  memory_capture_on   INTEGER NOT NULL DEFAULT 1,
+  last_event_seq      INTEGER NOT NULL DEFAULT 0,
+  created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind                TEXT NOT NULL,
+  payload_json        TEXT NOT NULL,
+  created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  turn_index          INTEGER NOT NULL,
+  git_ref             TEXT NOT NULL,
+  event_seq           INTEGER NOT NULL,
+  summary             TEXT,
+  created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operator_policies (
+  id                  TEXT PRIMARY KEY,
+  scope               TEXT NOT NULL DEFAULT 'global',
+  action_pattern      TEXT NOT NULL,
+  decision            TEXT NOT NULL CHECK (decision IN ('Allow', 'Ask', 'Deny')),
+  reason              TEXT NOT NULL,
+  created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_grants (
+  id                  TEXT PRIMARY KEY,
+  session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  action_pattern      TEXT NOT NULL,
+  granted_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id             TEXT NOT NULL,
+  session_id          TEXT NOT NULL,
+  action_type         TEXT NOT NULL,
+  command_or_target   TEXT NOT NULL,
+  policy_decision     TEXT NOT NULL,
+  exit_code           INTEGER,
+  duration_ms         INTEGER,
+  created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id             TEXT NOT NULL,
+  session_id          TEXT NOT NULL,
+  engine_id           TEXT NOT NULL,
+  model_id            TEXT NOT NULL,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  fresh_input_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd  REAL NOT NULL DEFAULT 0,
+  created_at          INTEGER NOT NULL
+);
