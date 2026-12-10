@@ -12,7 +12,7 @@
 
 * `v0.1.1001` 只交付 Windows Web MVP：本地 daemon、单仓隔离 Worktree、一个外部 ACP Agent、事件流与续传、审批拦截、Diff、本地提交、仓库信任与本地鉴权（REST/WS Token、Origin 校验）。
 
-* 未在 `v0.1.1001` 交付的 P0 需求按路线图归属到 `v0.1.1002`–`v0.1.1006`：完整 Web 闭环、多仓、批注与 Checkpoint 为 `v0.1.1002`；桌面壳与 Rust Job Object 为 `v0.1.1003`；自研内核、双引擎、多任务并发与 Mission Control 为 `v0.1.1004`；WSL、质量闭环、记忆库与成本账本为 `v0.1.1005`；高阶智能协调为 `v0.1.1006`。
+* 未在 `v0.1.1001` 交付的 P0 需求按路线图归属到 `v0.1.1002`–`v0.1.1006`：完整 Web 闭环、多仓、批注与 Checkpoint 为 `v0.1.1002`；桌面壳与 Rust Job Object 为 `v0.1.1003`；自研内核、双引擎、多任务并发、Mission Control、Steer & Queue 与可交互 Shell 为 `v0.1.1004`；WSL、质量闭环、Artifacts 画布、Push/PR/MR、记忆库与成本账本为 `v0.1.1005`；高阶智能协调与统一规范/技能库为 `v0.1.1006`。
 
 ## 1. 产品定位与范围边界
 
@@ -104,7 +104,7 @@
 
 * **FR-2.4 统一 MCP Client 与语义索引预置模板（P0）**：内置标准 MCP Client；用户在 Vela 中配置一次 MCP Server 后，自研 Vela Agent 直接加载，外部 ACP Agent 则在 `session/new` 时自动下发共享。内置 **Serena MCP**（支持 LSP 与 JetBrains IDEA 插件桥接）及 **Playwright MCP** 预置配置模板，按仓库一键启用即可获得符号级代码检索与浏览器巡检能力，无需自研多语言 LSP。**目标版本：`v0.1.1004`。**
 
-* **FR-2.5 Artifacts 渲染与轻量 Spec 流程（P1/P2）**：在 `Vela` 通用模式下支持右侧画布渲染 Markdown 文档、Spec 方案、Mermaid 图表与轻量 HTML 预览；采用“轻重分流”原则——小改动直接对话或 Quick Spec 不设审批门禁，复杂需求可生成仓库内 `.vela/specs/<feature>/`（`requirements.md` + `design.md` + `tasks.md`，P1），并支持按任务依赖一键批量派发至多个 Worktree 并行执行（P2）。**目标版本：`v0.1.1006`（可选三段式 Spec 与多 Worktree DAG 派发）；Artifacts 画布未在现行路线图单列，待确认。**
+* **FR-2.5 Artifacts 渲染与轻量 Spec 流程（P1/P2）**：在 `Vela` 通用模式下支持右侧画布渲染 Markdown 文档、Spec 方案、Mermaid 图表与轻量 HTML 预览；采用“轻重分流”原则——小改动直接对话或 Quick Spec 不设审批门禁，复杂需求可生成仓库内 `.vela/specs/<feature>/`（`requirements.md` + `design.md` + `tasks.md`，P1），并支持按任务依赖一键批量派发至多个 Worktree 并行执行（P2）。**目标版本：`v0.1.1005`（Artifacts 画布）；`v0.1.1006`（可选三段式 Spec 与多 Worktree DAG 派发）。归属说明：路线图将证据型产物挂在 1005 的 `Verify` 面板，Artifacts 画布随该能力归 1005。**
 
 ### FR-3 外部 ACP Agent 编排与协议兼容
 
@@ -114,15 +114,15 @@
 
 * **FR-3.3 结构化提问（Elicitation）支持（P0）**：原生渲染 ACP `elicitation/create` 发起的多选题与结构化表单卡片，点击即回传标准 JSON-RPC 响应。**目标版本：`v0.1.1002`。**
 
-* **FR-3.4 运行中调度与跨 Agent 接力（P1/P2）**：支持执行中途排队下一条追问（Steer & Queue，P1）、同任务内移交另一 ACP Agent 接力（Handoff，P1）、同任务多模型并行竞速（Multi-run，P2）。**目标版本：`v0.1.1006`（Handoff 与 Multi-run）；Steer & Queue 未在现行路线图单列，待确认。**
+* **FR-3.4 运行中调度与跨 Agent 接力（P1/P2）**：支持执行中途排队下一条追问（Steer & Queue，P1）、同任务内移交另一 ACP Agent 接力（Handoff，P1）、同任务多模型并行竞速（Multi-run，P2）。**目标版本：`v0.1.1004`（Steer & Queue 交互）；`v0.1.1006`（Handoff 与 Multi-run 竞速）。归属说明：1004 是并行编排，1006 是多模型竞速。**
 
-* **FR-3.5 逃生通道（P0）**：每个任务顶栏提供一键 `Open in IDE`（调起 IDEA / VS Code 打开当前 Worktree 目录）及右侧抽屉按需打开轻量终端的能力。**目标版本：`v0.1.1002`（`Open in IDE` 与 `Diff / Verify / Shell` 工作台）。待确认：`Shell` 是否指可交互轻量终端；现行路线图只写 `Shell` 工作台，未界定交互深度。**
+* **FR-3.5 逃生通道（P0）**：每个任务顶栏提供一键 `Open in IDE`（调起 IDEA / VS Code 打开当前 Worktree 目录）及右侧抽屉按需打开轻量终端的能力。**目标版本：`v0.1.1001` 不做 Shell；`v0.1.1002`（`Open in IDE` 与只读命令输出/日志查看，不是可交互终端）；`v0.1.1004`（可交互轻量终端）。归属说明：1001 MVP 只到 Diff 与提交，交互 Shell 需要会话与进程隔离的完整设计。**
 
 ### FR-4 结构化对话流与注意力调度
 
 * **FR-4.1 极轻内联对话转录（P0）**：将 `session/update` 渲染为干净文档流，工具调用默认收敛为无边框内联灰字折叠行（如 `用了 4 个工具`、`运行测试 · 3.8s · 通过`），点击展开详情，拒绝原始终端滚屏与套娃卡片。**目标版本：`v0.1.1001`（基础转录与工具折叠）；`v0.1.1002`（长转录虚拟滚动与帧级消息合批）。**
 
-* **FR-4.2 审批卡片化（P0）**：拦截 `session/request_permission`，在总览看板与对话流中统一渲染为暖奶油色审批卡片（`允许一次` / `本会话放行同类` / `拒绝并附说明`），支持 `Enter` / `Esc` 快捷键响应。**目标版本：`v0.1.1001`（审批拦截、允许/拒绝与可见原因）；`v0.1.1002`（三选项、超时恢复与完整审批流）。待确认：`v0.1.1001` 的审批入口是仅对话流，还是仍提供总览看板；路线图 1001 未列 Mission Control，1004 才列。**
+* **FR-4.2 审批卡片化（P0）**：拦截 `session/request_permission`，在总览看板与对话流中统一渲染为暖奶油色审批卡片（`允许一次` / `本会话放行同类` / `拒绝并附说明`），支持 `Enter` / `Esc` 快捷键响应。**目标版本：`v0.1.1001`（仅会话转录内的审批卡，允许/拒绝与可见原因，不做总览看板）；`v0.1.1002`（三选项、超时恢复与完整审批流）；`v0.1.1004`（Mission Control 的 `NEEDS_YOU` 置顶审批）。归属说明：1001 不交付总览看板，Mission Control 归 1004。**
 
 * **FR-4.3 五态任务状态机（P0）**：全局统一收敛为 `WORKING`、`NEEDS_YOU`、`VERIFYING`、`READY_FOR_REVIEW`、`SLEEPING/DONE` 五态；`NEEDS_YOU` 在看板顶部置顶高亮。**目标版本：`v0.1.1002`。**
 
@@ -140,7 +140,7 @@
 
 * **FR-5.5 AI 只读预审导读（P1）**：在人类开始审查大段 Diff 前，支持派发 `readOnly` 模式的独立 Verifier / Reviewer Agent 生成“变更导读 + 架构影响面 + 边界漏测与风险提示”。**目标版本：`v0.1.1005`。**
 
-* **FR-5.6 Git 交付与合并前语义冲突检查（P0/P1）**：支持一键 Commit（可自动生成规范 Commit Message）、Push 与创建 PR/MR（P0）；合并前支持在临时集成区执行 `rebase + build + test`，拦截 Git 漏报的语义冲突（P1）。**目标版本：`v0.1.1001`（本地 Commit）；`v0.1.1005`（合并前语义冲突检查）。待确认：Push 与创建 PR/MR 未在六版路线图列出，路线图目前只明确本地提交。**
+* **FR-5.6 Git 交付与合并前语义冲突检查（P0/P1）**：支持一键 Commit（可自动生成规范 Commit Message）、Push 与创建 PR/MR（P0）；合并前支持在临时集成区执行 `rebase + build + test`，拦截 Git 漏报的语义冲突（P1）。**目标版本：`v0.1.1001`（本地 Commit）；`v0.1.1005`（Push、创建 PR/MR 与合并前语义冲突检查）。归属说明：MVP 的交付边界是本地提交，远端操作涉及凭据与网络失败处理。**
 
 ### FR-6 容错回滚与语义协调
 
@@ -152,7 +152,7 @@
 
 ### FR-7 上下文、规范与技能统一管理
 
-* **FR-7.1 `AGENTS.md` 与 `SKILL.md` 统一纳管（P0/P1）**：遵循 `AGENTS.md`（仓库常驻规则）与 AAIF 开放标准 [`SKILL.md`](https://www.claude-code-lab.com/blog/claude-code-agent-skills-open-standard)（按需任务技能）分工；在 Vela 中维护一份规范与技能库，对自研内核原生加载，对外部 ACP Agent 自动同步或映射至 `.agents/skills/` 与 `.claude/skills/`。**目标版本：`v0.1.1001`（未信任仓库冻结第三方 `SKILL.md`）；统一规范与技能库及外部 ACP 映射未在现行路线图单列，待确认。**
+* **FR-7.1 `AGENTS.md` 与 `SKILL.md` 统一纳管（P0/P1）**：遵循 `AGENTS.md`（仓库常驻规则）与 AAIF 开放标准 [`SKILL.md`](https://www.claude-code-lab.com/blog/claude-code-agent-skills-open-standard)（按需任务技能）分工；在 Vela 中维护一份规范与技能库，对自研内核原生加载，对外部 ACP Agent 自动同步或映射至 `.agents/skills/` 与 `.claude/skills/`。**目标版本：`v0.1.1001`（未信任仓库冻结第三方 `SKILL.md`）；`v0.1.1006`（统一规范/技能库与外部 ACP 映射）。归属说明：统一纳管涉及跨 Agent 规范同步，按 1006 高阶协调范围落位。**
 
 * **FR-7.2 Markdown-first 双层记忆库与会话级开关（P1）**：采用纯 Markdown 文件作为唯一真相源（不引入黑盒向量库），分为**全局个人记忆**（`%USERPROFILE%\.vela\memory\`）与**项目级记忆**（`%USERPROFILE%\.vela\projects\<repo-id>\memory\`，不污染仓库 Git 树）；会话启动仅加载轻量 `INDEX.md` 索引，按需读盘取正文；在专属面板可视化编辑，并支持**按会话开关记忆抽取**（临时实验/脏调试一键关闭，防止记忆污染）；条目膨胀后仅叠加本地 SQLite FTS5 辅助检索。**目标版本：`v0.1.1005`。**
 
@@ -162,7 +162,7 @@
 
 * **FR-8.1 行为审计记录（Flight Recorder，P0）**：在本地 SQLite 完整记录每个会话执行过的命令、修改过的文件、审批决策与耗时，支持按任务与时间检索回溯。**目标版本：`v0.1.1002`。**
 
-* **FR-8.2 `vela doctor` 一键环境体检（P0/P1）**：CLI 与设置面板内置结构化体检工具，一键检测 Git 版本、Windows Junction 权限、WSL 连通性、已注册 ACP Agent 与预置 MCP 的 PATH/登录态、`velad` 端口及 SQLite 健康度。**目标版本：`v0.1.1003`（基础版 `vela doctor` 与 Windows 原生环境诊断）；WSL 连通性检查随 `v0.1.1005`；ACP/MCP 等其余检查未在路线图单列，待确认。**
+* **FR-8.2 `vela doctor` 一键环境体检（P0/P1）**：CLI 与设置面板内置结构化体检工具，一键检测 Git 版本、Windows Junction 权限、WSL 连通性、已注册 ACP Agent 与预置 MCP 的 PATH/登录态、`velad` 端口及 SQLite 健康度。**目标版本：`v0.1.1003`（基础版 `vela doctor`，随桌面发布）；`v0.1.1004`（MCP 相关检查）；`v0.1.1005`（WSL 相关检查）。归属说明：doctor 按各能力所在版本分期补齐。**
 
 * **FR-8.3 Token 与成本账本（P1）**：按任务、按 Agent、按天聚合 Token 消耗（显式区分 `cached_input` 与 `fresh_input` 并核算 KV-Cache 命中率）与估算费用，支持单任务预算上限预警与自动暂停。**目标版本：`v0.1.1005`。**
 
@@ -434,9 +434,9 @@ verify:
 
 完整范围、任务清单与各版 DoD 以 [ROADMAP.md](../../ROADMAP.md) 及 [v0.1.1001](../roadmap/v0.1.1001.md)–[v0.1.1006](../roadmap/v0.1.1006.md) 为唯一事实源；本节只汇总需求归属，不另立版本范围。
 
-* **`v0.1.1001`（Windows Web MVP）**：Windows 本地 `velad` + SQLite WAL + 单仓隔离 Worktree + 一个外部 ACP Agent + 归一化事件流与续传 + 基础审批拦截 + Diff + 本地提交 + 仓库信任 + 本地鉴权。浏览器 Web 版先行，不交付自研内核、桌面壳、Mission Control 与 WSL。
-* **`v0.1.1002`（完整 Web 闭环与可选 Herdr Core PoC）**：多仓与 `Worktree / Local` 双模式、Elicitation、刷新/断线续传/重启恢复、三选项审批、`Diff / Verify / Shell` 工作台、行级批注回传、Checkpoint 回滚、Web 发布入口与性能回归；Herdr Core 仅做可选只读观察 PoC。
+* **`v0.1.1001`（Windows Web MVP）**：Windows 本地 `velad` + SQLite WAL + 单仓隔离 Worktree + 一个外部 ACP Agent + 归一化事件流与续传 + 基础审批拦截（仅对话流） + Diff + 本地提交 + 仓库信任 + 本地鉴权。浏览器 Web 版先行，不交付自研内核、桌面壳、Mission Control、Shell 与 WSL。
+* **`v0.1.1002`（完整 Web 闭环与可选 Herdr Core PoC）**：多仓与 `Worktree / Local` 双模式、Elicitation、刷新/断线续传/重启恢复、三选项审批、`Diff / Verify / 只读 Shell 输出与日志查看` 工作台（非交互终端）、行级批注回传、Checkpoint 回滚、Web 发布入口与性能回归；Herdr Core 仅做可选只读观察 PoC。
 * **`v0.1.1003`（Rust 桌面壳与 Windows 原生加固）**：Tauri 2 + WebView2 桌面端、托盘/Toast/任务栏角标、全局快捷键、Rust Job Object 进程树回收、DPAPI 凭据接口与基础版 `vela doctor`。
-* **`v0.1.1004`（双引擎与并行编排）**：自研 `vela-agent` 内核、`Vela | Agents` 双模式、Mission Control、多 Worktree 并发与 Sleep / Wake、统一 MCP Client、多外部 ACP Agent 切换与可选 Herdr 只读观察。
-* **`v0.1.1005`（WSL 混合环境与质量闭环）**：Windows / WSL 双环境、验收失败摘要回喂自愈、`.vela/hooks/`、证据型产物、AI 只读预审、合并前语义冲突检查、Markdown-first 记忆库、Token 成本账本、`Today` 与深色模式。
-* **`v0.1.1006`（高阶智能协调）**：可选三段式 Spec 与多 Worktree DAG、跨 Worktree 变更广播与 WIP 软限流、Handoff 与 Multi-run、内嵌预览与 Design Mode、后台 Automations。该版为远期规划，DoD 待定。
+* **`v0.1.1004`（双引擎与并行编排）**：自研 `vela-agent` 内核、`Vela | Agents` 双模式、Mission Control 的 `NEEDS_YOU` 原地审批、多 Worktree 并发与 Sleep / Wake、Steer & Queue、可交互轻量终端、统一 MCP Client、多外部 ACP Agent 切换与可选 Herdr 只读观察。
+* **`v0.1.1005`（WSL 混合环境与质量闭环）**：Windows / WSL 双环境、验收失败摘要回喂自愈、`.vela/hooks/`、证据型产物与 Artifacts 画布、AI 只读预审、合并前语义冲突检查、Push/PR/MR、Markdown-first 记忆库、Token 成本账本、`Today` 与深色模式。
+* **`v0.1.1006`（高阶智能协调）**：可选三段式 Spec 与多 Worktree DAG、跨 Worktree 变更广播与 WIP 软限流、Handoff 与 Multi-run、统一规范/技能库与外部 ACP 映射、内嵌预览与 Design Mode、后台 Automations。该版为远期规划，DoD 待定。
