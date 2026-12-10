@@ -1,22 +1,82 @@
-# Vela V0.1 详细设计说明书（Detailed Design Specification）
+# Vela v0.1.1001 详细设计说明书（Detailed Design Specification）
 
-**文档版本**：V0.1-DD
+**文档版本**：v0.1.1001-DD
 
-**上游基线**：`vela-v0.1-prd.md`、`ARCHITECTURE.md`、`DESIGN.md`、`AGENTS.md`
+**上游基线**：`ROADMAP.md`、`docs/roadmap/v0.1.1001.md`–`v0.1.1006.md`、`docs/prd/vela-v0.1.1001-prd.md`、`docs/plan/vela-v0.1.1001-implementation-plan.md`、`docs/ARCHITECTURE.md`、`DESIGN.md`、`AGENTS.md`
 
-**适用范围**：V0.1 Windows 优先闭环（Web 浏览器 + Windows 11 Tauri 2 桌面端 + Windows Native / WSL 双环境 `velad`）
+**适用范围**：v0.1.1001 Windows Web MVP（浏览器 `apps/web` + Windows `velad` + 单个真实外部 ACP Agent）。后续版本章节的归属见 §0。
+
+## 0. 版本范围与章节归属
+
+本详设服务 **`v0.1.1001` Windows Web MVP**：`velad` 仅监听 `127.0.0.1`，`apps/web` 在浏览器中连接，接入 1 个真实外部 ACP Agent，完成建 Worktree、提示词与转录、基础审批、Diff 审查与本地提交。本版只实现路线图 1001 列出的范围；本文保留的其他章节是后续版本的详细设计，不因写在同一份文档里就计入 1001 交付。
+
+- **`v0.1.1002`**：完整 Web 闭环（刷新、续传与重启恢复、批注、回滚、输入与信任扩展、Web 发布、渲染性能与多任务 Web 回归），以及可选 Herdr 只读观察适配。
+- **`v0.1.1003`**：Rust 桌面壳（Tauri 2）、Windows Job Object 进程树回收、DPAPI 凭据、托盘与全局快捷键。
+- **`v0.1.1004`**：双引擎与并行编排（自研 `vela-agent` 内核 + 外部 ACP Agent、Mission Control、多 Worktree）。
+- **`v0.1.1005`**：WSL 混合环境与质量闭环。
+- **`v0.1.1006`**：高阶智能协调。
+
+`v0.1.1002` 的可选 Herdr 观察适配以 [Herdr Core fork](https://github.com/jack-oliver-123/herdr-core) 与 [上游 Herdr Core](https://github.com/herdrdev/herdr-core)（Apache-2.0）为对象。Core 是外部进程，Vela 不 fork Core 进程、不 vendor、不新增运行时依赖，只做可关闭的本地适配器：通过本机命名管道只读获取已运行 Core 的已有终端快照。设计上不启动进程、不修改终端、不接管 ACP 审批或任务状态；这些无副作用项与未安装、未运行、接口不兼容时的降级行为仍需按 1002 的 PoC 实测确认，确认前不写入对上游的 API 承诺。上游 `v0.1.23` 对应提交 [`d21484342a1431b018f41e753b328ad049983649`](https://github.com/herdrdev/herdr-core/commit/d21484342a1431b018f41e753b328ad049983649) 只是候选（当前 fork 无此 tag），最终固定经 Windows x64 实测的完整提交 SHA。
+
+### 0.1 章节归属
+
+| 章节 | 1001 口径 | 后续归属 |
+| :--- | :--- | :--- |
+| §1.1 运行时进程模型 | 浏览器客户端 + Windows `velad` | 桌面壳 1003；WSL `velad` 1005 |
+| §1.2 单实例与鉴权 | 锁文件、Token、Origin、健康守护 | Tauri 保活与托盘 1003 |
+| §2 SQLite 数据库 | DDL 与 WAL 在 1001 建库生效 | `env_kind='wsl'` 1005；`usage_ledger` 成本账本 1005（1001 建表不写入） |
+| §3.1 REST 契约 | 冻结路径、DTO 与错误形状，按路线图实现子集 | 多仓/Junction/Elicitation/Verify/Rollback 1002；`doctor` 1003；`sleep`/`compact` 1004 |
+| §3.2 WS 事件流 | 冻结 9 类事件形状、`events.seq`、`after_seq`、`sync.complete` | 9 类事件完整覆盖、五态、刷新/断线/重启对账 1002 |
+| §4.1 Worktree 创建 | 单仓、短路径 Worktree、停止与清理边界 | 多仓、Worktree/Local、Junction、`copyFiles`、槽位端口、DB Schema 注入 1002 |
+| §4.2 Job Object | 仅保留停止与安全清理边界 | Job Object 与进程树回收 1003；1001/1002 不做 Node 侧替代实现 |
+| §4.3 Diff 与 Checkpoint | 三态合并 Diff、本地提交 | 行级批注、Checkpoint 回滚工作台 1002 |
+| §5.1 ACP 适配边界 | 冻结边界，只接单个外部 ACP Agent | ACP v1/v2 能力协商 1002；自研内核 1004 |
+| §5.2 Policy Evaluator | L3 硬拒绝、基础允许/拒绝、反静默与分表 | 四级矩阵、三选项、超时恢复 1002 |
+| §6 自研内核 | 不实现 | 自研 Vela Agent 内核 1004 |
+| §7 前端 | 单侧栏、对话流、工具折叠、审批卡、基础 Diff | 命令面板与应用内快捷键 1002；桌面全局快捷键 1003；WSL 切换器 1005 |
+| §8 PoC | PoC-3、PoC-4 | PoC-2 属 1002；PoC-1、PoC-5 属 1003 |
+
+### 0.2 1001 必须冻结的接口
+
+以下四项在 1001 只冻结形状与边界，不新增功能实现。冻结的目的是让 1002 的完整 Web 闭环、1003 的桌面壳、1004 的双引擎与 1005 的 WSL 复用同一套契约，而不是各自分叉协议、策略或生命周期语义。
+
+1. **本地传输只走 loopback REST/WS，DTO 不含桌面壳特有字段。** `velad` 只绑定 `127.0.0.1`，HTTP 统一挂在 `/api/v1`，事件统一走 `/ws`；所有请求携带 `X-Vela-Token` 或 WS 握手 Token，并校验 Origin。前端与桌面壳只消费 `packages/protocol` 中的 DTO，DTO 不出现窗口状态、托盘、DPI、原生句柄等只有桌面壳才理解的字段。
+
+   当前代码对应：`packages/velad/src/main.ts` 的 `main()`（`app.listen({ host: '127.0.0.1', port })`）；`packages/velad/src/server.ts` 的 `createServer()` 与 `onRequest` 钩子（Token/Origin 校验）、`/api/v1/*` 路由与 `/ws` 路由；`packages/protocol/src/index.ts` 的 `PROTOCOL_VERSION`、`Task`、`Repository`、`HealthResponse`、`NormalizedEvent`；`apps/web/src/lib/api.ts` 的 `request()`。这些 DTO 目前均为纯数据，没有 Tauri 字段。
+
+   冻结原因：1003 复用 `apps/web` 构建产物与同一套 REST/WS 契约；1005 的前端也经 localhost 连接同源 `velad`。若 1001 让桌面字段进入 DTO，后续两个版本都会被迫改协议。
+
+2. **策略裁决与 ACP `PermissionPrompt` 形状之间保留适配层。** Policy Evaluator 只输出稳定裁决（`decision / riskLevel / ruleName / reason / actionPattern`），不认识 ACP 的 `PermissionOption`、`optionId` 或 `kind`；ACP 适配层只负责把 ACP 请求翻译成策略动作，再把语义化的 `PermissionChoice` 映射回 ACP 响应。任何一侧变化都不得穿透到另一侧。
+
+   当前代码对应：`packages/velad/src/policy.ts` 的 `evaluatePolicy()` 与 `PolicyEvaluation`；`packages/velad/src/runtime.ts` 的 `permissionAction()`、`handlePermission()`、`decidePermission()`；`packages/velad/src/acp-agent.ts` 的 `PermissionPrompt`、`choosePermissionOption()`；`packages/protocol/src/index.ts` 的 `PermissionChoice` 与 `permission.request` 载荷。`PermissionPrompt.options` 仍是 ACP SDK 类型，只允许存在于 `velad` 内部，不进入 `packages/protocol`；`allow_session` 由 Vela 的 `session_grants` 实现，不得透传为 ACP 的 `allow_always`。
+
+   冻结原因：外部 ACP Agent 的审批选项形状由协议与具体 Agent 决定，策略红线则必须跨引擎、跨版本稳定。1004 接入自研内核后仍复用同一裁决；适配层是唯一允许变化的接缝。
+
+3. **前端快捷键与命令走可替换的 command registry。** 组件只派发稳定的命令 ID，快捷键表把按键映射到命令 ID；应用内命令面板、桌面全局快捷键与测试都调用同一 registry，不直接在组件里写业务分支。
+
+   当前代码对应：`apps/web/src/App.vue` 的 `onKeydown()`（直接处理 `Ctrl+B`、`Ctrl+\`）；`apps/web/src/components/ApprovalCard.vue` 的 `onKey()`（`Enter`/`Esc`）；`apps/web/src/components/Composer.vue` 的 `onKeydown()`（`Ctrl/⌘+Enter`）。仓库当前尚无 registry，这三处是 1001 需要收敛的现状锚点。
+
+   冻结原因：1002 要加应用内命令面板与键盘交互，1003 要把同一组动作接到 Windows 全局快捷键。若 1001 不定命令 ID 与 registry 形状，两个版本会各写一套快捷键分支，行为与可发现性都会漂移。1001 只冻结 ID 与接口，不实现命令面板。
+
+4. **槽位释放走 teardown，而不是删除任务行。** 任务停止的语义是：停止会话/Agent、释放端口、将 `tasks.slot` 置 `NULL`、按信任状态执行仓库 `teardown`、检查 Git/端口/句柄，再决定是否移除 Worktree。删除任务行是 teardown 之后的独立清理动作，不能作为释放槽位的手段。此处的 teardown 指槽位与生命周期释放；`.vela.yaml` 中的仓库级 `teardown` 钩子是同名不同义的另一件事，只在仓库已信任时执行。
+
+   当前代码对应：`packages/velad/src/runtime.ts` 的 `deleteTask()`（`agent.stop()` → `removeWorktree()` → `db.deleteTask()`）；`packages/velad/src/db.ts` 的 `deleteTask()`（直接 `DELETE FROM tasks`）与 `claimSlot()`（扫描 `slot IS NOT NULL`）；`packages/worktree-win/src/worktree.ts` 的 `removeWorktree()`；`packages/velad/sql/001_init.sql` 的 `idx_tasks_active_slot` 唯一索引。当前实现把槽位释放与删行耦合在一起，正是本契约要收敛的差异；1001 只冻结 teardown 语义，不在本文虚构已完成的独立 teardown。
+
+   冻结原因：1002 的断线恢复与孤儿 Worktree 对账、1003 的进程树回收门槛都需要一个可观察、可审计的 teardown 阶段；直接删行会同时丢掉 `events`、审计与失败现场。槽位唯一索引也只有在显式置 `NULL` 时才能表达“已释放但任务历史仍在”。
 
 ## 1. 总体进程拓扑与启动保活设计
 
 ### 1.1 运行时进程模型
 
+**版本归属**：本节描述的是系列目标拓扑。v0.1.1001 只交付浏览器客户端 + Windows `velad` 两类进程；`apps/desktop` 归 v0.1.1003，WSL `velad` 归 v0.1.1005。
+
 Vela 将“界面呈现”与“长时任务运行时”物理隔离，存在三类独立进程：
 
-1. **桌面壳 / 浏览器客户端（`apps/desktop` / `apps/web`）**：无状态 UI 进程，可随时关闭或刷新，不持有任何 Agent 子进程或文件句柄。
+1. **桌面壳 / 浏览器客户端（`apps/desktop` / `apps/web`）**：无状态 UI 进程，可随时关闭或刷新，不持有任何 Agent 子进程或文件句柄。（桌面壳 `apps/desktop` 归属 v0.1.1003；1001 仅交付 `apps/web` 浏览器端。）
 
 2. **宿主机守护进程（Windows `velad`）**：单实例常驻后台，仅绑定 `127.0.0.1:<port>`（默认 `47810`，冲突时自动探测递增并写入运行时锁文件）。
 
-3. **WSL 同源守护进程（WSL `velad`，按需拉起）**：当用户切换到某个 WSL 发行版时，由宿主机 `velad` 或 `vela` CLI 通过 `wsl.exe -d <distro>` 在 WSL 原生文件系统内启动同源 `velad`（绑定 `127.0.0.1:<wsl_port>`），依赖 WSL2 自动 localhost 端口转发，前端透明直连，**彻底避免跨 `/mnt/c` 与 `\\wsl$` 读写仓库**。
+3. **WSL 同源守护进程（WSL `velad`，按需拉起）**：当用户切换到某个 WSL 发行版时，由宿主机 `velad` 或 `vela` CLI 通过 `wsl.exe -d <distro>` 在 WSL 原生文件系统内启动同源 `velad`（绑定 `127.0.0.1:<wsl_port>`），依赖 WSL2 自动 localhost 端口转发，前端透明直连，**彻底避免跨 `/mnt/c` 与 `\\wsl$` 读写仓库**。（归属 v0.1.1005；1001/1002 不实现 WSL 环境切换。）
 
 ### 1.2 单实例防双开与健康守护
 
@@ -26,12 +86,14 @@ Vela 将“界面呈现”与“长时任务运行时”物理隔离，存在三
 
 * **本地鉴权防护**：虽然仅监听 `127.0.0.1`，但为防止浏览器恶意网页跨站访问本地守护进程，`velad` 启动时生成 32 字节随机 `authToken` 写入锁文件（权限仅当前用户可读）；所有 REST 与 WebSocket 请求必须携带 `X-Vela-Token` 或握手 Token，并严格校验 `Origin` 白名单（`tauri://localhost`、`http://127.0.0.1:*`、`http://localhost:*`）。
 
-* **Tauri 2 保活逻辑**：桌面端启动时先检查 `velad` 健康接口，未就绪则以分离后台进程（`CREATE_NO_WINDOW | DETACHED_PROCESS`）拉起 `velad` 并轮询至就绪（目标 `< 1s`）；用户点右上角 `×` 时最小化至系统托盘，仅在托盘显式点“完全退出”时询问是否保持后台任务运行。
+* **Tauri 2 保活逻辑**：桌面端启动时先检查 `velad` 健康接口，未就绪则以分离后台进程（`CREATE_NO_WINDOW | DETACHED_PROCESS`）拉起 `velad` 并轮询至就绪（目标 `< 1s`）；用户点右上角 `×` 时最小化至系统托盘，仅在托盘显式点“完全退出”时询问是否保持后台任务运行。（归属 v0.1.1003；1001/1002 不实现桌面保活与托盘。）
 
 ## 2. SQLite 数据库详细设计（WAL 模式）
 
 数据库路径：`%USERPROFILE%\.vela\vela.db`（WSL 环境对应 `~/.vela/vela.db`）。初始化强制执行：
 `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`
+
+**版本归属**：本 DDL 在 v0.1.1001 即建库生效（`packages/velad/sql/001_init.sql`）。`env_kind='wsl'` / `wsl_distro` 到 v0.1.1005 才写入；`usage_ledger` 在 1001 建表但不写入，Token 成本账本归 v0.1.1005。1001 不因表已存在而实现对应功能。
 
 ### 2.1 核心表结构（DDL 契约）
 
@@ -164,6 +226,8 @@ CREATE TABLE usage_ledger (
 | 审批与提问 | `POST /permissions/:reqId/decide`、`POST /elicitations/:reqId/respond` | 回传 `allow_once / allow_session / deny` 或 Elicitation 选项 | 
 | 审查与交付 | `GET /tasks/:id/diff`、`POST /tasks/:id/verify`、`POST /tasks/:id/rollback`、`POST /tasks/:id/git/commit` | 三态合并 Diff、触发 `fast/full` 验收、Checkpoint 回滚、一键提交 | 
 
+**版本归属**：本表是跨版本路径契约，不是 1001 的交付清单。1001 的实现入口以 `packages/velad/src/server.ts` 的 `createServer()` 为准；路线图要求 1001 交付健康检查、仓库注册/信任、任务创建/提示/取消/删除、归一化事件读取、Diff、提交与审批回传，代码中已存在的 checkpoints / verify / rollback / ide 入口不计入 1001 DoD，其完整验收归 v0.1.1002。1001 不实现 `POST /doctor`、`POST /tasks/:id/sleep`、`POST /tasks/:id/compact`，它们分别归 v0.1.1003 与 v0.1.1004。1001 冻结路径、DTO 与错误形状，后续版本不得改名或改变语义。
+
 ### 3.2 WebSocket 增量事件流（`GET /ws?after_seq=<n>&task_id=<optional>`）
 
 * **续传契约**：客户端连上后先同步补发 `events WHERE seq > after_seq ORDER BY seq ASC`（分批每帧最多 200 条），补齐完毕后发送 `{ "type": "sync.complete", "latest_seq": N }`，再切入实时推送。
@@ -178,7 +242,7 @@ CREATE TABLE usage_ledger (
 
   3. `tool.result`：`{ callId, status, durationMs, truncated, outputPreview }`
 
-  4. `permission.request`：`{ reqId, riskLevel, ruleName, target, reason, allowSessionOption }`
+  4. `permission.request`：`{ reqId, riskLevel, ruleName, target, reason, allowSessionOption, options }`
 
   5. `permission.decision`：`{ reqId, decision, note, decidedBy }`
 
@@ -190,9 +254,13 @@ CREATE TABLE usage_ledger (
 
   9. `task.state_changed`：`{ prevState, nextState, reason }`
 
+**版本归属**：1001 冻结 9 类事件的形状、`events.seq`、`after_seq` 与 `sync.complete`；1002 补齐 9 类事件的完整覆盖、五态任务、刷新、断线、daemon 重启与孤儿 Worktree 对账。`packages/protocol` 已声明 WS 客户端 `resume` 消息，但当前 `createServer()` 只处理 `pong`，续传只认查询参数 `after_seq`；`resume` 的收口归 1002，1001 不新增该处理。
+
 ## 4. 工作区隔离引擎详设（`packages/worktree-win`）
 
 ### 4.1 Worktree 创建与双轨初始化时序
+
+**版本归属**：1001 交付单仓、短路径 Worktree 与停止/清理边界；现有代码中的基础槽位/端口探测可复用，但不计入 1001 DoD。多仓注册、`Worktree / Local` 双模式、外部 Worktree 纳管、`.vela.yaml` / `.vela.local.yaml` 合并、Junction 优先、`copyFiles` 白名单、槽位端口探测与 DB Schema 注入归 v0.1.1002。现有 `packages/worktree-win/src/worktree.ts` 的 Junction/copyFiles 实现可在 1002 复用。
 
 1. 生成 8 位短 ID（如 `a1b2c3d4`），目标路径固定为 `%USERPROFILE%\.vela\wt\<id>`（确保绝对路径 `< 60` 字符，彻底规避 Windows 260 字符上限）。
 
@@ -208,7 +276,9 @@ CREATE TABLE usage_ledger (
 
 ### 4.2 Windows 进程树绑定与防 `EBUSY` 销毁
 
-* **进程树绑定**：在 Windows 下通过原生轻量封装（Node N-API 或 Tauri/Rust 辅助二进制）创建带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 标志的 **Windows Job Object**，每个 Worktree 对应一个独立 Job 句柄，所有由该任务派生的验收脚本、Dev Server 与外部 ACP 子进程全部加入该 Job。
+**版本归属与实现红线**：Windows Job Object 与进程树回收的实现归属 v0.1.1003（Rust `windows-rs`）。1001/1002 只保留停止与安全清理边界，不做 Node N-API、`taskkill /T` 或其他 Node 侧替代实现。受管 Worktree 的正式发布门槛同样推迟到 v0.1.1003 原生验收通过。
+
+* **进程树绑定（实现归属 v0.1.1003）**：在 Windows 下通过 Rust `windows-rs` 辅助二进制创建带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 标志的 **Windows Job Object**，每个 Worktree 对应一个独立 Job 句柄，所有由该任务派生的验收脚本、Dev Server 与外部 ACP 子进程全部加入该 Job。Node N-API 不再作为 1001/1002 的实现路径，1001/1002 也不使用 `taskkill /T` 替代。
 
 * **安全销毁序列**：
 
@@ -222,6 +292,8 @@ CREATE TABLE usage_ledger (
 
 ### 4.3 三态合并 Diff 与隐藏 Checkpoint 原理
 
+**版本归属**：1001 交付相对 `base_ref` 的三态合并 Diff 与本地提交；隐藏 Checkpoint 的按轮次回滚与行级批注工作台归 v0.1.1002。`packages/worktree-win/src/checkpoint.ts` 的现有实现可在 1002 复用，但不计入 1001 DoD。
+
 * **三态合并 Diff**：不依赖 `git diff` 单一视图，而是组合 `git diff <base_ref>`（含已提交 + 已暂存 + 未暂存）与 `git ls-files --others --exclude-standard`（新增未追踪文件），按文件计算新增/删除行数并支持单文件懒加载，超过 2,000 行的文件返回 `truncated: true` 保护前端 60fps。
 
 * **隐藏 Checkpoint**：每轮 `session/prompt` 前，使用临时独立索引文件 `GIT_INDEX_FILE=<tmp>` 执行 `git add -A` → `git write-tree` → `git commit-tree` → `git update-ref refs/vela/checkpoints/<task_id>/<turn> <oid>`。**完全不污染用户工作区暂存区与提交历史**；回滚时执行 `git read-tree --reset -u <oid>` 并清理多余未追踪文件，同时将 `sessions.last_event_seq` 标记软回退。
@@ -229,6 +301,8 @@ CREATE TABLE usage_ledger (
 ## 5. ACP v1/v2 统一编排与安全策略引擎详设
 
 ### 5.1 统一 `AgentAdapter` 接口边界
+
+**版本归属与代码现状**：1001 冻结该边界并只接 1 个外部 ACP Agent；ACP v1/v2 能力协商、结构化 Elicitation 与 `@` / `/` 输入归 v0.1.1002；自研 `vela-agent` 作为同进程引擎归 v0.1.1004，1001 不实现双引擎路由。路线图以 `AgentAdapter` 作为边界名；当前 1001 代码尚未抽出同名接口，实际边界是 `packages/velad/src/acp-agent.ts` 的 `AcpAgent` 与 `AgentCallbacks`。本详设不声称该具名接口已存在，待后续版本收口。
 
 无论底层是同进程自研 `vela-agent` 还是外部子进程 ACP Agent，`velad` 只通过单一抽象接口驱动：
 
@@ -242,17 +316,21 @@ CREATE TABLE usage_ledger (
 
 ### 5.2 Policy Evaluator 裁决流水线（防篡改 & 反静默）
 
+**版本归属**：1001 只实现 L3 硬拒绝、`Ask` / `Deny` 的规则名与原因显式透传、基础允许/拒绝，以及 `operator_policies` / `session_grants` 物理分表；四级档位/规则矩阵、审批三选项与超时恢复的完整验收归 v0.1.1002。下述流水线是系列目标契约，1001 不得省略反静默与分表约束。
+
 当任意引擎请求执行工具或外部 ACP 触发 `session/request_permission` 时，严格按以下 4 步顺序裁决：
 
 1. **L3 硬红线优先匹配（`operator_policies`）**：命中任何 `Deny` 规则（如路径越界到 Worktree 外、读取 `~/.ssh`、`git push --force`、修改 `.git/config`）→ 立即返回 `Deny`，并**强制写入带规则名与原因的事件推至前端**，严禁跳过。
 
 2. **任务执行档位检查（`sandbox_tier`）**：若任务处于 `readOnly` 档位且操作属于写文件/执行修改类命令 → 直接拦截并提示用户切换至 `workspaceWrite`。
 
-3. **L0 自动放行 & L1 会话授权检查（`session_grants`）**：L0 只读操作自动 `Allow`；L1 本地可逆操作先查 `session_grants`，命中则自动 `Allow` 并在写操作前确保已有当前轮 Checkpoint。
+3. **L0 自动放行 & L1 会话授权检查（`session_grants`）**：L0 只读操作自动 `Allow`；L1 本地可逆操作先查 `session_grants`，命中则自动 `Allow` 并在写操作前确保已有当前轮 Checkpoint（Checkpoint 前置属 v0.1.1002；1001 不实现）。
 
-4. **挂起审批（`NEEDS_YOU`）**：未命中自动放行的 L1/L2 操作，将任务状态原子流转为 `NEEDS_YOU`，写入 `permission.request` 事件并触发 Windows Toast；挂起请求持有 Promise 等待前端 `/decide` 回调（支持用户点击“本会话放行同类”时仅向 `session_grants` 插入 L1 规则，**绝不触碰 `operator_policies`**）。
+4. **挂起审批（`NEEDS_YOU`）**：未命中自动放行的 L1/L2 操作，将任务状态原子流转为 `NEEDS_YOU`，写入 `permission.request` 事件并触发基础站内提醒（Windows Toast 归 v0.1.1003；完整站内未读角标归 v0.1.1002）；挂起请求持有 Promise 等待前端 `/decide` 回调（支持用户点击“本会话放行同类”时仅向 `session_grants` 插入 L1 规则，**绝不触碰 `operator_policies`**）。
 
 ## 6. 自研 Vela Agent 内核详设（`packages/vela-agent`）
+
+**版本归属**：本章整体归 v0.1.1004；1001/1002/1003 不实现自研内核、多厂商路由、`/status`、`/compact` 与统一 MCP Client。保留于此作为双引擎目标的详细设计，避免后续重写契约。
 
 ### 6.1 Prompt 组装顺序与 KV-Cache 稳定前缀
 
@@ -284,6 +362,8 @@ CREATE TABLE usage_ledger (
 
 ## 7. 前端状态管理与高性能渲染详设（`apps/web`）
 
+**版本归属**：1001 交付单侧栏、对话流、工具折叠、审批卡与基础 Diff/提交；命令面板、应用内快捷键与虚拟滚动优化归 v0.1.1002；桌面系统级快捷键归 v0.1.1003；Windows/WSL 环境切换器归 v0.1.1005。1001 的可见操作入口不依赖桌面壳。
+
 ### 7.1 Pinia Store 职责切分
 
 * `useRuntimeStore`：管理当前连接环境（`Windows 本地` / `WSL:<distro>`）、WebSocket 连接态（`connected / reconnecting`）、全局 `last_seq` 与 `velad` 健康状态。
@@ -302,14 +382,16 @@ CREATE TABLE usage_ledger (
 
 * **行级批注打包格式**：点击底部深炭黑悬浮胶囊时，按统一 Markdown 结构打包所有暂存批注（`文件路径 + 行号范围 + 原始代码片段 + 修改要求`）并作为单条 `prompt` 发给对应 Agent，提交后清空暂存队列。
 
-## 8. V0.1 关键技术风险与 M1 前必做 PoC 清单
+## 8. 关键技术风险与 PoC 清单（按版本）
 
-在正式铺开业务代码前，建议用 1–2 天完成以下 5 个极小 PoC（均可在独立临时脚本验证），提前排掉 90% 的 Windows 平台雷：
+**版本归属**：PoC-3、PoC-4 是 v0.1.1001 的前置验证；PoC-2 归 v0.1.1002；PoC-1、PoC-5 归 v0.1.1003。1001/1002 不得以 Node 侧替代实现代替 PoC-1，受管 Worktree 正式发布门槛见 §4.2。
 
-| 序号 | 风险点 | PoC 验证动作 | 通过标准 | 
-| ----- | ----- | ----- | ----- | 
-| **PoC-1** | Windows 进程树强杀防 `EBUSY` | 在 Job Object 内起一个 Maven/Vite 子进程链，调用 `TerminateJobObject` 后立刻删目录 | 子孙进程 `java.exe` / `node.exe` 全部退出，删除目录 0 次 `EBUSY` | 
-| **PoC-2** | Junction 共享 `node_modules` 兼容性 | 对真实 Vue 3 + Vite 项目建 Directory Junction 共享 `node_modules` 并启动 `pnpm dev` + `pnpm typecheck` | Vite HMR 与 TypeScript 路径解析无报错、无重复实例化冲突 | 
-| **PoC-3** | 真实 ACP 子进程双工通信 | 用 `@agentclientprotocol/sdk` 在 Windows 下拉起 1 个真实 ACP Agent（如 Gemini CLI / Claude Agent）跑 `initialize → session/new → prompt → permission` | 全链路 UTF-8 无乱码，审批回调与中断正常 | 
-| **PoC-4** | SQLite WAL 高并发事件写入 | 模拟 5 个任务同时以 `50 events/s` 写入 `events` 表，同时并发执行 `after_seq` 查询 | 0 次 `SQLITE_BUSY`，单次写入延迟 `< 5ms` | 
-| **PoC-5** | WebView2 并发流式 60fps | Tauri 2 窗口内模拟 5 路流式输出 + 2,000 行 Diff 切换，观察内存与帧率 | 滚动保持 60fps，空载常驻内存 `< 250MB` | 
+在正式铺开业务代码前，按下表在对应版本完成极小 PoC（均可在独立临时脚本验证）：
+
+| 序号 | 版本归属 | 风险点 | PoC 验证动作 | 通过标准 |
+| ----- | ----- | ----- | ----- | ----- |
+| **PoC-1** | v0.1.1003 | Windows 进程树强杀防 `EBUSY` | 在 Job Object 内起一个 Maven/Vite 子进程链，调用 `TerminateJobObject` 后立刻删目录 | 子孙进程 `java.exe` / `node.exe` 全部退出，删除目录 0 次 `EBUSY` |
+| **PoC-2** | v0.1.1002 | Junction 共享 `node_modules` 兼容性 | 对真实 Vue 3 + Vite 项目建 Directory Junction 共享 `node_modules` 并启动 `pnpm dev` + `pnpm typecheck` | Vite HMR 与 TypeScript 路径解析无报错、无重复实例化冲突 |
+| **PoC-3** | v0.1.1001 | 真实 ACP 子进程双工通信 | 用 `@agentclientprotocol/sdk` 在 Windows 下拉起 1 个真实 ACP Agent（如 Gemini CLI / Claude Agent）跑 `initialize → session/new → prompt → permission` | 全链路 UTF-8 无乱码，审批回调与中断正常 |
+| **PoC-4** | v0.1.1001 | SQLite WAL 高并发事件写入 | 模拟 5 个任务同时以 `50 events/s` 写入 `events` 表，同时并发执行 `after_seq` 查询 | 0 次 `SQLITE_BUSY`，单次写入延迟 `< 5ms` |
+| **PoC-5** | v0.1.1003 | WebView2 并发流式 60fps | Tauri 2 窗口内模拟 5 路流式输出 + 2,000 行 Diff 切换，观察内存与帧率 | 滚动保持 60fps，空载常驻内存 `< 250MB` |
