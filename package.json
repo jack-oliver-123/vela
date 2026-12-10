@@ -13,6 +13,7 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
+    "check:docs": "node scripts/check-docs-links.mjs",
     "vela:doctor": "pnpm --filter @vela/cli doctor"
   },
   "devDependencies": {

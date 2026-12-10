@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    # Ubuntu is enough: the worktree-win tests only use the git CLI and Node fs
+    # in temp directories; no Windows-only API is exercised.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable corepack
+        run: corepack enable
+      # setup-node resolves the pnpm store by running `pnpm store path`, so it
+      # can only enable the cache after corepack has created the pnpm shim.
+      - name: Enable pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Verify toolchain
+        run: node -v && pnpm -v
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm -r typecheck
+      - name: Test
+        # Only packages with real test suites; cli and vela-agent still echo.
+        run: pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad test
+      - name: Build
+        run: pnpm -r build
+
+  docs-links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check relative Markdown links
+        run: node scripts/check-docs-links.mjs
