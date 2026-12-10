@@ -1,10 +1,18 @@
 # Vela V0.1 需求规格说明书（PRD + NFR + UI/UX + 契约规范）
 
-**文档状态**：V0.1 完整规格定稿版（可直接作为研发与验收基线）
+**文档状态**：V0.1 跨阶段完整规格；版本范围与验收以路线图为唯一事实源。
 
 **目标平台**：Windows 端优先（Web 浏览器 + Windows 11 Tauri 2 桌面端）
 
 **核心技术方向**：TypeScript 全栈 Monorepo（`pnpm` + Vue 3 + `shadcn-vue` + Tailwind CSS + Fastify + SQLite + `@agentclientprotocol/sdk` + Tauri 2）
+
+## 版本范围与需求分级
+
+* 本文覆盖跨阶段需求，不表示所有条目都在同一版本交付。P0 / P1 / P2 沿用原需求优先级；**P0 不等于 `v0.1.1001` 必做**。每个 FR 末尾的「目标版本」才是交付归属，唯一依据为 [ROADMAP.md](../../ROADMAP.md) 与 [docs/roadmap/v0.1.1001.md](../roadmap/v0.1.1001.md)–[v0.1.1006.md](../roadmap/v0.1.1006.md)。
+
+* `v0.1.1001` 只交付 Windows Web MVP：本地 daemon、单仓隔离 Worktree、一个外部 ACP Agent、事件流与续传、审批拦截、Diff、本地提交、仓库信任与本地鉴权（REST/WS Token、Origin 校验）。
+
+* 未在 `v0.1.1001` 交付的 P0 需求按路线图归属到 `v0.1.1002`–`v0.1.1006`：完整 Web 闭环、多仓、批注与 Checkpoint 为 `v0.1.1002`；桌面壳与 Rust Job Object 为 `v0.1.1003`；自研内核、双引擎、多任务并发与 Mission Control 为 `v0.1.1004`；WSL、质量闭环、记忆库与成本账本为 `v0.1.1005`；高阶智能协调为 `v0.1.1006`。
 
 ## 1. 产品定位与范围边界
 
@@ -45,7 +53,7 @@
 
 | 参考产品 / 标准 | 核心借鉴点 | Vela 的演进与取舍 | 
 | ----- | ----- | ----- | 
-| [Alma](https://alma.now/) + [Herdr](https://github.com/herdrdev/herdr) | 自研通用 Harness 与外部 Coding Agent 运行时分离；纸感极简对话流、无边框内联工具折叠、单侧栏双段切换 | 保留 Alma 极简骨架与无框内联折叠风格，将底层运行时收拢为原生 ACP + 自研内核双轨 | 
+| [Alma](https://alma.now/) + [Herdr](https://github.com/herdrdev/herdr-core) | 自研通用 Harness 与外部 Coding Agent 运行时分离；纸感极简对话流、无边框内联工具折叠、单侧栏双段切换 | 保留 Alma 极简骨架与无框内联折叠风格，将底层运行时收拢为原生 ACP + 自研内核双轨。现状：上游 [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core) 为 Apache-2.0，已有 [jack-oliver-123/herdr-core](https://github.com/jack-oliver-123/herdr-core) fork；Vela 在 `v0.1.1002` 只做可选的只读观察适配，不引入运行时依赖，不接管审批与任务状态。 |
 | [Orca](https://zenn.dev/suwash/articles/orca_20261003?locale=en) | 每任务独立 Git Worktree、`sharedDirectories` 与 `.worktreeinclude` 双轨文件处理、行级 Diff 批注回传、Design Mode | 吸收 Worktree 双轨隔离与批注回传，用 Tauri 2 替代 Electron 降内存；Design Mode 后置至 P2，避免 V0.1 过重 | 
 | [OpenAI Codex](https://zenn.dev/suwash/articles/codex-app-server_20260514) | `Local / Worktree` 双执行模式、四档沙箱（`readOnly` / `workspaceWrite` 等）、三值 Policy Evaluator、`/status` + `/compact` + 会话级记忆开关、`doctor` 体检与 Automations | 吸收双执行模式、只读先行、`vela doctor` 与显式上下文操控，并规避 Codex 在 Windows 下策略静默拦截不弹窗的死锁坑 | 
 | [T3 Code](https://github.com/pingdotgg/t3code) | 线程级 Checkpoint 回滚、运行中排队追问、只读 AI 预审导读、将“掉帧当 Bug 修”的性能意识 | 纳入 P0/P1 核心清单，作为解决“审查瓶颈”和“Agent 跑偏”的标准动作 | 
@@ -58,13 +66,13 @@
 
 ## 3. 功能需求规格（Functional Requirements）
 
-优先级定义：**P0**（V0.1 最小闭环必做）、**P1**（V0.2 核心体验分水岭）、**P2**（V1.0 进阶护城河）。
+优先级定义：**P0**（产品最小闭环必做，可跨版本交付）、**P1**（后续核心体验）、**P2**（远期进阶）。P0 不绑定 `v0.1.1001`；各条 FR 的「目标版本」为唯一交付归属。
 
 ### FR-1 仓库与全栈工作区隔离
 
-* **FR-1.1 多仓库注册（P0）**：支持注册多个本地 Git 仓库，配置默认基线分支（如 `origin/main`），并标记执行环境（`Windows 本地` 或 `WSL 发行版`）。
+* **FR-1.1 多仓库注册（P0）**：支持注册多个本地 Git 仓库，配置默认基线分支（如 `origin/main`），并标记执行环境（`Windows 本地` 或 `WSL 发行版`）。**目标版本：`v0.1.1001`（单仓注册与基线）；`v0.1.1002`（多仓注册）；`v0.1.1005`（WSL 执行环境）。**
 
-* **FR-1.2 `Worktree` 与 `Local` 双执行模式（P0）**：新建任务默认走 **`Worktree`**（后台异步 `git fetch` + `git worktree add` 实现并行隔离），同时保留 **`Local`** 轻量模式（直接在当前工作目录修改，适合单线程快速小修与现场排查）；支持发现并纳管外部手动创建的 Worktree。
+* **FR-1.2 `Worktree` 与 `Local` 双执行模式（P0）**：新建任务默认走 **`Worktree`**（后台异步 `git fetch` + `git worktree add` 实现并行隔离），同时保留 **`Local`** 轻量模式（直接在当前工作目录修改，适合单线程快速小修与现场排查）；支持发现并纳管外部手动创建的 Worktree。**目标版本：`v0.1.1001`（单仓隔离 Worktree）；`v0.1.1002`（`Worktree / Local` 双模式与外部 Worktree 纳管）。**
 
 * **FR-1.3 `.vela.yaml` 双轨文件初始化（P0）**：
 
@@ -72,13 +80,15 @@
 
   * `copyFiles`：每任务独立的敏感与本地配置文件（如 `.env.local`、`application-local.yml`）按白名单独立拷贝。
 
-* **FR-1.4 全栈端口与数据库隔离（P0）**：按任务槽位自动分配不冲突的前后端端口段（如 `BACKEND_PORT`、`FRONTEND_PORT`）并做 TCP 占用探测顺延，注入任务环境变量；支持注入独立数据库 Schema/前缀变量（如 `DB_SCHEMA`），防止并行集成测试互相清表污染。
+  **目标版本：`v0.1.1002`（`.vela.yaml` / `.vela.local.yaml` 合并、Junction 与 `copyFiles` 白名单）；配置信任冻结见 FR-7.3。**
 
-* **FR-1.5 进程树强回收与安全清理（P0）**：每个 Worktree 启动的所有子进程绑定至独立进程树（Windows Job Object 机制），停止任务或清理 Worktree 时终止整棵进程树释放端口与文件句柄（避免 `EBUSY`）；删除前检查未提交改动与未合并分支，Daemon 启动时自动对账清理孤儿 Worktree。
+* **FR-1.4 全栈端口与数据库隔离（P0）**：按任务槽位自动分配不冲突的前后端端口段（如 `BACKEND_PORT`、`FRONTEND_PORT`）并做 TCP 占用探测顺延，注入任务环境变量；支持注入独立数据库 Schema/前缀变量（如 `DB_SCHEMA`），防止并行集成测试互相清表污染。**目标版本：`v0.1.1002`。**
+
+* **FR-1.5 进程树强回收与安全清理（P0）**：每个 Worktree 启动的所有子进程绑定至独立进程树（Windows Job Object 机制），停止任务或清理 Worktree 时终止整棵进程树释放端口与文件句柄（避免 `EBUSY`）；删除前检查未提交改动与未合并分支，Daemon 启动时自动对账清理孤儿 Worktree。**目标版本：`v0.1.1001`（停止与安全清理边界）；`v0.1.1002`（孤儿 Worktree 对账）；`v0.1.1003`（Windows Job Object 进程树回收与原生压测）。**
 
 ### FR-2 自研 Vela Agent 内核（Built-in Harness）
 
-* **FR-2.1 多厂商模型路由与热切换（P0）**：统一接入 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、本地 Ollama 及任意 OpenAI-compatible 端点；支持按角色分派模型（如规划/编码用强模型，摘要/Commit 用轻量模型）、推理强度调节（`Low / Medium / High`）与同会话中途切换模型。
+* **FR-2.1 多厂商模型路由与热切换（P0）**：统一接入 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、本地 Ollama 及任意 OpenAI-compatible 端点；支持按角色分派模型（如规划/编码用强模型，摘要/Commit 用轻量模型）、推理强度调节（`Low / Medium / High`）与同会话中途切换模型。**目标版本：`v0.1.1004`。**
 
 * **FR-2.2 三层上下文治理与显式操控（P0）**：实现标准规划 → 工具调用 → 观察 → 自纠循环，内置最大步数与重复报错熔断，并执行三层渐进式上下文治理：
 
@@ -88,77 +98,79 @@
 
   * **透明状态观测（`/status`）**：实时展示 `cached_input`、`fresh_input`、**KV-Cache 命中率**、已加载的 `AGENTS.md` / Skills / MCP 清单。
 
-* **FR-2.3 原生全栈工具集与快捷输入（P0）**：内置文件切片读取、精准局部 Patch 编辑、`glob`/`grep` 检索、受权限管控的 Shell 执行、Web 搜索/抓取；输入框原生支持 `@` 引用文件/目录与 `/` 触发快捷命令与技能。
+  **目标版本：`v0.1.1004`。**
 
-* **FR-2.4 统一 MCP Client 与语义索引预置模板（P0）**：内置标准 MCP Client；用户在 Vela 中配置一次 MCP Server 后，自研 Vela Agent 直接加载，外部 ACP Agent 则在 `session/new` 时自动下发共享。内置 **Serena MCP**（支持 LSP 与 JetBrains IDEA 插件桥接）及 **Playwright MCP** 预置配置模板，按仓库一键启用即可获得符号级代码检索与浏览器巡检能力，无需自研多语言 LSP。
+* **FR-2.3 原生全栈工具集与快捷输入（P0）**：内置文件切片读取、精准局部 Patch 编辑、`glob`/`grep` 检索、受权限管控的 Shell 执行、Web 搜索/抓取；输入框原生支持 `@` 引用文件/目录与 `/` 触发快捷命令与技能。**目标版本：`v0.1.1002`（`@` 文件引用与 `/` 本地命令）；`v0.1.1004`（自研内核原生工具集）。**
 
-* **FR-2.5 Artifacts 渲染与轻量 Spec 流程（P1/P2）**：在 `Vela` 通用模式下支持右侧画布渲染 Markdown 文档、Spec 方案、Mermaid 图表与轻量 HTML 预览；采用“轻重分流”原则——小改动直接对话或 Quick Spec 不设审批门禁，复杂需求可生成仓库内 `.vela/specs/<feature>/`（`requirements.md` + `design.md` + `tasks.md`，P1），并支持按任务依赖一键批量派发至多个 Worktree 并行执行（P2）。
+* **FR-2.4 统一 MCP Client 与语义索引预置模板（P0）**：内置标准 MCP Client；用户在 Vela 中配置一次 MCP Server 后，自研 Vela Agent 直接加载，外部 ACP Agent 则在 `session/new` 时自动下发共享。内置 **Serena MCP**（支持 LSP 与 JetBrains IDEA 插件桥接）及 **Playwright MCP** 预置配置模板，按仓库一键启用即可获得符号级代码检索与浏览器巡检能力，无需自研多语言 LSP。**目标版本：`v0.1.1004`。**
+
+* **FR-2.5 Artifacts 渲染与轻量 Spec 流程（P1/P2）**：在 `Vela` 通用模式下支持右侧画布渲染 Markdown 文档、Spec 方案、Mermaid 图表与轻量 HTML 预览；采用“轻重分流”原则——小改动直接对话或 Quick Spec 不设审批门禁，复杂需求可生成仓库内 `.vela/specs/<feature>/`（`requirements.md` + `design.md` + `tasks.md`，P1），并支持按任务依赖一键批量派发至多个 Worktree 并行执行（P2）。**目标版本：`v0.1.1006`（可选三段式 Spec 与多 Worktree DAG 派发）；Artifacts 画布未在现行路线图单列，待确认。**
 
 ### FR-3 外部 ACP Agent 编排与协议兼容
 
-* **FR-3.1 ACP 代理注册与探测（P0）**：兼容 ACP Registry 格式配置本地已安装的 ACP Agent，支持自定义启动命令、参数、环境变量与可用性自检。
+* **FR-3.1 ACP 代理注册与探测（P0）**：兼容 ACP Registry 格式配置本地已安装的 ACP Agent，支持自定义启动命令、参数、环境变量与可用性自检。**目标版本：`v0.1.1001`（单个外部 ACP Agent 注册与启动）；`v0.1.1002`（可用性自检、ACP v1/v2 能力协商）；`v0.1.1004`（多外部 ACP Agent 自由切换）。**
 
-* **FR-3.2 标准 ACP 生命周期与状态补齐（P0）**：完整支持 `initialize` 能力协商、`session/new`（强制传入绝对路径 `cwd`、`mcpServers` 与 `systemPrompt`）、`session/prompt`、`session/cancel`，以及 `session/load` / `session/resume` 恢复时主动重传完整 `additionalDirectories` 与 `systemPrompt`。
+* **FR-3.2 标准 ACP 生命周期与状态补齐（P0）**：完整支持 `initialize` 能力协商、`session/new`（强制传入绝对路径 `cwd`、`mcpServers` 与 `systemPrompt`）、`session/prompt`、`session/cancel`，以及 `session/load` / `session/resume` 恢复时主动重传完整 `additionalDirectories` 与 `systemPrompt`。**目标版本：`v0.1.1001`（`initialize`、`session/new`、`session/prompt`、审批回调与取消）；`v0.1.1002`（`session/load` / `session/resume` 恢复与完整上下文重传）。**
 
-* **FR-3.3 结构化提问（Elicitation）支持（P0）**：原生渲染 ACP `elicitation/create` 发起的多选题与结构化表单卡片，点击即回传标准 JSON-RPC 响应。
+* **FR-3.3 结构化提问（Elicitation）支持（P0）**：原生渲染 ACP `elicitation/create` 发起的多选题与结构化表单卡片，点击即回传标准 JSON-RPC 响应。**目标版本：`v0.1.1002`。**
 
-* **FR-3.4 运行中调度与跨 Agent 接力（P1/P2）**：支持执行中途排队下一条追问（Steer & Queue，P1）、同任务内移交另一 ACP Agent 接力（Handoff，P1）、同任务多模型并行竞速（Multi-run，P2）。
+* **FR-3.4 运行中调度与跨 Agent 接力（P1/P2）**：支持执行中途排队下一条追问（Steer & Queue，P1）、同任务内移交另一 ACP Agent 接力（Handoff，P1）、同任务多模型并行竞速（Multi-run，P2）。**目标版本：`v0.1.1006`（Handoff 与 Multi-run）；Steer & Queue 未在现行路线图单列，待确认。**
 
-* **FR-3.5 逃生通道（P0）**：每个任务顶栏提供一键 `Open in IDE`（调起 IDEA / VS Code 打开当前 Worktree 目录）及右侧抽屉按需打开轻量终端的能力。
+* **FR-3.5 逃生通道（P0）**：每个任务顶栏提供一键 `Open in IDE`（调起 IDEA / VS Code 打开当前 Worktree 目录）及右侧抽屉按需打开轻量终端的能力。**目标版本：`v0.1.1002`（`Open in IDE` 与 `Diff / Verify / Shell` 工作台）。待确认：`Shell` 是否指可交互轻量终端；现行路线图只写 `Shell` 工作台，未界定交互深度。**
 
 ### FR-4 结构化对话流与注意力调度
 
-* **FR-4.1 极轻内联对话转录（P0）**：将 `session/update` 渲染为干净文档流，工具调用默认收敛为无边框内联灰字折叠行（如 `用了 4 个工具`、`运行测试 · 3.8s · 通过`），点击展开详情，拒绝原始终端滚屏与套娃卡片。
+* **FR-4.1 极轻内联对话转录（P0）**：将 `session/update` 渲染为干净文档流，工具调用默认收敛为无边框内联灰字折叠行（如 `用了 4 个工具`、`运行测试 · 3.8s · 通过`），点击展开详情，拒绝原始终端滚屏与套娃卡片。**目标版本：`v0.1.1001`（基础转录与工具折叠）；`v0.1.1002`（长转录虚拟滚动与帧级消息合批）。**
 
-* **FR-4.2 审批卡片化（P0）**：拦截 `session/request_permission`，在总览看板与对话流中统一渲染为暖奶油色审批卡片（`允许一次` / `本会话放行同类` / `拒绝并附说明`），支持 `Enter` / `Esc` 快捷键响应。
+* **FR-4.2 审批卡片化（P0）**：拦截 `session/request_permission`，在总览看板与对话流中统一渲染为暖奶油色审批卡片（`允许一次` / `本会话放行同类` / `拒绝并附说明`），支持 `Enter` / `Esc` 快捷键响应。**目标版本：`v0.1.1001`（审批拦截、允许/拒绝与可见原因）；`v0.1.1002`（三选项、超时恢复与完整审批流）。待确认：`v0.1.1001` 的审批入口是仅对话流，还是仍提供总览看板；路线图 1001 未列 Mission Control，1004 才列。**
 
-* **FR-4.3 五态任务状态机（P0）**：全局统一收敛为 `WORKING`、`NEEDS_YOU`、`VERIFYING`、`READY_FOR_REVIEW`、`SLEEPING/DONE` 五态；`NEEDS_YOU` 在看板顶部置顶高亮。
+* **FR-4.3 五态任务状态机（P0）**：全局统一收敛为 `WORKING`、`NEEDS_YOU`、`VERIFYING`、`READY_FOR_REVIEW`、`SLEEPING/DONE` 五态；`NEEDS_YOU` 在看板顶部置顶高亮。**目标版本：`v0.1.1002`。**
 
-* **FR-4.4 Windows 原生通知、Today 动态流与定时例程（P0/P1/P2）**：仅在进入 `NEEDS_YOU`、`READY_FOR_REVIEW` 或任务异常失败时触发 Windows 11 原生 Toast 通知与任务栏角标计数（P0）；提供 `Today` 时间线汇总当日产出与审批记录（P1）；支持后台定时例程 Automations（如每日 PR 预审、每周依赖巡检）并将结果自动汇入 `Today`（P2）。
+* **FR-4.4 Windows 原生通知、Today 动态流与定时例程（P0/P1/P2）**：仅在进入 `NEEDS_YOU`、`READY_FOR_REVIEW` 或任务异常失败时触发 Windows 11 原生 Toast 通知与任务栏角标计数（P0）；提供 `Today` 时间线汇总当日产出与审批记录（P1）；支持后台定时例程 Automations（如每日 PR 预审、每周依赖巡检）并将结果自动汇入 `Today`（P2）。**目标版本：`v0.1.1003`（Windows 11 Toast 与任务栏角标）；`v0.1.1005`（`Today` 动态流）；`v0.1.1006`（Automations）。**
 
 ### FR-5 代码审查与验证闭环
 
-* **FR-5.1 三态合并 Diff 视图（P0）**：以任务创建时的 `base_ref` 为基准，合并展示“已提交 + 已暂存 + 未暂存 + 新增未追踪文件”的完整变更，支持文件切换、变更统计与行级查看。
+* **FR-5.1 三态合并 Diff 视图（P0）**：以任务创建时的 `base_ref` 为基准，合并展示“已提交 + 已暂存 + 未暂存 + 新增未追踪文件”的完整变更，支持文件切换、变更统计与行级查看。**目标版本：`v0.1.1001`（基础三态 Diff）；`v0.1.1002`（Diff 文件树、大文件按需加载）。**
 
-* **FR-5.2 行级批注暂存与打包回传（P0）**：支持在任意 Diff 行添加多条批注并暂存至底部队列（如 `2 条审查意见 · 发送给 Agent`），一键打包文件路径、行号范围、代码片段与修改要求回传给对应 Agent 继续修改。
+* **FR-5.2 行级批注暂存与打包回传（P0）**：支持在任意 Diff 行添加多条批注并暂存至底部队列（如 `2 条审查意见 · 发送给 Agent`），一键打包文件路径、行号范围、代码片段与修改要求回传给对应 Agent 继续修改。**目标版本：`v0.1.1002`。**
 
-* **FR-5.3 分级验收门禁、事件 Hooks 与自愈（P0/P1）**：按 `.vela.yaml` 定义执行 `fast / full` 分级测试、Lint、Typecheck 或构建命令并支持按变更路径（`when`）条件触发（P0）；支持 `.vela/hooks/` 确定性事件钩子（如文件变更自动 Lint、任务结束前 `PostTaskExec` 核对验收标准与文档漂移，P1），失败时自动提取报错摘要回喂 Agent 自修（可配置最大自动重试次数，P1）。
+* **FR-5.3 分级验收门禁、事件 Hooks 与自愈（P0/P1）**：按 `.vela.yaml` 定义执行 `fast / full` 分级测试、Lint、Typecheck 或构建命令并支持按变更路径（`when`）条件触发（P0）；支持 `.vela/hooks/` 确定性事件钩子（如文件变更自动 Lint、任务结束前 `PostTaskExec` 核对验收标准与文档漂移，P1），失败时自动提取报错摘要回喂 Agent 自修（可配置最大自动重试次数，P1）。**目标版本：`v0.1.1002`（`fast / full` 与 `when` 验收）；`v0.1.1005`（`.vela/hooks/` 事件钩子与失败摘要回喂自愈）。**
 
-* **FR-5.4 证据型产物与前端可视化验收（P1/P2）**：右侧 `Verify` 面板除展示测试日志外，原生支持挂载 `${VELA_ARTIFACTS_DIR}` 产出的**证据型产物（Evidence Artifacts）**——包括 Playwright 巡检截图、Console 报错与 404 资源摘要（P1）；V1.0 阶段按需演进内嵌预览与 **Design Mode**（点选页面 DOM 元素附带 HTML/CSS/局部截图直接发给 Agent 改样式，P2）。
+* **FR-5.4 证据型产物与前端可视化验收（P1/P2）**：右侧 `Verify` 面板除展示测试日志外，原生支持挂载 `${VELA_ARTIFACTS_DIR}` 产出的**证据型产物（Evidence Artifacts）**——包括 Playwright 巡检截图、Console 报错与 404 资源摘要（P1）；`v0.1.1006` 阶段按需演进内嵌预览与 **Design Mode**（点选页面 DOM 元素附带 HTML/CSS/局部截图直接发给 Agent 改样式，P2）。**目标版本：`v0.1.1005`（证据型产物）；`v0.1.1006`（内嵌预览与 Design Mode）。**
 
-* **FR-5.5 AI 只读预审导读（P1）**：在人类开始审查大段 Diff 前，支持派发 `readOnly` 模式的独立 Verifier / Reviewer Agent 生成“变更导读 + 架构影响面 + 边界漏测与风险提示”。
+* **FR-5.5 AI 只读预审导读（P1）**：在人类开始审查大段 Diff 前，支持派发 `readOnly` 模式的独立 Verifier / Reviewer Agent 生成“变更导读 + 架构影响面 + 边界漏测与风险提示”。**目标版本：`v0.1.1005`。**
 
-* **FR-5.6 Git 交付与合并前语义冲突检查（P0/P1）**：支持一键 Commit（可自动生成规范 Commit Message）、Push 与创建 PR/MR（P0）；合并前支持在临时集成区执行 `rebase + build + test`，拦截 Git 漏报的语义冲突（P1）。
+* **FR-5.6 Git 交付与合并前语义冲突检查（P0/P1）**：支持一键 Commit（可自动生成规范 Commit Message）、Push 与创建 PR/MR（P0）；合并前支持在临时集成区执行 `rebase + build + test`，拦截 Git 漏报的语义冲突（P1）。**目标版本：`v0.1.1001`（本地 Commit）；`v0.1.1005`（合并前语义冲突检查）。待确认：Push 与创建 PR/MR 未在六版路线图列出，路线图目前只明确本地提交。**
 
 ### FR-6 容错回滚与语义协调
 
-* **FR-6.1 Checkpoint 快照回滚（P0）**：每轮 `session/prompt` 前自动打轻量 Git 隐藏快照（`refs/vela/checkpoints/<task_id>/<turn>`），Agent 改歪时一键将工作区文件与会话状态回退至任意历史节点。
+* **FR-6.1 Checkpoint 快照回滚（P0）**：每轮 `session/prompt` 前自动打轻量 Git 隐藏快照（`refs/vela/checkpoints/<task_id>/<turn>`），Agent 改歪时一键将工作区文件与会话状态回退至任意历史节点。**目标版本：`v0.1.1002`。**
 
-* **FR-6.2 跨 Worktree 变更广播（P1/P2）**：当同仓库某个分支合并或修改了公共接口、类型定义或数据库迁移脚本时，自动生成简短变更摘要并同步给同仓库其他活跃 Agent，降低并行开发[“各自通过、合并即挂”的语义冲突率](https://arxiv.org/pdf/2609.25396)。
+* **FR-6.2 跨 Worktree 变更广播（P1/P2）**：当同仓库某个分支合并或修改了公共接口、类型定义或数据库迁移脚本时，自动生成简短变更摘要并同步给同仓库其他活跃 Agent，降低并行开发[“各自通过、合并即挂”的语义冲突率](https://arxiv.org/pdf/2609.25396)。**目标版本：`v0.1.1006`。**
 
-* **FR-6.3 WIP 在制品软限流（P1）**：当待审查任务数超过阈值（默认 3 个）时给出温和提示，防止 Review 队列积压。
+* **FR-6.3 WIP 在制品软限流（P1）**：当待审查任务数超过阈值（默认 3 个）时给出温和提示，防止 Review 队列积压。**目标版本：`v0.1.1006`。**
 
 ### FR-7 上下文、规范与技能统一管理
 
-* **FR-7.1 `AGENTS.md` 与 `SKILL.md` 统一纳管（P0/P1）**：遵循 `AGENTS.md`（仓库常驻规则）与 AAIF 开放标准 [`SKILL.md`](https://www.claude-code-lab.com/blog/claude-code-agent-skills-open-standard)（按需任务技能）分工；在 Vela 中维护一份规范与技能库，对自研内核原生加载，对外部 ACP Agent 自动同步或映射至 `.agents/skills/` 与 `.claude/skills/`。
+* **FR-7.1 `AGENTS.md` 与 `SKILL.md` 统一纳管（P0/P1）**：遵循 `AGENTS.md`（仓库常驻规则）与 AAIF 开放标准 [`SKILL.md`](https://www.claude-code-lab.com/blog/claude-code-agent-skills-open-standard)（按需任务技能）分工；在 Vela 中维护一份规范与技能库，对自研内核原生加载，对外部 ACP Agent 自动同步或映射至 `.agents/skills/` 与 `.claude/skills/`。**目标版本：`v0.1.1001`（未信任仓库冻结第三方 `SKILL.md`）；统一规范与技能库及外部 ACP 映射未在现行路线图单列，待确认。**
 
-* **FR-7.2 Markdown-first 双层记忆库与会话级开关（P1）**：采用纯 Markdown 文件作为唯一真相源（不引入黑盒向量库），分为**全局个人记忆**（`%USERPROFILE%\.vela\memory\`）与**项目级记忆**（`%USERPROFILE%\.vela\projects\<repo-id>\memory\`，不污染仓库 Git 树）；会话启动仅加载轻量 `INDEX.md` 索引，按需读盘取正文；在专属面板可视化编辑，并支持**按会话开关记忆抽取**（临时实验/脏调试一键关闭，防止记忆污染）；条目膨胀后仅叠加本地 SQLite FTS5 辅助检索。
+* **FR-7.2 Markdown-first 双层记忆库与会话级开关（P1）**：采用纯 Markdown 文件作为唯一真相源（不引入黑盒向量库），分为**全局个人记忆**（`%USERPROFILE%\.vela\memory\`）与**项目级记忆**（`%USERPROFILE%\.vela\projects\<repo-id>\memory\`，不污染仓库 Git 树）；会话启动仅加载轻量 `INDEX.md` 索引，按需读盘取正文；在专属面板可视化编辑，并支持**按会话开关记忆抽取**（临时实验/脏调试一键关闭，防止记忆污染）；条目膨胀后仅叠加本地 SQLite FTS5 辅助检索。**目标版本：`v0.1.1005`。**
 
-* **FR-7.3 外部仓库首次信任门禁（P0）**：打开从未信任的 Git 仓库（或 `.vela.yaml` 命令段内容哈希变更）时，默认禁用其中的 `setup`/`teardown`/`verify`、`.vela/hooks/` 与第三方 `SKILL.md`，展示预览并经用户显式点击“信任此仓库”后才启用。
+* **FR-7.3 外部仓库首次信任门禁（P0）**：打开从未信任的 Git 仓库（或 `.vela.yaml` 命令段内容哈希变更）时，默认禁用其中的 `setup`/`teardown`/`verify`、`.vela/hooks/` 与第三方 `SKILL.md`，展示预览并经用户显式点击“信任此仓库”后才启用。**目标版本：`v0.1.1001`（首次信任门禁与配置哈希）；`v0.1.1002`（信任扩展与配置变更重确认）。**
 
 ### FR-8 成本监控、审计回溯与一键体检
 
-* **FR-8.1 行为审计记录（Flight Recorder，P0）**：在本地 SQLite 完整记录每个会话执行过的命令、修改过的文件、审批决策与耗时，支持按任务与时间检索回溯。
+* **FR-8.1 行为审计记录（Flight Recorder，P0）**：在本地 SQLite 完整记录每个会话执行过的命令、修改过的文件、审批决策与耗时，支持按任务与时间检索回溯。**目标版本：`v0.1.1002`。**
 
-* **FR-8.2 `vela doctor` 一键环境体检（P0/P1）**：CLI 与设置面板内置结构化体检工具，一键检测 Git 版本、Windows Junction 权限、WSL 连通性、已注册 ACP Agent 与预置 MCP 的 PATH/登录态、`velad` 端口及 SQLite 健康度。
+* **FR-8.2 `vela doctor` 一键环境体检（P0/P1）**：CLI 与设置面板内置结构化体检工具，一键检测 Git 版本、Windows Junction 权限、WSL 连通性、已注册 ACP Agent 与预置 MCP 的 PATH/登录态、`velad` 端口及 SQLite 健康度。**目标版本：`v0.1.1003`（基础版 `vela doctor` 与 Windows 原生环境诊断）；WSL 连通性检查随 `v0.1.1005`；ACP/MCP 等其余检查未在路线图单列，待确认。**
 
-* **FR-8.3 Token 与成本账本（P1）**：按任务、按 Agent、按天聚合 Token 消耗（显式区分 `cached_input` 与 `fresh_input` 并核算 KV-Cache 命中率）与估算费用，支持单任务预算上限预警与自动暂停。
+* **FR-8.3 Token 与成本账本（P1）**：按任务、按 Agent、按天聚合 Token 消耗（显式区分 `cached_input` 与 `fresh_input` 并核算 KV-Cache 命中率）与估算费用，支持单任务预算上限预警与自动暂停。**目标版本：`v0.1.1005`。**
 
 ### FR-9 Windows 桌面端与 WSL 混合环境支持
 
-* **FR-9.1 Windows / WSL 双环境切换（P0）**：侧边栏顶部提供执行环境切换器；Windows 本地仓库直接由宿主机 `velad` 运行，WSL 仓库由运行在 WSL 原生文件系统内的同源 `velad` 接管，前端通过 `localhost` 透明连接，规避跨文件系统 `/mnt/c` 与 `\\wsl$` 的 I/O 性能灾难。
+* **FR-9.1 Windows / WSL 双环境切换（P0）**：侧边栏顶部提供执行环境切换器；Windows 本地仓库直接由宿主机 `velad` 运行，WSL 仓库由运行在 WSL 原生文件系统内的同源 `velad` 接管，前端通过 `localhost` 透明连接，规避跨文件系统 `/mnt/c` 与 `\\wsl$` 的 I/O 性能灾难。**目标版本：`v0.1.1005`。**
 
-* **FR-9.2 Windows 桌面端原生体验（P0）**：Tauri 2 + WebView2 封装，采用 Windows 11 风格无边框顶栏（右上角极简 `— □ ×` 融入顶栏）、系统托盘后台常驻、启动自动拉起与健康守护 `velad`。
+* **FR-9.2 Windows 桌面端原生体验（P0）**：Tauri 2 + WebView2 封装，采用 Windows 11 风格无边框顶栏（右上角极简 `— □ ×` 融入顶栏）、系统托盘后台常驻、启动自动拉起与健康守护 `velad`。**目标版本：`v0.1.1003`。**
 
 ## 4. 安全与权限审批策略矩阵
 
@@ -180,6 +192,8 @@
 2. **禁止静默拦截死锁**：参考 Codex Windows 端的真实踩坑教训，Policy Evaluator 每次返回 `Ask` 或 `Deny` 时，必须**强制向前端显式透传命中的规则名与原因**，严禁静默拒绝而不弹窗导致会话假死。
 
 ## 5. 非功能需求规格（Non-Functional Requirements）
+
+NFR 为跨版本验收基线；各阶段只对其对应 FR 与路线图 DoD 负责，不表示 `v0.1.1001` 需一次性满足全部 NFR。
 
 ### NFR-1 性能与渲染流畅度
 
@@ -418,9 +432,11 @@ verify:
 
 ## 9. 分版本迭代路线与 V0.1 验收标准
 
-完整范围边界与各版 DoD 见独立路线图 `ROADMAP.md`，四阶段节奏如下：
+完整范围、任务清单与各版 DoD 以 [ROADMAP.md](../../ROADMAP.md) 及 [v0.1.1001](../roadmap/v0.1.1001.md)–[v0.1.1006](../roadmap/v0.1.1006.md) 为唯一事实源；本节只汇总需求归属，不另立版本范围。
 
-* **V0.1（最小可用闭环 — 浏览器 Web 版）**：Windows 本地 `velad` + SQLite WAL + `Worktree/Local` 双模式（Junction + 端口 + 进程树回收）+ 1 个外部 ACP Agent + 安全策略矩阵 + Checkpoint + 纸感极简前端（单侧栏、内联工具折叠、审批卡、双栏 Diff 批注）。**先不上自研内核、Tauri 壳与 WSL 双环境**，用最快速度跑通可用闭环。
-* **V0.2（双引擎与并行编排）**：自研 Vela Agent 内核（多厂商路由 + 三层上下文治理 + KV-Cache 稳定前缀 + `/status` / `/compact` + API Key 加密存储）+ `Vela | Agents` 双模式与 Mission Control 总览看板 + 统一 MCP Client（Serena/Playwright 预置）+ `.vela.yaml` 分级验收 + `vela doctor`。
-* **V0.3（桌面原生、WSL 与质量闭环）**：Tauri 2 Windows 11 桌面壳（托盘/Toast/保活）+ WSL 双环境同源 `velad` + 验收自愈 + `.vela/hooks/` + `Verify` 证据型产物 + AI 只读预审 + 合并前语义冲突检查 + Markdown 双层记忆库 + 成本账本 + 深色模式。
-* **V1.0（智能协调与生态完整体）**：三段式 Spec 多 Worktree DAG 派发、跨 Worktree 变更广播、内嵌预览与 Design Mode、后台 Automations、Handoff 与多模型竞速。
+* **`v0.1.1001`（Windows Web MVP）**：Windows 本地 `velad` + SQLite WAL + 单仓隔离 Worktree + 一个外部 ACP Agent + 归一化事件流与续传 + 基础审批拦截 + Diff + 本地提交 + 仓库信任 + 本地鉴权。浏览器 Web 版先行，不交付自研内核、桌面壳、Mission Control 与 WSL。
+* **`v0.1.1002`（完整 Web 闭环与可选 Herdr Core PoC）**：多仓与 `Worktree / Local` 双模式、Elicitation、刷新/断线续传/重启恢复、三选项审批、`Diff / Verify / Shell` 工作台、行级批注回传、Checkpoint 回滚、Web 发布入口与性能回归；Herdr Core 仅做可选只读观察 PoC。
+* **`v0.1.1003`（Rust 桌面壳与 Windows 原生加固）**：Tauri 2 + WebView2 桌面端、托盘/Toast/任务栏角标、全局快捷键、Rust Job Object 进程树回收、DPAPI 凭据接口与基础版 `vela doctor`。
+* **`v0.1.1004`（双引擎与并行编排）**：自研 `vela-agent` 内核、`Vela | Agents` 双模式、Mission Control、多 Worktree 并发与 Sleep / Wake、统一 MCP Client、多外部 ACP Agent 切换与可选 Herdr 只读观察。
+* **`v0.1.1005`（WSL 混合环境与质量闭环）**：Windows / WSL 双环境、验收失败摘要回喂自愈、`.vela/hooks/`、证据型产物、AI 只读预审、合并前语义冲突检查、Markdown-first 记忆库、Token 成本账本、`Today` 与深色模式。
+* **`v0.1.1006`（高阶智能协调）**：可选三段式 Spec 与多 Worktree DAG、跨 Worktree 变更广播与 WIP 软限流、Handoff 与 Multi-run、内嵌预览与 Design Mode、后台 Automations。该版为远期规划，DoD 待定。
