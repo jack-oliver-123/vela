@@ -8,7 +8,7 @@
 
 ## 版本范围与需求分级
 
-* 本文覆盖跨阶段需求，不表示所有条目都在同一版本交付。P0 / P1 / P2 沿用原需求优先级；**P0 不等于 `v0.1.1001` 必做**。每个 FR 末尾的「目标版本」才是交付归属，唯一依据为 [ROADMAP.md](../../ROADMAP.md) 与 [docs/roadmap/v0.1.1001.md](../roadmap/v0.1.1001.md)–[v0.1.1006.md](../roadmap/v0.1.1006.md)。
+* 本文覆盖跨阶段需求，不表示所有条目都在同一版本交付。P0 / P1 / P2 沿用原需求优先级；**P0 不等于 `v0.1.1001` 必做**。每个 FR 末尾的「目标版本」才是交付归属，唯一依据为 [ROADMAP.md](../../ROADMAP.md) 与 [docs/roadmap/v0.1.1001.md](../roadmap/v0.1.1001.md)–[v0.1.1006.md](../roadmap/v0.1.1006.md)。本轮确认中尚未写入路线图的条目，待路线图同步提交。
 
 * `v0.1.1001` 只交付 Windows Web MVP：本地 daemon、单仓隔离 Worktree、一个外部 ACP Agent、事件流与续传、审批拦截、Diff、本地提交、仓库信任与本地鉴权（REST/WS Token、Origin 校验）。
 
@@ -124,7 +124,7 @@
 
 * **FR-4.2 审批卡片化（P0）**：拦截 `session/request_permission`，在总览看板与对话流中统一渲染为暖奶油色审批卡片（`允许一次` / `本会话放行同类` / `拒绝并附说明`），支持 `Enter` / `Esc` 快捷键响应。**目标版本：`v0.1.1001`（仅会话转录内的审批卡，允许/拒绝与可见原因，不做总览看板）；`v0.1.1002`（三选项、超时恢复与完整审批流）；`v0.1.1004`（Mission Control 的 `NEEDS_YOU` 置顶审批）。归属说明：1001 不交付总览看板，Mission Control 归 1004。**
 
-* **FR-4.3 五态任务状态机（P0）**：全局统一收敛为 `WORKING`、`NEEDS_YOU`、`VERIFYING`、`READY_FOR_REVIEW`、`SLEEPING/DONE` 五态；`NEEDS_YOU` 在看板顶部置顶高亮。**目标版本：`v0.1.1002`。**
+* **FR-4.3 五态任务状态机（P0）**：全局统一收敛为 `WORKING`、`NEEDS_YOU`、`VERIFYING`、`READY_FOR_REVIEW`、`SLEEPING/DONE` 五态；`NEEDS_YOU` 在任务列表顶部置顶高亮。**目标版本：`v0.1.1002`（任务列表）；看板（Mission Control）归 `v0.1.1004`。**
 
 * **FR-4.4 Windows 原生通知、Today 动态流与定时例程（P0/P1/P2）**：仅在进入 `NEEDS_YOU`、`READY_FOR_REVIEW` 或任务异常失败时触发 Windows 11 原生 Toast 通知与任务栏角标计数（P0）；提供 `Today` 时间线汇总当日产出与审批记录（P1）；支持后台定时例程 Automations（如每日 PR 预审、每周依赖巡检）并将结果自动汇入 `Today`（P2）。**目标版本：`v0.1.1003`（Windows 11 Toast 与任务栏角标）；`v0.1.1005`（`Today` 动态流）；`v0.1.1006`（Automations）。**
 
@@ -181,7 +181,7 @@
 | 风险等级 | 典型操作示例 | Policy Evaluator 默认裁决 | 可否被会话放行覆盖 | 
 | ----- | ----- | ----- | ----- | 
 | **L0 只读无害** | 读取当前 Worktree 内文件、`grep`/`glob`、`git status`/`git diff` | `Allow`（自动放行，静默折叠展示） | 不适用（默认允许） | 
-| **L1 本地可逆** | 修改当前 Worktree 内源码、运行本地单测 / Lint / Build | `Ask`（支持“本会话放行同类”，操作前自动打 Checkpoint） | 允许在当前会话内临时放行 | 
+| **L1 本地可逆** | 修改当前 Worktree 内源码、运行本地单测 / Lint / Build | `Ask`（支持“本会话放行同类”；操作前自动打 Checkpoint，Checkpoint 属 `v0.1.1002`；1001 仅审批与放行） | 允许在当前会话内临时放行 |
 | **L2 高影响状态变更** | 数据库迁移（如 `prisma migrate`）、安装新依赖、`git push`、外部 HTTP 请求 | `Ask`（强制进入 `NEEDS_YOU` 弹审批卡片逐次确认） | 仅允许单次明确放行 | 
 | **L3 不可逾越红线（Hard Deny）** | 读取 `~/.ssh` / 凭据目录、写入 Worktree 外路径、`rm -rf` 根目录、`git push --force` | `Deny`（默认硬拦截并显式告警） | **严禁**被任何单次审批回复或模型输出删除/放宽 | 
 
@@ -416,7 +416,7 @@ verify:
 | 数据表 | 核心职责 | 关键约束 | 
 | ----- | ----- | ----- | 
 | `repositories` | 注册仓库、环境（`windows` / `wsl:<distro>`）、默认基线分支 | 记录 `.vela.yaml` 可执行段哈希 `trusted_config_hash`，变更即重新触发信任门禁 | 
-| `tasks` | 任务状态机（五态）、模式（`vela` / `agents`）、执行形态（`worktree` / `local`）、执行档位、引擎 ID | 持有槽位 `slot`、分配端口 JSON、短路径 Worktree 与绑定的 Job Object 标识 | 
+| `tasks` | 任务状态机（五态）、模式（`vela` / `agents`）、执行形态（`worktree` / `local`）、执行档位、引擎 ID | 持有槽位 `slot`、分配端口 JSON、短路径 Worktree；绑定的 Job Object 标识在 `v0.1.1003` 随 Rust 实现增列，1001/1002 不建 |
 | `sessions` | 会话元数据、当前模型路由、推理强度、记忆抽取开关、最新已读/已确认事件游标 | 与 `tasks` 一对一或一对多（支持同任务 Handoff 换引擎接力） | 
 | `events` | **唯一归一化事件账本**（聊天增量、工具折叠、审批请求/决策、Elicitation、验收与状态流转） | 每条事件分配单调递增序号 `seq`，支持断线重连按 `after_seq` 精确补齐 | 
 | `checkpoints` | 每轮 `session/prompt` 前的轻量 Git 快照记录 | 绑定 `refs/vela/checkpoints/<task_id>/<turn>` 与对应 `event_seq`，支持工作区与会话同步回滚 | 
