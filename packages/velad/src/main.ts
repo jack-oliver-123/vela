@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { defaultAgentLaunch, type AgentLaunchConfig } from './acp-agent.js';
 import { acquireLock, databasePath, releaseLock } from './lock.js';
 import { VelaRuntime } from './runtime.js';
@@ -33,6 +34,10 @@ async function main(): Promise<void> {
     throw new Error('VELA_PORT must be a valid TCP port');
   }
   const agentLaunch = launchFromEnvironment();
+  const webDir = process.env.VELA_WEB_DIR?.trim();
+  if (webDir && !isAbsolute(webDir)) {
+    throw new Error('VELA_WEB_DIR must be an absolute path to a built web bundle');
+  }
   const lock = await acquireLock(port);
   const runtime = new VelaRuntime({
     databasePath: process.env.VELA_DB_PATH || databasePath(),
@@ -42,7 +47,7 @@ async function main(): Promise<void> {
   const app = createServer(runtime, lock.token, lock.startedAt, () => {
     releaseLock();
     process.exit(0);
-  });
+  }, { webDir });
   try {
     await app.listen({ host: '127.0.0.1', port });
     process.stdout.write(`${JSON.stringify({ pid: process.pid, port })}\n`);

@@ -9,12 +9,15 @@ import type {
   Task,
   TypedNormalizedEvent,
 } from '@vela/protocol';
+import { getAuthToken } from './auth';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const response = await fetch(path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { 'X-Vela-Token': token } : {}),
       ...(init?.headers ?? {}),
     },
   });

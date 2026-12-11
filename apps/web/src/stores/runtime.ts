@@ -6,6 +6,7 @@ import type {
   WebSocketServerMessage,
 } from '@vela/protocol';
 import { api } from '../lib/api';
+import { getAuthToken } from '../lib/auth';
 import { useWorkspaceStore } from './workspace';
 
 export const useRuntimeStore = defineStore('runtime', {
@@ -29,9 +30,10 @@ export const useRuntimeStore = defineStore('runtime', {
       this.socket?.close();
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       this.reconnecting = true;
+      const token = getAuthToken();
       const socket = new WebSocket(
         `${protocol}//${location.host}/ws?after_seq=${this.lastSeq}`,
-        'vela',
+        token ? ['vela', `token.${token}`] : ['vela'],
       );
       this.socket = socket;
       socket.onopen = () => {
