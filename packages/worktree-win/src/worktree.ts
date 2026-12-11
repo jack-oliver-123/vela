@@ -39,8 +39,14 @@ export function shortId(): string {
   return randomBytes(4).toString('hex');
 }
 
+/**
+ * Default is `%USERPROFILE%\.vela\wt` per AGENTS.md §3. `VELA_HOME` moves the
+ * whole profile (lock, database, worktrees) so isolated test runs and portable
+ * installs keep every artifact on the same drive.
+ */
 export function worktreeBase(): string {
-  return join(homedir(), '.vela', 'wt');
+  const home = process.env.VELA_HOME?.trim();
+  return join(home ? resolve(home) : join(homedir(), '.vela'), 'wt');
 }
 
 export function worktreePathFor(id: string): string {

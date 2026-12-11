@@ -17,7 +17,13 @@ import type {
 
 type Row = Record<string, unknown>;
 
-const schemaPath = fileURLToPath(new URL('../sql/001_init.sql', import.meta.url));
+/**
+ * Bundled builds have no `import.meta.url`; they point this at the shipped
+ * `sql/001_init.sql` instead.
+ */
+const schemaPath =
+  process.env.VELA_SCHEMA_PATH?.trim() ||
+  fileURLToPath(new URL('../sql/001_init.sql', import.meta.url));
 
 export interface StoredPolicy {
   id: string;

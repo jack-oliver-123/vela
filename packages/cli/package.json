@@ -10,7 +10,7 @@
     "start": "tsx src/index.ts",
     "doctor": "tsx src/index.ts doctor",
     "typecheck": "tsc --noEmit",
-    "lint": "echo \"lint not configured yet\"",
+    "lint": "eslint --max-warnings 0 src",
     "test": "vitest run",
     "build": "tsc --noEmit"
   },

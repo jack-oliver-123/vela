@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+
+jobs:
+  windows-portable:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable corepack
+        run: corepack enable
+      - name: Enable pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Verify before packaging
+        run: |
+          pnpm -r typecheck
+          pnpm -r lint
+          pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad --filter @vela/cli test
+      - name: Build portable folder and zip
+        shell: bash
+        run: node scripts/build-portable.mjs --label "${GITHUB_REF_NAME#v}"
+      - name: Smoke test the packaged build
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder="release/vela-${GITHUB_REF_NAME#v}-win-x64"
+          export VELA_HOME="$(cygpath -w "$RUNNER_TEMP/vela-home")"
+          export VELA_NO_BROWSER=1
+          "$folder/node.exe" "$folder/app/src/vela.cjs" start --port 47831
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const lock = JSON.parse(fs.readFileSync(path.join(process.env.VELA_HOME, 'velad.lock.json'), 'utf8'));
+            (async () => {
+              const health = await fetch('http://127.0.0.1:' + lock.port + '/api/v1/health', { headers: { 'X-Vela-Token': lock.token } });
+              if (!health.ok) throw new Error('health ' + health.status);
+              const html = await (await fetch('http://127.0.0.1:' + lock.port + '/')).text();
+              if (!html.includes('vela-bootstrap')) throw new Error('no bootstrap meta');
+              if (html.includes(lock.token)) throw new Error('token leaked into HTML');
+              console.log('smoke ok', (await health.json()).version);
+            })().catch((error) => { console.error(error); process.exit(1); });
+          "
+          "$folder/node.exe" "$folder/app/src/vela.cjs" stop
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          label="${GITHUB_REF_NAME#v}"
+          folder="release/vela-${label}-win-x64"
+          prerelease=""
+          case "$label" in
+            *preview*) prerelease="--prerelease" ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            "$folder.zip" "$folder.zip.sha256" \
+            --title "Vela $label" \
+            --notes-file "docs/release/$GITHUB_REF_NAME.md" \
+            $prerelease

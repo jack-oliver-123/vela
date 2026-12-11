@@ -503,6 +503,10 @@ export class AcpAgent {
 }
 
 export function defaultAgentLaunch(): AgentLaunchConfig {
+  // Packaged builds ship the mock agent as plain JavaScript and have no tsx
+  // loader; the launcher points VELA_MOCK_AGENT at the bundled file.
+  const bundledMock = process.env.VELA_MOCK_AGENT?.trim();
+  if (bundledMock) return { command: process.execPath, args: [bundledMock], env: {} };
   const require = createRequire(import.meta.url);
   // Register the TypeScript loader in the agent process itself. Using the tsx
   // CLI would spawn a second Node process, which stop() cannot reach without a

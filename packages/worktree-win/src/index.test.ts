@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from './config.js';
@@ -7,7 +7,7 @@ import { createCheckpoint, rollbackCheckpoint } from './checkpoint.js';
 import { getDiff } from './diff.js';
 import { runGit } from './git.js';
 import { findAvailablePort } from './ports.js';
-import { listWorktrees, removeWorktree } from './worktree.js';
+import { listWorktrees, removeWorktree, worktreeBase } from './worktree.js';
 
 const cleanup: string[] = [];
 
@@ -107,5 +107,23 @@ describe('worktree-win diff and checkpoint', () => {
     expect(restored.files.find((file) => file.path === 'README.md')?.patch).toContain(
       'changed',
     );
+  });
+});
+
+describe('worktreeBase', () => {
+  const originalHome = process.env.VELA_HOME;
+
+  afterEach(() => {
+    if (originalHome === undefined) delete process.env.VELA_HOME;
+    else process.env.VELA_HOME = originalHome;
+  });
+
+  it('defaults to the user profile and follows VELA_HOME when set', () => {
+    delete process.env.VELA_HOME;
+    expect(worktreeBase()).toBe(join(homedir(), '.vela', 'wt'));
+
+    const override = join(tmpdir(), 'vela-home-test');
+    process.env.VELA_HOME = override;
+    expect(worktreeBase()).toBe(join(override, 'wt'));
   });
 });
