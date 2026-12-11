@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "tsx src/main.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "echo \"lint not configured yet\"",
+    "lint": "eslint --max-warnings 0 src",
     "test": "vitest run",
     "build": "tsc --noEmit"
   },

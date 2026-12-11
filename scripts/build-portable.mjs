@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+/**
+ * Build the Windows portable release: a folder holding node.exe, the bundled
+ * launcher, the built web assets and a `vela.cmd` shim, plus a zip archive.
+ *
+ * Usage: node scripts/build-portable.mjs [--label <label>] [--skip-web] [--no-zip]
+ */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function argValue(name, fallback) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 && process.argv[index + 1] ? process.argv[index + 1] : fallback;
+}
+
+const skipWeb = process.argv.includes('--skip-web');
+const noZip = process.argv.includes('--no-zip');
+const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+const label = argValue('--label', `${rootPkg.version}-preview.1`);
+const folderName = `vela-${label}-win-x64`;
+
+const releaseRoot = join(ROOT, 'release');
+const stage = join(releaseRoot, folderName);
+const work = join(releaseRoot, '.staging');
+
+function run(commandLine, cwd = ROOT) {
+  // Windows needs a shell to resolve `pnpm`; passing one command string avoids
+  // Node's "args with shell" deprecation warning.
+  execFileSync(commandLine, { cwd, stdio: 'inherit', shell: true });
+}
+
+function sha256(file) {
+  const hash = createHash('sha256');
+  hash.update(readFileSync(file));
+  return hash.digest('hex');
+}
+
+if (skipWeb) {
+  if (!existsSync(join(ROOT, 'apps/web/dist/index.html'))) {
+    throw new Error('apps/web/dist is missing; run the web build or drop --skip-web');
+  }
+} else {
+  console.log('[1/5] building web assets');
+  run('pnpm --filter @vela/web build');
+}
+
+console.log('[2/5] bundling the launcher');
+rmSync(work, { recursive: true, force: true });
+mkdirSync(join(work, 'app/src'), { recursive: true });
+mkdirSync(join(work, 'app/mock'), { recursive: true });
+
+// The bundle keeps the source layout (`src/` next to `sql/`) so the packaged
+// entry can point VELA_SCHEMA_PATH at the shipped schema file.
+const shared = {
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node22',
+  minify: true,
+  sourcemap: false,
+  legalComments: 'none',
+  logLevel: 'warning',
+  // CJS has no import.meta; the packaged entry passes its asset paths through
+  // VELA_SCHEMA_PATH / VELA_MOCK_AGENT instead of URL resolution.
+  logOverride: { 'empty-import-meta': 'silent' },
+};
+
+await build({
+  ...shared,
+  entryPoints: [join(ROOT, 'packages/cli/src/packaged.ts')],
+  outfile: join(work, 'app/src/vela.cjs'),
+});
+
+await build({
+  ...shared,
+  entryPoints: [join(ROOT, 'packages/velad/src/mock-acp-agent.ts')],
+  outfile: join(work, 'app/mock/mock-acp-agent.cjs'),
+});
+
+console.log('[3/5] assembling the portable folder');
+rmSync(stage, { recursive: true, force: true });
+mkdirSync(join(stage, 'app'), { recursive: true });
+cpSync(join(work, 'app'), join(stage, 'app'), { recursive: true });
+cpSync(join(ROOT, 'apps/web/dist'), join(stage, 'app/web'), { recursive: true });
+cpSync(join(ROOT, 'packages/velad/sql'), join(stage, 'app/sql'), { recursive: true });
+cpSync(process.execPath, join(stage, 'node.exe'));
+
+writeFileSync(
+  join(stage, 'vela.cmd'),
+  '@echo off\r\nsetlocal\r\n"%~dp0node.exe" "%~dp0app\\src\\vela.cjs" %*\r\n',
+);
+writeFileSync(
+  join(stage, 'README.txt'),
+  `Vela ${label} — Windows x64 portable build
+
+Quick start
+  1. Double-click vela.cmd  (or run it from a terminal)
+  2. velad starts in the background and your browser opens http://127.0.0.1:47810/
+  3. Data, logs and the local token live in %USERPROFILE%\\.vela
+
+Commands
+  vela.cmd              start velad and open the browser
+  vela.cmd start --port <p>
+  vela.cmd stop
+  vela.cmd status
+  vela.cmd --serve      run velad in the foreground (logs on the terminal)
+  vela.cmd doctor
+
+Known limits of this preview
+  - Browser UI only: there is no desktop shell yet (Tauri arrives in v0.1.1003).
+  - With no agent configured, the built-in Mock ACP agent is used so the UI can
+    be walked end to end. It is not a model: set VELA_AGENT_COMMAND /
+    VELA_AGENT_ARGS / VELA_AGENT_ENV to run a real ACP agent.
+  - The real-agent path is still unverified for v0.1.1001 (see the release notes).
+  - Managed worktrees do not yet bind a Windows Job Object (v0.1.1003), so process
+    tree recovery is best-effort.
+  - After a daemon restart, reload the open page to pick up a fresh token.
+  - Single user, loopback only (127.0.0.1). The token is stored in plain text at
+    %USERPROFILE%\\.vela\\velad.lock.json — do not sync that folder to a cloud drive.
+
+Node runtime: ${process.version} (bundled as node.exe)
+`,
+);
+
+console.log('[4/5] checksums');
+const files = ['node.exe', 'app/src/vela.cjs', 'vela.cmd'];
+const lines = files.map((file) => `${sha256(join(stage, file))}  ${file.split('/').join('\\')}`);
+writeFileSync(join(stage, 'SHA256SUMS.txt'), `${lines.join('\r\n')}\r\n`);
+
+if (noZip) {
+  console.log(`[5/5] skipped zip; folder at ${stage}`);
+} else {
+  const zipPath = join(releaseRoot, `${folderName}.zip`);
+  rmSync(zipPath, { force: true });
+  console.log(`[5/5] zipping ${zipPath}`);
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Compress-Archive -Path '${stage}\\*' -DestinationPath '${zipPath}' -CompressionLevel Optimal -Force`,
+    ],
+    { stdio: 'inherit' },
+  );
+  const size = (statSync(zipPath).size / 1024 / 1024).toFixed(1);
+  writeFileSync(`${zipPath}.sha256`, `${sha256(zipPath)}  ${folderName}.zip\n`);
+  console.log(`done: ${zipPath} (${size} MB)`);
+}
+console.log(`folder: ${stage}`);
+console.log(`uncompressed: ${(statSync(join(stage, 'node.exe')).size / 1024 / 1024).toFixed(1)} MB node.exe`);

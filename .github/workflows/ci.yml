@@ -43,9 +43,11 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm -r typecheck
+      - name: Lint
+        run: pnpm -r lint
       - name: Test
-        # Only packages with real test suites; cli and vela-agent still echo.
-        run: pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad test
+        # Only packages with real test suites; vela-agent still echoes.
+        run: pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad --filter @vela/cli test
       - name: Build
         run: pnpm -r build
 

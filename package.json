@@ -13,12 +13,14 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
+    "build:portable": "node scripts/build-portable.mjs",
     "check:docs": "node scripts/check-docs-links.mjs",
     "vela:doctor": "pnpm --filter @vela/cli doctor"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@typescript-eslint/parser": "8.75.0",
+    "esbuild": "0.28.2",
     "eslint": "9.39.5",
     "eslint-plugin-vue": "10.13.0",
     "jsdom": "26.1.0",

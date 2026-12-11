@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { unlinkSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { closeSync, openSync, unlinkSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   databasePath,
@@ -14,31 +14,96 @@ import {
 
 export const CLI_VERSION = '0.1.1001';
 
+/**
+ * Bundled CJS builds have no `import.meta.url`; the CLI must stay importable
+ * there without the entry-point guard throwing.
+ */
+const moduleUrl: string | undefined = (import.meta as { url?: string }).url;
+
+/**
+ * Launch command used by packaged builds (portable zip / single-file exe) where
+ * the TypeScript sources and `tsx` no longer exist. Holds a JSON string array:
+ * `[executable, ...arguments]`.
+ */
+export const DAEMON_LAUNCH_ENV = 'VELA_VELAD_LAUNCH';
+/** Argument that puts a packaged launcher into foreground daemon mode. */
+export const DAEMON_SERVE_FLAG = '--serve';
+
 export interface CliResult {
   code: number;
   stdout: string;
   stderr: string;
 }
 
+export interface DaemonLaunch {
+  command: string;
+  args: string[];
+  cwd: string;
+}
+
 function veladEntry(): string {
   return fileURLToPath(new URL('../../velad/src/main.ts', import.meta.url));
 }
 
-async function waitForReady(timeoutMs = 10_000) {
+/**
+ * Resolve how to spawn velad. Source checkouts run `main.ts` through `tsx`;
+ * packaged builds set `VELA_VELAD_LAUNCH` because neither exists there.
+ */
+export function resolveDaemonLaunch(): DaemonLaunch {
+  const raw = process.env[DAEMON_LAUNCH_ENV]?.trim();
+  if (raw) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`${DAEMON_LAUNCH_ENV} must contain valid JSON`);
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error(`${DAEMON_LAUNCH_ENV} must be a non-empty JSON string array`);
+    }
+    const items = parsed.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+    if (items.length !== parsed.length) {
+      throw new Error(`${DAEMON_LAUNCH_ENV} must be a non-empty JSON string array`);
+    }
+    const [command, ...args] = items;
+    if (command === undefined) {
+      throw new Error(`${DAEMON_LAUNCH_ENV} must be a non-empty JSON string array`);
+    }
+    const resolved = isAbsolute(command) ? command : resolve(command);
+    return { command: resolved, args, cwd: dirname(resolved) };
+  }
+  const entry = veladEntry();
+  return {
+    command: process.execPath,
+    args: ['--import', 'tsx', entry],
+    cwd: dirname(dirname(entry)),
+  };
+}
+
+async function waitForReady(
+  timeoutMs = 10_000,
+  onPoll?: () => Error | undefined,
+  hint = 'Run pnpm --filter @vela/velad dev to see startup errors.',
+) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    // A failed spawn never writes a lock file, so surface it instead of
+    // waiting out the whole timeout.
+    const failure = onPoll?.();
+    if (failure) throw failure;
     const lock = readLock();
     if (lock && await probeLock(lock)) return lock;
     if (Date.now() >= deadline) {
-      throw new Error(
-        'velad did not become ready. Run pnpm --filter @vela/velad dev to see startup errors.',
-      );
+      throw new Error(`velad did not become ready. ${hint}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
 }
 
-export async function startDaemon(port = 47810): Promise<CliResult> {
+export async function startDaemon(
+  port = 47810,
+  options: { logPath?: string } = {},
+): Promise<CliResult> {
   const existing = readLock();
   if (existing && await probeLock(existing)) {
     return {
@@ -49,16 +114,28 @@ export async function startDaemon(port = 47810): Promise<CliResult> {
   }
   // Stale locks are taken over atomically by velad's acquireLock; deleting the
   // file here could race with another daemon that just created it.
-  const entry = veladEntry();
-  const child = spawn(process.execPath, ['--import', 'tsx', entry], {
-    cwd: dirname(dirname(entry)),
+  const launch = resolveDaemonLaunch();
+  let logFd: number | undefined;
+  if (options.logPath) logFd = openSync(options.logPath, 'a');
+  const child = spawn(launch.command, launch.args, {
+    cwd: launch.cwd,
     detached: true,
-    stdio: 'ignore',
+    stdio: logFd === undefined ? 'ignore' : ['ignore', logFd, logFd],
     windowsHide: true,
     env: { ...process.env, VELA_PORT: String(port) },
   });
+  // A spawn failure is an async 'error' event; without a listener Node would
+  // crash the CLI instead of reporting a usable message.
+  let spawnFailure: Error | undefined;
+  child.once('error', (error) => {
+    spawnFailure = error;
+  });
   child.unref();
-  const lock = await waitForReady();
+  if (logFd !== undefined) closeSync(logFd);
+  const hint = options.logPath
+    ? `See ${options.logPath} for startup errors.`
+    : 'Run pnpm --filter @vela/velad dev to see startup errors.';
+  const lock = await waitForReady(10_000, () => spawnFailure, hint);
   return {
     code: 0,
     stdout: `velad started (pid ${lock.pid}, port ${lock.port})\n`,
@@ -150,12 +227,16 @@ Usage:
   vela stop                    Stop velad
   vela status                  Print daemon health
   vela doctor                  Print environment checks
+  vela version                 Print the CLI version
 `;
 
 export async function runCli(argv: string[]): Promise<CliResult> {
   const [command = 'help', ...rest] = argv;
   if (command === 'help' || command === '--help' || command === '-h') {
     return { code: 0, stdout: HELP, stderr: '' };
+  }
+  if (command === 'version' || command === '--version' || command === '-v') {
+    return { code: 0, stdout: `${CLI_VERSION}\n`, stderr: '' };
   }
   if (command === 'start') {
     const portIndex = rest.indexOf('--port');
@@ -176,8 +257,9 @@ export async function runCli(argv: string[]): Promise<CliResult> {
 }
 
 if (
+  moduleUrl !== undefined &&
   process.argv[1] &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  resolve(process.argv[1]) === fileURLToPath(moduleUrl)
 ) {
   runCli(process.argv.slice(2))
     .then((result) => {
