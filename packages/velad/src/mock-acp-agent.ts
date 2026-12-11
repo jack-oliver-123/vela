@@ -74,6 +74,31 @@ const app = acp
       }
     }
 
+    if (/写文件|write file/i.test(text)) {
+      await ctx.client.request(acp.methods.client.session.requestPermission, {
+        sessionId,
+        toolCall: {
+          toolCallId: `write-${Date.now()}`,
+          title: '写入文件 src/demo.ts',
+          kind: 'edit',
+          status: 'pending',
+          rawInput: { path: 'src/demo.ts' },
+        },
+        options: [
+          { optionId: 'allow-once', name: '允许一次', kind: 'allow_once' },
+          { optionId: 'allow-session', name: '本会话放行', kind: 'allow_always' },
+          { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
+        ],
+      });
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\n\n写入审批已处理。' },
+        },
+      });
+    }
+
     const callId = `call-${Date.now()}`;
     await ctx.client.notify(acp.methods.client.session.update, {
       sessionId,

@@ -310,9 +310,16 @@ export class VelaDatabase {
   }
 
   listTasks(): Task[] {
+    // A task row is retained as history after teardown. It stays listed while
+    // it still owns a slot or a worktree that must be retried, and drops out of
+    // the active list once both are released.
     return (
       this.db
-        .prepare('SELECT * FROM tasks ORDER BY updated_at DESC')
+        .prepare(
+          `SELECT * FROM tasks
+           WHERE slot IS NOT NULL OR worktree_path IS NOT NULL
+           ORDER BY updated_at DESC`,
+        )
         .all() as Row[]
     ).map(taskFromRow);
   }
@@ -336,6 +343,22 @@ export class VelaDatabase {
     this.db
       .prepare('UPDATE tasks SET branch_name = ?, updated_at = ? WHERE id = ?')
       .run(branchName, Date.now(), id);
+  }
+
+  /**
+   * Teardown releases the active slot without deleting the task row, so the
+   * events, audit trail and failure scene survive as history.
+   */
+  releaseTaskSlot(id: string): void {
+    this.db
+      .prepare('UPDATE tasks SET slot = NULL, updated_at = ? WHERE id = ?')
+      .run(Date.now(), id);
+  }
+
+  clearTaskWorktree(id: string): void {
+    this.db
+      .prepare('UPDATE tasks SET worktree_path = NULL, updated_at = ? WHERE id = ?')
+      .run(Date.now(), id);
   }
 
   deleteTask(id: string): void {

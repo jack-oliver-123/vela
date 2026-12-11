@@ -85,6 +85,34 @@ function preview(value: unknown): string {
   return text.length > 800 ? `${text.slice(0, 800)}…` : text;
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientCleanupError(error: Error): boolean {
+  return /EBUSY|EPERM|EACCES|ENOTEMPTY|resource busy|being used|locked|unable to remove/i.test(
+    error.message,
+  );
+}
+
+async function removeWorktreeWithRetry(
+  options: { repoRoot: string; path: string },
+  attempts = 3,
+): Promise<void> {
+  let lastError: Error | undefined;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      await removeWorktree(options);
+      return;
+    } catch (error) {
+      lastError = error as Error;
+      if (!isTransientCleanupError(lastError) || attempt === attempts - 1) break;
+      await delay(120 * (attempt + 1));
+    }
+  }
+  throw lastError ?? new Error('Worktree removal failed');
+}
+
 function permissionAction(prompt: PermissionPrompt): PolicyAction {
   const raw = prompt.rawInput;
   let target = prompt.title;
@@ -122,12 +150,18 @@ function buildSystemPrompt(worktreePath: string): string {
   ].join('\n');
 }
 
+/** A task-level conflict such as a dirty cleanup or a prompt on a torn-down task. */
+export class TaskConflictError extends Error {
+  readonly statusCode = 409;
+}
+
 export class VelaRuntime {
   readonly db: VelaDatabase;
   private readonly broker = new ApprovalBroker();
   private readonly live = new Map<string, LiveTask>();
   private readonly listeners = new Set<(event: TypedNormalizedEvent) => void>();
   private readonly pendingPermissions = new Map<string, PolicyEvaluation>();
+  private readonly teardowns = new Map<string, Promise<void>>();
   private createQueue = Promise.resolve();
   private closed = false;
 
@@ -470,6 +504,13 @@ export class VelaRuntime {
       decidedBy: 'user',
       note: decision.note,
     });
+    this.db.addAudit({
+      taskId: live.task.id,
+      sessionId: live.session.id,
+      actionType: action.kind,
+      target: action.target,
+      decision: decision.choice,
+    });
     if (
       decision.choice === 'allow_session' &&
       evaluation.riskLevel === 'L1'
@@ -519,6 +560,10 @@ export class VelaRuntime {
 
   async prompt(taskId: string, prompt: string): Promise<Task> {
     const live = this.live.get(taskId);
+    const stored = this.db.getTask(taskId);
+    if (stored && stored.slot == null) {
+      throw new TaskConflictError('Task has been torn down; create a new task');
+    }
     if (!live) throw new Error('Task runtime not found');
     if (live.busy) throw new Error('Task is already running a prompt');
     live.busy = true;
@@ -706,28 +751,86 @@ export class VelaRuntime {
     return listWorktrees(repo.rootPath);
   }
 
+  /**
+   * Task deletion is a teardown, not a row delete: stop the agent, release the
+   * slot, remove the used worktree without forcing away uncommitted changes,
+   * and keep the task row plus its events/audit as history. A failed cleanup
+   * releases the slot but preserves the worktree path so it can be retried.
+   */
   async deleteTask(taskId: string): Promise<void> {
+    const inflight = this.teardowns.get(taskId);
+    if (inflight) return inflight;
+    const run = this.teardownTask(taskId);
+    this.teardowns.set(taskId, run);
+    try {
+      await run;
+    } finally {
+      if (this.teardowns.get(taskId) === run) this.teardowns.delete(taskId);
+    }
+  }
+
+  private async teardownTask(taskId: string): Promise<void> {
     const live = this.live.get(taskId);
     const task = live?.task ?? this.db.getTask(taskId);
     if (!task) throw new Error('Task not found');
-    if (live?.busy) throw new Error('Cancel the running prompt first');
-    if (live?.agent) {
-      await live.agent.stop();
-      live.agent = null;
+    if (live?.busy) throw new TaskConflictError('Cancel the running prompt first');
+
+    try {
+      // Stop the session/agent first so child processes release ports and handles.
+      if (live?.agent) {
+        await live.agent.stop();
+        live.agent = null;
+      }
+
+      // Release the slot before filesystem cleanup: a dirty worktree must not
+      // keep the slot (and its derived port range) reserved forever.
+      this.db.releaseTaskSlot(taskId);
+      if (live) live.task = this.db.getTask(taskId) ?? live.task;
+
+      const repo = this.db.getRepository(task.repoId);
+      if (task.execMode === 'worktree' && task.worktreePath && repo) {
+        try {
+          await removeWorktreeWithRetry({
+            repoRoot: repo.rootPath,
+            path: task.worktreePath,
+          });
+          this.db.clearTaskWorktree(taskId);
+        } catch (error) {
+          // Keep the row, events and worktree path so the failure is auditable
+          // and the same DELETE call can be retried after the tree is resolved.
+          throw new TaskConflictError(
+            `Task cleanup failed; workspace and history were preserved: ${(error as Error).message}`,
+          );
+        }
+      }
+
+      this.markTaskTornDown(taskId, task.state, live);
+    } finally {
+      // A torn-down task must never be relaunched, even when cleanup failed and
+      // the worktree was kept for a retry.
+      this.live.delete(taskId);
     }
-    const repo = this.db.getRepository(task.repoId);
-    if (
-      task.execMode === 'worktree' &&
-      task.worktreePath &&
-      repo
-    ) {
-      await removeWorktree({
-        repoRoot: repo.rootPath,
-        path: task.worktreePath,
+  }
+
+  private markTaskTornDown(
+    taskId: string,
+    prevState: TaskState,
+    live: LiveTask | undefined,
+  ): void {
+    if (prevState === 'SLEEPING_DONE') return;
+    if (live) {
+      this.transition(live, 'SLEEPING_DONE', 'task torn down');
+      return;
+    }
+    const session = this.db.getSessionForTask(taskId);
+    if (session) {
+      this.appendEvent(taskId, session.id, 'task.state_changed', {
+        prevState,
+        nextState: 'SLEEPING_DONE',
+        reason: 'task torn down',
       });
     }
-    this.db.deleteTask(taskId);
-    this.live.delete(taskId);
+    this.db.updateTaskState(taskId, 'SLEEPING_DONE', 0);
   }
 
   async close(): Promise<void> {
