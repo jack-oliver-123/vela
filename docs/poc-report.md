@@ -17,13 +17,14 @@
 | `session/cancel` | 阻塞的 Mock turn 经实际通知返回 `cancelled`；正常 API 上活跃任务删除返回 409，取消后允许继续清理。空闲任务取消不会把任务改回 `WORKING`。 | `packages/velad/src/acp-agent.test.ts`、`packages/velad/src/teardown.test.ts` |
 | 允许 / 拒绝 / 审计 | Mock 触发 ACP 审批；适配器验证允许与拒绝选项映射，`allow_session` 不传为 ACP `allow_always`。L1 审批写会话授权、记录用户决定，不改变全局策略。L3 硬拒绝仍给出命中规则和原因。`usage_ledger` 只建表。 | `packages/velad/src/acp-agent.test.ts`、`packages/velad/src/runtime.test.ts`、`packages/velad/src/policy.test.ts` |
 | Git Diff / 本地提交 | 一次性仓库实际存在相对基线的已提交、暂存、未暂存、未追踪记录；API 验证了工作区真实 Diff 与本地提交。分支指向返回的 SHA，基线分支未被更新。这些修改由测试夹具产生，不是模型生成。 | `packages/velad/src/runtime.test.ts`、`packages/velad/src/teardown.test.ts` |
-| Teardown | 占用端口时返回 409 并保留 slot；端口释放后停止 ACP。并发删除脏工作区返回 409 并保留目录，释放的 slot 可复用；保存后并发重试返回 204，分支与转录历史保留。未使用 `taskkill /T` 或 Job Object 替代实现。 | `packages/velad/src/teardown.test.ts` |
-| 配置信任 / 冻结 | `.vela.yaml` 和 `.vela.local.yaml` 的原始路径/内容参与哈希（包括当前解析器忽略的 `lifecycle` 等字段）；未信任或哈希变化时禁止使用相关配置。1001 不加载仓库 `lifecycle`、`.vela/hooks/` 和第三方 `SKILL.md`，Vela 调用 Git 时也关闭隐式 Git hooks。外部 Agent 自带的扩展加载行为不由 Vela 控制，仍需逐 Agent 核验。 | `packages/worktree-win/src/config.test.ts`、`packages/velad/src/runtime.test.ts` |
+| Teardown | 占用端口时返回 409 并保留 slot；端口释放后停止 ACP。并发删除脏工作区返回 409 并保留目录，释放的 slot 可复用；保存后并发重试返回 204，分支与转录历史保留；目录在 Vela 之外被删除时清理仍可收敛。未使用 `taskkill /T` 或 Job Object 替代实现。 | `packages/velad/src/teardown.test.ts`、`packages/worktree-win/src/index.test.ts` |
+| 配置信任 / 冻结 | `.vela.yaml` 和 `.vela.local.yaml` 的原始路径/内容参与哈希（包括当前解析器忽略的 `lifecycle` 等字段）；未信任或哈希变化时禁止创建可用任务，执行验收命令前再次核对哈希。1001 不加载仓库 `lifecycle`、`.vela/hooks/` 和第三方 `SKILL.md`，Vela 调用 Git 时也关闭隐式 Git hooks。外部 Agent 自带的扩展加载行为不由 Vela 控制，仍需逐 Agent 核验。 | `packages/worktree-win/src/config.test.ts`、`packages/velad/src/runtime.test.ts` |
 | Token / Origin / 实际升级 | `pnpm --filter @vela/web build` 后运行本地 Vite preview：HTML 与代理 REST 返回 200，WS 实际升级返回 101，子协议为 `vela`，收到 `sync.complete`；非法 Origin 的 REST/WS 返回 403，直连 REST 缺 Token、WS 伪 Token 返回 401；启动 stdout 不含 Token。 | 实际 loopback smoke；`packages/velad/src/websocket.test.ts` |
 | CLI | 独立 `VELA_HOME` 测试 `start/status/stop`、异常锁与并发启动，不接触已有 daemon；只有一个实例取得锁，启动与状态输出不回显 Token。 | `packages/cli/src/index.test.ts` |
 
 ## 联调与发布边界
 
+- 配置外部 Agent 的入口已按正式环境方式走通：用 `VELA_AGENT_COMMAND` / `VELA_AGENT_ARGS` 指向 ACP Mock，在同一 loopback 链路完成仓库注册、任务创建、提示词、流式事件、Diff/提交与 WS 同步；这只证明启动配置与整条管道，不是真实模型验收。
 - 本地验证：`pnpm --filter @vela/web build`，再 `pnpm --filter @vela/web exec vite preview --host 127.0.0.1`。同源代理为 `/api/v1` 加 `X-Vela-Token`，为 `/ws?after_seq=N` 的上游握手附加临时 Token 子协议；浏览器只协商 `vela`，不从 URL、日志或持久存储取 Token。Origin 不重写。
 - 1001 没有新增 daemon 静态发布入口。正式 Web 发布归 1002；Windows Job Object、进程树回收与 20 轮 Windows 压测归 1003，是受管 Worktree 的正式发布门槛。
 - 第三轮同步实施计划 §7.1 步骤 4：daemon stdout 为 `{pid, port}`，不回显 Token；Token 仅由本机客户端从本次 daemon 的锁文件取得。详设 §0.2 与 §4.2 的清理先后顺序也应对齐：直接子进程停止、确认端口可用、释放 slot 后执行不带 `--force` 的 Git 清理；清理失败保留现场和历史。
