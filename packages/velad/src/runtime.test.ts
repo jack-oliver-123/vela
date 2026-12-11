@@ -156,6 +156,33 @@ describe('VelaRuntime repository trust', () => {
       await runtime.close();
     }
   });
+  it('re-checks config trust before running worktree verification steps', async () => {
+    const restoreHome = withShortHome();
+    const root = await repo();
+    const config = (run: string) =>
+      `version: 1\nverify:\n  fast:\n    - name: marker\n      run: "${run}"\n`;
+    writeFileSync(join(root, '.vela.yaml'), config('echo ran > verify-marker.txt'));
+    await runGit(root, ['add', '.vela.yaml']);
+    await runGit(root, ['commit', '-m', 'add config']);
+    const runtime = new VelaRuntime({ databasePath: ':memory:' });
+    try {
+      const registration = await runtime.registerRepository({ path: root });
+      runtime.trustRepository(registration.repoId, registration.configHash);
+      const task = await runtime.createTask({
+        repoId: registration.repoId,
+        title: 'verify trust',
+        execMode: 'worktree',
+      });
+      writeFileSync(join(root, '.vela.yaml'), config('echo changed > verify-marker.txt'));
+
+      await expect(runtime.verify(task.id, { tier: 'fast' })).rejects.toThrow(/trust/i);
+      expect(existsSync(join(task.worktreePath!, 'verify-marker.txt'))).toBe(false);
+      expect(existsSync(join(root, 'verify-marker.txt'))).toBe(false);
+    } finally {
+      await runtime.close();
+      restoreHome();
+    }
+  }, 20_000);
 });
 
 describe('VelaRuntime approvals', () => {

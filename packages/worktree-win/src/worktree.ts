@@ -244,6 +244,9 @@ export async function removeWorktree(options: {
     await runGit(options.repoRoot, args);
   } catch (error) {
     if (existsSync(options.path)) throw error;
+    // The working tree is already gone (for example it was deleted outside
+    // Vela). Prune its stale administrative entry, then accept the removal.
+    await runGit(options.repoRoot, ['worktree', 'prune']).catch(() => undefined);
     const normalize = (path: string) => {
       const absolute = resolve(path);
       return process.platform === 'win32' ? absolute.toLowerCase() : absolute;

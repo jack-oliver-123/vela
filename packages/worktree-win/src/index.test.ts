@@ -7,6 +7,7 @@ import { createCheckpoint, rollbackCheckpoint } from './checkpoint.js';
 import { getDiff } from './diff.js';
 import { runGit } from './git.js';
 import { findAvailablePort } from './ports.js';
+import { listWorktrees, removeWorktree } from './worktree.js';
 
 const cleanup: string[] = [];
 
@@ -34,7 +35,7 @@ async function initRepo(): Promise<string> {
 }
 
 describe('worktree-win config', () => {
-  it('merges local config and hashes normalized content', () => {
+  it('merges local config and hashes exact content', () => {
     const root = tempDir('vela-config-');
     writeFileSync(
       join(root, '.vela.yaml'),
@@ -58,6 +59,20 @@ describe('worktree-win config', () => {
       'worktree:\n  sharedDirectories: [target]\n',
     );
     expect(() => loadConfig(root)).toThrow(/Refusing to share build output/);
+  });
+});
+
+describe('worktree-win removal', () => {
+  it('recovers when the working tree was deleted outside Vela', async () => {
+    const repo = await initRepo();
+    const path = join(tempDir('vela-wt-parent-'), 'linked');
+    await runGit(repo, ['worktree', 'add', '-b', 'vela/manual', path, 'HEAD']);
+    expect(await listWorktrees(repo)).toContainEqual(expect.objectContaining({ path: path.replaceAll('\\', '/') }));
+    rmSync(path, { recursive: true, force: true });
+
+    await removeWorktree({ repoRoot: repo, path });
+
+    expect((await listWorktrees(repo)).some((entry) => entry.path === path.replaceAll('\\', '/'))).toBe(false);
   });
 });
 

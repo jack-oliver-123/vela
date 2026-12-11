@@ -735,8 +735,8 @@ export class VelaRuntime {
     if (!root) throw new Error('Task has no workspace path');
     const repo = this.db.getRepository(task.repoId);
     if (!repo) throw new Error('Repository not found');
-    const { config } = loadConfig(repo.rootPath);
-    if (root === live?.repoRoot && repo.trustedConfigHash !== loadConfig(repo.rootPath).hash) {
+    const { config, hash, paths } = loadConfig(repo.rootPath);
+    if (paths.length && repo.trustedConfigHash !== hash) {
       throw new Error('Review and trust repository config before verification');
     }
     const steps: VerifyCommand[] =
