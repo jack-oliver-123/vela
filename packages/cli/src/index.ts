@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   databasePath,
   lockPath,
   probeLock,
+  processAlive,
   readLock,
-  releaseLock,
   velaHome,
 } from '../../velad/src/lock.js';
 
@@ -47,7 +47,8 @@ export async function startDaemon(port = 47810): Promise<CliResult> {
       stderr: '',
     };
   }
-  if (existing) rmSync(lockPath(), { force: true });
+  // Stale locks are taken over atomically by velad's acquireLock; deleting the
+  // file here could race with another daemon that just created it.
   const entry = veladEntry();
   const child = spawn(process.execPath, ['--import', 'tsx', entry], {
     cwd: dirname(dirname(entry)),
@@ -61,31 +62,50 @@ export async function startDaemon(port = 47810): Promise<CliResult> {
   return {
     code: 0,
     stdout: `velad started (pid ${lock.pid}, port ${lock.port})\n`,
-    stderr: `Token: ${lock.token}\n`,
+    stderr: '',
   };
 }
 
 export async function stopDaemon(): Promise<CliResult> {
   const lock = readLock();
   if (!lock) return { code: 0, stdout: 'velad is not running\n', stderr: '' };
+  let requested = false;
   try {
-    await fetch(`http://127.0.0.1:${lock.port}/api/v1/system/shutdown`, {
+    const response = await fetch(`http://127.0.0.1:${lock.port}/api/v1/system/shutdown`, {
       method: 'POST',
       headers: { 'X-Vela-Token': lock.token },
       signal: AbortSignal.timeout(1500),
     });
+    requested = response.ok;
   } catch {
+    requested = false;
+  }
+  if (!requested) {
     try {
       process.kill(lock.pid);
     } catch {
       // The process already exited.
     }
   }
-  for (let index = 0; index < 30; index += 1) {
-    if (!readLock()) break;
+  const deadline = Date.now() + 5_000;
+  while (processAlive(lock.pid) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  if (readLock()) releaseLock();
+  if (processAlive(lock.pid)) {
+    return {
+      code: 1,
+      stdout: '',
+      stderr: `velad did not stop (pid ${lock.pid})\n`,
+    };
+  }
+  const remaining = readLock();
+  if (remaining && remaining.pid === lock.pid) {
+    try {
+      unlinkSync(lockPath());
+    } catch {
+      // Another process cleaned up the stale lock first.
+    }
+  }
   return { code: 0, stdout: 'velad stopped\n', stderr: '' };
 }
 
