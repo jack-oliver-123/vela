@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
 
@@ -35,6 +35,13 @@ export interface LoadedConfig {
   config: VelaConfig;
   hash: string;
   paths: string[];
+}
+
+export interface ConfigFile {
+  /** Repository-relative config path, hashed as a domain separator. */
+  path: string;
+  /** Exact bytes read from disk, before YAML parsing or normalization. */
+  content: Buffer;
 }
 
 const DEFAULT_CONFIG: VelaConfig = {
@@ -168,27 +175,56 @@ export function validateConfig(config: VelaConfig): void {
   }
 }
 
-function readYaml(path: string): Record<string, unknown> {
-  if (!existsSync(path)) return {};
-  const parsed = parse(readFileSync(path, 'utf8'));
+interface ReadConfigFile {
+  fullPath: string;
+  file: ConfigFile;
+}
+
+function readConfigFile(root: string, name: string): ReadConfigFile | null {
+  const fullPath = resolve(root, name);
+  const stat = lstatSync(fullPath, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`${name} must be a regular repository file`);
+  return { fullPath, file: { path: name, content: readFileSync(fullPath) } };
+}
+
+function readYaml(file: ConfigFile, fullPath: string): Record<string, unknown> {
+  const parsed = parse(file.content.toString('utf8'));
   if (parsed === null || parsed === undefined) return {};
   if (!isRecord(parsed)) {
-    throw new Error(`${path} must contain a YAML object`);
+    throw new Error(`${fullPath} must contain a YAML object`);
   }
   return parsed;
 }
 
-export function configHash(config: VelaConfig): string {
-  return createHash('sha256')
-    .update(JSON.stringify(config))
-    .digest('hex');
+/**
+ * Hashes the exact bytes of each config file, including unknown keys such as
+ * lifecycle commands that the parser does not model yet. The path and file
+ * order are length-prefixed into the digest so identical bytes cannot collide
+ * across `.vela.yaml` / `.vela.local.yaml`, and moving content between the two
+ * files changes the hash.
+ */
+export function configHash(files: readonly ConfigFile[]): string {
+  const hash = createHash('sha256');
+  for (const file of files) {
+    const name = Buffer.from(file.path, 'utf8');
+    hash.update(`${name.length}:`).update(name);
+    hash.update(`${file.content.length}:`).update(file.content);
+  }
+  return hash.digest('hex');
 }
 
 export function loadConfig(rootPath: string): LoadedConfig {
   const root = resolve(rootPath);
-  const mainPath = resolve(root, '.vela.yaml');
-  const localPath = resolve(root, '.vela.local.yaml');
-  const merged = mergeObjects(readYaml(mainPath), readYaml(localPath));
+  const main = readConfigFile(root, '.vela.yaml');
+  const local = readConfigFile(root, '.vela.local.yaml');
+  const files = [main, local].filter(
+    (entry): entry is ReadConfigFile => entry !== null,
+  );
+  const merged = mergeObjects(
+    main ? readYaml(main.file, main.fullPath) : {},
+    local ? readYaml(local.file, local.fullPath) : {},
+  );
   const config = normalizeConfig({
     ...DEFAULT_CONFIG,
     ...merged,
@@ -208,7 +244,7 @@ export function loadConfig(rootPath: string): LoadedConfig {
   validateConfig(config);
   return {
     config,
-    hash: configHash(config),
-    paths: [mainPath, localPath].filter((path) => existsSync(path)),
+    hash: configHash(files.map((entry) => entry.file)),
+    paths: files.map((entry) => entry.fullPath),
   };
 }

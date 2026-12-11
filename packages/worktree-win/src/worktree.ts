@@ -3,7 +3,6 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
-  rmSync,
   symlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -241,11 +240,19 @@ export async function removeWorktree(options: {
   const args = ['worktree', 'remove'];
   if (options.force) args.push('--force');
   args.push(options.path);
-  await runGit(options.repoRoot, args);
-  await runGit(options.repoRoot, ['worktree', 'prune']);
-  if (existsSync(options.path)) {
-    rmSync(options.path, { recursive: true, force: true, maxRetries: 5 });
+  try {
+    await runGit(options.repoRoot, args);
+  } catch (error) {
+    if (existsSync(options.path)) throw error;
+    const normalize = (path: string) => {
+      const absolute = resolve(path);
+      return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+    };
+    if ((await listWorktrees(options.repoRoot)).some((entry) => normalize(entry.path) === normalize(options.path))) {
+      throw error;
+    }
   }
+  if (existsSync(options.path)) throw new Error(`Worktree directory is still present: ${options.path}`);
 }
 
 export async function findWorktreeBranch(path: string): Promise<string | null> {
