@@ -11,7 +11,7 @@
     "doctor": "tsx src/index.ts doctor",
     "typecheck": "tsc --noEmit",
     "lint": "echo \"lint not configured yet\"",
-    "test": "echo \"test not configured yet\"",
+    "test": "vitest run",
     "build": "tsc --noEmit"
   },
   "dependencies": {

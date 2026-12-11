@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { Readable, Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as acp from '@agentclientprotocol/sdk';
 import type {
   JsonValue,
@@ -72,12 +72,62 @@ function choosePermissionOption(
   choice: PermissionChoice,
   options: acp.PermissionOption[],
 ): acp.RequestPermissionResponse {
-  const kind = choice === 'deny' ? 'reject_once' : 'allow_once';
-  const selected = options.find((option) => option.kind === kind);
-  if (!selected) return { outcome: { outcome: 'cancelled' } };
-  return {
-    outcome: { outcome: 'selected', optionId: selected.optionId },
-  };
+  // `allow_session` is implemented by Vela's session_grants. Never forward it
+  // as ACP `allow_always`, which would grant the same operation outside the
+  // current Vela session. Both allow choices therefore require `allow_once`.
+  const preferredKinds: acp.PermissionOptionKind[] =
+    choice === 'deny'
+      ? ['reject_once', 'reject_always']
+      : ['allow_once'];
+  for (const kind of preferredKinds) {
+    const selected = options.find((option) => option.kind === kind);
+    if (selected) {
+      return {
+        outcome: { outcome: 'selected', optionId: selected.optionId },
+      };
+    }
+  }
+  return { outcome: { outcome: 'cancelled' } };
+}
+
+/**
+ * Reduces an arbitrary error to a diagnostic label that cannot carry raw
+ * subprocess stderr, prompt text, tokens, or file contents. The label is safe
+ * to log and to surface in normalized events.
+ */
+function errorLabel(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    return code === undefined
+      ? error.name
+      : `${error.name}(${String(code)})`;
+  }
+  return 'UnknownError';
+}
+
+const STOP_GRACE_MS = 1500;
+const STOP_KILL_MS = 1500;
+
+function waitForExit(
+  child: ChildProcessWithoutNullStreams,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (exited: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    child.once('exit', onExit);
+  });
 }
 
 export class AcpAgent {
@@ -87,59 +137,77 @@ export class AcpAgent {
   private turnCounter = 0;
   private activeTurnId = 'turn-0';
   private readonly toolStartedAt = new Map<string, number>();
-  private started = false;
+  private state: 'idle' | 'starting' | 'ready' | 'stopping' = 'idle';
+  private stopping = false;
+  private exitReported = false;
+  private activePrompt = false;
+  private stderrBytes = 0;
 
   constructor(
     private readonly launch: AgentLaunchConfig,
     private readonly callbacks: AgentCallbacks,
   ) {}
 
+  get running(): boolean {
+    return this.state === 'starting' || this.state === 'ready';
+  }
+
+  get pid(): number | null {
+    return this.process?.pid ?? null;
+  }
+
   async start(options: AgentSessionOptions): Promise<{
     sessionId: string;
     protocolVersion: number;
     systemPromptApplied: boolean;
   }> {
-    if (this.started) throw new Error('ACP agent is already started');
-    this.started = true;
-    this.process = spawn(this.launch.command, this.launch.args, {
-      cwd: options.cwd,
-      env: {
-        ...process.env,
-        ...this.launch.env,
-        LANG: 'C.UTF-8',
-        LC_ALL: 'C.UTF-8',
-        PYTHONIOENCODING: 'utf-8',
-        FORCE_COLOR: '0',
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
+    if (this.state !== 'idle') throw new Error('ACP agent is already started');
+    this.state = 'starting';
+    this.stopping = false;
+    this.exitReported = false;
+    this.activePrompt = false;
+    this.stderrBytes = 0;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(this.launch.command, this.launch.args, {
+        cwd: options.cwd,
+        env: {
+          ...process.env,
+          ...this.launch.env,
+          LANG: 'C.UTF-8',
+          LC_ALL: 'C.UTF-8',
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          FORCE_COLOR: '0',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (error) {
+      this.state = 'idle';
+      throw new Error(`ACP agent failed to start (${errorLabel(error)})`);
+    }
+    this.process = child;
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      // Never forward raw stderr: it may contain prompt text, tokens, paths or
+      // other workspace data. Keep only a byte count for diagnostics.
+      this.stderrBytes += Buffer.byteLength(chunk, 'utf8');
     });
-    this.process.stderr.setEncoding('utf8');
-    let stderrTail = '';
-    this.process.stderr.on('data', (chunk: string) => {
-      stderrTail = `${stderrTail}${chunk}`.slice(-8000);
-      for (const line of chunk.split(/\r?\n/)) {
-        if (line.trim()) this.callbacks.onLog(`[agent stderr] ${line}`);
-      }
+    child.once('error', (error) => {
+      this.handleTermination(error);
     });
-    this.process.once('error', (error) => {
-      this.callbacks.onExit(error);
-    });
-    this.process.once('exit', (code, signal) => {
-      if (!this.started) return;
-      const detail = stderrTail.trim();
-      this.callbacks.onExit(
-        code === 0 && !signal
-          ? null
-          : new Error(
-              `ACP agent exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})${detail ? `\n${detail}` : ''}`,
-            ),
+    child.once('exit', (code, signal) => {
+      this.handleTermination(
+        new Error(
+          `ACP agent exited (code=${code ?? 'null'}, signal=${signal ?? 'none'}, stderrBytes=${this.stderrBytes})`,
+        ),
       );
     });
 
-    const input = Writable.toWeb(this.process.stdin) as WritableStream<Uint8Array>;
+    const input = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
     const output = Readable.toWeb(
-      this.process.stdout,
+      child.stdout,
     ) as ReadableStream<Uint8Array>;
     const stream = acp.ndJsonStream(input, output);
     const app = acp
@@ -225,45 +293,119 @@ export class AcpAgent {
         await writeFile(containedPath(options.cwd, path), ctx.params.content, 'utf8');
         return {};
       });
-    this.connection = app.connect(stream);
-    const initialized = await this.connection.agent.request(
-      acp.methods.agent.initialize,
-      {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientCapabilities: {
-          fs: { readTextFile: true, writeTextFile: true },
+    const handshakeTimeout = new Error('ACP initialize/session setup timed out');
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(handshakeTimeout), 30_000);
+    });
+    try {
+      this.connection = app.connect(stream);
+      const initialized = await Promise.race([deadline, this.connection.agent.request(
+        acp.methods.agent.initialize,
+        {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {
+            fs: { readTextFile: true, writeTextFile: true },
+          },
         },
-      },
-    );
-    const supportsSystemPrompt = Boolean(
-      initialized.agentCapabilities?.sessionCapabilities?.systemPrompt,
-    );
-    const request: acp.NewSessionRequest = {
-      cwd: options.cwd,
-      additionalDirectories: options.additionalDirectories,
-      mcpServers: (options.mcpServers ?? []) as acp.McpServer[],
-      systemPrompt:
-        options.systemPrompt && supportsSystemPrompt
-          ? {
-              mode: 'append',
-              content: [{ type: 'text', text: options.systemPrompt }],
-            }
-          : undefined,
-    };
-    this.session = await this.connection.agent
-      .buildSession(request)
-      .start();
-    return {
-      sessionId: this.session.sessionId,
-      protocolVersion: initialized.protocolVersion,
-      systemPromptApplied: Boolean(
-        options.systemPrompt && supportsSystemPrompt,
-      ),
-    };
+      )]);
+      const supportsSystemPrompt = Boolean(
+        initialized.agentCapabilities?.sessionCapabilities?.systemPrompt,
+      );
+      const request: acp.NewSessionRequest = {
+        cwd: options.cwd,
+        additionalDirectories: options.additionalDirectories,
+        mcpServers: (options.mcpServers ?? []) as acp.McpServer[],
+        systemPrompt:
+          options.systemPrompt && supportsSystemPrompt
+            ? {
+                mode: 'append',
+                content: [{ type: 'text', text: options.systemPrompt }],
+              }
+            : undefined,
+      };
+      this.session = await Promise.race([deadline, this.connection.agent.buildSession(request).start()]);
+      if (this.state !== 'starting' || !this.connection) {
+        throw new Error('ACP agent exited during startup');
+      }
+      this.state = 'ready';
+      return {
+        sessionId: this.session.sessionId,
+        protocolVersion: initialized.protocolVersion,
+        systemPromptApplied: Boolean(
+          options.systemPrompt && supportsSystemPrompt,
+        ),
+      };
+    } catch (error) {
+      try {
+        await this.stop();
+      } catch {
+        // Keep the startup error as the primary failure. A surviving child is
+        // retried by a later stop(), never force-killed without a Job Object.
+      }
+      if (error === handshakeTimeout) throw handshakeTimeout;
+      throw new Error(`ACP agent failed to start (${errorLabel(error)})`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private handleTermination(error: Error | null): void {
+    if (this.exitReported) return;
+    this.exitReported = true;
+    const report = this.state === 'ready' && !this.stopping;
+    try {
+      this.connection?.close(error ?? undefined);
+    } catch {
+      // The connection was already closed by the transport.
+    }
+    this.connection = null;
+    this.session = null;
+    this.process = null;
+    this.state = 'idle';
+    if (report) {
+      this.callbacks.onExit(error ?? new Error('ACP agent exited'));
+    }
+  }
+
+  private destroyStdio(child: ChildProcessWithoutNullStreams): void {
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      try {
+        stream.destroy();
+      } catch {
+        // Already destroyed.
+      }
+    }
+  }
+
+  private async terminateChild(
+    child: ChildProcessWithoutNullStreams,
+  ): Promise<void> {
+    this.destroyStdio(child);
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill();
+    } catch {
+      // The direct child already exited.
+    }
+    if (await waitForExit(child, STOP_GRACE_MS)) return;
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // The direct child already exited.
+    }
+    if (await waitForExit(child, STOP_KILL_MS)) return;
+    throw new Error('ACP agent process did not exit after termination');
   }
 
   async prompt(text: string): Promise<{ stopReason: string }> {
-    if (!this.session) throw new Error('ACP session is not started');
+    if (!this.session || this.state !== 'ready') {
+      throw new Error('ACP session is not started');
+    }
+    if (this.activePrompt) {
+      throw new Error('ACP session already has an active prompt');
+    }
+    this.activePrompt = true;
     this.turnCounter += 1;
     this.activeTurnId = `turn-${this.turnCounter}`;
     try {
@@ -277,10 +419,11 @@ export class AcpAgent {
         this.handleUpdate(message.update);
       }
     } catch (error) {
-      this.callbacks.onLog(
-        `[acp] prompt failed: ${(error as Error).message}`,
-      );
-      throw error;
+      const label = errorLabel(error);
+      this.callbacks.onLog(`[acp] prompt failed (${label})`);
+      throw new Error(`ACP prompt failed (${label})`);
+    } finally {
+      this.activePrompt = false;
     }
   }
 
@@ -322,43 +465,54 @@ export class AcpAgent {
   }
 
   async cancel(): Promise<void> {
-    if (!this.session || !this.connection) return;
-    await this.connection.agent.notify(acp.methods.agent.session.cancel, {
-      sessionId: this.session.sessionId,
-    });
+    if (this.state !== 'ready' || !this.session || !this.connection) return;
+    try {
+      await this.connection.agent.notify(acp.methods.agent.session.cancel, {
+        sessionId: this.session.sessionId,
+      });
+    } catch (error) {
+      // A cancel that races with shutdown is harmless, but anything else
+      // should still surface to the caller.
+      if (this.state === 'ready' && !this.stopping) {
+        throw new Error(`ACP cancel failed (${errorLabel(error)})`);
+      }
+    }
   }
 
   async stop(): Promise<void> {
-    this.started = false;
+    const child = this.process;
+    if (!child && this.state === 'idle') return;
+    this.stopping = true;
+    this.exitReported = true;
+    this.state = this.state === 'idle' ? 'idle' : 'stopping';
     try {
       this.connection?.close();
     } catch {
       // Closing an already closed ACP connection is harmless.
     }
-    const child = this.process;
-    this.process = null;
     this.connection = null;
     this.session = null;
-    if (child && child.exitCode === null) {
-      child.kill();
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1000);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+    try {
+      if (child) await this.terminateChild(child);
+      this.process = null;
+      this.state = 'idle';
+    } finally {
+      this.stopping = false;
     }
   }
 }
 
 export function defaultAgentLaunch(): AgentLaunchConfig {
   const require = createRequire(import.meta.url);
-  const tsxCli = require.resolve('tsx/cli');
+  // Register the TypeScript loader in the agent process itself. Using the tsx
+  // CLI would spawn a second Node process, which stop() cannot reach without a
+  // Windows Job Object (v0.1.1003); an absolute file URL keeps --import working
+  // regardless of the agent cwd.
+  const tsxLoader = pathToFileURL(require.resolve('tsx')).href;
   const mockAgent = fileURLToPath(new URL('./mock-acp-agent.ts', import.meta.url));
   return {
     command: process.execPath,
-    args: [tsxCli, mockAgent],
+    args: ['--import', tsxLoader, mockAgent],
     env: {},
   };
 }
