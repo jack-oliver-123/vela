@@ -1,4 +1,5 @@
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DAEMON_LAUNCH_ENV, resolveDaemonLaunch } from './index.js';
 
@@ -8,17 +9,17 @@ describe('resolveDaemonLaunch', () => {
   });
 
   it('uses the packaged launch command from the environment', () => {
-    process.env[DAEMON_LAUNCH_ENV] = JSON.stringify([
-      'C:/tools/node.exe',
-      'C:/app/src/vela.cjs',
-      '--serve',
-    ]);
+    // Built from platform-native absolute paths: "C:/..." is not absolute on
+    // Linux, which is exactly how the first version of this test broke CI.
+    const command = process.execPath;
+    const entry = join(tmpdir(), 'vela-app', 'vela.cjs');
+    process.env[DAEMON_LAUNCH_ENV] = JSON.stringify([command, entry, '--serve']);
 
     const launch = resolveDaemonLaunch();
 
-    expect(launch.command).toBe('C:/tools/node.exe');
-    expect(launch.args).toEqual(['C:/app/src/vela.cjs', '--serve']);
-    expect(launch.cwd).toBe(dirname('C:/tools/node.exe'));
+    expect(launch.command).toBe(command);
+    expect(launch.args).toEqual([entry, '--serve']);
+    expect(launch.cwd).toBe(dirname(command));
   });
 
   it('falls back to the TypeScript entry through tsx', () => {
