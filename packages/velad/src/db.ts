@@ -237,20 +237,6 @@ export class VelaDatabase {
     return this.getRepository(id);
   }
 
-  private claimSlot(): number {
-    const used = new Set(
-      (
-        this.db
-          .prepare('SELECT slot FROM tasks WHERE slot IS NOT NULL')
-          .all() as Row[]
-      ).map((row) => number(row, 'slot')),
-    );
-    for (let slot = 0; slot < 1000; slot += 1) {
-      if (!used.has(slot)) return slot;
-    }
-    throw new Error('No task slot available');
-  }
-
   createTask(input: {
     id: string;
     repoId: string;
@@ -262,43 +248,36 @@ export class VelaDatabase {
     branchName?: string | null;
     baseRef: string;
     worktreePath?: string | null;
+    slot: number;
     ports: Record<string, number>;
     state: TaskState;
   }): Task {
     const now = Date.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const slot = this.claimSlot();
-      this.db
-        .prepare(
-          `INSERT INTO tasks
-            (id, repo_id, mode, exec_mode, sandbox_tier, engine_id, title,
-             branch_name, base_ref, worktree_path, slot, ports_json, state,
-             unread_attention, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-        )
-        .run(
-          input.id,
-          input.repoId,
-          input.mode,
-          input.execMode,
-          input.sandboxTier,
-          input.engineId,
-          input.title,
-          input.branchName ?? null,
-          input.baseRef,
-          input.worktreePath ?? null,
-          slot,
-          JSON.stringify(input.ports),
-          input.state,
-          now,
-          now,
-        );
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    this.db
+      .prepare(
+        `INSERT INTO tasks
+          (id, repo_id, mode, exec_mode, sandbox_tier, engine_id, title,
+           branch_name, base_ref, worktree_path, slot, ports_json, state,
+           unread_attention, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.repoId,
+        input.mode,
+        input.execMode,
+        input.sandboxTier,
+        input.engineId,
+        input.title,
+        input.branchName ?? null,
+        input.baseRef,
+        input.worktreePath ?? null,
+        input.slot,
+        JSON.stringify(input.ports),
+        input.state,
+        now,
+        now,
+      );
     return this.getTask(input.id)!;
   }
 
@@ -359,10 +338,6 @@ export class VelaDatabase {
     this.db
       .prepare('UPDATE tasks SET worktree_path = NULL, updated_at = ? WHERE id = ?')
       .run(Date.now(), id);
-  }
-
-  deleteTask(id: string): void {
-    this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
   }
 
   createSession(input: {

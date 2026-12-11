@@ -52,11 +52,18 @@ export function createServer(
   app.register(websocket, {
     options: { maxPayload: 4096, handleProtocols: (protocols: Set<string>) => protocols.has('vela') ? 'vela' : false },
   });
-  app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
-    const status = error.statusCode ?? 500;
+  const errorStatus = (error: Error): number => {
+    const status = (error as { statusCode?: unknown }).statusCode;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599) {
+      return status;
+    }
+    return 500;
+  };
+  app.setErrorHandler((error: Error, request, reply) => {
+    const status = errorStatus(error);
     if (status >= 500) request.log.error(error);
     reply.code(status).send({ error: {
-      code: error instanceof HttpError ? error.code : status === 500 ? 'INTERNAL_ERROR' : 'INVALID_REQUEST',
+      code: error instanceof HttpError ? error.code : status === 409 ? 'CONFLICT' : status === 500 ? 'INTERNAL_ERROR' : 'INVALID_REQUEST',
       message: error.message,
     } });
   });

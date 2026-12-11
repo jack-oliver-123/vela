@@ -56,6 +56,7 @@ describe('velad HTTP security', () => {
       engineId: 'mock',
       title: 'test',
       baseRef: 'HEAD',
+      slot: 0,
       ports: {},
       state: 'WORKING',
     });
@@ -103,6 +104,7 @@ describe('velad task teardown API', () => {
       engineId: 'mock',
       title: 'teardown',
       baseRef: 'HEAD',
+      slot: 0,
       ports: {},
       state: 'WORKING',
     });

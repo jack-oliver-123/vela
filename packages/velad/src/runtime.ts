@@ -24,7 +24,7 @@ import {
   createWorktree,
   getDiff,
   gitRoot,
-  interpolateEnv,
+  isPortAvailable,
   listWorktrees,
   loadConfig,
   removeWorktree,
@@ -54,6 +54,7 @@ interface LiveTask {
   agent: AcpAgent | null;
   turnIndex: number;
   busy: boolean;
+  cancelRequested: boolean;
 }
 
 export interface RuntimeOptions {
@@ -160,8 +161,9 @@ export class VelaRuntime {
   private readonly broker = new ApprovalBroker();
   private readonly live = new Map<string, LiveTask>();
   private readonly listeners = new Set<(event: TypedNormalizedEvent) => void>();
-  private readonly pendingPermissions = new Map<string, PolicyEvaluation>();
+  private readonly pendingPermissions = new Map<string, { taskId: string; evaluation: PolicyEvaluation }>();
   private readonly teardowns = new Map<string, Promise<void>>();
+  private readonly workspaceWrites = new Set<string>();
   private createQueue = Promise.resolve();
   private closed = false;
 
@@ -307,15 +309,19 @@ export class VelaRuntime {
       },
     };
     const agent = new AcpAgent(launch, callbacks);
-    const started = await agent.start({
-      cwd: live.task.worktreePath || live.repoRoot,
-      additionalDirectories: [],
-      mcpServers: this.options.mcpServers,
-      systemPrompt: buildSystemPrompt(
-        live.task.worktreePath || live.repoRoot,
-      ),
-    });
     live.agent = agent;
+    let started;
+    try {
+      started = await agent.start({
+        cwd: live.task.worktreePath || live.repoRoot,
+        additionalDirectories: [],
+        mcpServers: this.options.mcpServers,
+        systemPrompt: buildSystemPrompt(live.task.worktreePath || live.repoRoot),
+      });
+    } catch (error) {
+      if (agent.pid === null) live.agent = null;
+      throw error;
+    }
     this.db.updateExternalSession(live.session.id, started.sessionId);
     live.session = {
       ...live.session,
@@ -386,6 +392,7 @@ export class VelaRuntime {
       branchName,
       baseRef,
       worktreePath,
+      slot,
       ports,
       state: 'SLEEPING_DONE',
     });
@@ -403,6 +410,7 @@ export class VelaRuntime {
       agent: null,
       turnIndex: 0,
       busy: false,
+      cancelRequested: false,
     };
     this.live.set(task.id, live);
     return task;
@@ -470,7 +478,7 @@ export class VelaRuntime {
       return 'deny';
     }
     const reqId = `perm-${randomBytes(4).toString('hex')}`;
-    this.pendingPermissions.set(reqId, evaluation);
+    this.pendingPermissions.set(reqId, { taskId: live.task.id, evaluation });
     this.appendEvent(live.task.id, live.session.id, 'permission.request', {
       reqId,
       riskLevel: evaluation.riskLevel,
@@ -558,7 +566,25 @@ export class VelaRuntime {
     }
   }
 
+  private assertWorkspaceIdle(taskId: string): void {
+    if (this.teardowns.has(taskId)) throw new TaskConflictError('Task cleanup is in progress');
+    if (this.workspaceWrites.has(taskId) || this.live.get(taskId)?.busy) {
+      throw new TaskConflictError('Task workspace is busy');
+    }
+  }
+
+  private async withWorkspaceWrite<T>(taskId: string, run: () => Promise<T>): Promise<T> {
+    this.assertWorkspaceIdle(taskId);
+    this.workspaceWrites.add(taskId);
+    try {
+      return await run();
+    } finally {
+      this.workspaceWrites.delete(taskId);
+    }
+  }
+
   async prompt(taskId: string, prompt: string): Promise<Task> {
+    this.assertWorkspaceIdle(taskId);
     const live = this.live.get(taskId);
     const stored = this.db.getTask(taskId);
     if (stored && stored.slot == null) {
@@ -570,6 +596,10 @@ export class VelaRuntime {
     live.turnIndex += 1;
     const checkpointPath = live.task.worktreePath || live.repoRoot;
     try {
+      if (live.agent && !live.agent.running) {
+        await live.agent.stop();
+        live.agent = null;
+      }
       if (!live.agent) await this.startAgent(live);
       if (!live.agent) throw new Error('ACP agent is not available');
       this.appendEvent(live.task.id, live.session.id, 'message.delta', {
@@ -603,8 +633,10 @@ export class VelaRuntime {
         eventSeq: event.seq,
         summary: checkpoint.summary,
       });
-      await live.agent.prompt(prompt);
-      if (live.task.state === 'WORKING') {
+      const response = live.cancelRequested ? undefined : await live.agent.prompt(prompt);
+      if (live.cancelRequested || response?.stopReason === 'cancelled') {
+        this.transition(live, 'READY_FOR_REVIEW', 'prompt cancelled');
+      } else if (live.task.state === 'WORKING') {
         this.transition(live, 'READY_FOR_REVIEW', 'prompt completed');
       }
     } catch (error) {
@@ -615,6 +647,7 @@ export class VelaRuntime {
       });
       this.transition(live, 'NEEDS_YOU', 'agent prompt failed');
     } finally {
+      live.cancelRequested = false;
       live.busy = false;
     }
     return this.db.getTask(taskId)!;
@@ -622,9 +655,19 @@ export class VelaRuntime {
 
   async cancel(taskId: string): Promise<Task> {
     const live = this.live.get(taskId);
-    if (!live) throw new Error('Task runtime not found');
-    await live.agent?.cancel();
-    this.transition(live, 'WORKING', 'cancel requested');
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error('Task not found');
+    if (!live?.busy || live.cancelRequested) return task;
+    live.cancelRequested = true;
+    for (const [reqId, pending] of this.pendingPermissions) {
+      if (pending.taskId === taskId) this.broker.decidePermission(reqId, 'deny', '任务取消');
+    }
+    try {
+      await live.agent?.cancel();
+    } catch (error) {
+      live.cancelRequested = false;
+      throw error;
+    }
     return this.db.getTask(taskId)!;
   }
 
@@ -633,7 +676,7 @@ export class VelaRuntime {
     choice: PermissionChoice,
     note?: string,
   ): void {
-    if (choice === 'allow_session' && this.pendingPermissions.get(reqId)?.riskLevel !== 'L1') {
+    if (choice === 'allow_session' && this.pendingPermissions.get(reqId)?.evaluation.riskLevel !== 'L1') {
       throw new Error('This operation requires an individual approval');
     }
     if (!this.broker.decidePermission(reqId, choice, note)) {
@@ -660,7 +703,11 @@ export class VelaRuntime {
     return this.db.listCheckpoints(taskId);
   }
 
-  async rollback(taskId: string, checkpointId: string): Promise<Task> {
+  rollback(taskId: string, checkpointId: string): Promise<Task> {
+    return this.withWorkspaceWrite(taskId, () => this.applyRollback(taskId, checkpointId));
+  }
+
+  private async applyRollback(taskId: string, checkpointId: string): Promise<Task> {
     const live = this.live.get(taskId);
     const task = live?.task ?? this.db.getTask(taskId);
     if (!task) throw new Error('Task not found');
@@ -675,17 +722,23 @@ export class VelaRuntime {
     return this.db.getTask(taskId)!;
   }
 
-  async verify(taskId: string, request: VerifyRequest): Promise<Task> {
+  verify(taskId: string, request: VerifyRequest): Promise<Task> {
+    return this.withWorkspaceWrite(taskId, () => this.runTaskVerification(taskId, request));
+  }
+
+  private async runTaskVerification(taskId: string, request: VerifyRequest): Promise<Task> {
     const live = this.live.get(taskId);
     const task = live?.task ?? this.db.getTask(taskId);
     if (!task) throw new Error('Task not found');
+    if (task.slot === null) throw new TaskConflictError('Task has been torn down; create a new task');
     const root = task.worktreePath || live?.repoRoot;
     if (!root) throw new Error('Task has no workspace path');
-    if (live?.busy) throw new Error('Task is busy');
     const repo = this.db.getRepository(task.repoId);
     if (!repo) throw new Error('Repository not found');
-    const { config, hash, paths } = loadConfig(repo.rootPath);
-    if (paths.length && repo.trustedConfigHash !== hash) throw new Error('Review and trust repository config before verification');
+    const { config } = loadConfig(repo.rootPath);
+    if (root === live?.repoRoot && repo.trustedConfigHash !== loadConfig(repo.rootPath).hash) {
+      throw new Error('Review and trust repository config before verification');
+    }
     const steps: VerifyCommand[] =
       request.tier === 'fast' ? config.verify.fast : config.verify.full;
     if (live) this.transition(live, 'VERIFYING', `verify ${request.tier}`);
@@ -716,7 +769,11 @@ export class VelaRuntime {
     return this.db.getTask(taskId)!;
   }
 
-  async commit(taskId: string, request: CommitRequest): Promise<string> {
+  commit(taskId: string, request: CommitRequest): Promise<string> {
+    return this.withWorkspaceWrite(taskId, () => this.commitWorkspace(taskId, request));
+  }
+
+  private async commitWorkspace(taskId: string, request: CommitRequest): Promise<string> {
     const live = this.live.get(taskId);
     const task = live?.task ?? this.db.getTask(taskId);
     if (!task) throw new Error('Task not found');
@@ -754,13 +811,15 @@ export class VelaRuntime {
   /**
    * Task deletion is a teardown, not a row delete: stop the agent, release the
    * slot, remove the used worktree without forcing away uncommitted changes,
-   * and keep the task row plus its events/audit as history. A failed cleanup
-   * releases the slot but preserves the worktree path so it can be retried.
+   * and keep the task row plus its events/audit as history. Ports still in use
+   * block the whole teardown; a filesystem cleanup failure keeps the slot
+   * released and the worktree path so the same DELETE can be retried.
    */
   async deleteTask(taskId: string): Promise<void> {
     const inflight = this.teardowns.get(taskId);
     if (inflight) return inflight;
-    const run = this.teardownTask(taskId);
+    this.assertWorkspaceIdle(taskId);
+    const run = Promise.resolve().then(() => this.teardownTask(taskId));
     this.teardowns.set(taskId, run);
     try {
       await run;
@@ -773,42 +832,34 @@ export class VelaRuntime {
     const live = this.live.get(taskId);
     const task = live?.task ?? this.db.getTask(taskId);
     if (!task) throw new Error('Task not found');
-    if (live?.busy) throw new TaskConflictError('Cancel the running prompt first');
+    if (task.slot === null && !task.worktreePath) return;
 
-    try {
-      // Stop the session/agent first so child processes release ports and handles.
+    if (task.slot !== null) {
       if (live?.agent) {
         await live.agent.stop();
         live.agent = null;
       }
-
-      // Release the slot before filesystem cleanup: a dirty worktree must not
-      // keep the slot (and its derived port range) reserved forever.
-      this.db.releaseTaskSlot(taskId);
-      if (live) live.task = this.db.getTask(taskId) ?? live.task;
-
-      const repo = this.db.getRepository(task.repoId);
-      if (task.execMode === 'worktree' && task.worktreePath && repo) {
-        try {
-          await removeWorktreeWithRetry({
-            repoRoot: repo.rootPath,
-            path: task.worktreePath,
-          });
-          this.db.clearTaskWorktree(taskId);
-        } catch (error) {
-          // Keep the row, events and worktree path so the failure is auditable
-          // and the same DELETE call can be retried after the tree is resolved.
-          throw new TaskConflictError(
-            `Task cleanup failed; workspace and history were preserved: ${(error as Error).message}`,
-          );
-        }
+      const occupied = (await Promise.all(Object.values(task.ports).map(async (port) =>
+        await isPortAvailable(port) ? null : port,
+      ))).filter((port) => port !== null);
+      if (occupied.length) {
+        throw new TaskConflictError(`Task ports are still in use (${occupied.join(', ')}); release them and retry`);
       }
-
+      this.db.releaseTaskSlot(taskId);
       this.markTaskTornDown(taskId, task.state, live);
-    } finally {
-      // A torn-down task must never be relaunched, even when cleanup failed and
-      // the worktree was kept for a retry.
       this.live.delete(taskId);
+    }
+
+    if (task.execMode !== 'worktree' || !task.worktreePath) return;
+    const repo = this.db.getRepository(task.repoId);
+    if (!repo) throw new Error('Task repository not found; worktree cleanup was not attempted');
+    try {
+      await removeWorktreeWithRetry({ repoRoot: repo.rootPath, path: task.worktreePath });
+      this.db.clearTaskWorktree(taskId);
+    } catch (error) {
+      throw new TaskConflictError(
+        `Task cleanup failed; workspace and history were preserved: ${(error as Error).message}`,
+      );
     }
   }
 

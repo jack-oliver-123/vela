@@ -1,69 +1,33 @@
-# Vela v0.1.1001 PoC 报告（M0-3 真实 ACP 子进程双工）
+# Vela v0.1.1001 Windows ACP PoC（M0-3）
 
-- 日期：2026-12-11
-- 分支 / 基线：`legion/charlie-1001` @ `876cf7e`（`feat/v0.1.1001-core`）
-- 结论：**真实外部 ACP Agent 端到端验收阻塞**。本机没有可直接以 ACP stdio 启动的真实 Agent，且未获得安装/登录/使用凭据的明确授权。已用内置 Mock ACP 子进程完成内部链路验证，下面所有 Mock 结果都**不等同于真实 ACP 验收**。
+**结论：真实外部 ACP 验收阻塞。** 以下已通过的 ACP 检查使用 Vela 的 Mock（独立子进程、真实 ACP stdio），不是对真实模型 Agent 的验收。<br>
+基线：`876cf7e`；分支：`legion/charlie-1001`；日期：2026-12-11。
 
-## 1. 环境
+## 环境与阻塞证据
 
-- OS：Windows 11 Pro for Workstations 10.0.26300，`win32 x64`
-- Node：`v24.16.0`；pnpm：`9.15.0`；Git：`2.56.1.windows.1`；Vitest：`5.1.2`
-- 验收前 `127.0.0.1:47810` / `15173` 均无监听（无运行中的 `velad`）
-- 凭据：未读取、未输出任何 token 或凭据；未读取 `~/.vela/velad.lock.json` 的 token 字段
-- 仓库：`C:/Code/vela-charlie-1001`（独立 worktree）
+- Windows 11 Pro for Workstations `10.0.26300`；Node `24.16.0`、pnpm `9.15.0`、Git `2.56.1.windows.1`、Vitest `5.1.2`、ACP SDK `2.13.2`。
+- `claude --version` 为 Claude Code `2.1.337`，`--help` 未列 ACP 入口；`codex --version` 为 Codex CLI `0.175.0`，`--help` 列出的是 Codex `app-server`，不是 ACP。PATH 和 npm 全局包中未找到这两者的 ACP 适配器，也未发现 Gemini CLI、OpenCode 或 Goose。
+- 未安装或登录真实 Agent，未发出付费提示词、未访问账户凭据或现有 daemon 锁。仅使用临时测试用主目录、数据库、Git 仓库与 loopback 端口；桥接链路使用该次 daemon 生成的进程级 Token，未回显。
 
-## 2. 真实 ACP Agent 可用性核对（阻塞证据）
+## 本轮可复核的观察
 
-| Agent | 已安装版本 | ACP stdio 证据 |
-| ----- | ----- | ----- |
-| `claude`（Claude Code） | `2.1.337` | `claude --help` 无 `acp` / `stdio` / `protocol` 入口；未安装 `claude-code-acp` 适配器 |
-| `codex`（OpenAI Codex CLI） | `0.175.0` | 仅提供 `app-server`（自有协议），不是 ACP；未安装 `codex-acp` 适配器 |
+| 项目 | 已观察到的结果 | 复核入口 |
+| --- | --- | --- |
+| `initialize` / `session/new` / `session/prompt` | Mock 协商 ACP v1、生成 `mock-session-*`；真实 stdio 返回中文转录、工具调用/结果，任务进入 `READY_FOR_REVIEW`。错误启动清理子进程；原始 Agent stderr 不写到日志。 | `packages/velad/src/acp-agent.test.ts`、`packages/velad/src/runtime.test.ts` |
+| `session/cancel` | 阻塞的 Mock turn 经实际通知返回 `cancelled`；正常 API 上活跃任务删除返回 409，取消后允许继续清理。空闲任务取消不会把任务改回 `WORKING`。 | `packages/velad/src/acp-agent.test.ts`、`packages/velad/src/teardown.test.ts` |
+| 允许 / 拒绝 / 审计 | Mock 触发 ACP 审批；适配器验证允许与拒绝选项映射，`allow_session` 不传为 ACP `allow_always`。L1 审批写会话授权、记录用户决定，不改变全局策略。L3 硬拒绝仍给出命中规则和原因。`usage_ledger` 只建表。 | `packages/velad/src/acp-agent.test.ts`、`packages/velad/src/runtime.test.ts`、`packages/velad/src/policy.test.ts` |
+| Git Diff / 本地提交 | 一次性仓库实际存在相对基线的已提交、暂存、未暂存、未追踪记录；API 验证了工作区真实 Diff 与本地提交。分支指向返回的 SHA，基线分支未被更新。这些修改由测试夹具产生，不是模型生成。 | `packages/velad/src/runtime.test.ts`、`packages/velad/src/teardown.test.ts` |
+| Teardown | 占用端口时返回 409 并保留 slot；端口释放后停止 ACP。并发删除脏工作区返回 409 并保留目录，释放的 slot 可复用；保存后并发重试返回 204，分支与转录历史保留。未使用 `taskkill /T` 或 Job Object 替代实现。 | `packages/velad/src/teardown.test.ts` |
+| 配置信任 / 冻结 | `.vela.yaml` 和 `.vela.local.yaml` 的原始路径/内容参与哈希（包括当前解析器忽略的 `lifecycle` 等字段）；未信任或哈希变化时禁止使用相关配置。1001 不加载仓库 `lifecycle`、`.vela/hooks/` 和第三方 `SKILL.md`，Vela 调用 Git 时也关闭隐式 Git hooks。外部 Agent 自带的扩展加载行为不由 Vela 控制，仍需逐 Agent 核验。 | `packages/worktree-win/src/config.test.ts`、`packages/velad/src/runtime.test.ts` |
+| Token / Origin / 实际升级 | `pnpm --filter @vela/web build` 后运行本地 Vite preview：HTML 与代理 REST 返回 200，WS 实际升级返回 101，子协议为 `vela`，收到 `sync.complete`；非法 Origin 的 REST/WS 返回 403，直连 REST 缺 Token、WS 伪 Token 返回 401；启动 stdout 不含 Token。 | 实际 loopback smoke；`packages/velad/src/websocket.test.ts` |
+| CLI | 独立 `VELA_HOME` 测试 `start/status/stop`、异常锁与并发启动，不接触已有 daemon；只有一个实例取得锁，启动与状态输出不回显 Token。 | `packages/cli/src/index.test.ts` |
 
-- PATH 未找到 `gemini`、`opencode`、`kiro`、`claude-code-acp`、`codex-acp` 等 ACP Agent/适配器。
-- `npm ls -g --depth=0` 仅有 `@anthropic-ai/claude-code@2.1.337`。
-- 结论：本机没有可直接通过 ACP stdio 启动的真实 Agent。安装适配器或登录真实 Agent 会引入网络、订阅与凭据，且本轮未获得针对该动作的明确授权，因此不伪造外部验证。
+## 联调与发布边界
 
-## 3. 已实际执行并观察到的内部验证（Mock ACP，非真实验收）
+- 本地验证：`pnpm --filter @vela/web build`，再 `pnpm --filter @vela/web exec vite preview --host 127.0.0.1`。同源代理为 `/api/v1` 加 `X-Vela-Token`，为 `/ws?after_seq=N` 的上游握手附加临时 Token 子协议；浏览器只协商 `vela`，不从 URL、日志或持久存储取 Token。Origin 不重写。
+- 1001 没有新增 daemon 静态发布入口。正式 Web 发布归 1002；Windows Job Object、进程树回收与 20 轮 Windows 压测归 1003，是受管 Worktree 的正式发布门槛。
+- 第三轮同步实施计划 §7.1 步骤 4：daemon stdout 为 `{pid, port}`，不回显 Token；Token 仅由本机客户端从本次 daemon 的锁文件取得。详设 §0.2 与 §4.2 的清理先后顺序也应对齐：直接子进程停止、确认端口可用、释放 slot 后执行不带 `--force` 的 Git 清理；清理失败保留现场和历史。
 
-执行命令与结果：
+## 补齐真实验收的步骤
 
-```
-pnpm -r typecheck   # 6/6 workspace projects Done
-pnpm -r test        # protocol 4, worktree-win 4, velad 14, cli 8 全通过；web 无测试文件
-pnpm -r build       # 全部 Done（含 apps/web vite build）
-pnpm -r lint        # 目前为占位 echo，全部 Done
-```
-
-具体观察：
-
-- **initialize / session/new / session/prompt**：`runtime.test.ts` 的 “streams normalized events and creates a checkpoint through a real child process” 通过 `@agentclientprotocol/sdk` 启动真实 stdio 子进程（Mock Agent），观察到 `message.delta`(agent)、`tool.call`、`tool.result`、`checkpoint.created`，最终状态 `READY_FOR_REVIEW`；中文提示与输出全程 UTF-8 无乱码。
-- **cancel**：`AcpAgent.cancel()` 已通过 ACP `session/cancel` 通知接线；Mock 在取消前即完成，**未观察到对长任务的实际中断**，此项仍待真实 Agent 验证。
-- **审批 L1**：`runtime.test.ts` 的 “routes an L1 approval to session_grants only and audits the decision” 观察到 `permission.request` 携带 `riskLevel=L1`、`ruleName`、`reason`、`allowSessionOption=true`；用户选择 `allow_session` 后只写 `session_grants`，`operator_policies` 的 id 集合前后完全一致；`audit_logs` 记录最终 `allow_session` 决策。
-- **审批 L3**：`policy.test.ts` 的 “hard-denies force push even when a matching session grant exists” 观察到 `Deny` + `ruleName=L3_FORCE_PUSH` + 原因，且不会被会话授权覆盖。
-- **三态 Diff**：`runtime.test.ts` 的 “reports four-state diff and commits on the worktree branch” 在真实 Git Worktree 中同时观察到已提交修改、已暂存、未暂存与未追踪文件（`README.md`、`staged.txt`、`untracked.txt`）。
-- **本地提交**：同一测试中 `runtime.commit()` 返回 40 位 SHA，工作区 `HEAD` 与该 SHA 一致，当前分支等于任务分支，主分支 `main` 未移动。
-- **Teardown**：`teardown.test.ts` 的 “stops and releases the slot once, makes a dirty cleanup retryable, and retains the branch and transcript” 通过正常 HTTP API（Fastify inject）观察到：脏工作区并发 DELETE → `409/409` 且保留 worktree；slot 释放；新任务复用该 slot；提交后并发 DELETE → `204/204`，第三次 → `204`；目录删除、分支与事件历史保留；torn-down 后再 prompt → `409`。
-- **信任与冻结**：`runtime.test.ts` 的 “freezes executable config and hooks before trust and re-checks the hash” 观察到未信任时 `createTask` 抛 `not trusted`，`.vela/hooks/` 与第三方 `SKILL.md` 均未被执行；信任后可用；修改 `.vela.yaml` 可执行段后哈希变化，再次要求信任。
-- **鉴权与重放**：`server.test.ts` 观察到无 Token → `401`、非法 Origin → `403`、`after_seq` 单调重放；task DELETE 后 slot 置 `NULL`、状态 `SLEEPING_DONE`、事件历史仍可读取。
-- **usage_ledger**：仅 `001_init.sql` 建表，无任何读写路径（`grep` 证据），符合“本版只建”。
-
-## 4. 仍缺的真实验收证据
-
-1. 真实 Agent 的 `initialize` 协商结果（`protocolVersion` / capabilities）、`session/new` 返回的 `externalSessionId`、`session/prompt` 流式转录。
-2. 真实 Agent 触发的 `session/request_permission` 审批回调与 `session/cancel` 实际中断。
-3. 在一次性测试仓库中，用真实 Agent 产生真实 Git Diff 并完成本地提交的实际观察。
-4. 真实 Agent 的审批选项形状（`allow_always` / `allow_once` 等）与 Vela `PermissionChoice` 的映射。
-5. 提供已安装且获授权的 ACP Agent（或授权安装 `claude-code-acp` / `codex-acp`）后，按 `docs/plan/vela-v0.1.1001-implementation-plan.md §7.1` 重跑真实链路。
-
-## 5. 与 Delta 的前端联调边界（仅记录，未改 `apps/`）
-
-- **1001 链路**：浏览器 `http://127.0.0.1:15173` → Vite dev 代理 → `VELA_URL`（默认 `http://127.0.0.1:47810`）。生产/同源静态发布不属 1001（属 1002 “Web 发布入口”），1001 只承诺 dev 代理链路。
-- **REST**：代理从 `~/.vela/velad.lock.json` 读取 token 并注入 `X-Vela-Token`（`apps/web/vite.config.ts`）；浏览器端 `fetch` 使用相对路径，不持有 token。
-- **WS**：浏览器只请求子协议 `vela`；代理注入 `Sec-WebSocket-Protocol: vela, token.<token>`，服务端从该头提取 token。`after_seq` / `task_id` 只出现在 query，token 不在 URL。
-- **Origin**：服务端白名单 `tauri://localhost`、`http://localhost:*`、`http://127.0.0.1:*`；非法 Origin → `403`。
-- **Token 不落 URL / 本地存储 / 日志**：已核对 `apps/web` 仅持久化 `vela:last_seq` 与 `vela:review-open`，未发现 token 持久化；未发现 `token=` 查询参数。
-- **注意（需 Delta 处理）**：Vite 代理硬编码 `homedir()/.vela/velad.lock.json`，不识别 `VELA_HOME`。若使用 `VELA_HOME` 隔离验收，Delta 侧需让代理读取对应路径，或改用 `VELA_URL` 并自行注入 token。daemon 侧不受影响（`lock.ts` 已支持 `VELA_HOME`）。
-
-## 6. 待决分歧（需 lead 决定）
-
-- 路线图 `docs/roadmap/v0.1.1001.md §7.1 step 4` 期望 `pnpm dev:velad` 的 stdout 输出 `{pid, port, token}`；本轮 brief 要求“不把长期 bearer 放在日志”。CLI 已不再输出 token，但 daemon `main.ts` 仍向自身 stdout 打印 token。建议移除 daemon stdout 中的 token（`0600` 锁文件仍是唯一来源），但这会偏离路线图的可观察项，未在确认前改动。
+提供已安装、获准使用且可发出 ACP 审批的 Agent 后，在同样隔离的一次性 Git 仓库中，用 `VELA_AGENT_COMMAND` 指定其可执行入口（Windows 可使用 `.exe`，或 `node` 加绝对脚本路径），`VELA_AGENT_ARGS` 传 JSON 字符串数组；若 Agent 要求额外环境配置，用 `VELA_AGENT_ENV` 传 JSON 字符串映射，不记录值。按实施计划 §7.1 重跑并采集：实际版本、ACP 协议/能力、建会话与中文转录、允许/拒绝、长任务取消、Agent 自己产生的 Git Diff、Worktree 分支上的本地提交。未取得这些证据前，不能把本报告当作真实 Agent 或 Windows 正式发布验收。

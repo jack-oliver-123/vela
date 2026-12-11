@@ -1,4 +1,6 @@
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@vela/protocol';
@@ -19,14 +21,43 @@ it('stops and releases the slot once, makes a dirty cleanup retryable, and retai
     await runGit(repo, ['config', 'user.email', 'fixture@example.test']);
     await runGit(repo, ['config', 'user.name', 'cuiqinwei']);
     writeFileSync(join(repo, 'README.md'), '# teardown fixture\n');
+    const probe = createTcpServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const { port } = probe.address() as { port: number };
+    probe.close();
+    await once(probe, 'close');
+    writeFileSync(join(repo, '.vela.yaml'), `isolation:\n  ports:\n    SERVICE: { base: ${port} }\n`);
     await runGit(repo, ['add', '.']);
     await runGit(repo, ['commit', '-m', 'fixture']);
-    const { repoId } = (await api('POST', '/repos', { path: repo, defaultBaseRef: 'HEAD' })).json();
+    const { repoId, configHash } = (await api('POST', '/repos', { path: repo, defaultBaseRef: 'HEAD' })).json();
+    expect((await api('POST', `/repos/${repoId}/trust`, { configHash })).statusCode).toBe(200);
     const created = await api('POST', '/tasks', { repoId, title: 'first' });
     expect(created.statusCode).toBe(201);
     const task = created.json<Task>();
     const url = `/tasks/${task.id}`;
-    expect((await api('POST', `${url}/prompt`, { prompt: '检查 README' })).json()).toMatchObject({ state: 'READY_FOR_REVIEW' });
+    const occupied = createTcpServer().listen(task.ports.SERVICE!, '127.0.0.1');
+    await once(occupied, 'listening');
+    try {
+      const blocked = await api('DELETE', url);
+      expect(blocked.statusCode).toBe(409);
+      expect(blocked.json().error.message).toContain('ports are still in use');
+      expect((await api('GET', '/tasks')).json()).toContainEqual(expect.objectContaining({ id: task.id, slot: task.slot }));
+    } finally {
+      occupied.close();
+      await once(occupied, 'close');
+    }
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { started = resolve; });
+    const unsubscribe = runtime.onEvent((event) => {
+      if (event.kind === 'message.delta' && event.taskId === task.id && event.payload.chunk === '等待取消中') started();
+    });
+    const prompt = api('POST', `${url}/prompt`, { prompt: '等待取消' });
+    await Promise.race([waiting, prompt.then(() => { throw new Error('Mock prompt ended before cancellation'); })]);
+    unsubscribe();
+    expect((await api('DELETE', url)).statusCode).toBe(409);
+    expect((await api('POST', `${url}/cancel`)).statusCode).toBe(200);
+    expect((await prompt).json()).toMatchObject({ state: 'READY_FOR_REVIEW' });
+    expect((await api('POST', `${url}/cancel`)).json()).toMatchObject({ state: 'READY_FOR_REVIEW' });
     const path = task.worktreePath!;
     writeFileSync(join(path, 'answer.txt'), '保留这项改动\n');
     const dirty = await Promise.all([api('DELETE', url), api('DELETE', url)]);
