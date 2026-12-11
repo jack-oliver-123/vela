@@ -3,10 +3,11 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   symlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { VelaConfig } from './config.js';
 import { runGit, tryRunGit } from './git.js';
@@ -51,6 +52,29 @@ export function worktreeBase(): string {
 
 export function worktreePathFor(id: string): string {
   return join(worktreeBase(), id);
+}
+
+/**
+ * Resolve symlinks/junctions in the part of the path that still exists. A
+ * Windows profile can itself be a junction, so `resolve()` alone disagrees
+ * with the path git records even when both point at the same folder.
+ */
+export function canonicalPath(input: string): string {
+  let current = resolve(input);
+  const tail: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  try {
+    current = realpathSync(current);
+  } catch {
+    // Keep the unresolved path; the comparison stays best-effort.
+  }
+  const joined = tail.length > 0 ? join(current, ...tail) : current;
+  return process.platform === 'win32' ? joined.toLowerCase() : joined;
 }
 
 export function assertShortWorktreePath(path: string): void {
@@ -253,11 +277,7 @@ export async function removeWorktree(options: {
     // The working tree is already gone (for example it was deleted outside
     // Vela). Prune its stale administrative entry, then accept the removal.
     await runGit(options.repoRoot, ['worktree', 'prune']).catch(() => undefined);
-    const normalize = (path: string) => {
-      const absolute = resolve(path);
-      return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
-    };
-    if ((await listWorktrees(options.repoRoot)).some((entry) => normalize(entry.path) === normalize(options.path))) {
+    if ((await listWorktrees(options.repoRoot)).some((entry) => canonicalPath(entry.path) === canonicalPath(options.path))) {
       throw error;
     }
   }
