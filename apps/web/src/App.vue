@@ -7,6 +7,7 @@ import ReviewPanel from './components/ReviewPanel.vue';
 import Sidebar from './components/Sidebar.vue';
 import TaskDialog from './components/TaskDialog.vue';
 import Button from './components/ui/Button.vue';
+import { bootstrapAuth } from './lib/auth';
 import { createCommandRegistry } from './lib/commands';
 import { useRuntimeStore } from './stores/runtime';
 import { useWorkspaceStore } from './stores/workspace';
@@ -16,6 +17,8 @@ const runtime = useRuntimeStore();
 const sidebarCollapsed = ref(false);
 const reviewOpen = ref(localStorage.getItem('vela:review-open') !== 'false');
 const taskDialogOpen = ref(false);
+const authState = ref<'pending' | 'ready' | 'failed'>('pending');
+const authError = ref('');
 
 const activeTask = computed(() => workspace.activeTask);
 const activeRepo = computed(() =>
@@ -40,18 +43,35 @@ let mounted = false;
 onMounted(async () => {
   mounted = true;
   window.addEventListener('keydown', commands.onKeydown);
-  await workspace.refresh();
-  if (mounted) runtime.connect();
+  await startSession();
 });
 onBeforeUnmount(() => {
   mounted = false;
   window.removeEventListener('keydown', commands.onKeydown);
   runtime.disconnect();
 });
+
+async function startSession() {
+  authState.value = 'pending';
+  authError.value = '';
+  try {
+    await bootstrapAuth();
+  } catch (error) {
+    authError.value = (error as Error).message;
+    authState.value = 'failed';
+    return;
+  }
+  authState.value = 'ready';
+  await workspace.refresh();
+  if (mounted) void runtime.connect();
+}
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+  <div
+    v-if="authState === 'ready'"
+    class="flex h-full min-h-0 overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+  >
     <Sidebar
       v-if="!sidebarCollapsed"
       @collapse="commands.execute('layout.toggleSidebar')"
@@ -125,5 +145,21 @@ onBeforeUnmount(() => {
       </div>
     </main>
     <TaskDialog v-model:open="taskDialogOpen" />
+  </div>
+  <div
+    v-else
+    class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+  >
+    <template v-if="authState === 'failed'">
+      <h2 class="text-[15px] font-semibold">无法获取本地授权</h2>
+      <p class="max-w-[460px] text-[12px] leading-5 text-[var(--text-secondary)]">
+        {{ authError }}
+      </p>
+      <Button variant="primary" size="md" @click="startSession">重试</Button>
+      <p class="text-[11px] text-[var(--text-muted)]">
+        请先在终端运行 vela start，然后重试或刷新页面。
+      </p>
+    </template>
+    <p v-else class="text-[12px] text-[var(--text-muted)]">正在获取本地授权…</p>
   </div>
 </template>

@@ -6,6 +6,7 @@ import type {
   WebSocketServerMessage,
 } from '@vela/protocol';
 import { api } from '../lib/api';
+import { authToken, bootstrapAuth } from '../lib/auth';
 import { useWorkspaceStore } from './workspace';
 
 export const useRuntimeStore = defineStore('runtime', {
@@ -24,14 +25,27 @@ export const useRuntimeStore = defineStore('runtime', {
     eventsFor: (state) => (taskId: string) => state.events[taskId] ?? [],
   },
   actions: {
-    connect() {
+    async connect() {
       this.manualClose = false;
       this.socket?.close();
+      this.socket = null;
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       this.reconnecting = true;
+      if (!authToken()) {
+        try {
+          await bootstrapAuth();
+        } catch (error) {
+          if (this.manualClose) return;
+          this.connected = false;
+          this.error = (error as Error).message;
+          this.scheduleReconnect();
+          return;
+        }
+      }
+      const currentToken = authToken();
       const socket = new WebSocket(
         `${protocol}//${location.host}/ws?after_seq=${this.lastSeq}`,
-        'vela',
+        currentToken ? ['vela', `token.${currentToken}`] : ['vela'],
       );
       this.socket = socket;
       socket.onopen = () => {
@@ -60,13 +74,16 @@ export const useRuntimeStore = defineStore('runtime', {
         this.connected = false;
         if (this.manualClose) return;
         this.reconnecting = true;
-        const delays = [500, 1000, 2000, 5000];
-        const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)]!;
-        this.reconnectAttempt += 1;
-        window.setTimeout(() => {
-          if (!this.manualClose && this.socket === socket) this.connect();
-        }, delay);
+        this.scheduleReconnect();
       };
+    },
+    scheduleReconnect() {
+      const delays = [500, 1000, 2000, 5000];
+      const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)]!;
+      this.reconnectAttempt += 1;
+      window.setTimeout(() => {
+        if (!this.manualClose) void this.connect();
+      }, delay);
     },
     handleMessage(message: WebSocketServerMessage) {
       if (message.type === 'ping') {

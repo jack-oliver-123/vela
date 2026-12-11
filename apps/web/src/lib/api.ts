@@ -9,6 +9,7 @@ import type {
   Task,
   TypedNormalizedEvent,
 } from '@vela/protocol';
+import { authHeaders } from './auth';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -17,6 +18,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     redirect: 'error',
     headers: {
       ...(init?.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...authHeaders(),
       ...(init?.headers ?? {}),
     },
   });

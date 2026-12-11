@@ -52,6 +52,7 @@ class SocketStub {
 
 const fetchMock = vi.fn(async (path: string, _init?: RequestInit): Promise<Response> => {
   switch (path) {
+    case '/api/v1/bootstrap': return Response.json({ token: 'test-token' });
     case '/api/v1/repos': return Response.json([repo]);
     case '/api/v1/tasks': return Response.json([task]);
     case '/api/v1/health': return Response.json(health);
@@ -87,6 +88,7 @@ beforeEach(() => {
   SocketStub.connections.length = 0;
   localStorage.clear();
   document.body.innerHTML = '<div id="app"></div>';
+  document.head.innerHTML = '<meta name="vela-bootstrap" content="test-nonce">';
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('WebSocket', SocketStub);
 });
@@ -103,6 +105,14 @@ describe('web entry', () => {
     localStorage.setItem('vela:last_seq', '99');
     const socket = await startApp();
     expect(new URL(socket.url).searchParams.get('after_seq')).toBe('0');
+    expect(socket.protocols).toEqual(['vela', 'token.test-token']);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/bootstrap', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ nonce: 'test-nonce' }),
+    }));
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/repos', expect.objectContaining({
+      headers: { 'X-Vela-Token': 'test-token' },
+    }));
+    expect(JSON.stringify({ ...localStorage })).not.toContain('test-token');
     socket.receive({ type: 'events', events: replay });
     socket.receive({ type: 'sync.complete', latest_seq: 3 });
     await vi.waitFor(() => {
@@ -185,5 +195,23 @@ describe('web entry', () => {
     expect(localStorage.getItem('vela:review-open')).toBe('false');
     expect(shortcut('\\')).toBe(false);
     await vi.waitFor(() => expect(document.body.textContent).toContain('notes.txt'));
+  });
+
+  it('shows a retryable state when the daemon rejects the bootstrap exchange', async () => {
+    fetchMock.mockImplementationOnce(async () => Response.json(
+      { error: { message: 'Bootstrap code is invalid' } }, { status: 410 },
+    ));
+    const { app } = await import('./main');
+    unmount = () => app.unmount();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('获取本地授权失败：HTTP 410'));
+    expect(document.body.textContent).toContain('无法获取本地授权');
+    expect(SocketStub.connections).toHaveLength(0);
+    button('重试').click();
+    const socket = await vi.waitFor(() => {
+      const current = SocketStub.connections.at(-1);
+      if (!current) throw new Error('Retry did not open the event socket');
+      return current;
+    });
+    expect(socket.protocols).toEqual(['vela', 'token.test-token']);
   });
 });
