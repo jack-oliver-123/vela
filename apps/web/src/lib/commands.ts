@@ -1,9 +1,9 @@
-const shortcuts = {
-  b: 'layout.toggleSidebar',
-  '\\': 'layout.toggleReview',
-} as const;
+export type CommandId = 'layout.toggleSidebar' | 'layout.toggleReview';
 
-type CommandId = (typeof shortcuts)[keyof typeof shortcuts];
+const shortcuts = new Map<string, CommandId>([
+  ['b', 'layout.toggleSidebar'],
+  ['\\', 'layout.toggleReview'],
+]);
 
 export function createCommandRegistry(commands: Record<CommandId, () => void>) {
   function execute(id: CommandId) {
@@ -12,10 +12,10 @@ export function createCommandRegistry(commands: Record<CommandId, () => void>) {
 
   function onKeydown(event: KeyboardEvent) {
     if (!event.ctrlKey && !event.metaKey) return;
-    const key = event.key.toLowerCase();
-    if (key !== 'b' && key !== '\\') return;
+    const id = shortcuts.get(event.key.toLowerCase());
+    if (!id) return;
     event.preventDefault();
-    execute(shortcuts[key]);
+    execute(id);
   }
 
   return { execute, onKeydown };
