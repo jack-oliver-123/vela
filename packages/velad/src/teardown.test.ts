@@ -4,7 +4,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@vela/protocol';
-import { canonicalPath, runGit } from '@vela/worktree-win';
+import { runGit } from '@vela/worktree-win';
 import { expect, it } from 'vitest';
 import { defaultAgentLaunch } from './acp-agent.js';
 import { VelaRuntime } from './runtime.js';
@@ -83,12 +83,16 @@ it('stops and releases the slot once, makes a dirty cleanup retryable, and retai
   } finally {
     await app.close();
     const remaining = await runGit(repo, ['worktree', 'list', '--porcelain']);
-    for (const line of remaining.stdout.split(/\r?\n/)) {
-      // git reports the canonical path; a profile junction (CI runners) makes a
-      // plain string comparison treat the main worktree as removable.
-      if (line.startsWith('worktree ') && canonicalPath(line.slice(9)) !== canonicalPath(repo)) {
-        await runGit(repo, ['worktree', 'remove', '--force', line.slice(9)]);
-      }
+    const entries = remaining.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice(9));
+    // `git worktree list` always prints the main worktree first. Compare by
+    // position instead of by path: CI runners expose %TEMP% as a short name
+    // while git reports the long one, so string comparison would try to remove
+    // the main working tree.
+    for (const entry of entries.slice(1)) {
+      await runGit(repo, ['worktree', 'remove', '--force', entry]);
     }
     rmSync(repo, { recursive: true, force: true, maxRetries: 5 });
   }
