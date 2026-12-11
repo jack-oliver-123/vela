@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -67,12 +67,21 @@ describe('worktree-win removal', () => {
     const repo = await initRepo();
     const path = join(tempDir('vela-wt-parent-'), 'linked');
     await runGit(repo, ['worktree', 'add', '-b', 'vela/manual', path, 'HEAD']);
-    expect(await listWorktrees(repo)).toContainEqual(expect.objectContaining({ path: path.replaceAll('\\', '/') }));
+    // GitHub's Windows runners expose %TEMP% through a profile junction, so
+    // os.tmpdir() and git disagree about the prefix. Compare canonical paths.
+    const canonical = realpathSync(path).replaceAll('\\', '/');
+    const listed = await listWorktrees(repo);
+    expect(listed.map((entry) => realpathSync(entry.path).replaceAll('\\', '/'))).toContain(canonical);
     rmSync(path, { recursive: true, force: true });
 
     await removeWorktree({ repoRoot: repo, path });
 
-    expect((await listWorktrees(repo)).some((entry) => entry.path === path.replaceAll('\\', '/'))).toBe(false);
+    const remaining = await listWorktrees(repo);
+    expect(
+      remaining.some(
+        (entry) => entry.path === path.replaceAll('\\', '/') || entry.path === canonical,
+      ),
+    ).toBe(false);
   });
 });
 
