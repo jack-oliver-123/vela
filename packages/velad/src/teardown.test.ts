@@ -4,7 +4,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@vela/protocol';
-import { runGit } from '@vela/worktree-win';
+import { canonicalPath, runGit } from '@vela/worktree-win';
 import { expect, it } from 'vitest';
 import { defaultAgentLaunch } from './acp-agent.js';
 import { VelaRuntime } from './runtime.js';
@@ -84,7 +84,9 @@ it('stops and releases the slot once, makes a dirty cleanup retryable, and retai
     await app.close();
     const remaining = await runGit(repo, ['worktree', 'list', '--porcelain']);
     for (const line of remaining.stdout.split(/\r?\n/)) {
-      if (line.startsWith('worktree ') && line.slice(9).replaceAll('\\', '/') !== repo.replaceAll('\\', '/')) {
+      // git reports the canonical path; a profile junction (CI runners) makes a
+      // plain string comparison treat the main worktree as removable.
+      if (line.startsWith('worktree ') && canonicalPath(line.slice(9)) !== canonicalPath(repo)) {
         await runGit(repo, ['worktree', 'remove', '--force', line.slice(9)]);
       }
     }
