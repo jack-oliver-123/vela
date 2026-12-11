@@ -3,28 +3,28 @@ import { acquireLock, databasePath, releaseLock } from './lock.js';
 import { VelaRuntime } from './runtime.js';
 import { createServer, VELAD_DEFAULT_PORT } from './server.js';
 
+function parseAgentSetting(name: string, fallback: unknown): unknown {
+  const raw = process.env[name];
+  if (!raw?.trim()) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(`${name} must contain valid JSON`);
+  }
+}
+
 function launchFromEnvironment(): AgentLaunchConfig {
   const command = process.env.VELA_AGENT_COMMAND?.trim();
   if (!command) return defaultAgentLaunch();
-  const rawArgs = process.env.VELA_AGENT_ARGS?.trim();
-  let args: string[] = [];
-  if (rawArgs) {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
-        throw new Error('VELA_AGENT_ARGS must be a JSON string array');
-      }
-      args = parsed;
-    } catch (error) {
-      throw new Error(`Invalid VELA_AGENT_ARGS: ${(error as Error).message}`);
-    }
+  const args = parseAgentSetting('VELA_AGENT_ARGS', []);
+  if (!Array.isArray(args) || args.some((item) => typeof item !== 'string')) {
+    throw new Error('VELA_AGENT_ARGS must be a JSON string array');
   }
-  let env: Record<string, string> = {};
-  if (process.env.VELA_AGENT_ENV) {
-    const parsed = JSON.parse(process.env.VELA_AGENT_ENV) as Record<string, string>;
-    env = parsed;
+  const env = parseAgentSetting('VELA_AGENT_ENV', {});
+  if (!env || typeof env !== 'object' || Array.isArray(env) || Object.values(env).some((item) => typeof item !== 'string')) {
+    throw new Error('VELA_AGENT_ENV must be a JSON string map');
   }
-  return { command, args, env };
+  return { command, args, env: env as Record<string, string> };
 }
 
 async function main(): Promise<void> {
@@ -32,10 +32,11 @@ async function main(): Promise<void> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('VELA_PORT must be a valid TCP port');
   }
+  const agentLaunch = launchFromEnvironment();
   const lock = await acquireLock(port);
   const runtime = new VelaRuntime({
     databasePath: process.env.VELA_DB_PATH || databasePath(),
-    agentLaunch: launchFromEnvironment(),
+    agentLaunch,
     onLog: (line) => process.stderr.write(`${line}\n`),
   });
   const app = createServer(runtime, lock.token, lock.startedAt, () => {
@@ -44,17 +45,21 @@ async function main(): Promise<void> {
   });
   try {
     await app.listen({ host: '127.0.0.1', port });
-    process.stdout.write(
-      `${JSON.stringify({ pid: process.pid, port, token: lock.token })}\n`,
-    );
+    process.stdout.write(`${JSON.stringify({ pid: process.pid, port })}\n`);
   } catch (error) {
-    releaseLock();
+    await app.close();
     throw error;
   }
   const shutdown = async () => {
-    releaseLock();
-    await app.close().catch(() => undefined);
-    process.exit(0);
+    try {
+      await app.close();
+      process.exitCode = 0;
+    } catch (error) {
+      process.stderr.write(`velad failed to stop: ${(error as Error).message}\n`);
+      process.exitCode = 1;
+    } finally {
+      releaseLock();
+    }
   };
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());

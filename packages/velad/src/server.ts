@@ -180,54 +180,57 @@ export function createServer(
       void app.close().finally(() => onShutdown?.());
     });
   });
-  app.get<{ Querystring: { after_seq?: string; task_id?: string } }>('/ws', {
-    websocket: true,
-    preValidation: async (request) => {
-      const cursor = request.query.after_seq;
-      if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+$/.test(cursor)
-        || !Number.isSafeInteger(Number(cursor)))) badRequest('Invalid after_seq');
-    },
-  }, (socket, request) => {
-    let cursor = Number(request.query.after_seq ?? 0);
-    let missedPongs = 0;
-    let lastPing = 0;
-    const taskId = request.query.task_id;
-    const send = (message: WebSocketServerMessage) => {
-      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message));
-    };
-    const unsubscribe = runtime.onEvent((event) => {
-      if (event.seq > cursor && (!taskId || taskId === event.taskId)) {
-        cursor = event.seq;
-        send({ type: 'event', event });
+  // Register after the websocket plugin has installed its route hook.
+  app.register(async (wsApp) => {
+    wsApp.get<{ Querystring: { after_seq?: string; task_id?: string } }>('/ws', {
+      websocket: true,
+      preValidation: async (request) => {
+        const cursor = request.query.after_seq;
+        if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+$/.test(cursor)
+          || !Number.isSafeInteger(Number(cursor)))) badRequest('Invalid after_seq');
+      },
+    }, (socket, request) => {
+      let cursor = Number(request.query.after_seq ?? 0);
+      let missedPongs = 0;
+      let lastPing = 0;
+      const taskId = request.query.task_id;
+      const send = (message: WebSocketServerMessage) => {
+        if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message));
+      };
+      const unsubscribe = runtime.onEvent((event) => {
+        if (event.seq > cursor && (!taskId || taskId === event.taskId)) {
+          cursor = event.seq;
+          send({ type: 'event', event });
+        }
+      });
+      const heartbeat = setInterval(() => {
+        if (missedPongs >= 2) return socket.terminate();
+        missedPongs += 1;
+        lastPing = Date.now();
+        send({ type: 'ping', ts: lastPing });
+      }, 15_000);
+      socket.on('close', () => {
+        unsubscribe();
+        clearInterval(heartbeat);
+      });
+      socket.on('error', () => socket.terminate());
+      socket.on('message', (raw: { toString(): string }) => {
+        try {
+          const message = JSON.parse(raw.toString());
+          if (message?.type === 'pong' && message.ts === lastPing) missedPongs = 0;
+        } catch {
+          socket.close(1003, 'Expected JSON');
+        }
+      });
+      for (;;) {
+        const events = runtime.db.listEvents({ afterSeq: cursor, taskId });
+        const last = events.at(-1);
+        if (!last) break;
+        send({ type: 'events', events });
+        cursor = last.seq;
       }
+      send({ type: 'sync.complete', latest_seq: runtime.db.latestSeq() });
     });
-    const heartbeat = setInterval(() => {
-      if (missedPongs >= 2) return socket.terminate();
-      missedPongs += 1;
-      lastPing = Date.now();
-      send({ type: 'ping', ts: lastPing });
-    }, 15_000);
-    socket.on('close', () => {
-      unsubscribe();
-      clearInterval(heartbeat);
-    });
-    socket.on('error', () => socket.terminate());
-    socket.on('message', (raw: { toString(): string }) => {
-      try {
-        const message = JSON.parse(raw.toString());
-        if (message?.type === 'pong' && message.ts === lastPing) missedPongs = 0;
-      } catch {
-        socket.close(1003, 'Expected JSON');
-      }
-    });
-    for (;;) {
-      const events = runtime.db.listEvents({ afterSeq: cursor, taskId });
-      const last = events.at(-1);
-      if (!last) break;
-      send({ type: 'events', events });
-      cursor = last.seq;
-    }
-    send({ type: 'sync.complete', latest_seq: runtime.db.latestSeq() });
   });
   app.addHook('onClose', async () => runtime.close());
   return app;
