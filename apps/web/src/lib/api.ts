@@ -13,8 +13,10 @@ import type {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
+    mode: 'same-origin',
+    redirect: 'error',
     headers: {
-      'Content-Type': 'application/json',
+      ...(init?.body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers ?? {}),
     },
   });

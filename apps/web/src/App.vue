@@ -5,9 +5,9 @@ import ChatPanel from './components/ChatPanel.vue';
 import Onboarding from './components/Onboarding.vue';
 import ReviewPanel from './components/ReviewPanel.vue';
 import Sidebar from './components/Sidebar.vue';
-import StatusDot from './components/StatusDot.vue';
 import TaskDialog from './components/TaskDialog.vue';
 import Button from './components/ui/Button.vue';
+import { createCommandRegistry } from './lib/commands';
 import { useRuntimeStore } from './stores/runtime';
 import { useWorkspaceStore } from './stores/workspace';
 
@@ -31,24 +31,21 @@ function toggleReview() {
   localStorage.setItem('vela:review-open', String(reviewOpen.value));
 }
 
-function onKeydown(event: KeyboardEvent) {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
-    event.preventDefault();
-    toggleSidebar();
-  }
-  if ((event.ctrlKey || event.metaKey) && event.key === '\\') {
-    event.preventDefault();
-    toggleReview();
-  }
-}
+const commands = createCommandRegistry({
+  'layout.toggleSidebar': toggleSidebar,
+  'layout.toggleReview': toggleReview,
+});
 
+let mounted = false;
 onMounted(async () => {
-  window.addEventListener('keydown', onKeydown);
+  mounted = true;
+  window.addEventListener('keydown', commands.onKeydown);
   await workspace.refresh();
-  runtime.connect();
+  if (mounted) runtime.connect();
 });
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown);
+  mounted = false;
+  window.removeEventListener('keydown', commands.onKeydown);
   runtime.disconnect();
 });
 </script>
@@ -57,7 +54,7 @@ onBeforeUnmount(() => {
   <div class="flex h-full min-h-0 overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
     <Sidebar
       v-if="!sidebarCollapsed"
-      @collapse="toggleSidebar"
+      @collapse="commands.execute('layout.toggleSidebar')"
       @create="taskDialogOpen = true"
     />
     <main class="flex min-w-0 flex-1 flex-col">
@@ -67,7 +64,7 @@ onBeforeUnmount(() => {
           variant="ghost"
           size="icon"
           title="展开侧栏 (Ctrl+B)"
-          @click="toggleSidebar"
+          @click="commands.execute('layout.toggleSidebar')"
         >
           <PanelLeftOpen :size="15" :stroke-width="1.5" />
         </Button>
@@ -118,12 +115,12 @@ onBeforeUnmount(() => {
         <ChatPanel
           :task="activeTask"
           :review-open="reviewOpen"
-          @toggle-review="toggleReview"
+          @toggle-review="commands.execute('layout.toggleReview')"
         />
         <ReviewPanel
           v-if="reviewOpen"
           :task="activeTask"
-          @close="toggleReview"
+          @close="commands.execute('layout.toggleReview')"
         />
       </div>
     </main>

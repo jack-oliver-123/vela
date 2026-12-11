@@ -4,7 +4,6 @@ import { computed, ref, watch } from 'vue';
 import type { PermissionChoice, Task } from '@vela/protocol';
 import { api } from '../lib/api';
 import { useReviewStore } from '../stores/review';
-import { useRuntimeStore } from '../stores/runtime';
 import { useSessionStore } from '../stores/session';
 import { useWorkspaceStore } from '../stores/workspace';
 import Button from './ui/Button.vue';
@@ -15,7 +14,6 @@ import Transcript from './Transcript.vue';
 const props = defineProps<{ task: Task; reviewOpen: boolean }>();
 const emit = defineEmits<{ 'toggle-review': [] }>();
 const workspace = useWorkspaceStore();
-const runtime = useRuntimeStore();
 const session = useSessionStore();
 const review = useReviewStore();
 const error = ref('');
@@ -28,7 +26,6 @@ watch(
   async (taskId) => {
     error.value = '';
     try {
-      await runtime.loadTaskEvents(taskId);
       await review.load(taskId);
     } catch (caught) {
       error.value = (caught as Error).message;

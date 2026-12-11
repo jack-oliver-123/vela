@@ -13,7 +13,7 @@ export const useRuntimeStore = defineStore('runtime', {
     connected: false,
     reconnecting: false,
     health: null as HealthResponse | null,
-    lastSeq: Number(localStorage.getItem('vela:last_seq') ?? 0),
+    lastSeq: 0,
     events: {} as Record<string, TypedNormalizedEvent[]>,
     error: '',
     socket: null as WebSocket | null,
@@ -35,6 +35,7 @@ export const useRuntimeStore = defineStore('runtime', {
       );
       this.socket = socket;
       socket.onopen = () => {
+        if (this.socket !== socket) return;
         this.connected = true;
         this.reconnecting = false;
         this.reconnectAttempt = 0;
@@ -42,6 +43,7 @@ export const useRuntimeStore = defineStore('runtime', {
         void this.refreshHealth();
       };
       socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           this.handleMessage(JSON.parse(event.data) as WebSocketServerMessage);
         } catch (error) {
@@ -49,17 +51,21 @@ export const useRuntimeStore = defineStore('runtime', {
         }
       };
       socket.onerror = () => {
+        if (this.socket !== socket) return;
         this.connected = false;
         this.error = '无法连接 velad，请先在终端运行 vela start';
       };
       socket.onclose = () => {
+        if (this.socket !== socket) return;
         this.connected = false;
         if (this.manualClose) return;
         this.reconnecting = true;
         const delays = [500, 1000, 2000, 5000];
         const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)]!;
         this.reconnectAttempt += 1;
-        window.setTimeout(() => this.connect(), delay);
+        window.setTimeout(() => {
+          if (!this.manualClose && this.socket === socket) this.connect();
+        }, delay);
       };
     },
     handleMessage(message: WebSocketServerMessage) {
@@ -71,8 +77,8 @@ export const useRuntimeStore = defineStore('runtime', {
       if (message.type === 'sync.complete') {
         this.connected = true;
         this.reconnecting = false;
-        void this.refreshHealth();
-        void useWorkspaceStore().refresh();
+        const workspace = useWorkspaceStore();
+        if (workspace.error) void workspace.refresh();
         return;
       }
       const batch = message.type === 'event' ? [message.event] : message.events;
@@ -83,10 +89,7 @@ export const useRuntimeStore = defineStore('runtime', {
         list.push(event);
         list.sort((a, b) => a.seq - b.seq);
         this.events[event.taskId] = list;
-        if (event.seq > this.lastSeq) {
-          this.lastSeq = event.seq;
-          localStorage.setItem('vela:last_seq', String(event.seq));
-        }
+        if (event.seq > this.lastSeq) this.lastSeq = event.seq;
         if (event.kind === 'task.state_changed') {
           workspace.applyState(event.taskId, event.payload.nextState);
         }
@@ -104,12 +107,6 @@ export const useRuntimeStore = defineStore('runtime', {
       this.socket?.close();
       this.socket = null;
       this.connected = false;
-    },
-    async loadTaskEvents(taskId: string) {
-      const current = this.events[taskId] ?? [];
-      const after = current.at(-1)?.seq ?? 0;
-      const events = await api.events(taskId, after);
-      this.handleMessage({ type: 'events', events });
     },
   },
 });

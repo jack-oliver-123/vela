@@ -1,19 +1,20 @@
 <script setup lang="ts">
 import { ShieldAlert } from 'lucide-vue-next';
-import { onBeforeUnmount, onMounted } from 'vue';
+import { computed, onBeforeUnmount, onMounted } from 'vue';
 import type { EventPayloadMap, PermissionChoice } from '@vela/protocol';
 import Button from './ui/Button.vue';
 
 const props = defineProps<{ payload: EventPayloadMap['permission.request'] }>();
 const emit = defineEmits<{ decide: [choice: PermissionChoice] }>();
+const canAllow = computed(() => props.payload.options.includes('allow_once'));
 
 function decide(choice: PermissionChoice) {
-  emit('decide', choice);
+  if (canAllow.value && props.payload.options.includes(choice)) emit('decide', choice);
 }
 
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement | null;
-  if (target?.closest('input, textarea, select')) return;
+  if (!canAllow.value || target?.closest('input, textarea, select')) return;
   if (event.key === 'Enter') {
     event.preventDefault();
     decide('allow_once');
@@ -33,7 +34,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
       <ShieldAlert class="mt-0.5 shrink-0 text-[var(--status-needs-you)]" :size="18" :stroke-width="1.5" />
       <div class="min-w-0 flex-1">
         <div class="flex items-center gap-2">
-          <span class="text-[13px] font-semibold">需要你的批准</span>
+          <span class="text-[13px] font-semibold">{{ canAllow ? '需要你的批准' : '规则禁止此操作' }}</span>
           <span class="rounded-full bg-white/70 px-2 py-0.5 text-[10px] font-medium text-[var(--status-needs-you)]">
             {{ payload.riskLevel }}
           </span>
@@ -45,10 +46,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
           {{ payload.target }}
         </code>
         <div class="mt-1 text-[10px] text-[var(--text-muted)]">规则：{{ payload.ruleName }}</div>
-        <div class="mt-3 flex flex-wrap items-center gap-2">
+        <div v-if="canAllow" class="mt-3 flex flex-wrap items-center gap-2">
           <Button variant="approval" size="sm" @click="decide('allow_once')">允许一次</Button>
           <Button
-            v-if="payload.allowSessionOption"
+            v-if="payload.allowSessionOption && payload.options.includes('allow_session')"
             variant="outline"
             size="sm"
             @click="decide('allow_session')"

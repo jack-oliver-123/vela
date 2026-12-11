@@ -87,7 +87,7 @@ onUpdated(() => {
           @decide="emit('decide', item.id, $event)"
         />
         <div v-else-if="item.type === 'approval' && item.decision" class="my-2 text-[11px] text-[var(--text-muted)]">
-          审批结果：{{ item.decision.decision }} · {{ item.decision.decidedBy }}
+          审批结果：{{ item.decision.decision }} · {{ item.decision.decidedBy }} · 规则：{{ item.payload.ruleName }} · {{ item.payload.reason }}
         </div>
 
         <div v-else-if="item.type === 'elicitation'" class="my-3 rounded-xl border border-[var(--border-approval)] bg-[var(--bg-approval)] p-3 text-[13px]">

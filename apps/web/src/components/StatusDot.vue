@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import type { TaskState } from '@vela/protocol';
+import { computed } from 'vue';
 
 const props = defineProps<{ state: TaskState }>();
-const color = {
+const color = computed(() => ({
   NEEDS_YOU: 'var(--status-needs-you)',
   WORKING: 'var(--status-working)',
   VERIFYING: 'var(--status-verifying)',
   READY_FOR_REVIEW: 'var(--status-ready)',
   SLEEPING_DONE: 'var(--status-sleeping)',
-}[props.state];
+})[props.state]);
 </script>
 
 <template>

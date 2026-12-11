@@ -3,6 +3,5 @@ import { createApp } from 'vue';
 import App from './App.vue';
 import './styles/app.css';
 
-export const WEB_APP_NAME = 'Vela';
-
-createApp(App).use(createPinia()).mount('#app');
+export const app = createApp(App).use(createPinia());
+app.mount('#app');
