@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
-    "lint": "echo \"lint not configured yet\"",
-    "test": "vitest run --passWithNoTests",
+    "lint": "eslint --max-warnings 0 .",
+    "test": "vitest run",
     "build": "vue-tsc --noEmit && vite build"
   },
   "dependencies": {

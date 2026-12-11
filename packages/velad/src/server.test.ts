@@ -56,6 +56,7 @@ describe('velad HTTP security', () => {
       engineId: 'mock',
       title: 'test',
       baseRef: 'HEAD',
+      slot: 0,
       ports: {},
       state: 'WORKING',
     });
@@ -81,5 +82,63 @@ describe('velad HTTP security', () => {
       runtime.db.listEvents({ afterSeq: first.seq }).map((event) => event.seq),
     ).toEqual([second.seq]);
     runtime.db.close();
+  });
+});
+
+describe('velad task teardown API', () => {
+  it('releases the slot and keeps event history through DELETE', async () => {
+    const runtime = testRuntime();
+    const token = randomBytes(32).toString('hex');
+    runtime.db.createRepository({
+      id: 'repo',
+      name: 'repo',
+      rootPath: process.cwd(),
+      defaultBaseRef: 'HEAD',
+    });
+    const task = runtime.db.createTask({
+      id: 'task',
+      repoId: 'repo',
+      mode: 'agents',
+      execMode: 'local',
+      sandboxTier: 'workspaceWrite',
+      engineId: 'mock',
+      title: 'teardown',
+      baseRef: 'HEAD',
+      slot: 0,
+      ports: {},
+      state: 'WORKING',
+    });
+    const session = runtime.db.createSession({
+      id: 'session',
+      taskId: task.id,
+      engineId: 'mock',
+    });
+    runtime.db.appendEvent({
+      taskId: task.id,
+      sessionId: session.id,
+      kind: 'message.delta',
+      payload: { role: 'agent', chunk: 'history', turnId: 't1' },
+    });
+    expect(task.slot).not.toBeNull();
+
+    const app = createServer(runtime, token);
+    try {
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const address = app.server.address() as { port: number };
+      const response = await fetch(
+        `http://127.0.0.1:${address.port}/api/v1/tasks/${task.id}`,
+        { method: 'DELETE', headers: { 'X-Vela-Token': token } },
+      );
+      expect(response.status).toBe(204);
+
+      const after = runtime.db.getTask(task.id);
+      expect(after).not.toBeNull();
+      expect(after!.slot).toBeNull();
+      expect(after!.state).toBe('SLEEPING_DONE');
+      const events = runtime.db.listEvents({ afterSeq: 0, taskId: task.id });
+      expect(events.length).toBeGreaterThan(0);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -64,7 +64,7 @@
 
 ### 1.4 工程 DoD（v0.1.1001）
 
-- `pnpm -r typecheck`、`pnpm -r lint`、`pnpm -r test`、`pnpm -r build` 全绿；`pnpm test` 必须包含真实运行的用例。
+- `pnpm -r typecheck`、`pnpm -r lint`、`pnpm -r test`、`pnpm -r build` 全绿；`pnpm test` 必须包含真实运行的用例。注：`pnpm -r lint` 目前仅 `apps/web` 真跑 ESLint，其余 5 个包为占位 `echo`，不计入风格门禁；若要计入，先补 ESLint 配置。
 - M0 中标注 **v0.1.1001** 的 PoC（真实 ACP 子进程双工）通过后才进入 M1；其余 PoC 作为 v0.1.1002 / v0.1.1003 的验收证据，不阻塞 1001 最小链路（见 §3 M0）。
 - `velad` 只监听 `127.0.0.1`；无 Token 请求返回 401；非法 Origin 被拒。
 - 全链路 UTF-8：中文路径、中文文件名、中文命令输出无乱码。
@@ -93,7 +93,7 @@
 | 仓库与工作区 | 多仓注册、`Worktree / Local` 双模式、`.vela.local.yaml` 合并、Junction 优先与拷贝降级、`copyFiles` 白名单、槽位端口、库 Schema 变量、外部 Worktree 发现与纳管 | FR-1.2–1.4 |
 | 进程与恢复 | ACP/daemon 异常重启、孤儿 Worktree 对账；Job Object 原生实现与 20 轮压测属 v0.1.1003 | FR-1.5 |
 | ACP 编排 | ACP v1/v2 能力协商、`session/load` / `session/resume` 时显式重传 `systemPrompt`、`mcpServers` 和 `additionalDirectories`、结构化 Elicitation、`@` 文件引用、`/` 本地命令、附件粘贴 | FR-3.1–3.3 |
-| 事件与状态 | 五态任务、按 `after_seq` 每批 200 条补历史、`sync.complete` 切实时、15 秒心跳与退避重连、刷新/断线零丢失 | FR-4.1–4.3 |
+| 事件与状态 | 五态任务、15 秒心跳与退避重连、刷新/断线零丢失、完整续传（`after_seq` 重放、每批 200 条与 `sync.complete` 已在 1001 实现；1002 增加 `resume` 与 daemon/ACP 重启恢复） | FR-4.1–4.3 |
 | 安全审批 | 四级裁决档位与规则矩阵、审批三选项、超时恢复、Flight Recorder 基础审计、三类轮转日志、未读角标与可选浏览器通知 | FR-4.2、FR-8.1 |
 | 审查闭环 | Diff/Verify/Shell 工作台（1002 的 Shell 仅只读日志与命令输出，不是可交互终端；可交互 Shell 属 1004）、Diff 文件树与大文件按需加载、行级批注打包回传、隐藏 Git Checkpoint 回滚、`Open in IDE`、复制路径 | FR-5.1、5.2、5.6、6.1 |
 | 验收门禁 | `.vela.yaml` `fast/full` + `when` 路径过滤、流式日志回显 | FR-5.3（P0 部分） |
@@ -160,7 +160,7 @@
 | M2-1 | `AgentAdapter` | `start/resume/sendPrompt/cancel/respond*` 接口边界（`resume` 的完整恢复行为属 1002）、spawn 强制 UTF-8 | Mock ACP 服务端单测 | **v0.1.1001**（接口边界与 UTF-8） |
 | M2-2 | 能力协商 | `initialize` 版本与 capabilities 分流 v1/v2 | 两套报文夹具测试 | v0.1.1002 |
 | M2-3 | 事件归一化 | 9 类事件类型与落库契约、MVP 实际使用类型推送 | 事件顺序、字段快照测试 | **v0.1.1001**（契约与 MVP 实际使用类型；完整行为矩阵在 v0.1.1002 补齐） |
-| M2-4 | WS 续传 | `after_seq` 分批 200、`sync.complete`、15s 心跳 | 断线 3 次补齐无缺口 | v0.1.1001（`after_seq` 最小续传/刷新重建）；批量 200、`sync.complete`、15s 心跳与退避 → v0.1.1002 |
+| M2-4 | WS 续传 | `after_seq` 分批 200、`sync.complete`、15s 心跳 | 断线 3 次补齐无缺口 | v0.1.1001（`after_seq` 重放、每批 200 条与 `sync.complete`、刷新重建）；15s 心跳与退避、`resume` 与完整零丢失 → v0.1.1002 |
 | M2-5 | Policy Evaluator | L3 硬拒绝、L1/L2 Ask 与 L0 放行、规则名与原因透传（完整四级档位矩阵属 1002） | 基础表驱动测试：L3 永不 Ask，L1/L2 Ask 必带 `ruleName + reason` | v0.1.1001（L3 与基础 L1/L2 + 规则名/原因）；完整四级规则矩阵 → v0.1.1002 |
 | M2-6 | 审批与 Elicitation | 挂起 Promise、`/decide`、会话放行只写 `session_grants`（`/respond` 与 Elicitation → 1002） | 分表隔离测试；超时恢复 → v0.1.1002 | v0.1.1001（允许/拒绝 + 分表）；Elicitation、三选项、超时恢复 → v0.1.1002 |
 | M2-7 | Checkpoint | 临时索引 `write-tree/commit-tree/update-ref` | 不污染暂存区；回滚后文件一致 | v0.1.1002 |
@@ -239,14 +239,16 @@
 ## 5. 关键契约（实现时不得漂移）
 
 1. **单一真相源（v0.1.1001）**：前端只消费 9 类归一化事件；ACP 原始报文不出 `velad`。
-2. **事件续传（v0.1.1001 最小 / v0.1.1002 完整）**：`events.seq` 单调递增；1001 重连按 `after_seq` 补历史后切实时；1002 增加每批 200 条与 `sync.complete` 边界，`sync.complete` 前不渲染实时帧。
+2. **事件续传（v0.1.1001 基础 / v0.1.1002 完整）**：`events.seq` 单调递增；1001 包含 `after_seq` 重放、每批 200 条与 `sync.complete`；1002 增加 `resume`、完整零丢失与 daemon/ACP 重启恢复。
 3. **审批分表（v0.1.1001）**：审批响应只写 `session_grants`；`operator_policies` 仅由本机操作者维护。
 4. **反静默（v0.1.1001 基础 / v0.1.1002 超时恢复）**：`Ask/Deny` 必须带 `ruleName + reason` 事件；1001 覆盖允许/拒绝，1002 增加超时落事件、状态恢复与审批三选项。
 5. **Checkpoint 无污染（v0.1.1002）**：临时 `GIT_INDEX_FILE`，不碰用户暂存区与历史。
 6. **路径与编码（v0.1.1001）**：Worktree 固定 `%USERPROFILE%\.vela\wt\<8位ID>`；所有子进程 `UTF-8`；`.vela.yaml` 可执行段必须哈希。
 7. **端口槽位（v0.1.1002）**：`slot` 唯一索引 + TCP 探测顺延；释放时置 `NULL` 并执行 teardown。
 
-v0.1.1001 只需实现第 1、3、4（不含超时恢复）、6 条及第 2 条的最小版；第 5、7 条、第 4 条的超时恢复与第 2 条完整版属 v0.1.1002，不得提前当作 1001 门禁。
+v0.1.1001 只需实现第 1、3、4（不含超时恢复）、6 条及第 2 条的基础版（含 `after_seq` 重放、每批 200 条与 `sync.complete`）；第 5、7 条、第 4 条的超时恢复与第 2 条的 `resume`/完整零丢失属 v0.1.1002，不得提前当作 1001 门禁。
+
+> 口径说明：`sync.complete`、每批 200 条、Elicitation、审批 5 分钟超时与 Checkpoint/Verify/Rollback 是基线已有的 1002 代码或契约，不是本轮提前交付；`sync.complete` 的归属冲突是文档口径问题，不是代码越界。
 
 ## 6. 风险与应对
 
@@ -278,7 +280,7 @@ Invoke-WebRequest "http://127.0.0.1:$($lock.port)/api/v1/health" -Headers $heade
 | 1 | 在仓库根目录执行 `pnpm install` | 依赖安装成功，锁文件无意外变更 |
 | 2 | 设置 `$env:VELA_AGENT_COMMAND` 为该 Agent 的 ACP 启动命令，`$env:VELA_AGENT_ARGS` 为参数的 JSON 字符串数组；如需额外环境变量，设置 `$env:VELA_AGENT_ENV` 为 JSON 字符串映射 | `Write-Output $env:VELA_AGENT_COMMAND` 显示已配置的命令；未设置时会走 Mock，不能作为真实 ACP 验收 |
 | 3 | 执行 `pnpm -r typecheck`、`pnpm -r lint`、`pnpm -r test`、`pnpm -r build` | 四条命令均通过；`pnpm test` 输出真实执行的用例数，不是 0 或全部 skip |
-| 4 | 执行 `pnpm dev:velad`；锁文件生成后执行上方代码块取得 `$lock`；daemon 默认端口不可用时先设置 `$env:VELA_PORT` | `%USERPROFILE%\.vela\velad.lock.json` 生成；stdout 输出 `{pid, port, token}`；`Get-NetTCPConnection -LocalPort $lock.port -State Listen` 只显示 `127.0.0.1` |
+| 4 | 执行 `pnpm dev:velad`；锁文件生成后执行上方代码块取得 `$lock`；daemon 默认端口不可用时先设置 `$env:VELA_PORT` | `%USERPROFILE%\.vela\velad.lock.json` 生成；stdout 输出 `{pid, port}`（不含 Token；Token 仅由本机客户端从锁文件读取）；`Get-NetTCPConnection -LocalPort $lock.port -State Listen` 只显示 `127.0.0.1` |
 | 5 | 另开第二个 PowerShell 窗口再次执行 `pnpm dev:velad`；然后用第 4 步的 Token 请求健康接口 | 第二次启动退出 1 并提示 already running；`GET /api/v1/health` 带 `X-Vela-Token` 返回 200；不带 Token 返回 401；带非法 `Origin` 返回 403（若用 CLI `start`，第二次返回 already running、code 0，不作为锁拒绝证据） |
 | 6 | 在第二个窗口执行 `pnpm dev:web`，用浏览器打开 `http://127.0.0.1:15173`；必要时先设置 `$env:VELA_URL` 指向对应 loopback URL | 页面加载成功；WS 握手携带 Token；缺失/伪造 Token 或非法 Origin 的 WS 握手被拒；daemon 未启动时页面给出明确错误，而不是空白或假死 |
 | 7 | 注册仓库并读取返回的 `configHash` 与 `needsTrust`；先不信任，尝试创建任务；再调用 `POST /api/v1/repos/:id/trust` 写入该哈希 | 未信任时创建任务返回 `Repository config is not trusted`，`.vela.yaml` 可执行段与 `.vela/hooks/` 均无执行痕迹（标记文件不存在），第三方 `SKILL.md` 未出现在可用工具/命令列表；信任后创建任务成功；修改可执行段后哈希变化，创建任务再次要求信任 |

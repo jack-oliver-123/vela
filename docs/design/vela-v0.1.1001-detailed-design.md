@@ -40,7 +40,7 @@
 
 以下四项在 1001 只冻结形状与边界，不新增功能实现。冻结的目的是让 1002 的完整 Web 闭环、1003 的桌面壳、1004 的双引擎与 1005 的 WSL 复用同一套契约，而不是各自分叉协议、策略或生命周期语义。
 
-1. **本地传输只走 loopback REST/WS，DTO 不含桌面壳特有字段。** `velad` 只绑定 `127.0.0.1`，HTTP 统一挂在 `/api/v1`，事件统一走 `/ws`；所有请求携带 `X-Vela-Token` 或 WS 握手 Token，并校验 Origin。前端与桌面壳只消费 `packages/protocol` 中的 DTO，DTO 不出现窗口状态、托盘、DPI、原生句柄等只有桌面壳才理解的字段。
+1. **本地传输只走 loopback REST/WS，DTO 不含桌面壳特有字段。** `velad` 只绑定 `127.0.0.1`，HTTP 统一挂在 `/api/v1`，事件统一走 `/ws`；除静态页面资源与 `POST /api/v1/bootstrap` 兑换端点外，所有 `/api/v1` 业务请求与 WS 握手必须携带 Token，并校验 Origin。本机验收的静态托管会向页面注入 192-bit 单次引导码（60 秒有效、最多 512 条、要求 loopback + same-origin），页面用它兑换 Token；该能力仅用于本机验收，正式 Web 发布归 1002。前端与桌面壳只消费 `packages/protocol` 中的 DTO，DTO 不出现窗口状态、托盘、DPI、原生句柄等只有桌面壳才理解的字段。
 
    当前代码对应：`packages/velad/src/main.ts` 的 `main()`（`app.listen({ host: '127.0.0.1', port })`）；`packages/velad/src/server.ts` 的 `createServer()` 与 `onRequest` 钩子（Token/Origin 校验）、`/api/v1/*` 路由与 `/ws` 路由；`packages/protocol/src/index.ts` 的 `PROTOCOL_VERSION`、`Task`、`Repository`、`HealthResponse`、`NormalizedEvent`；`apps/web/src/lib/api.ts` 的 `request()`。这些 DTO 目前均为纯数据，没有 Tauri 字段。
 
@@ -54,13 +54,13 @@
 
 3. **前端快捷键与命令走可替换的 command registry。** 组件只派发稳定的命令 ID，快捷键表把按键映射到命令 ID；应用内命令面板、桌面全局快捷键与测试都调用同一 registry，不直接在组件里写业务分支。
 
-   当前代码对应：`apps/web/src/App.vue` 的 `onKeydown()`（直接处理 `Ctrl+B`、`Ctrl+\`）；`apps/web/src/components/ApprovalCard.vue` 的 `onKey()`（`Enter`/`Esc`）；`apps/web/src/components/Composer.vue` 的 `onKeydown()`（`Ctrl/⌘+Enter`）。仓库当前尚无 registry，这三处是 1001 需要收敛的现状锚点。
+   当前代码对应：`apps/web/src/lib/commands.ts` 已提供 `createCommandRegistry()` 与 `layout.toggleSidebar` / `layout.toggleReview`，`apps/web/src/App.vue` 已改用该 registry（`commands.onKeydown`、`commands.execute`）；`apps/web/src/components/ApprovalCard.vue` 仍直接处理 `Enter`/`Esc`，`apps/web/src/components/Composer.vue` 仍直接处理 `Ctrl/⌘+Enter`，这两处尚未收敛，列为合并后补丁（1002 前补齐）。
 
    冻结原因：1002 要加应用内命令面板与键盘交互，1003 要把同一组动作接到 Windows 全局快捷键。若 1001 不定命令 ID 与 registry 形状，两个版本会各写一套快捷键分支，行为与可发现性都会漂移。1001 只冻结 ID 与接口，不实现命令面板。
 
 4. **槽位释放走 teardown，而不是删除任务行。** 任务停止的语义是：停止会话/Agent、释放端口、将 `tasks.slot` 置 `NULL`、按信任状态执行仓库 `teardown`、检查 Git/端口/句柄，再决定是否移除 Worktree。删除任务行是 teardown 之后的独立清理动作，不能作为释放槽位的手段。此处的 teardown 指槽位与生命周期释放；`.vela.yaml` 中的仓库级 `teardown` 钩子是同名不同义的另一件事，只在仓库已信任时执行。
 
-   当前代码对应：`packages/velad/src/runtime.ts` 的 `deleteTask()`（`agent.stop()` → `removeWorktree()` → `db.deleteTask()`）；`packages/velad/src/db.ts` 的 `deleteTask()`（直接 `DELETE FROM tasks`）与 `claimSlot()`（扫描 `slot IS NOT NULL`）；`packages/worktree-win/src/worktree.ts` 的 `removeWorktree()`；`packages/velad/sql/001_init.sql` 的 `idx_tasks_active_slot` 唯一索引。当前实现把槽位释放与删行耦合在一起，正是本契约要收敛的差异；1001 只冻结 teardown 语义，不在本文虚构已完成的独立 teardown。
+   当前代码对应：`packages/velad/src/runtime.ts` 的 `deleteTask()` / `teardownTask()` 顺序为停止 Agent → 检查端口 → `db.releaseTaskSlot()` → `removeWorktreeWithRetry()` → `db.clearTaskWorktree()`；任务行、`events` 与分支保留，删除任务不再直接 `DELETE FROM tasks`。1001 已实现该 teardown 语义；仓库级 `lifecycle` 钩子在 1001 仍不加载。
 
    冻结原因：1002 的断线恢复与孤儿 Worktree 对账、1003 的进程树回收门槛都需要一个可观察、可审计的 teardown 阶段；直接删行会同时丢掉 `events`、审计与失败现场。槽位唯一索引也只有在显式置 `NULL` 时才能表达“已释放但任务历史仍在”。
 
@@ -230,7 +230,7 @@ CREATE TABLE usage_ledger (
 
 ### 3.2 WebSocket 增量事件流（`GET /ws?after_seq=<n>&task_id=<optional>`）
 
-* **续传契约**：客户端连上后先同步补发 `events WHERE seq > after_seq ORDER BY seq ASC`（分批每帧最多 200 条），补齐完毕后发送 `{ "type": "sync.complete", "latest_seq": N }`，再切入实时推送。
+* **续传契约**：客户端连上后先同步补发 `events WHERE seq > after_seq ORDER BY seq ASC`（分批每帧最多 200 条），补齐完毕后发送 `{ "type": "sync.complete", "latest_seq": N }`，再切入实时推送。该 `after_seq` 重放、每批 200 条与 `sync.complete` 在 1001 已实现；1002 增加 `resume`、完整零丢失与 daemon/ACP 重启恢复。
 
 * **心跳契约**：每 `15s` 发送 `ping/pong`，连续 2 次超时由前端自动指数退避重连（`500ms → 1s → 2s → 5s`）。
 
@@ -254,7 +254,7 @@ CREATE TABLE usage_ledger (
 
   9. `task.state_changed`：`{ prevState, nextState, reason }`
 
-**版本归属**：1001 冻结 9 类事件的形状、`events.seq`、`after_seq` 与 `sync.complete`；1002 补齐 9 类事件的完整覆盖、五态任务、刷新、断线、daemon 重启与孤儿 Worktree 对账。`packages/protocol` 已声明 WS 客户端 `resume` 消息，但当前 `createServer()` 只处理 `pong`，续传只认查询参数 `after_seq`；`resume` 的收口归 1002，1001 不新增该处理。
+**版本归属**：1001 包含 `after_seq` 重放、每批 200 条与 `sync.complete`，并冻结 9 类事件形状与 `events.seq`；1002 增加 `resume`、完整零丢失、五态任务、刷新、断线、daemon/ACP 重启恢复与孤儿 Worktree 对账。`packages/protocol` 已声明 WS 客户端 `resume` 消息，但当前 `createServer()` 只处理 `pong`，续传只认查询参数 `after_seq`；`resume` 的收口归 1002，1001 不新增该处理。
 
 ## 4. 工作区隔离引擎详设（`packages/worktree-win`）
 
@@ -286,9 +286,9 @@ CREATE TABLE usage_ledger (
 
   2. 调用 `TerminateJobObject` 一次性终止整棵进程树（包括 `mvn` 衍生的 `java.exe` 与 `pnpm` 衍生的 `node.exe`）。
 
-  3. 轮询等待 `200ms–1500ms` 确认句柄释放后执行 `git worktree remove`；若存在未提交改动，必须经前端二次确认才传 `--force`。
+  3. 1001 的顺序是：停止 Agent → 检查端口 → 释放 slot → `git worktree remove`（不传 `--force`）；脏工作区返回 409 并保留现场，用户清理后重试。`--force` 与前端二次确认不在 1001 实现。
 
-  4. 释放 SQLite 槽位 `slot = NULL`，执行 `lifecycle.teardown`（如清理 `DB_SCHEMA`）。
+  4. 先释放 SQLite 槽位 `slot = NULL`，再执行 Git 清理；`lifecycle.teardown` 钩子 1001 不加载，执行归 1002。
 
 ### 4.3 三态合并 Diff 与隐藏 Checkpoint 原理
 

@@ -14,7 +14,8 @@ export async function runGit(
   options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<GitResult> {
   try {
-    const result = await execFileAsync('git', args, {
+    // Vela does not load repository hooks in 1001, including hooks aliased through Git config.
+    const result = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd,
       encoding: 'utf8',
       windowsHide: true,

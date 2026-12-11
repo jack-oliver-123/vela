@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyRequest } from 'fastify';
 import {
@@ -8,9 +9,15 @@ import {
   type WebSocketServerMessage,
 } from '@vela/protocol';
 import type { VelaRuntime } from './runtime.js';
+import { WebAssets } from './web-assets.js';
 
 export const VELAD_VERSION = '0.1.1001';
 export const VELAD_DEFAULT_PORT = 47810;
+
+export interface ServerOptions {
+  /** Built web bundle to serve; omitted keeps the daemon API-only. */
+  webDir?: string;
+}
 
 class HttpError extends Error {
   constructor(readonly statusCode: number, readonly code: string, message: string) {
@@ -42,21 +49,42 @@ function allowedOrigin(origin: string): boolean {
   return /^(?:tauri:\/\/localhost|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?)$/.test(origin);
 }
 
+/** Browser bootstrap is only for pages served over loopback HTTP. */
+function loopbackOrigin(origin: string): boolean {
+  return /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(origin);
+}
+
 export function createServer(
   runtime: VelaRuntime,
   token: string,
   startedAt = Date.now(),
   onShutdown?: () => void,
+  options: ServerOptions = {},
 ) {
+  const web = options.webDir ? new WebAssets(options.webDir) : null;
+  const pathnameOf = (url: string): string => {
+    try {
+      return new URL(url, 'http://127.0.0.1').pathname;
+    } catch {
+      return '/';
+    }
+  };
   const app = Fastify({ bodyLimit: 2 * 1024 * 1024 });
   app.register(websocket, {
     options: { maxPayload: 4096, handleProtocols: (protocols: Set<string>) => protocols.has('vela') ? 'vela' : false },
   });
-  app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
-    const status = error.statusCode ?? 500;
+  const errorStatus = (error: Error): number => {
+    const status = (error as { statusCode?: unknown }).statusCode;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599) {
+      return status;
+    }
+    return 500;
+  };
+  app.setErrorHandler((error: Error, request, reply) => {
+    const status = errorStatus(error);
     if (status >= 500) request.log.error(error);
     reply.code(status).send({ error: {
-      code: error instanceof HttpError ? error.code : status === 500 ? 'INTERNAL_ERROR' : 'INVALID_REQUEST',
+      code: error instanceof HttpError ? error.code : status === 409 ? 'CONFLICT' : status === 500 ? 'INTERNAL_ERROR' : 'INVALID_REQUEST',
       message: error.message,
     } });
   });
@@ -66,6 +94,15 @@ export function createServer(
     if (origin && !allowedOrigin(origin)) {
       throw new HttpError(403, 'ORIGIN_DENIED', 'Origin is not allowed');
     }
+    const pathname = pathnameOf(request.url);
+    const isBootstrap = web !== null && request.method === 'POST' && pathname === '/api/v1/bootstrap';
+    const isStatic = web !== null
+      && (request.method === 'GET' || request.method === 'HEAD')
+      && !request.headers.upgrade
+      && pathname !== '/ws'
+      && pathname !== '/api'
+      && !pathname.startsWith('/api/');
+    if (isStatic) return;
     if (origin) {
       reply.header('Access-Control-Allow-Origin', origin).header('Vary', 'Origin');
       if (request.method === 'OPTIONS') {
@@ -73,6 +110,7 @@ export function createServer(
           .header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS').code(204).send();
       }
     }
+    if (isBootstrap) return;
     const wsToken = request.routeOptions.url === '/ws' && request.headers.upgrade?.toLowerCase() === 'websocket'
       ? request.headers['sec-websocket-protocol']?.split(',').map((part) => part.trim())
         .find((part) => part.startsWith('token.'))?.slice(6)
@@ -93,6 +131,24 @@ export function createServer(
     startedAt,
     eventSeq: runtime.db.latestSeq(),
   }));
+  if (web) {
+    app.post('/api/v1/bootstrap', (request, reply) => {
+      const origin = request.headers.origin;
+      // Only a page served by this daemon can read its per-response code; still
+      // require a loopback Origin so a foreign page cannot even try to replay.
+      if (!origin || !loopbackOrigin(origin)) {
+        throw new HttpError(403, 'ORIGIN_DENIED', 'Bootstrap requires a loopback Origin');
+      }
+      const site = request.headers['sec-fetch-site'];
+      if (site !== undefined && site !== 'same-origin') {
+        throw new HttpError(403, 'ORIGIN_DENIED', 'Bootstrap requires a same-origin request');
+      }
+      if (!web.nonces.consume(body(request).nonce)) {
+        throw new HttpError(401, 'BOOTSTRAP_INVALID', 'Bootstrap code is invalid, expired, or already used');
+      }
+      return reply.header('Cache-Control', 'no-store').send({ token });
+    });
+  }
   app.get('/api/v1/repos', () => runtime.db.listRepositories());
   app.post('/api/v1/repos', (request) => {
     const input = body(request);
@@ -180,54 +236,82 @@ export function createServer(
       void app.close().finally(() => onShutdown?.());
     });
   });
-  app.get<{ Querystring: { after_seq?: string; task_id?: string } }>('/ws', {
-    websocket: true,
-    preValidation: async (request) => {
-      const cursor = request.query.after_seq;
-      if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+$/.test(cursor)
-        || !Number.isSafeInteger(Number(cursor)))) badRequest('Invalid after_seq');
-    },
-  }, (socket, request) => {
-    let cursor = Number(request.query.after_seq ?? 0);
-    let missedPongs = 0;
-    let lastPing = 0;
-    const taskId = request.query.task_id;
-    const send = (message: WebSocketServerMessage) => {
-      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message));
-    };
-    const unsubscribe = runtime.onEvent((event) => {
-      if (event.seq > cursor && (!taskId || taskId === event.taskId)) {
-        cursor = event.seq;
-        send({ type: 'event', event });
+  // Register after the websocket plugin has installed its route hook.
+  app.register(async (wsApp) => {
+    wsApp.get<{ Querystring: { after_seq?: string; task_id?: string } }>('/ws', {
+      websocket: true,
+      preValidation: async (request) => {
+        const cursor = request.query.after_seq;
+        if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+$/.test(cursor)
+          || !Number.isSafeInteger(Number(cursor)))) badRequest('Invalid after_seq');
+      },
+    }, (socket, request) => {
+      let cursor = Number(request.query.after_seq ?? 0);
+      let missedPongs = 0;
+      let lastPing = 0;
+      const taskId = request.query.task_id;
+      const send = (message: WebSocketServerMessage) => {
+        if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message));
+      };
+      const unsubscribe = runtime.onEvent((event) => {
+        if (event.seq > cursor && (!taskId || taskId === event.taskId)) {
+          cursor = event.seq;
+          send({ type: 'event', event });
+        }
+      });
+      const heartbeat = setInterval(() => {
+        if (missedPongs >= 2) return socket.terminate();
+        missedPongs += 1;
+        lastPing = Date.now();
+        send({ type: 'ping', ts: lastPing });
+      }, 15_000);
+      socket.on('close', () => {
+        unsubscribe();
+        clearInterval(heartbeat);
+      });
+      socket.on('error', () => socket.terminate());
+      socket.on('message', (raw: { toString(): string }) => {
+        try {
+          const message = JSON.parse(raw.toString());
+          if (message?.type === 'pong' && message.ts === lastPing) missedPongs = 0;
+        } catch {
+          socket.close(1003, 'Expected JSON');
+        }
+      });
+      for (;;) {
+        const events = runtime.db.listEvents({ afterSeq: cursor, taskId });
+        const last = events.at(-1);
+        if (!last) break;
+        send({ type: 'events', events });
+        cursor = last.seq;
       }
+      send({ type: 'sync.complete', latest_seq: runtime.db.latestSeq() });
     });
-    const heartbeat = setInterval(() => {
-      if (missedPongs >= 2) return socket.terminate();
-      missedPongs += 1;
-      lastPing = Date.now();
-      send({ type: 'ping', ts: lastPing });
-    }, 15_000);
-    socket.on('close', () => {
-      unsubscribe();
-      clearInterval(heartbeat);
-    });
-    socket.on('error', () => socket.terminate());
-    socket.on('message', (raw: { toString(): string }) => {
-      try {
-        const message = JSON.parse(raw.toString());
-        if (message?.type === 'pong' && message.ts === lastPing) missedPongs = 0;
-      } catch {
-        socket.close(1003, 'Expected JSON');
+  });
+  app.setNotFoundHandler((request, reply) => {
+    const pathname = pathnameOf(request.url);
+    const sendIndex = () => reply.header('Cache-Control', 'no-store')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('X-Frame-Options', 'DENY')
+      .type('text/html; charset=utf-8')
+      .send(web!.index());
+    if (web && (request.method === 'GET' || request.method === 'HEAD')
+      && !request.headers.upgrade
+      && pathname !== '/api' && !pathname.startsWith('/api/') && pathname !== '/ws') {
+      const file = web.file(pathname);
+      if (file && file.path === web.indexPath) return sendIndex();
+      if (file) {
+        const cache = pathname.startsWith('/assets/')
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache';
+        return reply.header('Cache-Control', cache)
+          .header('X-Content-Type-Options', 'nosniff')
+          .type(file.mime)
+          .send(createReadStream(file.path));
       }
-    });
-    for (;;) {
-      const events = runtime.db.listEvents({ afterSeq: cursor, taskId });
-      const last = events.at(-1);
-      if (!last) break;
-      send({ type: 'events', events });
-      cursor = last.seq;
+      if (web.isClientRoute(pathname)) return sendIndex();
     }
-    send({ type: 'sync.complete', latest_seq: runtime.db.latestSeq() });
+    return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
   });
   app.addHook('onClose', async () => runtime.close());
   return app;
