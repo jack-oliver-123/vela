@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import type { VerifyStepResult, VerifyTier } from '@vela/protocol';
-import type { VerifyCommand } from '@vela/worktree-win';
+import { taskLaunch, type VerifyCommand } from '@vela/worktree-win';
 import { containedPath } from './policy.js';
 
 function globToRegExp(glob: string): RegExp {
@@ -44,9 +44,10 @@ function runShellCommand(
 }> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const child = spawn(process.platform === 'win32' ? `chcp 65001 >nul & ${command}` : command, {
+    const launch = taskLaunch(command, [], true);
+    const child = spawn(launch.command, launch.args, {
       cwd,
-      shell: true,
+      shell: launch.shell,
       env: {
         ...process.env,
         ...env,
@@ -76,8 +77,10 @@ function runShellCommand(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
+      if (launch.shell) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
     }, Math.max(1, timeoutSec) * 1000);
     child.once('error', (error) => {
       clearTimeout(timer);

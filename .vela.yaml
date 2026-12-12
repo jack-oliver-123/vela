@@ -3,6 +3,7 @@ version: 1
 worktree:
   sharedDirectories:
     - node_modules
+    - apps/web/node_modules
   copyFiles:
     - .env.local
 

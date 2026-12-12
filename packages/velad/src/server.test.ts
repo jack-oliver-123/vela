@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { createServer } from './server.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createServer, VELAD_VERSION } from './server.js';
+import { probeLock } from './lock.js';
 import { VelaRuntime } from './runtime.js';
 
 function testRuntime(): VelaRuntime {
@@ -8,6 +9,24 @@ function testRuntime(): VelaRuntime {
 }
 
 describe('velad HTTP security', () => {
+  it('checks daemon identity even when Windows denies process inspection', async () => {
+    const token = randomBytes(32).toString('hex');
+    const app = createServer(testRuntime(), token);
+    const url = await app.listen({ host: '127.0.0.1', port: 0 });
+    const lock = { port: Number(new URL(url).port), pid: process.pid, token, version: VELAD_VERSION, startedAt: 1 };
+    const denied = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('Permission denied'), { code: 'EPERM' });
+    });
+    try {
+      expect(await probeLock(lock)).toBe(true);
+      expect(await probeLock({ ...lock, pid: lock.pid + 1 })).toBe(false);
+      expect(await probeLock({ ...lock, version: 'different' })).toBe(false);
+    } finally {
+      denied.mockRestore();
+      await app.close();
+    }
+  });
+
   it('requires a token and rejects unknown origins', async () => {
     const runtime = testRuntime();
     const token = randomBytes(32).toString('hex');

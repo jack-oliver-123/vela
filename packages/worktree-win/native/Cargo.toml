@@ -1,0 +1,13 @@
+[package]
+name = "vela-native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+webview = ["dep:webview2-com"]
+
+[dependencies]
+windows = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-version = "0.1"
+webview2-com = { version = "0.38", optional = true }

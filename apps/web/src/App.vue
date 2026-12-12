@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { FolderOpen, PanelLeftOpen, Plus, RotateCw } from 'lucide-vue-next';
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { FolderOpen, Minus, PanelLeftOpen, Plus, RotateCw, Square, X } from 'lucide-vue-next';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import ChatPanel from './components/ChatPanel.vue';
 import Onboarding from './components/Onboarding.vue';
 import ReviewPanel from './components/ReviewPanel.vue';
@@ -15,6 +15,7 @@ import { useWorkspaceStore } from './stores/workspace';
 
 const workspace = useWorkspaceStore();
 const runtime = useRuntimeStore();
+const desktop = window.velaDesktop;
 const sidebarCollapsed = ref(false);
 const reviewOpen = ref(localStorage.getItem('vela:review-open') !== 'false');
 const taskDialogOpen = ref(false);
@@ -48,12 +49,25 @@ const commands = createCommandRegistry({
   'notifications.toggle': () => { void runtime.toggleNotifications().catch((error: Error) => { runtime.error = error.message; }); },
 });
 
+function desktopShortcut(event: Event) {
+  const action = (event as CustomEvent).detail;
+  if (action === 'palette.open' || action === 'layout.toggleSidebar' || action === 'layout.toggleReview') {
+    commands.execute(action);
+  }
+}
+
+function windowAction(action: Parameters<NonNullable<Window['velaDesktop']>>[0]) {
+  void desktop?.(action).catch((error) => { runtime.error = `桌面操作失败：${error}`; });
+}
+
+if (desktop) watch(() => workspace.needsYou.length > 0, (active) => windowAction(active ? 'attention' : 'clear'), { immediate: true });
+
 const paletteChoices = computed(() => ([
   { id: 'task.new', label: '新建任务' },
   { id: 'repository.add', label: '添加或配置仓库' },
   { id: 'layout.toggleSidebar', label: '切换侧栏 · Ctrl+B' },
   { id: 'layout.toggleReview', label: '切换审查抽屉 · Ctrl+\\' },
-  { id: 'notifications.toggle', label: runtime.notifications ? '关闭浏览器通知' : '开启浏览器通知' },
+  { id: 'notifications.toggle', label: `${runtime.notifications ? '关闭' : '开启'}${desktop ? '桌面' : '浏览器'}通知` },
 ] as const).filter((entry) => entry.label.toLowerCase().includes(paletteQuery.value.trim().toLowerCase())));
 
 function executePalette(id: typeof paletteChoices.value[number]['id']) {
@@ -77,6 +91,7 @@ let mounted = false;
 onMounted(async () => {
   mounted = true;
   window.addEventListener('keydown', commands.onKeydown);
+  if (desktop) window.addEventListener('vela:shortcut', desktopShortcut);
   window.addEventListener('offline', runtime.pauseOffline);
   window.addEventListener('online', runtime.resumeOnline);
   await startSession();
@@ -84,6 +99,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   mounted = false;
   window.removeEventListener('keydown', commands.onKeydown);
+  window.removeEventListener('vela:shortcut', desktopShortcut);
   window.removeEventListener('offline', runtime.pauseOffline);
   window.removeEventListener('online', runtime.resumeOnline);
   runtime.disconnect();
@@ -116,7 +132,7 @@ async function startSession() {
       @create="taskDialogOpen = true"
     />
     <main class="flex min-w-0 flex-1 flex-col">
-      <header class="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-3">
+      <header class="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-3" :class="{ 'pr-36': desktop }">
         <Button
           v-if="sidebarCollapsed"
           variant="ghost"
@@ -126,7 +142,10 @@ async function startSession() {
         >
           <PanelLeftOpen :size="15" :stroke-width="1.5" />
         </Button>
-        <div class="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+        <div
+          class="flex h-full min-w-0 flex-1 select-none items-center gap-1.5 text-[12px] text-[var(--text-secondary)]"
+          @mousedown.left="desktop && windowAction($event.detail === 2 ? 'maximize' : 'drag')"
+        >
           <FolderOpen :size="13" :stroke-width="1.5" class="text-[var(--text-muted)]" />
           <span class="max-w-[240px] truncate">{{ activeRepo?.name || 'Vela' }}</span>
           <span v-if="activeTask" class="text-[var(--text-muted)]">/</span>
@@ -209,5 +228,10 @@ async function startSession() {
       </p>
     </template>
     <p v-else class="text-[12px] text-[var(--text-muted)]">正在获取本地授权…</p>
+  </div>
+  <div v-if="desktop" class="fixed right-0 top-0 flex h-11 items-center" aria-label="窗口控制">
+    <Button variant="ghost" class="h-full w-11 rounded-none" title="最小化" aria-label="最小化" @click="windowAction('minimize')"><Minus :size="15" :stroke-width="1.5" /></Button>
+    <Button variant="ghost" class="h-full w-11 rounded-none" title="最大化或还原" aria-label="最大化或还原" @click="windowAction('maximize')"><Square :size="12" :stroke-width="1.5" /></Button>
+    <Button variant="ghost" class="h-full w-11 rounded-none hover:bg-[var(--status-failed)] hover:text-[var(--bg-canvas)]" title="隐藏到托盘" aria-label="隐藏到托盘" @click="windowAction('hide')"><X :size="16" :stroke-width="1.5" /></Button>
   </div>
 </template>

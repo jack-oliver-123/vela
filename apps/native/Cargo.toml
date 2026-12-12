@@ -1,0 +1,13 @@
+[package]
+name = "vela"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+vela-core = { path = "../../crates/vela-core" }
+
+[build-dependencies]
+tauri-winres = "0.3"

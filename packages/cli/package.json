@@ -1,6 +1,6 @@
 {
   "name": "@vela/cli",
-  "version": "0.1.1002",
+  "version": "0.1.1003",
   "private": true,
   "type": "module",
   "bin": {
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@vela/protocol": "workspace:*",
-    "@vela/velad": "workspace:*"
+    "@vela/velad": "workspace:*",
+    "@vela/worktree-win": "workspace:*"
   }
 }

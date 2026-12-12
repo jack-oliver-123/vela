@@ -1,0 +1,7 @@
+{
+  "productName": "Vela",
+  "version": "0.1.1003",
+  "identifier": "dev.vela.desktop",
+  "app": { "windows": [] },
+  "bundle": { "active": false, "icon": ["../web/public/favicon.ico"] }
+}

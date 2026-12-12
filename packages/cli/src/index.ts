@@ -4,6 +4,7 @@ import { closeSync, openSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VELA_VERSION } from '@vela/protocol';
+import { nativeDoctor } from '@vela/worktree-win';
 import {
   databasePath,
   lockPath,
@@ -218,7 +219,8 @@ export async function doctor(): Promise<CliResult> {
     `db: ${databasePath()}`,
     `home: ${velaHome()}`,
   ];
-  return { code: 0, stdout: `${checks.join('\n')}\n`, stderr: '' };
+  const native = nativeDoctor();
+  return { ...native, stdout: `${checks.join('\n')}\n${native.stdout}` };
 }
 
 const HELP = `Vela CLI ${CLI_VERSION}

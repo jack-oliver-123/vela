@@ -1,6 +1,6 @@
 {
   "name": "vela",
-  "version": "0.1.1002",
+  "version": "0.1.1003",
   "private": true,
   "packageManager": "pnpm@9.15.0",
   "engines": {
@@ -13,7 +13,12 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
-    "build:portable": "node scripts/build-portable.mjs",
+    "build:native": "cargo +nightly build --release --locked -p vela -p vela-native",
+    "build:native:debug": "cargo +nightly build -p vela -p vela-native",
+    "build:desktop": "cargo build --release --locked --workspace",
+    "vela": "pnpm --filter @vela/cli start",
+    "build:portable": "node scripts/build-native-portable.mjs",
+    "build:portable:legacy": "node scripts/build-portable.mjs",
     "check:docs": "node scripts/check-docs-links.mjs",
     "vela:doctor": "pnpm --filter @vela/cli doctor"
   },

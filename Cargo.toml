@@ -1,0 +1,15 @@
+[workspace]
+members = ["apps/desktop", "apps/native", "crates/vela-core", "packages/worktree-win/native"]
+default-members = ["apps/native", "crates/vela-core", "packages/worktree-win/native"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.1003"
+edition = "2021"
+publish = false
+
+[profile.release]
+strip = true
+
+[profile.dev]
+debug = 0

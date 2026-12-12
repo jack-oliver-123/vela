@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as acp from '@agentclientprotocol/sdk';
+import { taskLaunch } from '@vela/worktree-win';
 import type {
   AgentDiagnostics,
   JsonValue,
@@ -148,25 +149,22 @@ function errorLabel(error: unknown): string {
 const STOP_GRACE_MS = 1500;
 const STOP_KILL_MS = 1500;
 
-function waitForExit(
+function waitForClose(
   child: ChildProcessWithoutNullStreams,
   timeoutMs: number,
 ): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve(true);
-  }
   return new Promise((resolve) => {
     let settled = false;
     const finish = (exited: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.removeListener('exit', onExit);
+      child.removeListener('close', onExit);
       resolve(exited);
     };
     const onExit = () => finish(true);
     const timer = setTimeout(() => finish(false), timeoutMs);
-    child.once('exit', onExit);
+    child.once('close', onExit);
   });
 }
 
@@ -216,6 +214,7 @@ export class AcpAgent implements AgentAdapter {
   private connect(options: AgentSessionOptions, probe: true, protocol: 1 | 2): Promise<AgentDiagnostics>;
   private async connect(options: AgentSessionOptions, probe: boolean, protocol: 1 | 2): Promise<AgentStartResult | AgentDiagnostics> {
     if (this.state !== 'idle') throw new Error('ACP agent is already started');
+    const launch = taskLaunch(this.launch.command, this.launch.args);
     this.state = 'starting';
     this.stopping = false;
     this.exitReported = false;
@@ -223,7 +222,7 @@ export class AcpAgent implements AgentAdapter {
     this.stderrBytes = 0;
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(this.launch.command, this.launch.args, {
+      child = spawn(launch.command, launch.args, {
         cwd: options.cwd,
         env: {
           ...process.env,
@@ -500,33 +499,24 @@ export class AcpAgent implements AgentAdapter {
     }
   }
 
-  private destroyStdio(child: ChildProcessWithoutNullStreams): void {
-    for (const stream of [child.stdin, child.stdout, child.stderr]) {
-      try {
-        stream.destroy();
-      } catch {
-        // Already destroyed.
-      }
-    }
-  }
-
   private async terminateChild(
     child: ChildProcessWithoutNullStreams,
   ): Promise<void> {
-    this.destroyStdio(child);
     if (child.exitCode !== null || child.signalCode !== null) return;
+    const closed = waitForClose(child, STOP_GRACE_MS);
+    child.stdin.destroy();
     try {
       child.kill();
     } catch {
       // The direct child already exited.
     }
-    if (await waitForExit(child, STOP_GRACE_MS)) return;
+    if (await closed) return;
     try {
       child.kill('SIGKILL');
     } catch {
       // The direct child already exited.
     }
-    if (await waitForExit(child, STOP_KILL_MS)) return;
+    if (await waitForClose(child, STOP_KILL_MS)) return;
     throw new Error('ACP agent process did not exit after termination');
   }
 
@@ -645,10 +635,6 @@ export function defaultAgentLaunch(): AgentLaunchConfig {
     return { command: process.execPath, args: [bundledMock], env: {}, bundledMock: packagedPath === resolve(bundledMock) };
   }
   const require = createRequire(import.meta.url);
-  // Register the TypeScript loader in the agent process itself. Using the tsx
-  // CLI would spawn a second Node process, which stop() cannot reach without a
-  // Windows Job Object (v0.1.1003); an absolute file URL keeps --import working
-  // regardless of the agent cwd.
   const tsxLoader = pathToFileURL(require.resolve('tsx')).href;
   const mockAgent = fileURLToPath(new URL('./mock-acp-agent.ts', import.meta.url));
   return {

@@ -93,6 +93,9 @@ importers:
       '@vela/velad':
         specifier: workspace:*
         version: link:../velad
+      '@vela/worktree-win':
+        specifier: workspace:*
+        version: link:../worktree-win
 
   packages/protocol: {}
 

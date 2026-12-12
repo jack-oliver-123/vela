@@ -14,7 +14,7 @@ env:
 jobs:
   windows-portable:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node
@@ -28,38 +28,32 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Set up Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
       - name: Install
         run: pnpm install --frozen-lockfile
-      - name: Verify before packaging
-        run: |
-          pnpm -r typecheck
-          pnpm -r lint
-          pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad --filter @vela/cli test
+      - name: Format
+        run: cargo +nightly fmt --all -- --check
+      - name: Clippy
+        run: cargo +nightly clippy --release --locked -p vela -p vela-core -p vela-native --all-targets -- -D warnings
+      - name: Build native release
+        run: pnpm build:native
+      - name: Test native core against release binaries
+        run: cargo +nightly test --release --locked -p vela-core -- --test-threads=1
       - name: Build portable folder and zip
         shell: bash
-        run: node scripts/build-portable.mjs --label "${GITHUB_REF_NAME#v}"
+        run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
       - name: Smoke test the packaged build
         shell: bash
         run: |
           set -euo pipefail
           folder="release/vela-${GITHUB_REF_NAME#v}-win-x64"
-          export VELA_HOME="$(cygpath -w "$RUNNER_TEMP/vela-home")"
-          export VELA_NO_BROWSER=1
-          "$folder/node.exe" "$folder/app/src/vela.cjs" start --port 47831
-          node -e "
-            const fs = require('node:fs');
-            const path = require('node:path');
-            const lock = JSON.parse(fs.readFileSync(path.join(process.env.VELA_HOME, 'velad.lock.json'), 'utf8'));
-            (async () => {
-              const health = await fetch('http://127.0.0.1:' + lock.port + '/api/v1/health', { headers: { 'X-Vela-Token': lock.token } });
-              if (!health.ok) throw new Error('health ' + health.status);
-              const html = await (await fetch('http://127.0.0.1:' + lock.port + '/')).text();
-              if (!html.includes('vela-bootstrap')) throw new Error('no bootstrap meta');
-              if (html.includes(lock.token)) throw new Error('token leaked into HTML');
-              console.log('smoke ok', (await health.json()).version);
-            })().catch((error) => { console.error(error); process.exit(1); });
-          "
-          "$folder/node.exe" "$folder/app/src/vela.cjs" stop
+          test -f "$folder/Vela.exe"
+          test -f "$folder/vela-native.exe"
+          test ! -e "$folder/node.exe"
+          "$folder/vela-native.exe" doctor
       - name: Publish release
         shell: bash
         env:
@@ -75,5 +69,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "$folder.zip" "$folder.zip.sha256" \
             --title "Vela $label" \
-            --notes-file "docs/release/$GITHUB_REF_NAME.md" \
+            --notes-file "docs/release/v${label}.md" \
             $prerelease

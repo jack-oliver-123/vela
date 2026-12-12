@@ -61,3 +61,21 @@ jobs:
           node-version: 22
       - name: Check relative Markdown links
         run: node scripts/check-docs-links.mjs
+
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo +nightly fmt --all -- --check
+      - name: Clippy
+        run: cargo +nightly clippy --release -p vela -p vela-core -p vela-native --all-targets -- -D warnings
+      - name: Build native release
+        run: cargo +nightly build --release --locked -p vela -p vela-native
+      - name: Test native core against release binaries
+        run: cargo +nightly test --release --locked -p vela-core -- --test-threads=1

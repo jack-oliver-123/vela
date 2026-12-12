@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { PortSpec } from './config.js';
 
 export function isPortAvailable(
@@ -13,6 +14,16 @@ export function isPortAvailable(
     });
     server.listen(port, host);
   });
+}
+
+export async function waitForPortRelease(ports: number[]): Promise<number[]> {
+  let occupied = ports;
+  for (let attempt = 0; attempt < 10 && occupied.length; attempt++) {
+    if (attempt) await delay(100);
+    const available = await Promise.all(ports.map((port) => isPortAvailable(port)));
+    occupied = ports.filter((_, index) => !available[index]);
+  }
+  return occupied;
 }
 
 export async function findAvailablePort(
