@@ -34,6 +34,16 @@ function evaluate(
 }
 
 describe('Policy Evaluator', () => {
+  it('distinguishes safe Git queries, local checks, high-impact commands and hard denials', () => {
+    expect(evaluate({ kind: 'git', target: 'git diff --stat' })).toMatchObject({ riskLevel: 'L0', decision: 'Allow' });
+    expect(evaluate({ kind: 'shell', target: 'pnpm test' })).toMatchObject({ riskLevel: 'L1', decision: 'Ask' });
+    expect(evaluate({ kind: 'shell', target: 'pnpm test' }, ['shell:pnpm test'])).toMatchObject({ decision: 'Allow' });
+    for (const command of ['git push', 'prisma migrate deploy', 'pnpm test && npm install']) {
+      expect(evaluate({ kind: 'shell', target: command }, [`shell:${command}`])).toMatchObject({ riskLevel: 'L2', decision: 'Ask' });
+    }
+    expect(evaluate({ kind: 'git', target: 'git push --force origin main' })).toMatchObject({ riskLevel: 'L3', decision: 'Deny' });
+    expect(evaluate({ kind: 'shell', target: 'rm -rf /' })).toMatchObject({ riskLevel: 'L3', decision: 'Deny' });
+  });
   it('hard-denies force push even when a matching session grant exists', () => {
     const action = { kind: 'shell' as const, target: 'git push --force origin main' };
     const result = evaluate(action, ['shell:git push --force origin main']);

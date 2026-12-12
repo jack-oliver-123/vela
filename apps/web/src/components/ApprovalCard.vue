@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ShieldAlert } from 'lucide-vue-next';
-import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { computed } from 'vue';
 import type { EventPayloadMap, PermissionChoice } from '@vela/protocol';
 import Button from './ui/Button.vue';
 
@@ -14,7 +14,7 @@ function decide(choice: PermissionChoice) {
 
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement | null;
-  if (!canAllow.value || target?.closest('input, textarea, select')) return;
+  if (event.defaultPrevented || !canAllow.value || target?.closest('input, textarea, select, button')) return;
   if (event.key === 'Enter') {
     event.preventDefault();
     decide('allow_once');
@@ -24,12 +24,10 @@ function onKey(event: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKey));
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
 </script>
 
 <template>
-  <div class="my-4 rounded-xl border border-[var(--border-approval)] bg-[var(--bg-approval)] p-4">
+  <div class="my-4 rounded-xl border border-[var(--border-approval)] bg-[var(--bg-approval)] p-4" :tabindex="canAllow ? 0 : undefined" @keydown="onKey">
     <div class="flex items-start gap-3">
       <ShieldAlert class="mt-0.5 shrink-0 text-[var(--status-needs-you)]" :size="18" :stroke-width="1.5" />
       <div class="min-w-0 flex-1">

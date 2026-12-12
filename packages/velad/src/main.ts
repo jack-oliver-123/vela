@@ -1,6 +1,8 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { defaultAgentLaunch, type AgentLaunchConfig } from './acp-agent.js';
-import { acquireLock, databasePath, releaseLock } from './lock.js';
+import { acquireLock, databasePath, releaseLock, velaHome } from './lock.js';
+import { rotatingLogs } from './logs.js';
+import { claudeLaunch } from './claude-acp.js';
 import { VelaRuntime } from './runtime.js';
 import { createServer, VELAD_DEFAULT_PORT } from './server.js';
 
@@ -33,23 +35,40 @@ async function main(): Promise<void> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('VELA_PORT must be a valid TCP port');
   }
-  const agentLaunch = launchFromEnvironment();
+  const prefix = process.env.VELA_CLAUDE_ACP_DIR?.trim();
+  if (prefix && process.env.VELA_AGENT_COMMAND?.trim()) throw new Error('Configure only one ACP adapter');
+  let agentLaunch: AgentLaunchConfig | undefined;
+  let agentError: string | undefined;
+  if (prefix) {
+    try {
+      agentLaunch = await claudeLaunch(prefix);
+    } catch (error) {
+      agentError = `Claude ACP 校验未通过，已禁止启动：${(error as Error).message}`;
+    }
+  } else {
+    agentLaunch = launchFromEnvironment();
+  }
   const webDir = process.env.VELA_WEB_DIR?.trim();
   if (webDir && !isAbsolute(webDir)) {
     throw new Error('VELA_WEB_DIR must be an absolute path to a built web bundle');
   }
   const lock = await acquireLock(port);
+  const writeLog = rotatingLogs(join(velaHome(), 'logs'));
   const runtime = new VelaRuntime({
     databasePath: process.env.VELA_DB_PATH || databasePath(),
     agentLaunch,
+    agentError,
     onLog: (line) => process.stderr.write(`${line}\n`),
+    writeLog,
   });
+  await runtime.recover();
   const app = createServer(runtime, lock.token, lock.startedAt, () => {
     releaseLock();
     process.exit(0);
   }, { webDir });
   try {
     await app.listen({ host: '127.0.0.1', port });
+    writeLog('system', `velad ready on 127.0.0.1:${port}`);
     process.stdout.write(`${JSON.stringify({ pid: process.pid, port })}\n`);
   } catch (error) {
     await app.close();

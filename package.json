@@ -1,6 +1,6 @@
 {
   "name": "vela",
-  "version": "0.1.1001",
+  "version": "0.1.1002",
   "private": true,
   "packageManager": "pnpm@9.15.0",
   "engines": {

@@ -1,5 +1,6 @@
 let token: string | null = null;
 let pending: Promise<string> | null = null;
+let hosted = false;
 
 export function authToken(): string | null {
   return token;
@@ -19,18 +20,33 @@ export async function bootstrapAuth(): Promise<string> {
   if (pending) return pending;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="vela-bootstrap"]');
   if (!meta) {
-    // Vite dev/preview proxies inject credentials; the page itself holds none.
-    return '';
+    return hosted ? refreshAuth() : '';
   }
+  hosted = true;
   const nonce = meta.content;
+  meta.remove();
   pending = exchange(nonce)
-    .then((value) => {
-      meta.remove();
-      return value;
-    })
     .finally(() => {
       pending = null;
     });
+  return pending;
+}
+
+export async function renewRejectedToken(rejected: string): Promise<void> {
+  if (token && token !== rejected) return;
+  token = null;
+  await refreshAuth();
+}
+
+function refreshAuth(): Promise<string> {
+  pending ??= (async () => {
+    const response = await fetch('/', { cache: 'no-store', mode: 'same-origin', redirect: 'error' });
+    if (!response.ok) throw new Error(`重新获取本地授权失败：HTTP ${response.status}`);
+    const html = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const nonce = html.querySelector<HTMLMetaElement>('meta[name="vela-bootstrap"]')?.content;
+    if (!nonce) throw new Error('生产页面缺少本地引导码');
+    return exchange(nonce);
+  })().finally(() => { pending = null; });
   return pending;
 }
 

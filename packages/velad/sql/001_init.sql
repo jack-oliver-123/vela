@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   branch_name         TEXT,
   base_ref            TEXT,
   worktree_path       TEXT,
+  owns_worktree       INTEGER NOT NULL DEFAULT 1,
   slot                INTEGER,
   ports_json          TEXT NOT NULL DEFAULT '{}',
   state               TEXT NOT NULL CHECK (state IN ('WORKING','NEEDS_YOU','VERIFYING','READY_FOR_REVIEW','SLEEPING_DONE')),
@@ -57,6 +58,10 @@ CREATE TABLE IF NOT EXISTS events (
   created_at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+CREATE TRIGGER IF NOT EXISTS advance_session_event_cursor AFTER INSERT ON events
+BEGIN
+  UPDATE sessions SET last_event_seq = NEW.seq WHERE id = NEW.session_id;
+END;
 
 CREATE TABLE IF NOT EXISTS checkpoints (
   id                  TEXT PRIMARY KEY,

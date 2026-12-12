@@ -10,9 +10,11 @@ export interface PortSpec {
 
 export interface VerifyCommand {
   name: string;
+  cwd?: string;
   when?: string[];
   run: string;
   timeoutSec?: number;
+  optional?: boolean;
 }
 
 export interface VelaConfig {
@@ -35,6 +37,7 @@ export interface LoadedConfig {
   config: VelaConfig;
   hash: string;
   paths: string[];
+  ignoredKeys: string[];
 }
 
 export interface ConfigFile {
@@ -104,12 +107,19 @@ function verifyCommands(value: unknown, field: string): VerifyCommand[] {
     if (typeof item.run !== 'string' || !item.run.trim()) {
       throw new Error(`${field}[${index}].run is required`);
     }
+    if (item.cwd !== undefined && typeof item.cwd !== 'string') throw new Error(`${field}[${index}].cwd must be a string`);
+    if (item.timeoutSec !== undefined && (typeof item.timeoutSec !== 'number' || !Number.isInteger(item.timeoutSec) || item.timeoutSec < 1)) {
+      throw new Error(`${field}[${index}].timeoutSec must be a positive integer`);
+    }
+    if (item.optional !== undefined && typeof item.optional !== 'boolean') throw new Error(`${field}[${index}].optional must be a boolean`);
     return {
       name: item.name,
+      cwd: item.cwd,
       run: item.run,
       when: stringArray(item.when, `${field}[${index}].when`),
       timeoutSec:
         typeof item.timeoutSec === 'number' ? item.timeoutSec : undefined,
+      optional: item.optional,
     };
   });
 }
@@ -158,6 +168,12 @@ function normalizeConfig(raw: unknown): VelaConfig {
 }
 
 export function validateConfig(config: VelaConfig): void {
+  for (const item of [...config.worktree.sharedDirectories, ...config.worktree.copyFiles]) {
+    if (/[:\0]|^[\\/]|(?:^|[\\/])(?:\.{1,2}|\.git)(?:[\\/]|$)/i.test(item) || !item.trim()
+      || (process.platform === 'win32' && item.split(/[\\/]/).some((segment) => /[. ]$/.test(segment)))) {
+      throw new Error(`Invalid workspace configuration path: ${item}`);
+    }
+  }
   for (const item of config.worktree.sharedDirectories) {
     if (!item.trim()) {
       throw new Error('worktree.sharedDirectories cannot contain empty paths');
@@ -171,6 +187,15 @@ export function validateConfig(config: VelaConfig): void {
   for (const [name, spec] of Object.entries(config.isolation.ports)) {
     if (!Number.isInteger(spec.base) || spec.base < 1 || spec.base > 65535) {
       throw new Error(`isolation.ports.${name}.base must be a valid TCP port`);
+    }
+    if (spec.stride !== undefined && (!Number.isInteger(spec.stride) || spec.stride < 1)) {
+      throw new Error(`isolation.ports.${name}.stride must be a positive integer`);
+    }
+  }
+  for (const name of [...Object.keys(config.isolation.env), ...Object.keys(config.isolation.ports)]) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+      || /^(?:NODE_OPTIONS$|NODE_PATH$|PATH$|PATHEXT$|COMSPEC$|VELA_AGENT_|VELA_MOCK_AGENT$|VELA_HOME$|CLAUDE_|ANTHROPIC_)/i.test(name)) {
+      throw new Error(`Invalid task environment variable: ${name}`);
     }
   }
 }
@@ -246,5 +271,6 @@ export function loadConfig(rootPath: string): LoadedConfig {
     config,
     hash: configHash(files.map((entry) => entry.file)),
     paths: files.map((entry) => entry.fullPath),
+    ignoredKeys: Object.keys(merged).filter((key) => !Object.hasOwn(DEFAULT_CONFIG, key)),
   };
 }

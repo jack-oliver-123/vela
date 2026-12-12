@@ -5,13 +5,16 @@ import Fastify, { type FastifyRequest } from 'fastify';
 import {
   isPermissionChoice,
   PROTOCOL_VERSION,
+  VELA_VERSION,
   type JsonValue,
+  type PromptAttachment,
+  type TypedNormalizedEvent,
   type WebSocketServerMessage,
 } from '@vela/protocol';
 import type { VelaRuntime } from './runtime.js';
 import { WebAssets } from './web-assets.js';
 
-export const VELAD_VERSION = '0.1.1001';
+export const VELAD_VERSION = VELA_VERSION;
 export const VELAD_DEFAULT_PORT = 47810;
 
 export interface ServerOptions {
@@ -150,6 +153,7 @@ export function createServer(
     });
   }
   app.get('/api/v1/repos', () => runtime.db.listRepositories());
+  app.get('/api/v1/agent', () => runtime.inspectAgent());
   app.post('/api/v1/repos', (request) => {
     const input = body(request);
     return runtime.registerRepository({
@@ -159,6 +163,7 @@ export function createServer(
     });
   });
   type IdParams = { Params: { id: string } };
+  app.get<IdParams>('/api/v1/repos/:id/config', (request) => runtime.previewRepository(request.params.id));
   app.post<IdParams>('/api/v1/repos/:id/trust', (request) =>
     runtime.trustRepository(request.params.id, text(body(request).configHash, 'configHash')));
   app.get<IdParams>('/api/v1/repos/:id/worktrees', (request) => runtime.listWorktrees(request.params.id));
@@ -173,19 +178,49 @@ export function createServer(
       repoId: text(input.repoId, 'repoId'),
       title: text(input.title, 'title'),
       baseRef: optionalText(input.baseRef, 'baseRef'),
+      existingWorktreePath: optionalText(input.existingWorktreePath, 'existingWorktreePath'),
       execMode,
       sandboxTier,
     });
     return reply.code(201).send(task);
   });
-  app.post<IdParams>('/api/v1/tasks/:id/prompt', (request) =>
-    runtime.prompt(request.params.id, text(body(request).prompt, 'prompt')));
+  app.get<IdParams & { Querystring: { q?: string } }>('/api/v1/tasks/:id/files', (request) => {
+    const query = request.query.q ?? '';
+    if (typeof query !== 'string' || query.length > 300) badRequest('Invalid file query');
+    return runtime.findWorkspaceFiles(request.params.id, query);
+  });
+  app.post<IdParams>('/api/v1/tasks/:id/prompt', (request) => {
+    const input = body(request);
+    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : text(input.prompt, 'prompt');
+    const references = input.references ?? [];
+    if (!Array.isArray(references) || references.length > 6 || references.some((path) => typeof path !== 'string' || !path.trim() || path.length > 1024)) {
+      badRequest('Expected at most 6 workspace references');
+    }
+    const attachments = input.attachments ?? [];
+    if (!Array.isArray(attachments) || attachments.length > 3) badRequest('Expected at most 3 attachments');
+    for (const attachment of attachments) {
+      if (!attachment || typeof attachment.name !== 'string' || !attachment.name.trim() || attachment.name.length > 180
+        || typeof attachment.mimeType !== 'string' || !/^(?:text\/[a-z0-9.+-]+|application\/json|image\/(?:png|jpeg|webp|gif))$/.test(attachment.mimeType)
+        || typeof attachment.data !== 'string' || !/^[a-zA-Z0-9+/]*={0,2}$/.test(attachment.data)
+        || attachment.data.length % 4 !== 0 || Buffer.byteLength(attachment.data, 'base64') > 512 * 1024) {
+        badRequest('Invalid attachment or attachment exceeds 512 KiB');
+      }
+    }
+    if (!prompt && !references.length && !attachments.length) badRequest('Prompt is empty');
+    return runtime.prompt(request.params.id, { prompt, references, attachments: attachments as PromptAttachment[] });
+  });
   app.post<IdParams>('/api/v1/tasks/:id/cancel', (request) => runtime.cancel(request.params.id));
+  app.post<IdParams>('/api/v1/tasks/:id/read', (request) => runtime.markTaskRead(request.params.id));
   app.delete<IdParams>('/api/v1/tasks/:id', async (request, reply) => {
     await runtime.deleteTask(request.params.id);
     return reply.code(204).send();
   });
-  app.get<IdParams>('/api/v1/tasks/:id/diff', (request) => runtime.getDiff(request.params.id));
+  app.get<IdParams & { Querystring: { metadata?: string; path?: string } }>('/api/v1/tasks/:id/diff', (request) => {
+    const { metadata, path } = request.query;
+    return runtime.getDiff(request.params.id, {
+      metadata: metadata === 'true', path: path === undefined ? undefined : text(path, 'path'),
+    });
+  });
   app.get<{
     Params: { id: string };
     Querystring: { after_seq?: string; limit?: string };
@@ -250,13 +285,21 @@ export function createServer(
       let missedPongs = 0;
       let lastPing = 0;
       const taskId = request.query.task_id;
+      const highWater = runtime.db.latestSeq();
+      let syncing = true;
+      const queued: TypedNormalizedEvent[] = [];
       const send = (message: WebSocketServerMessage) => {
         if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message));
       };
       const unsubscribe = runtime.onEvent((event) => {
         if (event.seq > cursor && (!taskId || taskId === event.taskId)) {
-          cursor = event.seq;
-          send({ type: 'event', event });
+          if (syncing) {
+            if (queued.length >= 2000) return socket.terminate();
+            queued.push(event);
+          } else {
+            cursor = event.seq;
+            send({ type: 'event', event });
+          }
         }
       });
       const heartbeat = setInterval(() => {
@@ -278,14 +321,27 @@ export function createServer(
           socket.close(1003, 'Expected JSON');
         }
       });
-      for (;;) {
-        const events = runtime.db.listEvents({ afterSeq: cursor, taskId });
+      const replay = () => {
+        if (socket.readyState !== socket.OPEN) return;
+        const events = runtime.db.listEvents({ afterSeq: cursor, taskId }).filter((event) => event.seq <= highWater);
         const last = events.at(-1);
-        if (!last) break;
-        send({ type: 'events', events });
-        cursor = last.seq;
-      }
-      send({ type: 'sync.complete', latest_seq: runtime.db.latestSeq() });
+        if (last) {
+          cursor = last.seq;
+          socket.send(JSON.stringify({ type: 'events', events }), (error?: Error) => {
+            if (error) socket.terminate();
+            else setImmediate(replay);
+          });
+          return;
+        }
+        cursor = Math.max(cursor, highWater);
+        send({ type: 'sync.complete', latest_seq: highWater });
+        for (const event of queued.splice(0)) {
+          cursor = event.seq;
+          send({ type: 'event', event });
+        }
+        syncing = false;
+      };
+      replay();
     });
   });
   app.setNotFoundHandler((request, reply) => {
@@ -313,6 +369,7 @@ export function createServer(
     }
     return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
   });
+  app.addHook('preClose', async () => runtime.prepareShutdown());
   app.addHook('onClose', async () => runtime.close());
   return app;
 }

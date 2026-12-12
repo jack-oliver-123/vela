@@ -1,4 +1,5 @@
 export const PROTOCOL_VERSION = 'vela/v1' as const;
+export const VELA_VERSION = '0.1.1002';
 
 export type TaskMode = 'vela' | 'agents';
 export type ExecMode = 'worktree' | 'local';
@@ -84,14 +85,18 @@ export interface EventPayloadMap {
     prompt: string;
     schema: JsonValue;
     multiSelect: boolean;
+    status?: 'answered' | 'cancelled' | 'timeout' | 'interrupted';
   };
   'verify.result': {
     tier: VerifyTier;
     stepName: string;
-    status: VerifyStatus;
+    status: VerifyStatus | 'running';
     durationMs: number;
     logTail: string;
     artifactPaths: string[];
+    runId?: string;
+    stepIndex?: number;
+    optional?: boolean;
   };
   'checkpoint.created': {
     checkpointId: string;
@@ -103,6 +108,7 @@ export interface EventPayloadMap {
     prevState: TaskState;
     nextState: TaskState;
     reason: string;
+    unreadAttention?: number;
   };
 }
 
@@ -144,6 +150,7 @@ export interface Task {
   branchName?: string | null;
   baseRef?: string | null;
   worktreePath?: string | null;
+  ownsWorktree?: boolean;
   slot?: number | null;
   ports: Record<string, number>;
   state: TaskState;
@@ -234,8 +241,41 @@ export interface CreateTaskRequest {
   execMode?: ExecMode;
   sandboxTier?: SandboxTier;
   baseRef?: string;
+  existingWorktreePath?: string;
   engineId?: string;
   prompt?: string;
+}
+
+export interface WorkspaceDiscovery {
+  path: string;
+  branch?: string;
+  head?: string;
+  bare: boolean;
+  detached: boolean;
+  ownership: 'local' | 'managed' | 'external' | 'orphan' | 'missing';
+  taskId?: string;
+}
+
+export interface AgentDiagnostics {
+  available: boolean;
+  protocolVersion?: number;
+  canRestore?: boolean;
+  systemPrompt?: boolean;
+  writeApproval: 'delegated' | 'unverified';
+  reason: string;
+}
+
+export interface RepositoryConfigPreview {
+  repoId: string;
+  configHash: string;
+  configPaths: string[];
+  ignoredKeys: string[];
+  needsTrust: boolean;
+  config: {
+    worktree: { sharedDirectories: string[]; copyFiles: string[] };
+    isolation: { ports: Record<string, { base: number; stride?: number }>; env: Record<string, string> };
+    verify: Record<VerifyTier, Array<{ name: string; run: string; cwd?: string; when?: string[] }>>;
+  };
 }
 
 export type McpServerConfig =
@@ -256,6 +296,39 @@ export type McpServerConfig =
 export interface PromptRequest {
   prompt: string;
   turnId?: string;
+  references?: string[];
+  attachments?: PromptAttachment[];
+}
+
+export interface PromptAttachment {
+  name: string;
+  mimeType: string;
+  data: string;
+}
+
+export interface ElicitationField {
+  name: string;
+  label: string;
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'array';
+  required: boolean;
+  options?: string[];
+}
+
+export function elicitationFields(schema: JsonValue): ElicitationField[] {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)
+    || !schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) return [];
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  const fields: ElicitationField[] = [];
+  for (const [name, value] of Object.entries(schema.properties)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const type = value.type;
+    if (type !== 'string' && type !== 'number' && type !== 'integer' && type !== 'boolean' && type !== 'array') continue;
+    const items = value.items;
+    const options = type === 'array' && items && typeof items === 'object' && !Array.isArray(items) ? items.enum : value.enum;
+    fields.push({ name, type, required: required.includes(name), label: typeof value.title === 'string' ? value.title : name,
+      options: Array.isArray(options) ? options.filter((option): option is string => typeof option === 'string') : undefined });
+  }
+  return fields;
 }
 
 export interface PermissionDecisionRequest {

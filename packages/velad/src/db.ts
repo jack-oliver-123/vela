@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { dirname, resolve } from 'node:path';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { WalCheckpoint } from './wal-checkpoint.js';
 import type {
   Checkpoint,
   EventPayloadMap,
@@ -79,6 +80,7 @@ function taskFromRow(row: Row): Task {
     branchName: nullableText(row, 'branch_name'),
     baseRef: nullableText(row, 'base_ref'),
     worktreePath: nullableText(row, 'worktree_path'),
+    ownsWorktree: number(row, 'owns_worktree') === 1 && row.worktree_path != null,
     slot: nullableNumber(row, 'slot'),
     ports: JSON.parse(text(row, 'ports_json') || '{}') as Record<
       string,
@@ -118,6 +120,10 @@ function checkpointFromRow(row: Row): Checkpoint {
 
 export class VelaDatabase {
   readonly db: DatabaseSync;
+  private readonly insertEvent: StatementSync;
+  private readonly replayGlobal: StatementSync;
+  private readonly replayTask: StatementSync;
+  private readonly wal?: WalCheckpoint;
 
   constructor(path: string) {
     if (path !== ':memory:') {
@@ -125,11 +131,27 @@ export class VelaDatabase {
     }
     this.db = new DatabaseSync(path);
     this.db.exec(readFileSync(schemaPath, 'utf8'));
+    if (!this.db.prepare('PRAGMA table_info(tasks)').all().some((column) => column.name === 'owns_worktree')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN owns_worktree INTEGER NOT NULL DEFAULT 1');
+    }
     this.seedPolicies();
+    this.insertEvent = this.db.prepare(`INSERT INTO events (task_id, session_id, kind, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?)`);
+    this.replayGlobal = this.db.prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?');
+    this.replayTask = this.db.prepare('SELECT * FROM events WHERE seq > ? AND task_id = ? ORDER BY seq ASC LIMIT ?');
+    if (path !== ':memory:') {
+      this.db.exec('PRAGMA wal_autocheckpoint = 0');
+      this.wal = new WalCheckpoint(resolve(path), (error) => {
+        this.db.exec('PRAGMA wal_autocheckpoint = 1000');
+        process.emitWarning(`Background WAL checkpoint failed; restored synchronous checkpoints: ${error.message}`);
+      });
+    }
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    const stopping = this.wal?.close();
     this.db.close();
+    await stopping;
   }
 
   private seedPolicies(): void {
@@ -226,6 +248,10 @@ export class VelaDatabase {
     return row ? repositoryFromRow(row) : null;
   }
 
+  setDefaultBase(id: string, baseRef: string): void {
+    this.db.prepare('UPDATE repositories SET default_base_ref = ? WHERE id = ?').run(baseRef, id);
+  }
+
   listRepositories(): Repository[] {
     return (
       this.db
@@ -254,6 +280,7 @@ export class VelaDatabase {
     branchName?: string | null;
     baseRef: string;
     worktreePath?: string | null;
+    ownsWorktree?: boolean;
     slot: number;
     ports: Record<string, number>;
     state: TaskState;
@@ -263,9 +290,9 @@ export class VelaDatabase {
       .prepare(
         `INSERT INTO tasks
           (id, repo_id, mode, exec_mode, sandbox_tier, engine_id, title,
-           branch_name, base_ref, worktree_path, slot, ports_json, state,
+           branch_name, base_ref, worktree_path, owns_worktree, slot, ports_json, state,
            unread_attention, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         input.id,
@@ -278,6 +305,7 @@ export class VelaDatabase {
         input.branchName ?? null,
         input.baseRef,
         input.worktreePath ?? null,
+        input.ownsWorktree ? 1 : 0,
         input.slot,
         JSON.stringify(input.ports),
         input.state,
@@ -385,12 +413,6 @@ export class VelaDatabase {
       .run(externalSessionId, id);
   }
 
-  updateSessionSeq(id: string, seq: number): void {
-    this.db
-      .prepare('UPDATE sessions SET last_event_seq = ? WHERE id = ?')
-      .run(seq, id);
-  }
-
   appendEvent<K extends NormalizedEventKind>(
     input: {
       taskId: string;
@@ -400,20 +422,15 @@ export class VelaDatabase {
     },
   ): NormalizedEvent<EventPayloadMap[K]> {
     const now = Date.now();
-    const result = this.db
-      .prepare(
-        `INSERT INTO events (task_id, session_id, kind, payload_json, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.taskId,
-        input.sessionId,
-        input.kind,
-        JSON.stringify(input.payload),
-        now,
-      );
+    const result = this.insertEvent.run(
+      input.taskId,
+      input.sessionId,
+      input.kind,
+      JSON.stringify(input.payload),
+      now,
+    );
     const seq = Number(result.lastInsertRowid);
-    this.updateSessionSeq(input.sessionId, seq);
+    this.wal?.wrote();
     return {
       seq,
       taskId: input.taskId,
@@ -442,18 +459,33 @@ export class VelaDatabase {
   }): TypedNormalizedEvent[] {
     const limit = Math.max(1, Math.min(options.limit ?? 200, 200));
     const rows = options.taskId
-      ? (this.db
-          .prepare(
-            `SELECT * FROM events WHERE seq > ? AND task_id = ?
-             ORDER BY seq ASC LIMIT ?`,
-          )
-          .all(options.afterSeq, options.taskId, limit) as Row[])
-      : (this.db
-          .prepare(
-            'SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?',
-          )
-          .all(options.afterSeq, limit) as Row[]);
+      ? this.replayTask.all(options.afterSeq, options.taskId, limit)
+      : this.replayGlobal.all(options.afterSeq, limit);
     return rows.map((row) => this.eventFromRow(row));
+  }
+
+  latestTurnIndex(taskId: string): number {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(turn_index), 0) AS turn_index FROM checkpoints WHERE task_id = ?`)
+      .get(taskId) as Row;
+    return number(row, 'turn_index');
+  }
+
+  unresolvedPermissions(taskId: string): string[] {
+    return this.db.prepare(`SELECT json_extract(request.payload_json, '$.reqId') AS req_id FROM events request
+      WHERE request.task_id = ? AND request.kind = 'permission.request' AND NOT EXISTS (
+        SELECT 1 FROM events decision WHERE decision.task_id = request.task_id
+          AND decision.kind = 'permission.decision'
+          AND json_extract(decision.payload_json, '$.reqId') = json_extract(request.payload_json, '$.reqId')
+      )`).all(taskId).map((row) => String(row.req_id));
+  }
+
+  unresolvedElicitations(taskId: string): EventPayloadMap['elicitation.request'][] {
+    return this.db.prepare(`SELECT request.payload_json FROM events request WHERE request.task_id = ?
+      AND request.kind = 'elicitation.request' AND json_extract(request.payload_json, '$.status') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM events result WHERE result.task_id = request.task_id
+        AND result.kind = request.kind AND result.seq > request.seq
+        AND json_extract(result.payload_json, '$.reqId') = json_extract(request.payload_json, '$.reqId'))`)
+      .all(taskId).map((row) => JSON.parse(String(row.payload_json)) as EventPayloadMap['elicitation.request']);
   }
 
   latestSeq(): number {
@@ -521,6 +553,10 @@ export class VelaDatabase {
       )
       .get(sessionId, actionPattern) as Row | undefined;
     return Boolean(row);
+  }
+
+  clearSessionGrants(sessionId: string): void {
+    this.db.prepare('DELETE FROM session_grants WHERE session_id = ?').run(sessionId);
   }
 
   addAudit(input: {

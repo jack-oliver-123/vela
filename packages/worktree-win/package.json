@@ -1,6 +1,6 @@
 {
   "name": "@vela/worktree-win",
-  "version": "0.1.1001",
+  "version": "0.1.1002",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",

@@ -21,7 +21,7 @@ const emit = defineEmits<{ 'update:open': [value: boolean] }>();
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-40 bg-[#1F1E1C]/10" />
       <DialogContent
-        class="fixed left-1/2 top-[14vh] z-50 w-[min(520px,calc(100vw-32px))] -translate-x-1/2 rounded-xl border border-[var(--border-hairline)] bg-white p-5 shadow-[0_18px_50px_rgba(31,30,28,0.12)] focus:outline-none"
+        class="fixed left-1/2 top-[14vh] z-50 max-h-[calc(86vh-16px)] w-[min(520px,calc(100vw-32px))] -translate-x-1/2 overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-white p-5 shadow-[0_18px_50px_rgba(31,30,28,0.12)] focus:outline-none"
       >
         <DialogTitle class="text-[16px] font-semibold leading-snug">
           {{ title }}

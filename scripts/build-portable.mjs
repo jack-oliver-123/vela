@@ -10,13 +10,16 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
@@ -31,11 +34,23 @@ const skipWeb = process.argv.includes('--skip-web');
 const noZip = process.argv.includes('--no-zip');
 const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const label = argValue('--label', `${rootPkg.version}-preview.1`);
+if (!/^\d+\.\d+\.\d+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.test(label)) throw new Error('Invalid portable version label');
 const folderName = `vela-${label}-win-x64`;
 
 const releaseRoot = join(ROOT, 'release');
 const stage = join(releaseRoot, folderName);
 const work = join(releaseRoot, '.staging');
+mkdirSync(releaseRoot, { recursive: true });
+if (dirname(realpathSync(releaseRoot)) !== realpathSync(ROOT) || lstatSync(releaseRoot).isSymbolicLink()) {
+  throw new Error('The release directory must be a real child directory of the repository');
+}
+
+function resetOutput(path) {
+  if (dirname(path) !== releaseRoot || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`Refusing to reset portable output: ${path}`);
+  }
+  rmSync(path, { recursive: true, force: true });
+}
 
 function run(commandLine, cwd = ROOT) {
   // Windows needs a shell to resolve `pnpm`; passing one command string avoids
@@ -59,7 +74,7 @@ if (skipWeb) {
 }
 
 console.log('[2/5] bundling the launcher');
-rmSync(work, { recursive: true, force: true });
+resetOutput(work);
 mkdirSync(join(work, 'app/src'), { recursive: true });
 mkdirSync(join(work, 'app/mock'), { recursive: true });
 
@@ -92,7 +107,7 @@ await build({
 });
 
 console.log('[3/5] assembling the portable folder');
-rmSync(stage, { recursive: true, force: true });
+resetOutput(stage);
 mkdirSync(join(stage, 'app'), { recursive: true });
 cpSync(join(work, 'app'), join(stage, 'app'), { recursive: true });
 cpSync(join(ROOT, 'apps/web/dist'), join(stage, 'app/web'), { recursive: true });
@@ -125,10 +140,13 @@ Known limits of this preview
   - With no agent configured, the built-in Mock ACP agent is used so the UI can
     be walked end to end. It is not a model: set VELA_AGENT_COMMAND /
     VELA_AGENT_ARGS / VELA_AGENT_ENV to run a real ACP agent.
-  - The real-agent path is still unverified for v0.1.1001 (see the release notes).
+  - External Agent self-check reports protocol and permission coverage. Agents
+    whose pre-write approval coverage cannot be verified are not started in
+    Vela's approval-enforced modes.
   - Managed worktrees do not yet bind a Windows Job Object (v0.1.1003), so process
     tree recovery is best-effort.
-  - After a daemon restart, reload the open page to pick up a fresh token.
+  - After daemon restart the browser reacquires authorization in memory. In-flight
+    operations are not replayed automatically.
   - Single user, loopback only (127.0.0.1). The token is stored in plain text at
     %USERPROFILE%\\.vela\\velad.lock.json — do not sync that folder to a cloud drive.
 
@@ -137,8 +155,11 @@ Node runtime: ${process.version} (bundled as node.exe)
 );
 
 console.log('[4/5] checksums');
-const files = ['node.exe', 'app/src/vela.cjs', 'vela.cmd'];
-const lines = files.map((file) => `${sha256(join(stage, file))}  ${file.split('/').join('\\')}`);
+const files = readdirSync(stage, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile())
+  .map((entry) => relative(stage, join(entry.parentPath, entry.name)))
+  .sort();
+const lines = files.map((file) => `${sha256(join(stage, file))}  ${file}`);
 writeFileSync(join(stage, 'SHA256SUMS.txt'), `${lines.join('\r\n')}\r\n`);
 
 if (noZip) {

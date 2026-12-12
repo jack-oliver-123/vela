@@ -1,10 +1,14 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   symlinkSync,
+  unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -94,8 +98,20 @@ function slugify(value: string): string {
 
 function assertInside(root: string, path: string): void {
   const rel = relative(resolve(root), resolve(path));
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (!rel || rel === '..' || rel.split(/[\\/]/)[0] === '..' || isAbsolute(rel)) {
     throw new Error(`Path escapes worktree: ${path}`);
+  }
+}
+
+function assertNoLinks(root: string, path: string): void {
+  const parent = resolve(root);
+  assertInside(parent, path);
+  let current = resolve(path);
+  while (relative(parent, current)) {
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Refusing linked configuration path: ${current}`);
+    }
+    current = dirname(current);
   }
 }
 
@@ -103,20 +119,40 @@ async function linkDirectory(
   repoRoot: string,
   worktreePath: string,
   relativePath: string,
-): Promise<string | null> {
+): Promise<{ linked?: true; warning?: string }> {
   const source = resolve(repoRoot, relativePath);
   const target = resolve(worktreePath, relativePath);
-  assertInside(repoRoot, source);
-  assertInside(worktreePath, target);
-  if (!existsSync(source)) return null;
-  if (existsSync(target)) return null;
+  assertNoLinks(repoRoot, source);
+  assertNoLinks(worktreePath, target);
+  if (!existsSync(source)) return {};
+  if (!lstatSync(source).isDirectory()) throw new Error(`Shared path is not a directory: ${relativePath}`);
+  if (existsSync(target)) return { warning: `Shared directory already exists in the Worktree: ${relativePath}` };
   mkdirSync(dirname(target), { recursive: true });
   try {
     symlinkSync(source, target, 'junction');
-    return null;
+    return { linked: true };
   } catch {
-    cpSync(source, target, { recursive: true, force: true });
-    return `Junction failed for ${relativePath}; copied instead.`;
+    cpSync(source, target, { recursive: true, verbatimSymlinks: true });
+    return { warning: `Junction failed for ${relativePath}; copied instead.` };
+  }
+}
+
+async function junctionManifest(path: string): Promise<string> {
+  const result = await runGit(path, ['rev-parse', '--absolute-git-dir']);
+  return join(result.stdout.trim(), 'vela-junctions.json');
+}
+
+function detachJunctions(repoRoot: string, worktree: string, directories: string[], detached: Array<{ source: string; path: string }>): void {
+  for (const directory of directories) {
+    const path = resolve(worktree, directory);
+    const source = resolve(repoRoot, directory);
+    assertInside(worktree, path);
+    assertInside(repoRoot, source);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+    if (relative(worktree, dirname(path))) assertNoLinks(worktree, dirname(path));
+    if (canonicalPath(path) !== canonicalPath(source)) throw new Error(`Shared Junction was changed: ${path}`);
+    unlinkSync(path);
+    detached.push({ source, path });
   }
 }
 
@@ -124,10 +160,13 @@ function globToRegExp(glob: string): RegExp {
   const escaped = glob
     .replaceAll('\\', '/')
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replaceAll('**/', '\u0001')
     .replaceAll('**', '\u0000')
     .replaceAll('*', '[^/]*')
+    .replaceAll('?', '[^/]')
+    .replaceAll('\u0001', '(?:.*/)?')
     .replaceAll('\u0000', '.*');
-  return new RegExp(`^${escaped}$`);
+  return new RegExp(`^${escaped}$`, process.platform === 'win32' ? 'i' : '');
 }
 
 function collectFiles(
@@ -139,7 +178,8 @@ function collectFiles(
   if (!existsSync(fullPath)) return;
   const stat = readdirSync(fullPath, { withFileTypes: true });
   for (const entry of stat) {
-    const child = `${relativePath}/${entry.name}`.replaceAll('\\', '/');
+    if (entry.name.toLowerCase() === '.git' || entry.isSymbolicLink()) continue;
+    const child = relativePath ? `${relativePath}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
       collectFiles(root, child, result);
     } else {
@@ -156,9 +196,12 @@ function copyConfiguredFiles(
   const warnings: string[] = [];
   const allFiles: string[] = [];
   for (const pattern of patterns) {
-    if (/[*?[\]]/.test(pattern)) {
-      const parent = pattern.split('/')[0];
-      if (parent) collectFiles(repoRoot, parent, allFiles);
+    const normalized = pattern.replaceAll('\\', '/');
+    if (/[*?]/.test(normalized)) {
+      const segments = normalized.split('/');
+      const parent = segments.slice(0, segments.findIndex((segment) => /[*?]/.test(segment))).join('/');
+      if (parent) assertNoLinks(repoRoot, resolve(repoRoot, parent));
+      collectFiles(repoRoot, parent, allFiles);
     } else {
       allFiles.push(pattern.replaceAll('\\', '/'));
     }
@@ -169,9 +212,10 @@ function copyConfiguredFiles(
       if (!matcher.test(file)) continue;
       const source = resolve(repoRoot, file);
       const target = resolve(worktreePath, file);
-      assertInside(repoRoot, source);
-      assertInside(worktreePath, target);
+      assertNoLinks(repoRoot, source);
+      assertNoLinks(worktreePath, target);
       if (!existsSync(source)) continue;
+      if (!lstatSync(source).isFile()) throw new Error(`copyFiles only accepts files: ${file}`);
       mkdirSync(dirname(target), { recursive: true });
       cpSync(source, target, { recursive: false, force: true });
     }
@@ -199,15 +243,20 @@ export async function createWorktree(
     options.baseRef,
   ]);
   const warnings: string[] = [];
+  const junctions: string[] = [];
+  let manifest: string | undefined;
   try {
+    if (options.config.worktree.sharedDirectories.length) manifest = await junctionManifest(path);
     for (const directory of options.config.worktree.sharedDirectories) {
-      const warning = await linkDirectory(
+      const result = await linkDirectory(
         options.repoRoot,
         path,
         directory,
       );
-      if (warning) warnings.push(warning);
+      if (result.linked) junctions.push(directory);
+      if (result.warning) warnings.push(result.warning);
     }
+    if (manifest) writeFileSync(manifest, JSON.stringify(junctions), 'utf8');
     warnings.push(
       ...copyConfiguredFiles(
         options.repoRoot,
@@ -216,6 +265,7 @@ export async function createWorktree(
       ),
     );
   } catch (error) {
+    if (junctions.length && (!manifest || !existsSync(manifest))) detachJunctions(options.repoRoot, path, junctions, []);
     await removeWorktree({
       repoRoot: options.repoRoot,
       path,
@@ -227,10 +277,10 @@ export async function createWorktree(
 }
 
 export async function listWorktrees(repoRoot: string): Promise<WorktreeEntry[]> {
-  const { stdout } = await runGit(repoRoot, ['worktree', 'list', '--porcelain']);
+  const { stdout } = await runGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   const entries: WorktreeEntry[] = [];
   let current: Partial<WorktreeEntry> = {};
-  for (const line of stdout.split(/\r?\n/)) {
+  for (const line of stdout.split('\0')) {
     if (!line) {
       if (current.path) {
         entries.push({
@@ -270,10 +320,28 @@ export async function removeWorktree(options: {
   const args = ['worktree', 'remove'];
   if (options.force) args.push('--force');
   args.push(options.path);
+  const detached: Array<{ source: string; path: string }> = [];
   try {
+    if (existsSync(options.path)) {
+      const manifest = await junctionManifest(options.path);
+      if (existsSync(manifest)) {
+        const directories: unknown = JSON.parse(readFileSync(manifest, 'utf8'));
+        if (!Array.isArray(directories) || directories.some((item) => typeof item !== 'string')) throw new Error('Invalid worktree Junction manifest');
+        if (!options.force && (await runGit(options.path, ['status', '--porcelain', '--untracked-files=all'])).stdout.trim()) {
+          throw new Error('Worktree has uncommitted changes');
+        }
+        detachJunctions(options.repoRoot, options.path, directories, detached);
+      }
+    }
     await runGit(options.repoRoot, args);
+    if (existsSync(options.path)) throw new Error(`Worktree directory is still present: ${options.path}`);
   } catch (error) {
-    if (existsSync(options.path)) throw error;
+    if (existsSync(options.path)) {
+      for (const link of detached) {
+        if (existsSync(dirname(link.path)) && !lstatSync(link.path, { throwIfNoEntry: false })) symlinkSync(link.source, link.path, 'junction');
+      }
+      throw error;
+    }
     // The working tree is already gone (for example it was deleted outside
     // Vela). Prune its stale administrative entry, then accept the removal.
     await runGit(options.repoRoot, ['worktree', 'prune']).catch(() => undefined);
@@ -281,7 +349,6 @@ export async function removeWorktree(options: {
       throw error;
     }
   }
-  if (existsSync(options.path)) throw new Error(`Worktree directory is still present: ${options.path}`);
 }
 
 export async function findWorktreeBranch(path: string): Promise<string | null> {

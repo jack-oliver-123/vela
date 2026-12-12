@@ -7,6 +7,7 @@ import ReviewPanel from './components/ReviewPanel.vue';
 import Sidebar from './components/Sidebar.vue';
 import TaskDialog from './components/TaskDialog.vue';
 import Button from './components/ui/Button.vue';
+import Modal from './components/ui/Modal.vue';
 import { bootstrapAuth } from './lib/auth';
 import { createCommandRegistry } from './lib/commands';
 import { useRuntimeStore } from './stores/runtime';
@@ -17,6 +18,10 @@ const runtime = useRuntimeStore();
 const sidebarCollapsed = ref(false);
 const reviewOpen = ref(localStorage.getItem('vela:review-open') !== 'false');
 const taskDialogOpen = ref(false);
+const repoDialogOpen = ref(false);
+const paletteOpen = ref(false);
+const paletteQuery = ref('');
+const paletteIndex = ref(0);
 const authState = ref<'pending' | 'ready' | 'failed'>('pending');
 const authError = ref('');
 
@@ -37,17 +42,50 @@ function toggleReview() {
 const commands = createCommandRegistry({
   'layout.toggleSidebar': toggleSidebar,
   'layout.toggleReview': toggleReview,
+  'palette.open': () => { paletteQuery.value = ''; paletteIndex.value = 0; paletteOpen.value = true; },
+  'task.new': () => { taskDialogOpen.value = true; },
+  'repository.add': () => { repoDialogOpen.value = true; },
+  'notifications.toggle': () => { void runtime.toggleNotifications().catch((error: Error) => { runtime.error = error.message; }); },
 });
+
+const paletteChoices = computed(() => ([
+  { id: 'task.new', label: '新建任务' },
+  { id: 'repository.add', label: '添加或配置仓库' },
+  { id: 'layout.toggleSidebar', label: '切换侧栏 · Ctrl+B' },
+  { id: 'layout.toggleReview', label: '切换审查抽屉 · Ctrl+\\' },
+  { id: 'notifications.toggle', label: runtime.notifications ? '关闭浏览器通知' : '开启浏览器通知' },
+] as const).filter((entry) => entry.label.toLowerCase().includes(paletteQuery.value.trim().toLowerCase())));
+
+function executePalette(id: typeof paletteChoices.value[number]['id']) {
+  paletteOpen.value = false;
+  commands.execute(id);
+}
+
+function paletteKey(event: KeyboardEvent) {
+  const length = paletteChoices.value.length;
+  if (!length || event.isComposing) return;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    paletteIndex.value = (paletteIndex.value + (event.key === 'ArrowDown' ? 1 : -1) + length) % length;
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    executePalette(paletteChoices.value[paletteIndex.value]!.id);
+  }
+}
 
 let mounted = false;
 onMounted(async () => {
   mounted = true;
   window.addEventListener('keydown', commands.onKeydown);
+  window.addEventListener('offline', runtime.pauseOffline);
+  window.addEventListener('online', runtime.resumeOnline);
   await startSession();
 });
 onBeforeUnmount(() => {
   mounted = false;
   window.removeEventListener('keydown', commands.onKeydown);
+  window.removeEventListener('offline', runtime.pauseOffline);
+  window.removeEventListener('online', runtime.resumeOnline);
   runtime.disconnect();
 });
 
@@ -95,6 +133,8 @@ async function startSession() {
           <span v-if="activeTask" class="max-w-[280px] truncate">{{ activeTask.title }}</span>
         </div>
         <div class="ml-auto flex items-center gap-2">
+          <Button variant="ghost" size="sm" title="命令面板 (Ctrl+K)" @click="commands.execute('palette.open')">命令</Button>
+          <Button v-if="workspace.repos.length" variant="ghost" size="sm" @click="repoDialogOpen = true">添加或配置仓库</Button>
           <button
             class="flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
             :title="runtime.health ? `pid ${runtime.health.pid} · port ${runtime.health.port}` : 'velad 未连接'"
@@ -145,6 +185,14 @@ async function startSession() {
       </div>
     </main>
     <TaskDialog v-model:open="taskDialogOpen" />
+    <Modal v-model:open="repoDialogOpen" title="添加或配置仓库" description="输入本机 Git 路径。已有仓库可以在这里更新默认基线或重新信任配置。">
+      <Onboarding embedded />
+    </Modal>
+    <Modal v-model:open="paletteOpen" title="命令面板" description="用方向键选择，Enter 执行，Esc 关闭。">
+      <input v-model="paletteQuery" autofocus aria-label="搜索命令" placeholder="搜索命令" class="h-8 w-full rounded-lg border border-[var(--border-hairline)] px-2 text-[13px]" @input="paletteIndex = 0" @keydown="paletteKey" />
+      <button v-for="(entry, index) in paletteChoices" :key="entry.id" type="button" class="mt-1 block w-full rounded-lg px-2 py-1.5 text-left text-[13px]" :class="{ 'bg-[var(--bg-subtle)]': paletteIndex === index }" @click="executePalette(entry.id)">{{ entry.label }}</button>
+      <p v-if="!paletteChoices.length" class="mt-2 text-[12px] text-[var(--text-secondary)]">没有匹配的命令。</p>
+    </Modal>
   </div>
   <div
     v-else
