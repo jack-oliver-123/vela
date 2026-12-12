@@ -344,7 +344,7 @@ describe('VelaRuntime repository trust', () => {
     writeFileSync(join(sourceModules, 'sentinel.txt'), 'shared source');
     writeFileSync(join(root, 'frontend', '应用.local'), 'copy this');
     writeFileSync(join(root, 'frontend', 'unlisted.secret'), 'do not copy');
-    writeFileSync(join(root, '.gitignore'), 'node_modules/\n*.local\n');
+    writeFileSync(join(root, '.gitignore'), 'node_modules\n*.local\n');
     await runGit(root, ['add', '.gitignore']);
     await runGit(root, ['commit', '-m', 'ignore local files']);
     writeFileSync(join(root, '.vela.local.yaml'), 'worktree:\n  sharedDirectories: [frontend/node_modules]\n  copyFiles: ["frontend/**/*.local"]\n');
