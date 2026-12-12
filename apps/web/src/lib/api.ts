@@ -1,17 +1,23 @@
 import type {
+  AgentDiagnostics,
   Checkpoint,
   CreateRepositoryRequest,
   CreateTaskRequest,
   DiffResponse,
   HealthResponse,
+  JsonValue,
   PermissionChoice,
+  PromptRequest,
   Repository,
+  RepositoryConfigPreview,
   Task,
   TypedNormalizedEvent,
+  WorkspaceDiscovery,
 } from '@vela/protocol';
-import { authHeaders } from './auth';
+import { authHeaders, authToken, renewRejectedToken } from './auth';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, retryAuth = true): Promise<T> {
+  const supplied = authToken();
   const response = await fetch(path, {
     ...init,
     mode: 'same-origin',
@@ -22,6 +28,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
+  if (response.status === 401 && supplied && retryAuth) {
+    await renewRejectedToken(supplied);
+    return request<T>(path, init, false);
+  }
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
     try {
@@ -39,8 +49,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<HealthResponse>('/api/v1/health'),
   repos: () => request<Repository[]>('/api/v1/repos'),
+  agent: () => request<AgentDiagnostics>('/api/v1/agent'),
+  config: (id: string) => request<RepositoryConfigPreview>(`/api/v1/repos/${id}/config`),
+  worktrees: (id: string) => request<WorkspaceDiscovery[]>(`/api/v1/repos/${id}/worktrees`),
   addRepo: (input: CreateRepositoryRequest) =>
-    request<{ repoId: string; needsTrust: boolean; configHash: string; configPaths: string[] }>(
+    request<RepositoryConfigPreview>(
       '/api/v1/repos',
       { method: 'POST', body: JSON.stringify(input) },
     ),
@@ -55,16 +68,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  prompt: (taskId: string, prompt: string) =>
+  findFiles: (taskId: string, query: string) => request<string[]>(`/api/v1/tasks/${taskId}/files?q=${encodeURIComponent(query)}`),
+  prompt: (taskId: string, prompt: string | PromptRequest) =>
     request<Task>(`/api/v1/tasks/${taskId}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(typeof prompt === 'string' ? { prompt } : prompt),
     }),
   cancel: (taskId: string) =>
     request<Task>(`/api/v1/tasks/${taskId}/cancel`, { method: 'POST' }),
+  markRead: (taskId: string) => request<Task>(`/api/v1/tasks/${taskId}/read`, { method: 'POST' }),
   remove: (taskId: string) =>
     request<void>(`/api/v1/tasks/${taskId}`, { method: 'DELETE' }),
   diff: (taskId: string) => request<DiffResponse>(`/api/v1/tasks/${taskId}/diff`),
+  diffList: (taskId: string) => request<DiffResponse>(`/api/v1/tasks/${taskId}/diff?metadata=true`),
+  diffFile: (taskId: string, path: string) =>
+    request<DiffResponse>(`/api/v1/tasks/${taskId}/diff?path=${encodeURIComponent(path)}`),
   checkpoints: (taskId: string) =>
     request<Checkpoint[]>(`/api/v1/tasks/${taskId}/checkpoints`),
   rollback: (taskId: string, checkpointId: string) =>
@@ -92,6 +110,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision, note }),
     }),
+  respond: (reqId: string, answers: JsonValue) =>
+    request<void>(`/api/v1/elicitations/${reqId}/respond`, { method: 'POST', body: JSON.stringify({ answers }) }),
   events: (taskId: string, afterSeq: number) =>
     request<TypedNormalizedEvent[]>(
       `/api/v1/tasks/${taskId}/events?after_seq=${afterSeq}`,

@@ -38,10 +38,18 @@ export type RenderItem =
       payload: EventPayloadMap['verify.result'];
     };
 
+const projections = new WeakMap<TypedNormalizedEvent[], { items: RenderItem[]; index: Map<string, number>; consumed: number; snapshot: RenderItem[] }>();
+
 function buildItems(events: TypedNormalizedEvent[]): RenderItem[] {
-  const items: RenderItem[] = [];
-  const index = new Map<string, number>();
-  for (const event of events) {
+  let projection = projections.get(events);
+  if (!projection || projection.consumed > events.length) {
+    projection = { items: [], index: new Map(), consumed: 0, snapshot: [] };
+    projections.set(events, projection);
+  }
+  if (projection.consumed === events.length) return projection.snapshot;
+  const { items, index } = projection;
+  for (; projection.consumed < events.length; projection.consumed++) {
+    const event = events[projection.consumed]!;
     if (event.kind === 'message.delta') {
       const previous = items.at(-1);
       if (
@@ -100,6 +108,13 @@ function buildItems(events: TypedNormalizedEvent[]): RenderItem[] {
       continue;
     }
     if (event.kind === 'elicitation.request') {
+      const position = index.get(event.payload.reqId);
+      const current = position === undefined ? undefined : items[position];
+      if (current?.type === 'elicitation') {
+        current.payload = event.payload;
+        continue;
+      }
+      index.set(event.payload.reqId, items.length);
       items.push({
         type: 'elicitation',
         id: event.payload.reqId,
@@ -108,14 +123,23 @@ function buildItems(events: TypedNormalizedEvent[]): RenderItem[] {
       continue;
     }
     if (event.kind === 'verify.result') {
+      const id = event.payload.runId ? `${event.payload.runId}:${event.payload.stepIndex}` : `verify-${event.seq}`;
+      const position = index.get(id);
+      const current = position === undefined ? undefined : items[position];
+      if (current?.type === 'verify') {
+        current.payload = event.payload;
+        continue;
+      }
+      index.set(id, items.length);
       items.push({
         type: 'verify',
-        id: `verify-${event.seq}`,
+        id,
         payload: event.payload,
       });
     }
   }
-  return items;
+  projection.snapshot = items.slice();
+  return projection.snapshot;
 }
 
 export const useSessionStore = defineStore('session', {
@@ -123,16 +147,6 @@ export const useSessionStore = defineStore('session', {
     itemsFor() {
       const runtime = useRuntimeStore();
       return (taskId: string) => buildItems(runtime.eventsFor(taskId));
-    },
-    latestApproval() {
-      const runtime = useRuntimeStore();
-      return (taskId: string) => {
-        const items = buildItems(runtime.eventsFor(taskId));
-        return [...items].reverse().find(
-          (item): item is Extract<RenderItem, { type: 'approval' }> =>
-            item.type === 'approval' && !item.decision,
-        ) ?? null;
-      };
     },
   },
 });

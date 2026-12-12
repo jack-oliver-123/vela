@@ -12,6 +12,7 @@ isolation:
     WEB_PORT: { base: 15173 }
   env:
     VITE_VELAD_URL: "http://127.0.0.1:${VELAD_PORT}"
+    DB_SCHEMA: "vela_${VELA_TASK_ID}"
 
 verify:
   fast:

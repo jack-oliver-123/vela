@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import type { CreateTaskRequest, Repository, Task } from '@vela/protocol';
+import type { CreateTaskRequest, Repository, RepositoryConfigPreview, Task } from '@vela/protocol';
 import { api } from '../lib/api';
 
 export const useWorkspaceStore = defineStore('workspace', {
@@ -7,12 +7,7 @@ export const useWorkspaceStore = defineStore('workspace', {
     repos: [] as Repository[],
     tasks: [] as Task[],
     activeTaskId: null as string | null,
-    pendingRepo: null as {
-      repoId: string;
-      configHash: string;
-      needsTrust: boolean;
-      configPaths: string[];
-    } | null,
+    pendingRepo: null as RepositoryConfigPreview | null,
     loading: false,
     error: '',
   }),
@@ -41,10 +36,10 @@ export const useWorkspaceStore = defineStore('workspace', {
         this.loading = false;
       }
     },
-    async addRepo(path: string) {
+    async addRepo(path: string, defaultBaseRef?: string) {
       this.error = '';
       try {
-        this.pendingRepo = await api.addRepo({ path });
+        this.pendingRepo = await api.addRepo({ path, defaultBaseRef });
         if (!this.pendingRepo.needsTrust) {
           await this.refresh();
         }
@@ -56,9 +51,15 @@ export const useWorkspaceStore = defineStore('workspace', {
     },
     async trustPendingRepo() {
       if (!this.pendingRepo) return;
-      await api.trustRepo(this.pendingRepo.repoId, this.pendingRepo.configHash);
-      this.pendingRepo = null;
-      await this.refresh();
+      const { repoId, configHash } = this.pendingRepo;
+      try {
+        await api.trustRepo(repoId, configHash);
+        this.pendingRepo = null;
+        await this.refresh();
+      } catch (error) {
+        this.error = (error as Error).message;
+        this.pendingRepo = await api.config(repoId).catch(() => this.pendingRepo);
+      }
     },
     async createTask(input: CreateTaskRequest) {
       this.error = '';
@@ -74,10 +75,16 @@ export const useWorkspaceStore = defineStore('workspace', {
     },
     selectTask(id: string) {
       this.activeTaskId = id;
+      if (this.tasks.find((task) => task.id === id)?.unreadAttention) {
+        void api.markRead(id).then((task) => this.updateTask(task)).catch((error: Error) => { this.error = error.message; });
+      }
     },
-    applyState(taskId: string, nextState: Task['state']) {
+    applyState(taskId: string, nextState: Task['state'], unreadAttention?: number) {
       const task = this.tasks.find((item) => item.id === taskId);
-      if (task) task.state = nextState;
+      if (task) {
+        task.state = nextState;
+        if (unreadAttention !== undefined) task.unreadAttention = unreadAttention;
+      }
     },
     updateTask(task: Task) {
       const index = this.tasks.findIndex((item) => item.id === task.id);

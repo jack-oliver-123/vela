@@ -1,5 +1,4 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runGit, tryRunGit } from './git.js';
 
@@ -17,13 +16,18 @@ function checkpointRef(taskId: string, turnIndex: number): string {
   return `refs/vela/checkpoints/${taskId}/${turnIndex}`;
 }
 
+async function makeTemporaryIndexDirectory(worktreePath: string): Promise<string> {
+  const gitDir = (await runGit(worktreePath, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  return mkdtempSync(join(gitDir, 'vela-index-'));
+}
+
 export async function createCheckpoint(options: {
   worktreePath: string;
   taskId: string;
   turnIndex: number;
   summary?: string;
 }): Promise<CreatedCheckpoint> {
-  const tempIndex = mkdtempSync(join(tmpdir(), 'vela-index-'));
+  const tempIndex = await makeTemporaryIndexDirectory(options.worktreePath);
   const indexFile = join(tempIndex, 'index');
   const env = { GIT_INDEX_FILE: indexFile };
   try {
@@ -80,7 +84,13 @@ export async function rollbackCheckpoint(options: {
     options.gitRef,
   ]);
   const commitOid = commit.stdout.trim();
-  await runGit(options.worktreePath, ['clean', '-fd']);
-  await runGit(options.worktreePath, ['read-tree', '--reset', '-u', commitOid]);
-  return commitOid;
+  const tempIndex = await makeTemporaryIndexDirectory(options.worktreePath);
+  const env = { GIT_INDEX_FILE: join(tempIndex, 'index') };
+  try {
+    await runGit(options.worktreePath, ['add', '-A'], { env });
+    await runGit(options.worktreePath, ['read-tree', '--reset', '-u', commitOid], { env });
+    return commitOid;
+  } finally {
+    rmSync(tempIndex, { recursive: true, force: true });
+  }
 }

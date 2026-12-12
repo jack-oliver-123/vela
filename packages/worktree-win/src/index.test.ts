@@ -91,6 +91,17 @@ describe('worktree-win ports', () => {
 });
 
 describe('worktree-win diff and checkpoint', () => {
+  it('defers large files but includes the last hunk in the explicitly requested patch', async () => {
+    const root = await initRepo();
+    writeFileSync(join(root, '大文件.txt'), `${'line\r\n'.repeat(2020)}末尾\r\n`);
+    const listing = await getDiff(root, 'HEAD', { metadata: true });
+    expect(listing.files[0]).toMatchObject({ truncated: true, patch: '' });
+    const selected = await getDiff(root, 'HEAD', { path: '大文件.txt' });
+    expect(selected.files[0]).toMatchObject({ truncated: false, additions: 2021 });
+    expect(selected.files[0]?.patch).toContain('+末尾');
+    expect((await getDiff(root, 'HEAD', { path: '../outside' })).files).toEqual([]);
+  });
+
   it('captures tracked and untracked changes, then restores a checkpoint', async () => {
     const repo = await initRepo();
     writeFileSync(join(repo, 'README.md'), '# test\nchanged\n');
@@ -109,11 +120,31 @@ describe('worktree-win diff and checkpoint', () => {
       summary: 'before edits',
     });
     writeFileSync(join(repo, 'README.md'), '# test\nafter\n');
+    await runGit(repo, ['add', 'README.md']);
+    const index = (await runGit(repo, ['ls-files', '--stage', '-z'])).stdout;
+    writeFileSync(join(repo, 'later.txt'), 'created after checkpoint\n');
     await rollbackCheckpoint({ worktreePath: repo, gitRef: checkpoint.gitRef });
+    expect((await runGit(repo, ['ls-files', '--stage', '-z'])).stdout).toBe(index);
     const restored = await getDiff(repo, 'HEAD');
+    expect(restored.files.map((file) => file.path)).not.toContain('later.txt');
     expect(restored.files.find((file) => file.path === 'README.md')?.patch).toContain(
       'changed',
     );
+  });
+
+  it('loads selected UTF-8 paths on demand for tracked and untracked files', async () => {
+    const root = await initRepo();
+    writeFileSync(join(root, '中文 空格.txt'), '第一行\r\n第二行\r\n');
+    await runGit(root, ['add', '.']);
+    await runGit(root, ['commit', '-m', '中文']);
+    writeFileSync(join(root, '中文 空格.txt'), '第一行\r\n有变化\r\n');
+    writeFileSync(join(root, '新增.txt'), '正文\r\n');
+    const metadata = await getDiff(root, 'HEAD', { metadata: true });
+    expect(metadata.files.map((file) => [file.path, file.patch])).toEqual([['中文 空格.txt', ''], ['新增.txt', '']]);
+    const selected = await getDiff(root, 'HEAD', { path: '新增.txt' });
+    expect(selected.files).toEqual([expect.objectContaining({ path: '新增.txt', additions: 1 })]);
+    expect(selected.files[0]?.patch).toContain('+正文');
+    expect(selected.files[0]?.patch).not.toContain('\r');
   });
 });
 

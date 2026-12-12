@@ -40,8 +40,9 @@ export function containedPath(root: string, target: string): string {
     const rel = relative(parent, candidate);
     return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
   };
-  if (!inside(root, path) || /(^|[\\/])(?:\.git|\.ssh)([\\/]|$)/i.test(relative(root, path))
-    || (process.platform === 'win32' && relative(root, path).includes(':'))) {
+  const protectedPath = (relativePath: string) => /(^|[\\/])(?:\.git|\.ssh)([\\/]|$)/i.test(relativePath)
+    || (process.platform === 'win32' && (relativePath.includes(':') || relativePath.split(/[\\/]/).some((part) => /[. ]$/.test(part))));
+  if (!inside(root, path) || protectedPath(relative(root, path))) {
     throw new Error('Path is outside the permitted workspace files');
   }
   let candidate = path;
@@ -54,7 +55,7 @@ export function containedPath(root: string, target: string): string {
       candidate = dirname(candidate);
       continue;
     }
-    if (!inside(actualRoot, actual) || /(^|[\\/])(?:\.git|\.ssh)([\\/]|$)/i.test(relative(actualRoot, actual))) {
+    if (!inside(actualRoot, actual) || protectedPath(relative(actualRoot, actual))) {
       throw new Error('Path resolves outside the permitted workspace files');
     }
     return resolve(actual, relative(candidate, path));
@@ -64,7 +65,7 @@ export function containedPath(root: string, target: string): string {
 function builtInDeny(action: PolicyAction): Omit<PolicyEvaluation, 'actionPattern' | 'autoAllowed'> | null {
   const target = action.target.replaceAll('\\', '/');
   if (
-    action.kind === 'shell' &&
+    (action.kind === 'shell' || action.kind === 'git') &&
     /\bgit\s+push\b[^\n]*(--force(?:-with-lease)?|-f)\b/i.test(target)
   ) {
     return {
@@ -73,6 +74,9 @@ function builtInDeny(action: PolicyAction): Omit<PolicyEvaluation, 'actionPatter
       ruleName: 'L3_FORCE_PUSH',
       reason: '强制推送会改写远程历史，属于不可放行的 L3 红线。',
     };
+  }
+  if (action.kind === 'shell' && /(?:^|[;&|])\s*rm\s+-(?:rf|fr)\s+(?:[a-z]:)?\/(?:\*|\s|$)/i.test(target)) {
+    return { decision: 'Deny', riskLevel: 'L3', ruleName: 'L3_ROOT_REMOVAL', reason: '禁止递归删除根目录。' };
   }
   if (
     action.kind === 'fs.write' &&
@@ -150,10 +154,11 @@ export function evaluatePolicy(options: {
     };
   }
 
-  if (
-    options.sandboxTier === 'readOnly' &&
-    (options.action.kind === 'fs.write' || options.action.kind === 'shell')
-  ) {
+  const command = options.action.target.trim();
+  const readOnlyGit = (options.action.kind === 'git' || (options.action.kind === 'shell' && command.startsWith('git ')))
+    && /^(?:git )?(?:status|diff|log|branch --show-current)(?: --(?:short|stat|oneline))?$/.test(command);
+  const readOnly = options.action.kind === 'fs.read' || readOnlyGit;
+  if (options.sandboxTier === 'readOnly' && !readOnly) {
     return {
       decision: 'Deny',
       riskLevel: 'L2',
@@ -164,7 +169,7 @@ export function evaluatePolicy(options: {
     };
   }
 
-  if (options.action.kind === 'fs.read' || options.action.kind === 'git') {
+  if (!operator && readOnly) {
     return {
       decision: 'Allow',
       riskLevel: 'L0',
@@ -175,7 +180,8 @@ export function evaluatePolicy(options: {
     };
   }
 
-  if (!operator && options.action.kind === 'fs.write' && options.grants(actionPattern)) {
+  const localCommand = options.action.kind === 'shell' && /^(?:pnpm|npm run) (?:test|build|typecheck|lint)$|^mvn (?:test|test-compile|compile)$/.test(command);
+  if (!operator && (options.action.kind === 'fs.write' || localCommand) && options.grants(actionPattern)) {
     return {
       decision: 'Allow',
       riskLevel: 'L1',
@@ -208,7 +214,7 @@ export function evaluatePolicy(options: {
     };
   }
 
-  if (options.action.kind === 'http' || options.action.kind === 'shell') {
+  if (options.action.kind === 'http' || options.action.kind === 'git' || (options.action.kind === 'shell' && !localCommand)) {
     return {
       decision: 'Ask',
       riskLevel: 'L2',

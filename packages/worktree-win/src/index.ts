@@ -5,4 +5,4 @@ export * from './worktree.js';
 export * from './diff.js';
 export * from './checkpoint.js';
 
-export const WORKTREE_WIN_VERSION = '0.1.1001';
+export { VELA_VERSION as WORKTREE_WIN_VERSION } from '@vela/protocol';

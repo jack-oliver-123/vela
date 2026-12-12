@@ -10,7 +10,7 @@ const task: Task = {
   unreadAttention: 0, createdAt: 1, updatedAt: 1,
 };
 const health: HealthResponse = {
-  ok: true, version: '0.1.1001', protocolVersion: 'vela/v1', pid: 1, port: 47810, startedAt: 1, eventSeq: 0,
+  ok: true, version: '0.1.1002', protocolVersion: 'vela/v1', pid: 1, port: 47810, startedAt: 1, eventSeq: 3,
 };
 const diff: DiffResponse = {
   baseRef: 'main', additions: 2, deletions: 1,
@@ -52,12 +52,17 @@ class SocketStub {
 
 const fetchMock = vi.fn(async (path: string, _init?: RequestInit): Promise<Response> => {
   switch (path) {
+    case '/': return new Response('<meta name="vela-bootstrap" content="fresh-nonce">');
     case '/api/v1/bootstrap': return Response.json({ token: 'test-token' });
     case '/api/v1/repos': return Response.json([repo]);
     case '/api/v1/tasks': return Response.json([task]);
     case '/api/v1/health': return Response.json(health);
-    case `/api/v1/tasks/${task.id}/diff`: return Response.json(diff);
+    case `/api/v1/tasks/${task.id}/diff?metadata=true`: return Response.json(diff);
+    case `/api/v1/tasks/${task.id}/diff?path=src%2Findex.ts`: return Response.json({ ...diff, files: [diff.files[0]] });
+    case `/api/v1/tasks/${task.id}/diff?path=notes.txt`: return Response.json({ ...diff, files: [diff.files[1]] });
     case `/api/v1/tasks/${task.id}/checkpoints`: return Response.json([]);
+    case `/api/v1/tasks/${task.id}/files?q=src`: return Response.json(['src/index.ts']);
+    case `/api/v1/tasks/${task.id}/prompt`: return Response.json({ ...task, state: 'READY_FOR_REVIEW' });
     case '/api/v1/permissions/perm-1/decide': return new Response(null, { status: 204 });
     default: throw new Error(`Unexpected fetch: ${path}`);
   }
@@ -101,6 +106,51 @@ afterEach(() => {
 });
 
 describe('web entry', () => {
+  it('keeps slash commands local, attaches pasted text and resolves a selected @ file', async () => {
+    const socket = await startApp();
+    socket.receive({ type: 'event', event: { ...eventBase, seq: 1, kind: 'task.state_changed',
+      payload: { prevState: 'WORKING', nextState: 'READY_FOR_REVIEW', reason: 'finished' } } });
+    socket.receive({ type: 'sync.complete', latest_seq: 1 });
+    const composer = document.querySelector('textarea')!;
+    const type = (text: string) => {
+      composer.value = text;
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const send = () => composer.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter', ctrlKey: true }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain('待审查'));
+    type('/help');
+    send();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('本地命令：/diff'));
+    expect(fetchMock.mock.calls.some(([path]) => path.endsWith('/prompt'))).toBe(false);
+    type('审查 @src');
+    await vi.waitFor(() => button('src/index.ts')).then((element) => element.click());
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { files: [new File(['data'], 'notes.txt', { type: 'text/plain' })] } });
+    composer.dispatchEvent(paste);
+    await vi.waitFor(() => expect(document.body.textContent).toContain('notes.txt ×'));
+    send();
+    const posted = fetchMock.mock.calls.find(([path]) => path.endsWith('/prompt'));
+    expect(JSON.parse(String(posted?.[1]?.body))).toEqual({ prompt: '审查', references: ['src/index.ts'],
+      attachments: [{ name: 'notes.txt', mimeType: 'text/plain', data: 'ZGF0YQ==' }] });
+  });
+  it('reacquires production bootstrap on daemon token rotation without a browser reload', async () => {
+    const socket = await startApp();
+    socket.receive({ type: 'events', events: replay });
+    socket.receive({ type: 'sync.complete', latest_seq: 3 });
+    fetchMock.mockImplementationOnce(async () => new Response(null, { status: 401 }));
+    fetchMock.mockImplementationOnce(async () => new Response('<meta name="vela-bootstrap" content="rotated-nonce">'));
+    fetchMock.mockImplementationOnce(async () => Response.json({ token: 'rotated-token' }));
+    vi.useFakeTimers();
+    socket.onclose?.();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = SocketStub.connections.at(-1);
+    expect(replacement).not.toBe(socket);
+    expect(replacement?.protocols).toEqual(['vela', 'token.rotated-token']);
+    expect(new URL(replacement!.url).searchParams.get('after_seq')).toBe('3');
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/bootstrap', expect.objectContaining({ body: '{"nonce":"rotated-nonce"}' }));
+    expect(JSON.stringify({ ...localStorage })).not.toContain('rotated-token');
+  });
+
   it('replays transcript and task state from zero on reload, then reconnects from the in-memory cursor', async () => {
     localStorage.setItem('vela:last_seq', '99');
     const socket = await startApp();
@@ -213,5 +263,6 @@ describe('web entry', () => {
       return current;
     });
     expect(socket.protocols).toEqual(['vela', 'token.test-token']);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/bootstrap', expect.objectContaining({ body: '{"nonce":"fresh-nonce"}' }));
   });
 });

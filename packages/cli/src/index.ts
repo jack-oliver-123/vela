@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, openSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { VELA_VERSION } from '@vela/protocol';
 import {
   databasePath,
   lockPath,
@@ -12,7 +13,7 @@ import {
   velaHome,
 } from '../../velad/src/lock.js';
 
-export const CLI_VERSION = '0.1.1001';
+export const CLI_VERSION = VELA_VERSION;
 
 /**
  * Bundled CJS builds have no `import.meta.url`; the CLI must stay importable

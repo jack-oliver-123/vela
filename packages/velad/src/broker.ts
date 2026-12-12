@@ -58,7 +58,7 @@ export class ApprovalBroker {
       const timer = setTimeout(() => {
         this.elicitations.delete(reqId);
         onTimeout();
-        reject(new Error('Elicitation timed out'));
+        resolve(null);
       }, timeoutMs);
       timer.unref?.();
       this.elicitations.set(reqId, { resolve, reject, timer });

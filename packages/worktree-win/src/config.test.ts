@@ -26,6 +26,10 @@ function configRoot(main?: string, local?: string): string {
 }
 
 describe('worktree-win config trust hash', () => {
+  it.each(['CLAUDE_CODE_EXECUTABLE', 'anthropic_base_url', 'NODE_OPTIONS', 'Path', 'VELA_AGENT_ARGS'])('rejects runtime overrides in task isolation: %s', (name) => {
+    const root = configRoot(`isolation:\n  env:\n    ${name}: override\n`);
+    expect(() => loadConfig(root)).toThrow(/Invalid task environment variable/);
+  });
   it('changes when an unknown execution-bearing key is added', () => {
     const root = configRoot('version: 1\n');
     const before = loadConfig(root).hash;

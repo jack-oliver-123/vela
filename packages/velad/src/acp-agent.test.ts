@@ -59,6 +59,40 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
 }
 
 describe('AcpAgent', () => {
+  it('negotiates ACP v2 and waits for idle state before finishing a restored turn', async () => {
+    const { callbacks, deltas } = makeCallbacks();
+    const launch = defaultAgentLaunch();
+    const agent = new AcpAgent({ ...launch, preferredProtocol: 2, args: [...launch.args, '--acp-v2'] }, callbacks);
+    agents.push(agent);
+    const cwd = tempCwd();
+    expect(await agent.inspect(cwd)).toMatchObject({ available: true, protocolVersion: 2, canRestore: true });
+    const result = await agent.start({
+      cwd, externalSessionId: 'mock-v2-session', systemPrompt: '恢复规则', additionalDirectories: [cwd],
+      mcpServers: [{ type: 'stdio', name: 'test', command: process.execPath, args: [] }],
+    });
+    expect(result).toMatchObject({ sessionId: 'mock-v2-session', protocolVersion: 2, restored: true });
+    await expect(agent.prompt('验证中文输出')).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(deltas).toEqual(['V2 回复：验证中文输出']);
+  }, 20_000);
+
+  it('restores an ACP session with explicit context instead of replaying its transcript', async () => {
+    const { callbacks, deltas } = makeCallbacks();
+    const agent = new AcpAgent(defaultAgentLaunch(), callbacks);
+    agents.push(agent);
+    const cwd = tempCwd();
+    const started = await agent.start({ cwd });
+    await agent.stop();
+    const restored = await agent.start({
+      cwd, externalSessionId: started.sessionId, systemPrompt: '恢复断言', additionalDirectories: [cwd],
+      mcpServers: [{ type: 'stdio', name: 'test', command: 'unused', args: [] }],
+    });
+    expect(restored).toMatchObject({ sessionId: started.sessionId, restored: true, systemPromptApplied: true });
+    expect(deltas).toEqual([]);
+    await agent.prompt('恢复后的新消息', 'turn-2');
+    expect(deltas.join('')).toContain('恢复后的新消息');
+    expect(deltas.join('')).not.toContain('历史回放占位');
+  }, 20_000);
+
   it('initializes a real child process, streams UTF-8 deltas, and reports tool events', async () => {
     const { callbacks, deltas, toolCalls, toolResults } = makeCallbacks();
     const agent = new AcpAgent(defaultAgentLaunch(), callbacks);
