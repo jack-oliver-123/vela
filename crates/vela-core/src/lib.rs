@@ -1,12 +1,19 @@
+mod acp;
 mod agent;
+mod archive;
 mod jobs;
+pub mod kernel;
+pub mod mcp;
+mod queue;
+mod terminal;
 pub mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -14,13 +21,16 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
 use workspace::{git, Config, Ports};
 
+pub use acp::run_fixture;
 pub use agent::run_mock_agent;
 pub use jobs::{verify, Work};
+pub use mcp::run_fixture as run_mcp_fixture;
+pub use terminal::process_alive;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn home() -> Result<PathBuf> {
@@ -40,6 +50,19 @@ fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+fn json_column<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub id: String,
@@ -57,11 +80,49 @@ pub struct Task {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
-    pub slot: u16,
+    pub slot: Option<u16>,
     pub ports: Ports,
     pub managed: bool,
     pub engine: String,
     pub updated: i64,
+    pub accepting_prompts: bool,
+    pub terminal_open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Engine {
+    pub id: String,
+    pub name: String,
+    pub command: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub status: String,
+    pub protocol: Option<u64>,
+    pub version: Option<String>,
+    pub digest: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct McpServer {
+    pub id: String,
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub preset: String,
+    pub status: String,
+    pub protocol: Option<String>,
+    pub digest: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct McpTemplate {
+    pub preset: String,
+    pub name: String,
+    pub command: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub note: String,
 }
 
 #[derive(Clone, Debug)]
@@ -89,8 +150,26 @@ struct Pending {
 
 #[derive(Default)]
 struct Active {
+    turn: String,
+    mcp: Option<Arc<Mutex<std::process::Child>>>,
+    steering: HashMap<String, String>,
     work: Option<Box<dyn Work>>,
     pending: Option<Pending>,
+    queued: queue::FollowUps,
+}
+
+impl Active {
+    fn reject_steers(&self, db: &Connection, task: &str, reason: &str) -> Result<()> {
+        for request in self.steering.keys() {
+            append(
+                db,
+                task,
+                "prompt.steer_rejected",
+                json!({"turnId":self.turn,"steerId":request,"reason":reason}),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Core {
@@ -98,6 +177,7 @@ pub struct Core {
     home: PathBuf,
     db: Mutex<Connection>,
     active: Mutex<HashMap<String, Active>>,
+    terminals: Mutex<HashMap<String, terminal::Terminal>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
 }
@@ -125,6 +205,10 @@ fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<
 
 impl Core {
     pub fn open(home: PathBuf) -> Result<Arc<Self>> {
+        Self::open_with_probe(home, false)
+    }
+
+    pub fn open_with_probe(home: PathBuf, _prefer_profile: bool) -> Result<Arc<Self>> {
         fs::create_dir_all(&home)?;
         let lock = File::options()
             .create(true)
@@ -133,12 +217,49 @@ impl Core {
             .write(true)
             .open(home.join("native.lock"))?;
         lock.try_lock().context("Vela 已在运行，请从托盘恢复")?;
-        let mut db = Connection::open(home.join("native.db"))?;
+        let db = Connection::open(home.join("native.db"))?;
         db.execute_batch(include_str!("../../../packages/velad/sql/001_init.sql"))?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='env_json')", [], |row| row.get::<_, bool>(0))? {
+            db.execute("ALTER TABLE engine_profiles ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'", [])?;
+        }
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='adapter_version')", [], |row| row.get::<_, bool>(0))? {
+            db.execute("ALTER TABLE engine_profiles ADD COLUMN adapter_version TEXT", [])?;
+        }
+        db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
+        Self::seed_engine_profiles(&db, &home)?;
+        let core = Arc::new(Self {
+            _lock: lock,
+            home,
+            db: Mutex::new(db),
+            active: Mutex::default(),
+            terminals: Mutex::default(),
+            revision: AtomicU64::new(1),
+            workspace_lock: Mutex::new(()),
+        });
+        core.recover_archives()?;
+        let mut db = core.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM session_grants", [])?;
-        let interrupted = tx.prepare("SELECT id FROM tasks WHERE slot IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let interrupted = tx
+            .prepare("SELECT id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         for task in interrupted {
+            let steering = tx.prepare(
+                "SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
+                 WHERE task_id=?1 AND kind='prompt.steer_requested'
+                 EXCEPT SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
+                 WHERE task_id=?1 AND kind IN ('prompt.steered','prompt.steer_rejected')"
+            )?.query_map([&task], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (turn, request) in steering {
+                append(
+                    &tx,
+                    &task,
+                    "prompt.steer_rejected",
+                    json!({"turnId":turn,"steerId":request,"reason":"进程中断，未收到引擎确认"}),
+                )?;
+            }
+            queue::recover(&tx, &task)?;
             let requests = tx.prepare("SELECT json_extract(payload_json,'$.reqId') FROM events WHERE task_id=?1 AND kind='permission.request' EXCEPT SELECT json_extract(payload_json,'$.reqId') FROM events WHERE task_id=?1 AND kind='permission.decision'")?.query_map([&task],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for request in requests {
                 append(
@@ -157,14 +278,8 @@ impl Core {
             transition(&tx, &task, "READY_FOR_REVIEW", "任务中断")?;
         }
         tx.commit()?;
-        Ok(Arc::new(Self {
-            _lock: lock,
-            home,
-            db: Mutex::new(db),
-            active: Mutex::default(),
-            revision: AtomicU64::new(1),
-            workspace_lock: Mutex::new(()),
-        }))
+        drop(db);
+        Ok(core)
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -174,6 +289,70 @@ impl Core {
         self.active
             .lock()
             .map_err(|_| anyhow::anyhow!("运行时锁异常"))
+    }
+
+    pub(crate) fn active_turn(&self, task: &str) -> Option<String> {
+        self.active()
+            .ok()?
+            .get(task)
+            .map(|entry| entry.turn.clone())
+    }
+
+    pub(crate) fn external_session(&self, task: &str) -> Result<Option<String>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT external_session_id FROM sessions WHERE task_id=?",
+                [task],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    fn prior_transcript(&self, task: &str, turn: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk')
+             FROM events WHERE task_id=? AND kind='message.delta'
+             AND json_extract(payload_json,'$.turnId') IS NOT ?2
+             AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([task, turn], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn record_usage(
+        &self,
+        task: &str,
+        turn: &str,
+        budget: &kernel::TurnBudget,
+    ) -> Result<()> {
+        let active = self.active()?;
+        ensure!(
+            active.get(task).is_some_and(|entry| entry.turn == turn),
+            "用量轮次已失效"
+        );
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let source = if budget.measured {
+            "model-jsonl"
+        } else {
+            "vela-builtin-estimate"
+        };
+        tx.execute(
+            "INSERT INTO usage_ledger(task_id,session_id,engine_id,model_id,fresh_input_tokens,cached_input_tokens,output_tokens,created_at) VALUES(?1,'session-'||?1,?2,?3,?4,?5,?6,?7)",
+            params![task, kernel::ENGINE_ID, source, budget.input - budget.cached, budget.cached, budget.output, now()],
+        )?;
+        append(
+            &tx,
+            task,
+            "kernel.usage",
+            json!({"turnId":turn,"source":source,"input":budget.input,"cached":budget.cached,"output":budget.output}),
+        )?;
+        tx.commit()?;
+        self.changed();
+        Ok(())
     }
     fn workspace_lock(&self) -> Result<MutexGuard<'_, ()>> {
         self.workspace_lock
@@ -215,6 +394,616 @@ impl Core {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn engines(&self) -> Result<Vec<Engine>> {
+        let mut engines = vec![Engine {
+            id: "mock-acp".into(),
+            name: "Vela 模拟引擎".into(),
+            command: None,
+            args: vec![],
+            status: "verified".into(),
+            protocol: Some(1),
+            version: Some(VERSION.into()),
+            digest: "builtin".into(),
+            reason: "内置模拟器，只验证协议与界面行为。".into(),
+            env: BTreeMap::new(),
+        }];
+        engines.insert(
+            0,
+            Engine {
+                id: kernel::ENGINE_ID.into(),
+                name: "Vela 自研内核".into(),
+                command: None,
+                args: vec![],
+                env: BTreeMap::new(),
+                status: "verified".into(),
+                protocol: None,
+                version: Some(VERSION.into()),
+                digest: "builtin".into(),
+                reason: "内置内核：稳定前缀、工具目录与任务工作区工具。".into(),
+            },
+        );
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT id,name,command,args_json,env_json,status,protocol_version,digest,reason,adapter_version FROM engine_profiles ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Engine {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                command: Some(PathBuf::from(row.get::<_, String>(2)?)),
+                args: json_column(row, 3)?,
+                env: json_column(row, 4)?,
+                status: row.get(5)?,
+                protocol: row.get(6)?,
+                digest: row.get(7)?,
+                reason: row.get(8)?,
+                version: row.get(9)?,
+            })
+        })?;
+        engines.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        Ok(engines)
+    }
+
+    fn seed_engine_profiles(db: &Connection, home: &Path) -> Result<()> {
+        let Some(node) = find_executable("node.exe").or_else(|| {
+            Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")).filter(|path| path.is_file())
+        }) else {
+            return Ok(());
+        };
+        Self::seed_claude(db, &node)?;
+        Self::seed_codex(db, home, &node)
+    }
+
+    fn seed_claude(db: &Connection, node: &Path) -> Result<()> {
+        let claude_root = || {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|path| path.join(".vela").join("acp").join("claude"))
+        };
+        let Some(root) = std::env::var_os("VELA_CLAUDE_ACP_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(claude_root())
+            .chain([PathBuf::from(r"C:\Tools\vela-claude")])
+            .find(|root| root.is_absolute() && root.join("node_modules").is_dir())
+        else {
+            return Ok(());
+        };
+        let adapter = root
+            .join("node_modules")
+            .join("@agentclientprotocol")
+            .join("claude-agent-acp")
+            .join("dist")
+            .join("index.js");
+        if !adapter.is_file() {
+            return Ok(());
+        }
+        let sdk = root
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-agent-sdk")
+            .join("sdk.mjs");
+        let executable = root
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-agent-sdk-win32-x64")
+            .join("claude.exe");
+        if !sdk.is_file() || !executable.is_file() {
+            return Ok(());
+        }
+        let args = vec![adapter.to_string_lossy().to_string()];
+        let env = json!({
+            "CLAUDE_CODE_EXECUTABLE": executable.to_string_lossy(),
+            "CLAUDE_AGENT_ACP_PROTOCOL": "v1"
+        });
+        Self::seed_profile(db, "claude-acp", "Claude Agent", node, &args, env)
+    }
+
+    fn seed_codex(db: &Connection, home: &Path, node: &Path) -> Result<()> {
+        let codex_root = std::env::var_os("VELA_CODEX_ACP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Tools\vela-codex"));
+        let codex_adapter = codex_root
+            .join("node_modules")
+            .join("@agentclientprotocol")
+            .join("codex-acp")
+            .join("dist")
+            .join("index.js");
+        if !codex_adapter.is_absolute() || !codex_adapter.is_file() {
+            return Ok(());
+        }
+        let codex_args = vec![codex_adapter.to_string_lossy().to_string()];
+        let codex_home = home.join("codex-home");
+        fs::create_dir_all(&codex_home)?;
+        let codex_env = serde_json::to_value(acp::codex_env(home))?;
+        Self::seed_profile(db, "codex-acp", "Codex Agent", node, &codex_args, codex_env)
+    }
+
+    fn seed_profile(
+        db: &Connection,
+        id: &str,
+        name: &str,
+        node: &Path,
+        args: &[String],
+        env: Value,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO engine_profiles(id,name,command,args_json,env_json,status,digest,reason,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'unverified','','等待准入探针',?6)
+             ON CONFLICT(id) DO UPDATE SET command=excluded.command,args_json=excluded.args_json,env_json=excluded.env_json,status='unverified',protocol_version=NULL,adapter_version=NULL,digest='',reason=excluded.reason,updated_at=excluded.updated_at
+             WHERE command<>excluded.command OR args_json<>excluded.args_json OR env_json<>excluded.env_json",
+            params![id, name, node.to_string_lossy(), serde_json::to_string(args)?, env.to_string(), now()],
+        )?;
+        Ok(())
+    }
+
+    fn engine(&self, id: &str) -> Result<Engine> {
+        self.engines()?
+            .into_iter()
+            .find(|engine| engine.id == id)
+            .with_context(|| format!("引擎不存在：{id}"))
+    }
+
+    fn engine_digest(command: &Path, args: &[String]) -> Result<String> {
+        Self::profile_digest("", command, args, &BTreeMap::new())
+    }
+
+    fn profile_digest(
+        id: &str,
+        command: &Path,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        ensure!(command.is_absolute() && command.is_file(), "程序路径无效");
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&(command, args, env))?);
+        let mut files = vec![command.to_owned()];
+        files.extend(
+            args.iter()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && path.is_file()),
+        );
+        if matches!(id, "claude-acp" | "codex-acp") {
+            let adapter = args.first().context("缺少 ACP 入口")?;
+            let modules = Path::new(adapter)
+                .ancestors()
+                .nth(4)
+                .context("无效的适配器路径")?;
+            ensure!(Path::new(adapter).is_file(), "找不到 ACP 入口");
+            files.push(
+                Path::new(adapter)
+                    .ancestors()
+                    .nth(2)
+                    .context("适配器目录无效")?
+                    .join("package.json"),
+            );
+            if id == "claude-acp" {
+                hash.update(serde_json::to_vec(&acp::claude_profile())?);
+                files.push(modules.join(r"@anthropic-ai\claude-agent-sdk\sdk.mjs"));
+                files.push(PathBuf::from(
+                    env.get("CLAUDE_CODE_EXECUTABLE")
+                        .context("缺少 Claude CLI")?,
+                ));
+            } else {
+                files.push(
+                    modules.join(
+                        r"@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
+                    ),
+                );
+            }
+        }
+        for path in files {
+            let mut file = File::open(&path)
+                .with_context(|| format!("无法打开程序组件 {}", path.display()))?;
+            hash.update(file.metadata()?.len().to_le_bytes());
+            std::io::copy(&mut file, &mut hash)?;
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    pub fn add_engine(&self, name: &str, command: &Path, args: &[String]) -> Result<String> {
+        self.add_engine_with_env(name, command, args, &BTreeMap::new())
+    }
+
+    pub fn add_engine_with_env(
+        &self,
+        name: &str,
+        command: &Path,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        ensure!(!name.trim().is_empty(), "引擎名称不能为空");
+        ensure!(
+            command.is_absolute() && command.is_file(),
+            "引擎命令必须是绝对文件路径"
+        );
+        ensure!(
+            args.iter().all(|arg| !arg.contains('\0')),
+            "参数包含非法字符"
+        );
+        let digest = Self::profile_digest("", command, args, env)?;
+        let id = format!("acp-{}", &id()[..8]);
+        self.db()?.execute(
+            "INSERT INTO engine_profiles(id,name,command,args_json,env_json,status,digest,reason,updated_at) VALUES(?1,?2,?3,?4,?5,'unverified',?6,'尚未运行准入探针',?7)",
+            params![id, name.trim(), command.to_string_lossy(), serde_json::to_string(args)?, serde_json::to_string(env)?, digest, now()],
+        )?;
+        self.changed();
+        Ok(id)
+    }
+
+    pub fn remove_engine(&self, id: &str) -> Result<()> {
+        ensure!(
+            id != "mock-acp" && id != kernel::ENGINE_ID,
+            "内置引擎不可删除"
+        );
+        self.db()?
+            .execute("DELETE FROM engine_profiles WHERE id=?", [id])?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn probe_engine(&self, id: &str) -> Result<Engine> {
+        let engine = self.engine(id)?;
+        if id == "mock-acp" || id == kernel::ENGINE_ID {
+            return Ok(engine);
+        }
+        let command = engine.command.context("引擎缺少命令")?;
+        let env = engine.env;
+        let before = Self::profile_digest(id, &command, &engine.args, &env)?;
+        ensure!(
+            matches!(id, "claude-acp" | "codex-acp") || before == engine.digest,
+            "引擎文件已变化，请重新注册"
+        );
+        self.db()?.execute(
+            "UPDATE engine_profiles SET status='unverified', reason='正在重新探针' WHERE id=?",
+            [id],
+        )?;
+        fs::create_dir_all(self.home.join("acp-probe"))?;
+        let probe_dir = tempfile::Builder::new()
+            .prefix("probe-")
+            .tempdir_in(self.home.join("acp-probe"))?;
+        let profile = if id == "claude-acp" {
+            Some(acp::claude_profile())
+        } else {
+            None
+        };
+        let installed = acp::installed_version(id, &engine.args)?;
+        let result = acp::probe(
+            &command,
+            &engine.args,
+            probe_dir.path(),
+            &env,
+            profile.as_ref(),
+            installed.as_deref(),
+        );
+        let after = Self::profile_digest(id, &command, &engine.args, &env)?;
+        ensure!(after == before, "探针期间引擎文件发生变化");
+        let (status, protocol, version, reason) = match result {
+            Ok(probe) => (
+                "verified",
+                Some(probe.protocol),
+                Some(probe.version.clone()),
+                format!(
+                    "{} {}；登录={}；{}；session={}；写入审批={}",
+                    probe.name,
+                    probe.version,
+                    probe.authentication,
+                    probe.detail,
+                    probe.session,
+                    probe.write_approval
+                ),
+            ),
+            Err(error) => ("failed", None, None, format!("{error:#}")),
+        };
+        self.db()?.execute(
+            "UPDATE engine_profiles SET status=?,protocol_version=?,adapter_version=?,reason=?,updated_at=?,digest=? WHERE id=?",
+            params![status, protocol, version, reason, now(), after, id],
+        )?;
+        self.changed();
+        self.engine(id)
+    }
+
+    pub fn mcp_servers(&self) -> Result<Vec<McpServer>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT id,name,command,args_json,preset,status,protocol_version,digest,reason FROM mcp_profiles ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(McpServer {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                command: PathBuf::from(row.get::<_, String>(2)?),
+                args: json_column(row, 3)?,
+                preset: row.get(4)?,
+                status: row.get(5)?,
+                protocol: row.get(6)?,
+                digest: row.get(7)?,
+                reason: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn mcp(&self, id: &str) -> Result<McpServer> {
+        self.mcp_servers()?
+            .into_iter()
+            .find(|server| server.id == id)
+            .context("MCP 服务器不存在")
+    }
+
+    pub fn mcp_templates(&self) -> Vec<McpTemplate> {
+        let (browser_command, mut browser_args) = match std::env::var_os("VELA_PLAYWRIGHT_CLI") {
+            Some(cli) => {
+                let cli = PathBuf::from(cli);
+                (
+                    find_executable("node.exe").filter(|_| cli.is_absolute() && cli.is_file()),
+                    vec![cli.to_string_lossy().into_owned()],
+                )
+            }
+            None => (
+                find_any(&["npx.exe", "npx.cmd"]),
+                vec!["-y".into(), "@playwright/mcp@0.0.82".into()],
+            ),
+        };
+        browser_args.extend(["--isolated".into(), "--headless".into(), "--sandbox".into()]);
+        if let Ok(browser) = std::env::var("PLAYWRIGHT_MCP_BROWSER") {
+            browser_args.extend(["--browser".into(), browser]);
+        }
+        vec![
+            McpTemplate {
+                preset: "serena".into(),
+                name: "Serena".into(),
+                command: find_executable("uvx.exe"),
+                args: vec![
+                    "--no-config".into(),
+                    "--from".into(),
+                    "serena-agent==2.1.0".into(),
+                    "serena".into(),
+                    "start-mcp-server".into(),
+                    "--context".into(),
+                    "ide".into(),
+                    "--project".into(),
+                    ".".into(),
+                    "--agent-interface".into(),
+                    "tools".into(),
+                    "--mode".into(),
+                    "planning".into(),
+                    "--mode".into(),
+                    "no-onboarding".into(),
+                    "--mode".into(),
+                    "no-memories".into(),
+                    "--enable-web-dashboard".into(),
+                    "false".into(),
+                    "--enable-gui-log-window".into(),
+                    "false".into(),
+                ],
+                note: "只读代码检索，需 uv 和 Python 3.11–3.14，首次运行需联网。".into(),
+            },
+            McpTemplate {
+                preset: "playwright".into(),
+                name: "Playwright".into(),
+                command: browser_command,
+                args: browser_args,
+                note: "隔离浏览器巡检，需 Playwright CLI 或 npx 和对应浏览器。".into(),
+            },
+        ]
+    }
+
+    pub fn doctor_report(home: PathBuf) -> Result<Value> {
+        let empty =
+            json!({"status":"unconfigured","verified":0,"failed":0,"unverified":0,"profiles":[]});
+        let mut report = json!({"acp":empty,"mcp":empty});
+        let path = home.join("native.db");
+        if !path.try_exists()? {
+            return Ok(report);
+        }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let has_version = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='adapter_version')", [], |row| row.get::<_,bool>(0))?;
+        let version_column = if has_version {
+            "adapter_version"
+        } else {
+            "NULL"
+        };
+        let mut stmt = db.prepare(&format!("SELECT 'acp',id,command,args_json,env_json,status,digest,protocol_version,{version_column} FROM engine_profiles
+            UNION ALL SELECT 'mcp',id,command,args_json,'{{}}',status,digest,protocol_version,NULL FROM mcp_profiles"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let command = PathBuf::from(row.get::<_, String>(2)?);
+            let args: Vec<String> = json_column(row, 3)?;
+            let env = json_column(row, 4)?;
+            let mut status: String = row.get(5)?;
+            let stored: String = row.get(6)?;
+            let probed_version: Option<String> = row.get(8)?;
+            let installed = acp::installed_version(&id, &args);
+            let probed_id = matches!(id.as_str(), "claude-acp" | "codex-acp");
+            if (probed_id && installed.is_err())
+                || (kind == "acp"
+                    && status == "verified"
+                    && (probed_version.is_none()
+                        || (probed_id
+                            && installed.as_ref().is_ok_and(|version| {
+                                version.is_some() && *version != probed_version
+                            }))))
+            {
+                status = "failed".into();
+            }
+            let installed = installed.ok().flatten();
+            let protocol: rusqlite::types::Value = row.get(7)?;
+            let protocol = match protocol {
+                rusqlite::types::Value::Integer(version) => version.to_string(),
+                rusqlite::types::Value::Text(version) => version,
+                _ => String::new(),
+            };
+            let digest = Self::profile_digest(&id, &command, &args, &env);
+            let integrity = match digest {
+                Err(_) => "missing",
+                Ok(_) if stored.is_empty() => "unverified",
+                Ok(actual) if actual == stored => "matched",
+                Ok(_) => "changed",
+            };
+            if matches!(integrity, "missing" | "changed")
+                || (status == "verified" && integrity != "matched")
+            {
+                status = "failed".into();
+            }
+            let group = &mut report[&kind];
+            group[&status] = json!(group[&status].as_u64().context("未知探针状态")? + 1);
+            group["profiles"]
+                .as_array_mut()
+                .context("诊断格式无效")?
+                .push(json!({"id":id,"status":status,"digest":integrity,"protocol":protocol,"installedVersion":installed,"probedVersion":probed_version}));
+            group["status"] = json!(if group["failed"] != 0 {
+                "failed"
+            } else if group["unverified"] != 0 {
+                "unverified"
+            } else {
+                "verified"
+            });
+        }
+        Ok(report)
+    }
+
+    pub fn add_mcp_template(&self, preset: &str) -> Result<String> {
+        let template = self
+            .mcp_templates()
+            .into_iter()
+            .find(|template| template.preset == preset)
+            .context("MCP 模板不存在")?;
+        let command = template.command.context("模板命令未就绪")?;
+        self.add_mcp(&template.name, &command, &template.args, &template.preset)
+    }
+
+    pub fn add_mcp(
+        &self,
+        name: &str,
+        command: &Path,
+        args: &[String],
+        preset: &str,
+    ) -> Result<String> {
+        ensure!(!name.trim().is_empty(), "MCP 名称不能为空");
+        ensure!(
+            command.is_absolute() && command.is_file(),
+            "MCP 命令必须是绝对文件路径"
+        );
+        let digest = Self::engine_digest(command, args)?;
+        let id = format!("mcp-{}", &id()[..8]);
+        self.db()?.execute(
+            "INSERT INTO mcp_profiles(id,name,command,args_json,preset,status,digest,reason,updated_at) VALUES(?1,?2,?3,?4,?5,'unverified',?6,'尚未运行 MCP 探针',?7)",
+            params![id, name.trim(), command.to_string_lossy(), serde_json::to_string(args)?, preset, digest, now()],
+        )?;
+        self.changed();
+        Ok(id)
+    }
+
+    pub fn remove_mcp(&self, id: &str) -> Result<()> {
+        self.db()?
+            .execute("DELETE FROM mcp_profiles WHERE id=?", [id])?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn probe_mcp(&self, id: &str) -> Result<McpServer> {
+        let server = self.mcp(id)?;
+        let before = Self::engine_digest(&server.command, &server.args)?;
+        ensure!(before == server.digest, "MCP 文件已变化，请重新注册");
+        fs::create_dir_all(self.home.join("mcp-probe"))?;
+        let probe_dir = tempfile::Builder::new()
+            .prefix("probe-")
+            .tempdir_in(self.home.join("mcp-probe"))?;
+        let result = mcp::probe(&server, probe_dir.path(), &self.home);
+        let after = Self::engine_digest(&server.command, &server.args)?;
+        ensure!(after == before, "探针期间 MCP 文件发生变化");
+        let (status, protocol, reason) = match result {
+            Ok(probe) => (
+                "verified",
+                Some(probe.protocol),
+                format!("server={}；tools={}", probe.server, probe.tools),
+            ),
+            Err(error) => ("failed", None, format!("{error:#}")),
+        };
+        self.db()?.execute(
+            "UPDATE mcp_profiles SET status=?,protocol_version=?,reason=?,updated_at=? WHERE id=?",
+            params![status, protocol, reason, now(), id],
+        )?;
+        self.changed();
+        self.mcp(id)
+    }
+
+    pub fn mcp_call(
+        self: &Arc<Self>,
+        task: &str,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value> {
+        let server = self.mcp(server)?;
+        let current = self.task(task)?;
+        let turn = self.active_turn(task).context("任务未运行")?;
+        ensure!(
+            self.trusted(&current.repo)?
+                .mcp_servers
+                .contains(&server.id),
+            "仓库未启用此 MCP 服务器"
+        );
+        ensure!(server.status == "verified", "MCP 服务器未通过探针");
+        mcp::validate(&server, &current.path, tool, arguments)?;
+        ensure!(
+            Self::engine_digest(&server.command, &server.args)? == server.digest,
+            "MCP 文件已变化，请重新探针"
+        );
+        let request = id();
+        let target = format!(
+            "mcp:{}:{}:{}",
+            server.id,
+            tool,
+            serde_json::to_string(arguments)?
+        );
+        let answer = self.request_approval(task, Some(&turn), &request, &target)?;
+        let decision = answer.blocking_recv().unwrap_or_else(|_| "deny".into());
+        ensure!(
+            matches!(decision.as_str(), "allow_once" | "allow_session"),
+            "MCP 工具调用被拒绝"
+        );
+        ensure!(
+            self.active_turn(task).as_deref() == Some(&turn),
+            "MCP 轮次已结束"
+        );
+        ensure!(
+            self.trusted(&current.repo)?
+                .mcp_servers
+                .contains(&server.id),
+            "仓库未启用此 MCP 服务器"
+        );
+        ensure!(
+            Self::engine_digest(&server.command, &server.args)? == server.digest,
+            "MCP 文件已变化，请重新探针"
+        );
+        let protocol = server.protocol.as_deref().context("缺少 MCP 协议版本")?;
+        let process = {
+            let mut active = self.active()?;
+            let entry = active
+                .get_mut(task)
+                .filter(|entry| entry.turn == turn)
+                .context("MCP 轮次已结束")?;
+            ensure!(entry.mcp.is_none(), "MCP 正在执行");
+            let process = mcp::Process::spawn(&server, &current.path, &self.home)?;
+            entry.mcp = Some(process.child.clone());
+            process
+        };
+        let result = mcp::call(process, protocol, tool, arguments.clone());
+        let mut active = self.active()?;
+        let entry = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn)
+            .context("MCP 轮次已结束")?;
+        entry.mcp = None;
+        let result = result?;
+        self.event(
+            task,
+            "mcp.tool_result",
+            json!({"server":server.name,"tool":tool,"decision":decision}),
+        )?;
+        Ok(result)
     }
 
     fn repo(&self, repo: &str) -> Result<Repository> {
@@ -264,63 +1053,211 @@ impl Core {
     }
 
     pub fn start(self: &Arc<Self>, task: &str, work: Box<dyn Work>) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        ensure!(self.task(task)?.slot.is_some(), "请先唤醒任务");
+        self.start_locked(task, work, id())
+    }
+
+    fn start_locked(
+        self: &Arc<Self>,
+        task: &str,
+        mut work: Box<dyn Work>,
+        turn: String,
+    ) -> Result<()> {
         let mut active = self.active()?;
         ensure!(!active.contains_key(task), "任务正在运行");
+        if let Err(error) = work.begin(self, task, &turn) {
+            work.cancel();
+            self.state(task, "READY_FOR_REVIEW", "启动失败")?;
+            return Err(error);
+        }
         active.insert(
             task.to_owned(),
             Active {
+                turn,
                 work: Some(work),
-                pending: None,
+                ..Default::default()
             },
         );
-        if let Some(work) = active.get_mut(task).and_then(|entry| entry.work.as_mut()) {
-            work.begin(self, task);
-        }
+        self.changed();
         Ok(())
     }
 
-    pub fn finish(&self, task: &str) {
-        if let Ok(mut active) = self.active() {
-            if let Some(mut work) = active.remove(task).and_then(|entry| entry.work) {
-                work.cancel();
-            }
-            self.changed();
-        }
+    pub fn stop(&self, task: &str) -> Result<()> {
+        self.interrupt(task, None, "已停止")
     }
 
-    pub fn stop(&self, task: &str) -> Result<()> {
-        let work = self.active()?.remove(task);
-        if let Some(mut work) = work.and_then(|entry| entry.work) {
+    fn interrupt(&self, task: &str, turn: Option<&str>, reason: &str) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        let mut active = self.active()?;
+        if turn
+            .is_some_and(|expected| !active.get(task).is_some_and(|entry| entry.turn == expected))
+        {
+            return Ok(());
+        }
+        let entry = active.get(task).context("任务未运行")?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        entry.reject_steers(&tx, task, reason)?;
+        if let Some(pending) = &entry.pending {
+            append(
+                &tx,
+                task,
+                "permission.decision",
+                json!({"reqId":pending.info.request,"decision":"deny","decidedBy":"user","note":reason}),
+            )?;
+        }
+        entry.queued.settle(&tx, task, reason)?;
+        append(
+            &tx,
+            task,
+            "message.delta",
+            json!({"role":"system","chunk":format!("{reason}。"),"turnId":id()}),
+        )?;
+        transition(&tx, task, "READY_FOR_REVIEW", reason)?;
+        tx.commit()?;
+        drop(db);
+        let entry = active.remove(task).context("任务未运行")?;
+        drop(active);
+        self.changed();
+        if let Some(child) = entry.mcp {
+            let mut child = child
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MCP 进程锁异常"))?;
+            let _ = child.kill();
+            child.wait()?;
+        }
+        if let Some(mut work) = entry.work {
             work.cancel();
         }
-        self.state(task, "READY_FOR_REVIEW", "已停止")?;
+        self.terminal_close(task, reason)?;
         Ok(())
     }
 
     pub fn ask(&self, task: &str, request: &str, target: &str) -> Result<String> {
+        let answer = self.request_approval(task, None, request, target)?;
+        Ok(answer.blocking_recv().unwrap_or_else(|_| "deny".into()))
+    }
+
+    pub fn policies(&self) -> Result<Vec<serde_json::Value>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT id,scope,action_pattern,decision,reason FROM operator_policies ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(json!({
+                "id":row.get::<_,String>(0)?,
+                "scope":row.get::<_,String>(1)?,
+                "pattern":row.get::<_,String>(2)?,
+                "decision":row.get::<_,String>(3)?,
+                "reason":row.get::<_,String>(4)?
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_policy(&self, pattern: &str, decision: &str, reason: &str) -> Result<String> {
+        ensure!(matches!(decision, "Allow" | "Ask" | "Deny"), "无效策略决定");
+        ensure!(!pattern.trim().is_empty(), "策略目标不能为空");
+        ensure!(!reason.trim().is_empty(), "策略原因不能为空");
+        let id = id();
+        self.db()?.execute(
+            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at) VALUES(?1,'global',?2,?3,?4,?5)",
+            params![id, pattern.trim(), decision, reason.trim(), now()],
+        )?;
+        self.changed();
+        Ok(id)
+    }
+
+    pub fn remove_policy(&self, id: &str) -> Result<()> {
+        self.db()?
+            .execute("DELETE FROM operator_policies WHERE id=?", [id])?;
+        self.changed();
+        Ok(())
+    }
+
+    pub(crate) fn request_approval(
+        &self,
+        task: &str,
+        turn: Option<&str>,
+        request: &str,
+        target: &str,
+    ) -> Result<oneshot::Receiver<String>> {
+        ensure!(
+            !target.trim().is_empty() && !target.contains('\0'),
+            "审批目标无效"
+        );
         let (reply, answer) = oneshot::channel();
         {
             let mut active = self.active()?;
+            ensure!(
+                !active.values().any(|entry| entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.info.request == request)),
+                "审批编号重复"
+            );
             let entry = active.get_mut(task).context("任务未运行")?;
+            ensure!(turn.is_none_or(|turn| entry.turn == turn), "审批轮次已失效");
             ensure!(entry.pending.is_none(), "已有待处理审批");
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let policy = matching_policy(&tx, target)?;
+            let granted = policy.is_none() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_grants WHERE session_id='session-'||?1 AND action_pattern=?2)",
+                params![task, target], |row| row.get::<_, bool>(0),
+            )?;
+            let (rule, decision, reason) = policy.unwrap_or_else(|| {
+                (
+                    "NATIVE_APPROVAL".into(),
+                    "Ask".into(),
+                    "需要确认后继续。".into(),
+                )
+            });
+            if granted || decision != "Ask" {
+                let choice = if granted {
+                    "allow_session"
+                } else if decision == "Allow" {
+                    "allow_once"
+                } else {
+                    "deny"
+                };
+                if granted {
+                    append(
+                        &tx,
+                        task,
+                        "permission.decision",
+                        json!({"reqId":request,"decision":choice,"decidedBy":"session_grant","rule":target}),
+                    )?;
+                } else {
+                    policy_decision(&tx, task, request, choice, &rule, &reason)?;
+                }
+                tx.commit()?;
+                self.changed();
+                let _ = reply.send(choice.into());
+                return Ok(answer);
+            }
+            let session = rule == "NATIVE_APPROVAL";
+            append(
+                &tx,
+                task,
+                "permission.request",
+                json!({"reqId":request,"riskLevel":"L2","ruleName":rule,"target":target,"reason":reason,"allowSessionOption":session,"options":if session { vec!["allow_once","allow_session","deny"] } else { vec!["allow_once","deny"] }}),
+            )?;
+            transition(&tx, task, "NEEDS_YOU", "等待批准")?;
+            tx.commit()?;
             entry.pending = Some(Pending {
                 info: Approval {
                     task: task.into(),
                     request: request.into(),
                     target: target.into(),
-                    rule: "NATIVE_APPROVAL".into(),
-                    reason: "需要确认后继续。".into(),
-                    session: true,
+                    rule,
+                    reason,
+                    session,
                 },
                 reply,
             });
         }
-        self.event(task, "permission.request", json!({"reqId":request,"riskLevel":"L2","ruleName":"NATIVE_APPROVAL","target":target,"reason":"需要确认后继续。","allowSessionOption":true,"options":["allow_once","allow_session","deny"]}))?;
-        self.state(task, "NEEDS_YOU", "等待批准")?;
-        match answer.blocking_recv() {
-            Ok(decision) => Ok(decision),
-            Err(_) => Ok("deny".into()),
-        }
+        self.changed();
+        Ok(answer)
     }
 
     pub fn decide(&self, request: &str, choice: &str) -> Result<()> {
@@ -328,7 +1265,8 @@ impl Core {
             matches!(choice, "allow_once" | "allow_session" | "deny"),
             "无效审批选项"
         );
-        let (task, pending) = {
+        let mut choice = choice;
+        let pending = {
             let mut active = self.active()?;
             let (task, entry) = active
                 .iter_mut()
@@ -339,45 +1277,197 @@ impl Core {
                         .is_some_and(|pending| pending.info.request == request)
                 })
                 .context("审批已失效")?;
-            (task.clone(), entry.pending.take().context("审批已处理")?)
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let info = &entry.pending.as_ref().context("审批已失效")?.info;
+            let policy = matching_policy(&tx, &info.target)?;
+            if let Some((rule, _, reason)) = policy
+                .as_ref()
+                .filter(|(_, decision, _)| decision == "Deny")
+            {
+                choice = "deny";
+                policy_decision(&tx, task, request, choice, rule, reason)?;
+            } else {
+                if choice == "allow_session" {
+                    ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
+                    tx.execute(
+                        "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
+                        params![id(), task, info.target, now()],
+                    )?;
+                    append(
+                        &tx,
+                        task,
+                        "session_grant.created",
+                        json!({"sessionId":format!("session-{task}"),"target":info.target}),
+                    )?;
+                }
+                append(
+                    &tx,
+                    task,
+                    "permission.decision",
+                    json!({"reqId":request,"decision":choice,"decidedBy":"user"}),
+                )?;
+            }
+            transition(&tx, task, "WORKING", "审批已处理")?;
+            tx.commit()?;
+            entry.pending.take().context("审批已处理")?
         };
-        let _ = pending.reply.send(choice.into());
-        self.event(
-            &task,
-            "permission.decision",
-            json!({"reqId":request,"decision":choice,"decidedBy":"user"}),
-        )?;
-        self.state(&task, "WORKING", "审批已处理")?;
-        Ok(())
+        self.changed();
+        pending
+            .reply
+            .send(choice.into())
+            .map_err(|_| anyhow::anyhow!("审批已记录，但等待方已退出"))
     }
 
     pub fn prompt(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty(), "消息不能为空");
-        self.task(task)?;
+        let _guard = self.workspace_lock()?;
+        let current = self.task(task)?;
+        ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.active()?.contains_key(task), "任务正在运行");
+        let work = self.work_for(&current.engine, text, &current.path)?;
+        let turn = id();
         self.state(task, "WORKING", "发送消息")?;
         self.event(
             task,
             "message.delta",
-            json!({"role":"user","chunk":text,"turnId":id()}),
+            json!({"role":"user","chunk":text,"turnId":turn}),
         )?;
-        let mock = agent::Mock::spawn(text.to_owned(), &self.task(task)?.path)?;
-        self.start(task, Box::new(mock))?;
+        self.start_locked(task, work, turn)?;
         Ok(())
     }
 
-    pub fn cancel(&self, task: &str) -> Result<()> {
-        let work = self.active()?.remove(task);
-        if let Some(mut work) = work.and_then(|entry| entry.work) {
-            work.cancel();
+    fn work_for(&self, engine_id: &str, text: &str, cwd: &Path) -> Result<Box<dyn Work>> {
+        if engine_id == "mock-acp" {
+            return Ok(Box::new(agent::Mock::spawn(text.to_owned(), cwd)?));
         }
+        if engine_id == kernel::ENGINE_ID {
+            return Ok(Box::new(kernel::KernelWork::new(
+                text.to_owned(),
+                cwd.to_owned(),
+            )?));
+        }
+        let engine = self.engine(engine_id)?;
+        ensure!(
+            engine.status == "verified",
+            "引擎未通过准入探针：{}",
+            engine.reason
+        );
+        let command = engine.command.context("引擎缺少命令")?;
+        ensure!(
+            Self::profile_digest(engine_id, &command, &engine.args, &engine.env)? == engine.digest,
+            "引擎文件已变化，请重新探针"
+        );
+        let mut work = acp::AcpWork::new(
+            command,
+            engine.args,
+            engine.version.context("缺少已核验的适配器版本")?,
+            text.to_owned(),
+            cwd.to_owned(),
+        );
+        work.set_env(engine.env);
+        if engine_id == "claude-acp" {
+            work.set_profile(acp::claude_profile());
+        }
+        Ok(Box::new(work))
+    }
+
+    pub fn steer(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务未运行")?;
+        let work = entry.work.as_mut().context("任务未运行")?;
+        let request = id();
         self.event(
             task,
-            "message.delta",
-            json!({"role":"system","chunk":"已取消。","turnId":id()}),
+            "prompt.steer_requested",
+            json!({"turnId":entry.turn,"steerId":request,"text":text.trim()}),
         )?;
-        self.state(task, "READY_FOR_REVIEW", "已取消")?;
+        if let Err(error) = work.steer(&request, text.trim()) {
+            self.event(
+                task,
+                "prompt.steer_rejected",
+                json!({"turnId":entry.turn,"steerId":request,"reason":error.to_string()}),
+            )?;
+            return Err(error);
+        }
+        entry.steering.insert(request, text.trim().into());
         Ok(())
+    }
+
+    fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务已停止")?;
+        ensure!(entry.turn == turn, "回复轮次已失效");
+        match message["type"].as_str() {
+            Some("chunk") => {
+                let text = message["text"].as_str().context("缺少消息内容")?;
+                self.event(
+                    task,
+                    "message.delta",
+                    json!({"role":"agent","chunk":text,"turnId":turn}),
+                )?;
+            }
+            Some("steered") => {
+                let request = message["steerId"].as_str().context("缺少插话编号")?;
+                if let Some(text) = entry.steering.get(request) {
+                    self.event(
+                        task,
+                        "prompt.steered",
+                        json!({"turnId":turn,"steerId":request,"text":text}),
+                    )?;
+                    entry.steering.remove(request);
+                }
+            }
+            _ => bail!("未知引擎事件"),
+        }
+        Ok(())
+    }
+
+    pub fn queue(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务未运行")?;
+        ensure!(
+            entry
+                .work
+                .as_ref()
+                .is_some_and(|work| work.accepts_follow_up()),
+            "当前执行不支持排队"
+        );
+        entry.queued.push(self, task, text.trim())
+    }
+
+    fn complete(&self, task: &str, turn: &str) -> Result<Option<String>> {
+        let _guard = self.workspace_lock()?;
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务已停止")?;
+        ensure!(entry.turn == turn, "完成事件轮次已失效");
+        ensure!(entry.pending.is_none(), "审批未结算");
+        ensure!(entry.mcp.is_none(), "MCP 尚未结束");
+        if !entry.steering.is_empty() {
+            let db = self.db()?;
+            entry.reject_steers(&db, task, "当前轮已结束，未收到引擎确认")?;
+            entry.steering.clear();
+        }
+        if let Some(next) = entry
+            .queued
+            .dispatch(self, task, entry.work.as_deref_mut())?
+        {
+            entry.turn = next;
+            return Ok(Some(entry.turn.clone()));
+        }
+        self.state(task, "READY_FOR_REVIEW", "回复完成")?;
+        let work = active.remove(task).and_then(|entry| entry.work);
+        drop(active);
+        if let Some(mut work) = work {
+            work.cancel();
+        }
+        Ok(None)
+    }
+
+    pub fn cancel(&self, task: &str) -> Result<()> {
+        self.interrupt(task, None, "已取消")
     }
 
     pub fn diff(&self, task: &str) -> Result<String> {
@@ -386,12 +1476,23 @@ impl Core {
     }
 
     pub fn tasks(&self) -> Result<Vec<Task>> {
+        let active = self.active()?;
+        let terminals = self
+            .terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,repo_id,title,state,worktree_path,branch_name,base_ref,slot,ports_json,owns_worktree,engine_id,updated_at FROM tasks WHERE slot IS NOT NULL ORDER BY updated_at DESC")?;
+        let mut stmt = db.prepare("SELECT id,repo_id,title,state,worktree_path,branch_name,base_ref,slot,ports_json,owns_worktree,engine_id,updated_at FROM tasks WHERE worktree_path IS NOT NULL ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let terminal_open = terminals.contains_key(&key);
+            let accepting_prompts = active
+                .get(&key)
+                .and_then(|entry| entry.work.as_ref())
+                .is_some_and(|work| work.accepts_follow_up());
             Ok((
                 Task {
-                    id: row.get(0)?,
+                    id: key,
                     repo: row.get(1)?,
                     title: row.get(2)?,
                     state: row.get(3)?,
@@ -403,6 +1504,8 @@ impl Core {
                     managed: row.get(9)?,
                     engine: row.get(10)?,
                     updated: row.get(11)?,
+                    accepting_prompts,
+                    terminal_open,
                 },
                 row.get::<_, String>(8)?,
             ))
@@ -441,26 +1544,44 @@ impl Core {
     }
 
     pub fn create(&self, repo: &str, title: &str, managed: bool) -> Result<String> {
+        self.create_with_engine(repo, title, managed, None)
+    }
+
+    pub fn create_with_engine(
+        &self,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+    ) -> Result<String> {
         ensure!(!title.trim().is_empty(), "任务标题不能为空");
         let _guard = self.workspace_lock()?;
-        let engine = agent::engine()?;
+        let engine = match requested {
+            Some(id) => {
+                let engine = self.engine(id)?;
+                ensure!(
+                    engine.status == "verified",
+                    "引擎未通过准入探针：{}",
+                    engine.reason
+                );
+                if let Some(command) = &engine.command {
+                    ensure!(
+                        Self::profile_digest(id, command, &engine.args, &engine.env)?
+                            == engine.digest,
+                        "引擎文件已变化，请重新探针"
+                    );
+                }
+                engine.id
+            }
+            None => agent::engine()?,
+        };
         let root = self.repo(repo)?.root;
         let config = if managed {
             self.trusted(repo)?
         } else {
             Config::default()
         };
-        let tasks = self.tasks()?;
-        let slot = (0..1000)
-            .find(|slot| !tasks.iter().any(|task| task.slot == *slot))
-            .context("无可用槽位")?;
-        let ports = config.allocate(
-            slot,
-            tasks
-                .iter()
-                .flat_map(|task| task.ports.values().copied())
-                .collect(),
-        )?;
+        let (slot, ports) = self.allocate(&config)?;
         let key = id()[..8].to_owned();
         let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let (path, branch, mode, exec) = if managed {
@@ -510,50 +1631,64 @@ impl Core {
         Ok(key)
     }
 
-    pub fn archive(&self, key: &str) -> Result<()> {
+    fn allocate(&self, config: &Config) -> Result<(u16, Ports)> {
+        let tasks = self.tasks()?;
+        let slot = (0..1000)
+            .find(|slot| !tasks.iter().any(|task| task.slot == Some(*slot)))
+            .context("无可用槽位")?;
+        let reserved = tasks
+            .iter()
+            .flat_map(|task| task.ports.values().copied())
+            .collect();
+        Ok((slot, config.allocate(slot, reserved)?))
+    }
+
+    fn check_worktree(&self, task: &Task) -> Result<()> {
+        ensure!(task.managed, "仅支持受管工作树");
+        ensure!(task.path.try_exists()?, "工作树目录已丢失");
+        ensure!(
+            task.path == self.home.join("wt").join(&task.id)
+                && task.path.symlink_metadata()?.file_attributes() & 0x400 == 0,
+            "无法确认工作树归属"
+        );
+        let root = self.repo(&task.repo)?.root;
+        let common = |path: &Path| {
+            git(
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+        };
+        ensure!(common(&task.path)? == common(&root)?, "工作树仓库已变更");
+        ensure!(
+            git(&task.path, &["branch", "--show-current"])? == task.branch,
+            "工作树分支已变更"
+        );
+        Ok(())
+    }
+
+    pub fn sleep(&self, key: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "请先停止任务");
-        if task.managed {
-            let root = self.repo(&task.repo)?.root;
-            ensure!(
-                task.path == self.home.join("wt").join(key)
-                    && task.path.symlink_metadata()?.file_attributes() & 0x400 == 0,
-                "无法确认工作树归属"
-            );
-            ensure!(
-                git(&task.path, &["branch", "--show-current"])? == task.branch,
-                "工作树分支已变更"
-            );
-            ensure!(
-                git(
-                    &task.path,
-                    &["status", "--porcelain", "--untracked-files=all"]
-                )?
-                .is_empty(),
-                "存在未提交更改，保留工作树"
-            );
-            for attempt in 0..=10 {
-                if task
-                    .ports
-                    .values()
-                    .all(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-                {
-                    break;
-                }
-                if attempt == 10 {
-                    bail!("任务端口仍被占用，未删除工作树");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            git(&root, &["worktree", "remove", &task.path.to_string_lossy()])?;
-            ensure!(!task.path.try_exists()?, "目录未释放");
-        }
+        ensure!(
+            !self
+                .terminals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+                .contains_key(key),
+            "请先关闭终端"
+        );
+        ensure!(task.state != "SLEEPING_DONE", "任务已休眠或归档");
+        ensure!(
+            !task.ports.values().any(port_open),
+            "任务端口仍被占用，未休眠"
+        );
+        self.check_worktree(&task)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        transition(&tx, key, "SLEEPING_DONE", "已归档")?;
+        transition(&tx, key, "SLEEPING_DONE", "已休眠")?;
         tx.execute(
-            "UPDATE tasks SET slot=NULL,worktree_path=NULL WHERE id=?",
+            "UPDATE tasks SET slot=NULL,ports_json='{}' WHERE id=?",
             [key],
         )?;
         tx.commit()?;
@@ -561,10 +1696,68 @@ impl Core {
         Ok(())
     }
 
+    pub fn wake(&self, key: &str) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        let task = self.task(key)?;
+        ensure!(
+            task.state == "SLEEPING_DONE" && task.slot.is_none(),
+            "任务不可唤醒"
+        );
+        ensure!(!self.active()?.contains_key(key), "任务正在运行");
+        self.check_worktree(&task)?;
+        let config = self.trusted(&task.repo)?;
+        let (slot, ports) = self.allocate(&config)?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        transition(&tx, key, "READY_FOR_REVIEW", "已唤醒")?;
+        tx.execute(
+            "UPDATE tasks SET slot=?,ports_json=? WHERE id=?",
+            params![slot, serde_json::to_string(&ports)?, key],
+        )?;
+        tx.commit()?;
+        self.changed();
+        Ok(())
+    }
+
+    fn commit_task(&self, key: &str) -> Result<Task> {
+        let task = self.task(key)?;
+        ensure!(
+            task.slot.is_some() && !self.active()?.contains_key(key) && !task.terminal_open,
+            "请先唤醒任务、停止执行并关闭终端"
+        );
+        self.check_worktree(&task)?;
+        self.trusted(&task.repo)?;
+        ensure!(
+            task.branch == format!("vela/task-{key}"),
+            "只允许提交受管任务分支"
+        );
+        Ok(task)
+    }
+
+    pub fn preview_commit(&self, key: &str) -> Result<workspace::CommitPreview> {
+        let _guard = self.workspace_lock()?;
+        workspace::preview_commit(&self.commit_task(key)?)
+    }
+
+    pub fn commit(&self, preview: &workspace::CommitPreview, message: &str) -> Result<String> {
+        let _guard = self.workspace_lock()?;
+        let task = self.commit_task(&preview.task)?;
+        ensure!(!message.trim().is_empty(), "请输入提交说明");
+        let oid = workspace::commit(&task, preview, message.trim())?;
+        self.event(
+            &task.id,
+            "git.committed",
+            json!({"commit":oid,"branch":task.branch}),
+        )
+        .with_context(|| format!("已提交 {oid}，写入审计记录失败"))?;
+        Ok(oid)
+    }
+
     pub fn checkpoint(&self, key: &str, restore: bool) -> Result<String> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "运行中的工作区不可变更");
+        ensure!(task.slot.is_some(), "请先唤醒任务");
         self.trusted(&task.repo)?;
         let last: Option<String> = self
             .db()?
@@ -602,12 +1795,145 @@ impl Core {
         }
         Ok(reference)
     }
+
+    pub fn terminal_open(self: &Arc<Self>, key: &str, rows: u16, cols: u16) -> Result<u32> {
+        let _guard = self.workspace_lock()?;
+        let task = self.task(key)?;
+        ensure!(task.slot.is_some(), "请先唤醒任务");
+        ensure!(
+            !task.path.as_os_str().is_empty() && task.path.is_dir(),
+            "任务目录不可用"
+        );
+        if task.managed {
+            self.check_worktree(&task)?;
+        }
+        let mut terminals = self
+            .terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        ensure!(!terminals.contains_key(key), "终端已打开");
+        let terminal = terminal::Terminal::open(self, &task, rows, cols)?;
+        let pid = terminal.pid();
+        self.event(
+            key,
+            "terminal.opened",
+            json!({"pid":pid,"rows":rows,"cols":cols}),
+        )?;
+        terminals.insert(key.to_owned(), terminal);
+        drop(terminals);
+        self.changed();
+        Ok(pid)
+    }
+
+    pub fn terminal_write(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .write(bytes)
+    }
+
+    pub fn terminal_resize(&self, key: &str, rows: u16, cols: u16) -> Result<()> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .resize(rows, cols)
+    }
+
+    pub fn terminal_snapshot(&self, key: &str) -> Result<String> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .snapshot()
+    }
+
+    pub fn terminal_size(&self, key: &str) -> Result<(u16, u16)> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .size()
+    }
+
+    pub fn terminal_close(&self, key: &str, reason: &str) -> Result<bool> {
+        let terminal = self
+            .terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .remove(key);
+        let Some(terminal) = terminal else {
+            return Ok(false);
+        };
+        let pid = terminal.pid();
+        terminal.close();
+        self.event(key, "terminal.closed", json!({"pid":pid,"reason":reason}))?;
+        self.changed();
+        Ok(true)
+    }
+}
+
+fn port_open(port: &u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", *port)).is_err()
+}
+
+fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, String, String)>> {
+    Ok(db.query_row(
+        "SELECT id,decision,reason FROM operator_policies WHERE scope='global' AND ?1 LIKE action_pattern
+         ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC LIMIT 1",
+        [target], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?)
+}
+
+fn policy_decision(
+    db: &Connection,
+    task: &str,
+    request: &str,
+    choice: &str,
+    rule: &str,
+    reason: &str,
+) -> Result<()> {
+    append(
+        db,
+        task,
+        "permission.decision",
+        json!({"reqId":request,"decision":choice,"decidedBy":"operator_policy","rule":rule,"reason":reason}),
+    )?;
+    if choice == "deny" {
+        append(
+            db,
+            task,
+            "message.delta",
+            json!({"role":"system","chunk":format!("L3 硬拦截：{reason}"),"ruleName":rule,"turnId":id()}),
+        )?;
+    }
+    Ok(())
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|path| path.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+fn find_any(names: &[&str]) -> Option<PathBuf> {
+    names.iter().find_map(|name| find_executable(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{process::Command, time::Instant};
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
 
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -640,20 +1966,82 @@ mod tests {
         }
     }
 
+    fn wait_event(core: &Core, task: &str, kind: &str) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cursor = 0;
+        loop {
+            for event in core.events(task, cursor).unwrap() {
+                cursor = event.seq;
+                if event.kind == kind && (kind != "message.delta" || event.data["role"] == "agent")
+                {
+                    return event;
+                }
+            }
+            assert!(Instant::now() < deadline, "{task} 未出现 {kind}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_event_after(core: &Core, task: &str, cursor: i64, kind: &str) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(event) = core
+                .events(task, cursor)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.kind == kind)
+            {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "{task} 未出现 {kind}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn streaming_steer_stays_in_the_current_turn_and_waits_for_agent_ack() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "插话", false).unwrap();
+        core.prompt(&task, &"持续输出".repeat(180)).unwrap();
+        let first = wait_event(&core, &task, "message.delta");
+        core.queue(&task, "下一轮").unwrap();
+        core.steer(&task, "只限本轮").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, first.seq).unwrap();
+        let next = events
+            .iter()
+            .position(|event| event.data["queued"] == true)
+            .unwrap();
+        let reply = |events: &[Event]| {
+            events
+                .iter()
+                .filter(|event| event.data["role"] == "agent")
+                .filter_map(|event| event.data["chunk"].as_str())
+                .collect::<String>()
+        };
+        assert!(reply(&events[..next]).contains("收到插话：只限本轮"));
+        assert!(!reply(&events[next..]).contains("只限本轮"));
+        let request = events
+            .iter()
+            .find(|event| event.kind == "prompt.steer_requested")
+            .unwrap();
+        let ack = events
+            .iter()
+            .find(|event| event.kind == "prompt.steered")
+            .unwrap();
+        assert!(request.seq < ack.seq && ack.seq < events[next].seq);
+        assert!(request.data["steerId"].is_string());
+        assert_eq!(ack.data["steerId"], request.data["steerId"]);
+        assert_eq!(ack.data["turnId"], first.data["turnId"]);
+    }
+
     #[test]
     fn local_prompt_uses_normalized_events_and_managed_tasks_require_trust_and_a_clean_tree() {
         let home = tempfile::tempdir().unwrap();
         let repo = repo();
-        let profile = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(profile);
-        std::env::set_var("VELA_MOCK_AGENT_EXE", bin.join("vela.exe"));
-        std::env::set_var("VELA_NATIVE_HELPER", bin.join("vela-native.exe"));
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
         let local = core.create(&repo_id, "local", false).unwrap();
@@ -666,6 +2054,27 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| event.kind == "message.delta" && event.data["role"] == "agent"));
+        core.prompt(&local, "写文件").unwrap();
+        let request = wait_event(&core, &local, "permission.request");
+        core.queue(&local, "第一条").unwrap();
+        core.queue(&local, "第二条").unwrap();
+        core.steer(&local, "保留原文").unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &local);
+        let events = core.events(&local, request.seq).unwrap();
+        let sent = events
+            .iter()
+            .filter(|event| event.data["queued"] == true)
+            .map(|event| event.data["chunk"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(sent, ["第一条", "第二条"]);
+        let reply: String = events
+            .iter()
+            .filter(|event| event.data["role"] == "agent")
+            .filter_map(|event| event.data["chunk"].as_str())
+            .collect();
+        assert!(reply.contains("收到插话：保留原文"));
         assert!(
             core.create(&repo_id, "managed", true).is_err(),
             "未信任配置不得创建受管任务"
@@ -677,11 +2086,1679 @@ mod tests {
         assert!(task.path.starts_with(home.path().join("wt")));
         fs::write(task.path.join("dirty.txt"), "uncommitted\n").unwrap();
         assert!(core.archive(&managed).is_err(), "脏工作树必须保留");
+        assert_eq!(core.task(&managed).unwrap().slot, task.slot);
+        assert_eq!(core.task(&managed).unwrap().state, task.state);
         fs::remove_file(task.path.join("dirty.txt")).unwrap();
         core.archive(&managed).unwrap();
         assert!(!task.path.exists());
-        std::env::remove_var("VELA_MOCK_AGENT_EXE");
-        std::env::remove_var("VELA_NATIVE_HELPER");
+    }
+
+    #[test]
+    fn archive_recovers_after_git_removal_and_sqlite_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let first = core.create(&repo_id, "归档", true).unwrap();
+        let second = core.create(&repo_id, "相邻", true).unwrap();
+        let retry = core.create(&repo_id, "直接重试", true).unwrap();
+        let replaced = core.create(&repo_id, "路径被复用", true).unwrap();
+        let reused = core.task(&replaced).unwrap();
+        let original = core.task(&first).unwrap();
+        let neighbor = core.task(&second).unwrap();
+        core.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF worktree_path ON tasks
+             WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
+            )
+            .unwrap();
+        let error = core.archive(&first).unwrap_err();
+        assert!(error.to_string().contains("archive interrupted"));
+        assert!(!original.path.exists());
+        assert_eq!(core.task(&first).unwrap().slot, original.slot);
+        assert!(core.archive(&retry).is_err());
+        assert!(core.archive(&replaced).is_err());
+        fs::create_dir(&reused.path).unwrap();
+        fs::write(reused.path.join("keep.txt"), "other").unwrap();
+        core.db()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_archive")
+            .unwrap();
+        core.archive(&retry).unwrap();
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        assert_eq!(core.task(&replaced).unwrap().slot, reused.slot);
+        assert_eq!(
+            fs::read_to_string(reused.path.join("keep.txt")).unwrap(),
+            "other"
+        );
+        assert!(core
+            .events(&replaced, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "worktree.archive_aborted"));
+        assert!(!core.tasks().unwrap().iter().any(|task| task.id == first));
+        assert!(neighbor.path.join("README.md").is_file());
+        assert_eq!(core.task(&second).unwrap().slot, neighbor.slot);
+        let replacement = core.create(&repo_id, "复用", true).unwrap();
+        assert_eq!(core.task(&replacement).unwrap().slot, original.slot);
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let events = core.events(&first, 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.data["reason"] == "已归档")
+                .count(),
+            1
+        );
+        core.archive(&second).unwrap();
+        core.archive(&replacement).unwrap();
+    }
+
+    #[test]
+    fn missing_worktree_without_archive_evidence_keeps_its_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core.create(&repo_id, "外部移除", true).unwrap();
+        let task = core.task(&key).unwrap();
+        git(
+            repo.path(),
+            &["worktree", "remove", &task.path.to_string_lossy()],
+        )
+        .unwrap();
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        assert!(core.archive(&key).is_err());
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    }
+
+    #[test]
+    fn sleep_releases_the_slot_but_wake_rechecks_the_worktree_and_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            "version: 1\nisolation:\n  ports:\n    WEB_PORT: { base: 18512 }\n",
+        )
+        .unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let (hash, _) = core.preview(&repo_id).unwrap();
+        core.trust(&repo_id, &hash).unwrap();
+        let first = core.create(&repo_id, "first", true).unwrap();
+        let second = core.create(&repo_id, "second", true).unwrap();
+        let original = core.task(&first).unwrap();
+        core.sleep(&first).unwrap();
+        let sleeping = core.task(&first).unwrap();
+        assert_eq!(sleeping.state, "SLEEPING_DONE");
+        assert!(sleeping.path.exists());
+        assert!(sleeping.ports.is_empty());
+        assert!(sleeping.slot.is_none());
+        assert!(core.prompt(&first, "休眠中").is_err());
+        let third = core.create(&repo_id, "third", true).unwrap();
+        assert_eq!(core.task(&third).unwrap().slot, original.slot);
+        assert_eq!(core.task(&third).unwrap().ports, original.ports);
+        assert!(core.sleep(&first).is_err());
+        fs::write(sleeping.path.join("kept.txt"), "work\n").unwrap();
+        core.wake(&first).unwrap();
+        let woken = core.task(&first).unwrap();
+        assert_eq!(woken.state, "READY_FOR_REVIEW");
+        assert!(woken.path.join("kept.txt").exists());
+        assert!(woken.slot.is_some());
+        let slots = core.tasks().unwrap();
+        assert_eq!(
+            slots.iter().filter(|task| task.slot == woken.slot).count(),
+            1
+        );
+        core.sleep(&first).unwrap();
+        git(&sleeping.path, &["checkout", "--detach"]).unwrap();
+        assert!(core.wake(&first).is_err(), "分支变化后不得唤醒");
+        assert!(core.task(&first).unwrap().slot.is_none());
+        git(&sleeping.path, &["checkout", &sleeping.branch]).unwrap();
+        fs::write(repo.path().join(".vela.yaml"), "version: 1\n").unwrap();
+        assert!(core.wake(&first).is_err(), "配置变化后不得唤醒");
+        assert!(core.task(&second).unwrap().slot.is_some());
+    }
+
+    #[test]
+    fn stop_joins_verification_before_releasing_the_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(repo.path().join(".vela.yaml"), "verify:\n  fast:\n    - name: wait\n      run: 'echo started>running.txt & ping -n 12 127.0.0.1 >nul'\n    - name: forbidden\n      run: 'echo not-run'\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let (hash, _) = core.preview(&repo_id).unwrap();
+        core.trust(&repo_id, &hash).unwrap();
+        let key = core.create(&repo_id, "停止验收", true).unwrap();
+        let marker = core.task(&key).unwrap().path.join("running.txt");
+        let worker = core.clone();
+        let job = key.clone();
+        let execution = std::thread::spawn(move || verify(worker, job, "fast".into()));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline && !execution.is_finished(),
+                "验收未启动"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(core.queue(&key, "禁止排队").is_err());
+        core.stop(&key).unwrap();
+        assert_eq!(core.task(&key).unwrap().state, "READY_FOR_REVIEW");
+        let events = core.events(&key, 0).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.data["status"] == "cancelled"));
+        assert!(!events
+            .iter()
+            .any(|event| event.data["stepName"] == "forbidden"));
+        fs::remove_file(marker).unwrap();
+        core.archive(&key).unwrap();
+        execution.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn verify_uses_task_environment_and_drains_large_output_from_both_pipes() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(repo.path().join(".vela.yaml"), r#"version: 1
+isolation:
+  ports:
+    TEST_PORT: { base: 24040 }
+  env:
+    TEST_LABEL: "${VELA_TASK_ID}:${VELA_SLOT}:${TEST_PORT}"
+verify:
+  fast:
+    - name: 读取任务环境
+      cwd: src
+      run: 'echo %TEST_LABEL% & cd'
+    - name: 大量输出
+      timeoutSec: 6
+      run: 'for /L %i in (1,1,4000) do @(echo output-%i-abcdefghijklmnop & echo error-%i-abcdefghijklmnop 1>&2)'
+  invalid:
+    - name: 越界目录
+      cwd: ../outside
+      run: 'echo must-not-run'
+"#).unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let (hash, _) = core.preview(&repo_id).unwrap();
+        core.trust(&repo_id, &hash).unwrap();
+        let key = core.create(&repo_id, "验收环境", true).unwrap();
+        let task = core.task(&key).unwrap();
+        let cwd = task.path.join("src");
+        fs::create_dir(&cwd).unwrap();
+        verify(core.clone(), key.clone(), "fast".into()).unwrap();
+        let results = core
+            .events(&key, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "verify.result" && event.data["status"] != "running")
+            .collect::<Vec<_>>();
+        let log = results[0].data["logTail"].as_str().unwrap();
+        let label = format!("{}:{}:{}", key, task.slot.unwrap(), task.ports["TEST_PORT"]);
+        assert!(log.contains(&label), "任务变量未展开：{log}");
+        assert!(log.contains(cwd.to_str().unwrap()), "验收目录错误：{log}");
+        assert_eq!(results[1].data["status"], "passed");
+        let tail = results[1].data["logTail"].as_str().unwrap();
+        assert!(tail.contains("output-4000-") && tail.contains("error-4000-"));
+        assert!(tail.chars().count() <= 12_000);
+        assert!(verify(core.clone(), key.clone(), "invalid".into()).is_err());
+        assert!(!core.active().unwrap().contains_key(&key));
+        assert!(!core
+            .events(&key, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.data.to_string().contains("must-not-run")));
+    }
+
+    #[test]
+    fn five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits() {
+        use std::{collections::HashSet, net::TcpListener};
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(repo.path().join(".vela.yaml"), "version: 1\nisolation:\n  ports:\n    WEB_PORT: { base: 25020 }\n    API_PORT: { base: 25020 }\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let (hash, _) = core.preview(&repo_id).unwrap();
+        core.trust(&repo_id, &hash).unwrap();
+        let mut slots = HashSet::new();
+        let mut ports = HashSet::new();
+        let mut pending = Vec::new();
+        for number in 0..5 {
+            let key = core
+                .create(&repo_id, &format!("并发 {number}"), true)
+                .unwrap();
+            let task = core.task(&key).unwrap();
+            assert!(slots.insert(task.slot.unwrap()));
+            assert_eq!(task.ports.len(), 2);
+            assert!(task.ports.values().all(|port| ports.insert(*port)));
+            let reference = core.checkpoint(&key, false).unwrap();
+            assert_eq!(reference, format!("refs/vela/checkpoints/{key}/1"));
+            core.prompt(&key, &format!("写文件 {key}")).unwrap();
+            let request = wait_event(&core, &key, "permission.request");
+            core.queue(&key, &format!("追问 {key}")).unwrap();
+            pending.push((task, request));
+        }
+        assert_eq!(
+            core.tasks()
+                .unwrap()
+                .iter()
+                .filter(|task| task.state == "NEEDS_YOU")
+                .count(),
+            5
+        );
+        for (task, request) in pending.iter().rev() {
+            let key = &task.id;
+            assert!(core.sleep(key).is_err());
+            assert!(core.archive(key).is_err());
+            assert!(core.checkpoint(key, false).is_err());
+            core.stop(key).unwrap();
+            assert!(core
+                .decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+                .is_err());
+            let events = core.events(key, request.seq).unwrap();
+            assert!(events
+                .iter()
+                .all(|event| event.task == *key && event.seq > request.seq));
+            assert!(events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+            let queued = events
+                .iter()
+                .find(|event| event.kind == "prompt.queued")
+                .unwrap();
+            assert_eq!(queued.data["text"], format!("追问 {key}"));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "prompt.cancelled"
+                        && event.data["queueId"] == queued.data["queueId"])
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "permission.decision"
+                        && event.data["decision"] == "deny"
+                        && event.data["reqId"] == request.data["reqId"])
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| event.data["queued"] == true));
+            let occupied = TcpListener::bind(("127.0.0.1", task.ports["WEB_PORT"])).unwrap();
+            assert!(core.sleep(key).is_err());
+            assert_eq!(core.task(key).unwrap().slot, task.slot);
+            drop(occupied);
+            core.sleep(key).unwrap();
+            assert!(core.task(key).unwrap().slot.is_none());
+            core.wake(key).unwrap();
+            assert_eq!(core.task(key).unwrap().branch, task.branch);
+            core.archive(key).unwrap();
+            assert!(!task.path.exists());
+            assert!(core.wake(key).is_err());
+        }
+        assert!(core.tasks().unwrap().is_empty());
+        assert!(ports.iter().all(|port| !port_open(port)));
+    }
+
+    #[test]
+    fn terminals_are_interactive_isolated_and_reaped_with_their_task() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let first = core.create(&repo_id, "终端一", false).unwrap();
+        let second = core.create(&repo_id, "终端二", false).unwrap();
+        let first_pid = core.terminal_open(&first, 20, 80).unwrap();
+        let second_pid = core.terminal_open(&second, 20, 80).unwrap();
+        assert!(process_alive(first_pid) && process_alive(second_pid));
+        core.terminal_write(&first, b"echo first-\xe4\xb8\xad\xe6\x96\x87\r\n")
+            .unwrap();
+        core.terminal_write(&second, b"echo second-only\r\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let one = core.terminal_snapshot(&first).unwrap();
+            let two = core.terminal_snapshot(&second).unwrap();
+            if one.contains("first-中文") && two.contains("second-only") {
+                assert!(!one.contains("second-only") && !two.contains("first-中文"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "终端未输出：{one}\n---\n{two}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        core.terminal_resize(&first, 30, 100).unwrap();
+        assert_eq!(core.terminal_size(&first).unwrap(), (30, 100));
+        core.terminal_write(&first, b"mode con\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = core.terminal_snapshot(&first).unwrap();
+            if snapshot.contains("100") && snapshot.contains("30") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "终端未应用尺寸：{snapshot}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(core.sleep(&first).is_err(), "终端打开时不得休眠");
+        assert!(core.archive(&first).is_err(), "终端打开时不得归档");
+        assert!(core.terminal_close(&first, "测试关闭").unwrap());
+        assert!(!core.terminal_close(&first, "重复关闭").unwrap());
+        assert!(!process_alive(first_pid));
+        assert!(process_alive(second_pid));
+        core.terminal_write(
+            &second,
+            b"powershell -NoProfile -Command \"$p=Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 30' -PassThru; Write-Output ('child='+$p.Id); Start-Sleep 30\"\r\n",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child_pid = loop {
+            let snapshot = core.terminal_snapshot(&second).unwrap();
+            if let Some(pid) = snapshot
+                .split("child=")
+                .filter_map(|tail| tail.split_whitespace().next())
+                .filter(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()))
+                .filter_map(|pid| pid.parse::<u32>().ok())
+                .last()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "未取得终端子进程：{snapshot}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !process_alive(child_pid) {
+            assert!(Instant::now() < deadline, "终端子进程未存活：{child_pid}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(core.terminal_write(&first, b"echo closed\r\n").is_err());
+        let events = core.events(&first, 0).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "terminal.opened" && event.data["pid"] == first_pid));
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "terminal.closed" && event.data["pid"] == first_pid));
+        core.terminal_close(&second, "测试结束").unwrap();
+        assert!(!process_alive(second_pid));
+        assert!(!process_alive(child_pid), "Job Object 未回收终端子进程");
+        assert!(!core.task(&first).unwrap().terminal_open);
+    }
+
+    #[test]
+    fn adapter_version_drift_is_rejected_and_diagnosed() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let module = root
+            .path()
+            .join("node_modules")
+            .join("@agentclientprotocol")
+            .join("codex-acp");
+        fs::create_dir_all(module.join("dist")).unwrap();
+        let adapter = module.join("dist").join("index.js");
+        fs::write(&adapter, "").unwrap();
+        fs::write(
+            module.join("package.json"),
+            r#"{"name":"@agentclientprotocol/codex-acp","version":"2.14.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            acp::installed_version("codex-acp", &[adapter.to_string_lossy().into_owned()])
+                .unwrap()
+                .as_deref(),
+            Some("2.14.1")
+        );
+        fs::write(
+            module.join("package.json"),
+            r#"{"name":"other","version":"2.14.1"}"#,
+        )
+        .unwrap();
+        assert!(
+            acp::installed_version("codex-acp", &[adapter.to_string_lossy().into_owned()]).is_err()
+        );
+        fs::write(
+            module.join("package.json"),
+            r#"{"name":"@agentclientprotocol/codex-acp","version":"2.14.2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            acp::installed_version("codex-acp", &[adapter.to_string_lossy().into_owned()])
+                .unwrap()
+                .as_deref(),
+            Some("2.14.2")
+        );
+        let path = home.path().to_owned();
+        let core = Core::open(path.clone()).unwrap();
+        let adapter = adapter.to_string_lossy().to_string();
+        core.db().unwrap().execute("INSERT INTO engine_profiles(id,name,command,args_json,env_json,status,protocol_version,adapter_version,digest,reason,updated_at) VALUES('codex-acp','Codex','x',?1,'{}','verified',1,'2.14.1','x','',0) ON CONFLICT(id) DO UPDATE SET args_json=excluded.args_json,status='verified',protocol_version=1,adapter_version='2.14.1',digest='x',reason=''",[serde_json::to_string(&vec![adapter]).unwrap()]).unwrap();
+        let report = Core::doctor_report(path).unwrap();
+        let profile = report["acp"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["id"] == "codex-acp")
+            .unwrap();
+        assert_eq!(profile["status"], "failed");
+        assert_eq!(profile["installedVersion"], "2.14.2");
+        assert_eq!(profile["probedVersion"], "2.14.1");
+    }
+
+    #[test]
+    #[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
+    fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
+        verify_live_mcp(
+            "serena",
+            "search_for_pattern",
+            json!({"relative_path":"README.md","substring_pattern":"base"}),
+            &["README.md", "base"],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local Playwright MCP distribution and matching browser"]
+    fn live_playwright_mcp_reject_then_allow_isolated_tabs() {
+        verify_live_mcp(
+            "playwright",
+            "browser_tabs",
+            json!({"action":"list"}),
+            &["about:blank"],
+        );
+    }
+
+    fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let server = core.add_mcp_template(preset).unwrap();
+        let profile = core.probe_mcp(&server).unwrap();
+        assert_eq!(profile.status, "verified", "{}", profile.reason);
+        println!(
+            "{preset} protocol={:?} {}",
+            profile.protocol, profile.reason
+        );
+        fs::write(
+            repo.path().join(".vela.local.yaml"),
+            format!("mcpServers: [{server}]\n"),
+        )
+        .unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core
+            .create_with_engine(&repo_id, preset, true, Some(kernel::ENGINE_ID))
+            .unwrap();
+        let task = core.task(&key).unwrap();
+        if preset == "serena" {
+            assert!(mcp::validate(&profile, &task.path, "rename_symbol", &json!({})).is_err());
+            assert!(mcp::validate(
+                &profile,
+                &task.path,
+                "search_for_pattern",
+                &json!({"relative_path":"../outside"})
+            )
+            .is_err());
+        }
+        for allow in [false, true] {
+            let cursor = core
+                .events(&key, 0)
+                .unwrap()
+                .last()
+                .map_or(0, |event| event.seq);
+            core.prompt(&key, &format!("/mcp {server} {tool} {arguments}"))
+                .unwrap();
+            let request = wait_event_after(&core, &key, cursor, "permission.request");
+            assert!(request.data["target"].as_str().unwrap().contains(tool));
+            core.decide(
+                request.data["reqId"].as_str().unwrap(),
+                if allow { "allow_once" } else { "deny" },
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while core.active_turn(&key).is_some() {
+                assert!(Instant::now() < deadline, "MCP 调用未结束");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let events = core.events(&key, cursor).unwrap();
+            let reply = events
+                .iter()
+                .filter(|event| event.kind == "message.delta" && event.data["role"] != "user")
+                .filter_map(|event| event.data["chunk"].as_str())
+                .collect::<String>();
+            if allow {
+                assert!(expected.iter().all(|text| reply.contains(text)), "{reply}");
+            } else {
+                assert!(reply.contains("被拒绝"), "{reply}");
+            }
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "mcp.tool_result")
+                    .count(),
+                usize::from(allow)
+            );
+            assert_eq!(
+                git(
+                    &task.path,
+                    &["status", "--porcelain", "--untracked-files=all"]
+                )
+                .unwrap(),
+                ""
+            );
+            assert!(!task.path.join(".serena").exists());
+            assert!(core.policies().unwrap().is_empty());
+        }
+        core.archive(&key).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in Claude ACP installation and makes live model requests"]
+    fn live_claude_managed_write_restore_and_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let profile = core.probe_engine("claude-acp").unwrap();
+        assert_eq!(profile.status, "verified", "{}", profile.reason);
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core
+            .create_with_engine(&repo_id, "Claude 验收", true, Some("claude-acp"))
+            .unwrap();
+        let task = core.task(&key).unwrap();
+        let file = task.path.join("vela-acceptance.txt");
+        for restored in [false, true] {
+            let filename = if restored {
+                "vela-denied.txt"
+            } else {
+                "vela-acceptance.txt"
+            };
+            let mut cursor = core
+                .events(&key, 0)
+                .unwrap()
+                .last()
+                .map_or(0, |event| event.seq);
+            core.prompt(&key, &format!("Use Write once to create {filename} containing only VELA_OK. No other tools. If denied, do not retry. Finish with a short reply.")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut decided = false;
+            let mut streamed = false;
+            let mut session = false;
+            let mut recovered = None;
+            loop {
+                let finished = core.active_turn(&key).is_none();
+                for event in core.events(&key, cursor).unwrap() {
+                    cursor = event.seq;
+                    if event.kind == "permission.request" {
+                        assert_eq!(event.data["target"], format!("acp:edit:{filename}"));
+                        assert!(!task.path.join(filename).exists() && !decided);
+                        core.decide(
+                            event.data["reqId"].as_str().unwrap(),
+                            if restored { "deny" } else { "allow_once" },
+                        )
+                        .unwrap();
+                        decided = true;
+                    } else if event.kind == "acp.recovered" {
+                        assert!(restored);
+                        recovered = Some(event.data["sessionId"].clone());
+                    } else if event.kind == "acp.session" {
+                        assert_eq!(event.data["restored"], restored && recovered.is_none());
+                        if let Some(rebuilt) = &recovered {
+                            assert_eq!(rebuilt, &event.data["sessionId"]);
+                        }
+                        session = true;
+                    } else if event.kind == "message.delta" && event.data["role"] == "agent" {
+                        streamed = true;
+                    } else if event.kind == "message.delta" && event.data["role"] == "system" {
+                        panic!("{}", event.data["chunk"]);
+                    }
+                }
+                if finished {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    core.stop(&key).unwrap();
+                    panic!("Claude 验收超时");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                session && decided && streamed,
+                "session={session} decided={decided} streamed={streamed}"
+            );
+            if restored {
+                assert!(!task.path.join(filename).exists());
+                break;
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap().trim(), "VELA_OK");
+            let preview = core.preview_commit(&key).unwrap();
+            assert!(preview.diff.contains("+VELA_OK"));
+            assert_eq!(
+                git(&task.path, &["status", "--porcelain"]).unwrap(),
+                "?? vela-acceptance.txt"
+            );
+            let oid = core
+                .commit(&preview, "Vela ACP isolated acceptance")
+                .unwrap();
+            assert_eq!(git(&task.path, &["rev-parse", "HEAD"]).unwrap(), oid);
+            assert_ne!(git(repo.path(), &["rev-parse", "HEAD"]).unwrap(), oid);
+            println!("Claude ACP: stream, allow_once, worktree diff and local commit passed");
+        }
+        core.archive(&key).unwrap();
+    }
+
+    #[test]
+    fn managed_commit_confirms_exact_tree_and_leaves_main_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let main = git(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core.create(&repo_id, "本地提交", true).unwrap();
+        let task = core.task(&key).unwrap();
+        assert!(core.preview_commit(&key).is_err());
+        fs::write(task.path.join("中文.txt"), "一\n").unwrap();
+        let preview = core.preview_commit(&key).unwrap();
+        assert!(preview.diff.contains("+一"));
+        fs::write(task.path.join("中文.txt"), "二\n").unwrap();
+        assert!(core.commit(&preview, "拒绝陈旧快照").is_err());
+        assert_eq!(git(&task.path, &["rev-parse", "HEAD"]).unwrap(), main);
+        let preview = core.preview_commit(&key).unwrap();
+        let oid = core.commit(&preview, "中文提交").unwrap();
+        assert_eq!(git(&task.path, &["rev-parse", "HEAD"]).unwrap(), oid);
+        assert_eq!(git(&task.path, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]).unwrap(), main);
+        assert_eq!(wait_event(&core, &key, "git.committed").data["commit"], oid);
+        core.archive(&key).unwrap();
+    }
+
+    #[test]
+    fn doctor_reads_live_profiles_without_recovery_or_disclosing_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_owned();
+        assert_eq!(
+            Core::doctor_report(path.clone()).unwrap()["acp"]["status"],
+            "unconfigured"
+        );
+        assert!(!path.join("native.db").exists());
+        let core = Core::open(path.clone()).unwrap();
+        let repo = repo();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "诊断", false).unwrap();
+        let binary = workspace::binary("vela.exe").unwrap();
+        let id = core
+            .add_engine_with_env(
+                "检查",
+                &binary,
+                &["--acp-fixture".into()],
+                &BTreeMap::from([("TEST_VAR".into(), "test-private-value".into())]),
+            )
+            .unwrap();
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE engine_profiles SET args_json='[]' WHERE id=?",
+                [&id],
+            )
+            .unwrap();
+        let report = Core::doctor_report(path).unwrap();
+        assert!(!report.to_string().contains("test-private-value"));
+        assert!(report["acp"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["id"] == id
+                && profile["digest"] == "changed"
+                && profile["status"] == "failed"));
+        assert_eq!(core.task(&task).unwrap().state, "WORKING");
+        assert!(core
+            .create_with_engine(&repo_id, "未准入", false, Some(&id))
+            .is_err());
+    }
+
+    #[test]
+    fn model_roundtrip_streams_tools_queues_and_counts_cached_input() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "模型", false, Some(kernel::ENGINE_ID))
+            .unwrap();
+        core.state(&task, "WORKING", "测试模型").unwrap();
+        core.event(
+            &task,
+            "message.delta",
+            json!({"turnId":"first","role":"user","chunk":"写入"}),
+        )
+        .unwrap();
+        core.start_locked(
+            &task,
+            Box::new(kernel::KernelWork::fixture("写入", repo.path()).unwrap()),
+            "first".into(),
+        )
+        .unwrap();
+        let request = wait_event(&core, &task, "permission.request");
+        assert!(!repo.path().join("fixture.txt").exists());
+        core.queue(&task, "追问").unwrap();
+        core.queue(&task, "/status").unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+            .unwrap();
+        wait(&core, &task);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("fixture.txt")).unwrap(),
+            "已批准"
+        );
+        let events = core.events(&task, 0).unwrap();
+        let chunks: Vec<_> = events
+            .iter()
+            .filter(|event| event.data["role"] == "agent")
+            .map(|event| event.data["chunk"].as_str().unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 5, "{chunks:?}");
+        assert_eq!(&chunks[..4], ["中文", "回复", "中文", "回复"]);
+        assert!(chunks[4].starts_with("status "));
+        let counts: (i64,i64,i64) = core.db().unwrap().query_row("SELECT SUM(fresh_input_tokens),SUM(cached_input_tokens),SUM(output_tokens) FROM usage_ledger WHERE task_id=? AND model_id='model-jsonl'", [&task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        assert_eq!(counts, (9, 27, 6));
+        core.prompt(&task, "/compact").unwrap();
+        wait(&core, &task);
+        let compact = wait_event(&core, &task, "kernel.compacted");
+        assert_eq!(compact.data["removed"], 4);
+        core.prompt(&task, "/status").unwrap();
+        wait(&core, &task);
+        assert_eq!(
+            wait_event_after(&core, &task, compact.seq, "kernel.context").data["history"],
+            0
+        );
+    }
+
+    #[test]
+    fn model_invalid_json_and_stop_release_job_without_late_writes() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "中断", false, Some(kernel::ENGINE_ID))
+            .unwrap();
+        core.state(&task, "WORKING", "异常").unwrap();
+        core.start(
+            &task,
+            Box::new(kernel::KernelWork::fixture("异常", repo.path()).unwrap()),
+        )
+        .unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, 0).unwrap();
+        assert!(events.iter().any(|event| event.data["chunk"]
+            .as_str()
+            .is_some_and(|text| text.contains("JSONL 格式无效"))));
+        core.start(
+            &task,
+            Box::new(kernel::KernelWork::fixture("等待", repo.path()).unwrap()),
+        )
+        .unwrap();
+        let chunk = wait_event_after(&core, &task, events.last().unwrap().seq, "message.delta");
+        let pid = chunk.data["chunk"].as_str().unwrap().parse().unwrap();
+        assert!(process_alive(pid));
+        core.stop(&task).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process_alive(pid));
+        assert!(!core
+            .events(&task, chunk.seq)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "kernel.usage"));
+    }
+
+    #[test]
+    fn builtin_kernel_keeps_a_stable_prefix_and_runs_workspace_tools() {
+        let repo = repo();
+        fs::write(
+            repo.path().join("AGENTS.md"),
+            "# 仓库规则\n\n仅修改任务目录。\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("notes.ts"), "const velaKernelProbe = 1;\n").unwrap();
+        let tools = kernel::tools();
+        let first = kernel::context_prefix(repo.path(), &tools).unwrap();
+        let second = kernel::context_prefix(repo.path(), &tools).unwrap();
+        assert!(first.len() >= 3);
+        assert_eq!(first[0].content, second[0].content);
+        assert_eq!(first[1].content, second[1].content);
+        assert!(first.last().unwrap().content.contains("仅修改任务目录"));
+        let dynamic = kernel::append_dynamic(first, "动态问题");
+        assert_eq!(dynamic.len(), 4);
+        assert!(dynamic.last().unwrap().content.ends_with("动态问题"));
+        let glob = kernel::run_tool(repo.path(), "glob", &json!({"pattern":"notes.*"})).unwrap();
+        assert!(glob["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file.as_str() == Some("notes.ts")));
+        let grep =
+            kernel::run_tool(repo.path(), "grep", &json!({"query":"velaKernelProbe"})).unwrap();
+        assert_eq!(grep["matches"][0]["path"], "notes.ts");
+        assert!(kernel::run_tool(repo.path(), "read_file", &json!({"path":"../outside"})).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("outside.ts"), "privateProbe").unwrap();
+        let link = repo.path().join("linked");
+        junction::create(outside.path(), &link).unwrap();
+        fs::write(repo.path().join(".env.local"), "privateProbe").unwrap();
+        assert!(kernel::run_tool(repo.path(), "read_file", &json!({"path":".env.local"})).is_err());
+        assert!(kernel::run_tool(
+            repo.path(),
+            "write_file",
+            &json!({"path":"notes.ts","content":"no"})
+        )
+        .is_err());
+        assert_eq!(
+            kernel::run_tool(repo.path(), "grep", &json!({"query":"privateProbe"})).unwrap()
+                ["matches"],
+            json!([])
+        );
+        assert_eq!(
+            kernel::run_tool(repo.path(), "glob", &json!({"pattern":"outside.ts"})).unwrap()
+                ["files"],
+            json!([])
+        );
+        junction::delete(link).unwrap();
+    }
+
+    #[test]
+    fn builtin_kernel_runs_a_task_through_normalized_events() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(repo.path().join("notes.md"), "# note\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "自研内核", false, Some(kernel::ENGINE_ID))
+            .unwrap();
+        assert_eq!(core.task(&task).unwrap().engine, kernel::ENGINE_ID);
+        core.prompt(&task, "列出文件").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, 0).unwrap();
+        assert!(events.iter().any(|event| event.kind == "kernel.context"));
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "tool.call" && event.data["name"] == "glob"));
+        assert!(events.iter().any(|event| event.kind == "tool.result"));
+        assert!(events.iter().any(|event| event.data["role"] == "agent"));
+        assert!(core.remove_engine(kernel::ENGINE_ID).is_err());
+    }
+
+    #[test]
+    fn builtin_kernel_status_compact_and_usage_ledger() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "内核命令", false, Some(kernel::ENGINE_ID))
+            .unwrap();
+        for (text, marker) in [("/status", "status "), ("/compact", "compact ")] {
+            core.prompt(&task, text).unwrap();
+            wait(&core, &task);
+            let events = core.events(&task, 0).unwrap();
+            assert!(events.iter().any(|event| {
+                event.data["role"] == "agent"
+                    && event.data["chunk"]
+                        .as_str()
+                        .is_some_and(|chunk| chunk.starts_with(marker))
+            }));
+        }
+        let rows: i64 = core
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM usage_ledger WHERE task_id=?",
+                [&task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(kernel::command("/status"), Some("status"));
+        assert_eq!(kernel::command("/compact"), Some("compact"));
+        assert!(kernel::command("hello").is_none());
+    }
+
+    #[test]
+    fn builtin_kernel_write_file_requires_approval_and_honors_session_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "内核写入", false, Some(kernel::ENGINE_ID))
+            .unwrap();
+        let file = core.task(&task).unwrap().path.join("kernel.txt");
+        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        assert!(!file.exists());
+        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+            .unwrap();
+        wait(&core, &task);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .unwrap();
+        wait(&core, &task);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
+        wait(&core, &task);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        assert!(!core
+            .events(&task, cursor)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "permission.request"));
+    }
+
+    #[test]
+    fn acp_probe_verifies_permission_coverage_and_rejects_non_adapters() {
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        let verified = core.probe_engine(&fixture).unwrap();
+        assert_eq!(verified.status, "verified");
+        assert_eq!(verified.protocol, Some(1));
+        assert!(verified.reason.contains("写入审批=true"));
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let failed = core
+            .add_engine("not-acp", &shell, &["/c".into(), "exit".into()])
+            .unwrap();
+        let failed = core.probe_engine(&failed).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.reason.contains("超时") || failed.reason.contains("退出"));
+        assert!(core
+            .add_engine("relative", Path::new("vela.exe"), &[])
+            .is_err());
+        assert!(core.probe_engine("missing").is_err());
+        assert!(core.remove_engine("mock-acp").is_err());
+    }
+
+    #[test]
+    fn acp_failed_load_rebuilds_only_prior_turns() {
+        check_failed_load(true);
+    }
+
+    #[test]
+    fn acp_failed_load_stops_when_recovery_is_unavailable() {
+        check_failed_load(false);
+    }
+
+    fn check_failed_load(supports_system: bool) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let mut args = vec!["--acp-fixture".into(), "--fail-load".into()];
+        if !supports_system {
+            args.push("--no-system".into());
+        }
+        let engine = core.add_engine("fixture", &fixture, &args).unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "恢复", false, Some(&engine))
+            .unwrap();
+        core.prompt(&task, "上一轮").unwrap();
+        wait(&core, &task);
+        let original = core.external_session(&task).unwrap().unwrap();
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "本轮唯一标记").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, cursor).unwrap();
+        let session = events.iter().find(|event| event.kind == "acp.session");
+        let recovered = events.iter().find(|event| event.kind == "acp.recovered");
+        let reply = events.iter().find(|event| event.data["role"] == "agent");
+        if supports_system {
+            assert_eq!(session.unwrap().data["restored"], false);
+            assert_eq!(recovered.unwrap().data["previousSession"], original);
+            assert_ne!(core.external_session(&task).unwrap().unwrap(), original);
+            let text = reply.unwrap().data["chunk"].as_str().unwrap();
+            assert!(text.contains("上一轮"));
+            assert_eq!(text.matches("本轮唯一标记").count(), 1);
+        } else {
+            assert!(session.is_none() && recovered.is_none() && reply.is_none());
+            assert_eq!(core.external_session(&task).unwrap().unwrap(), original);
+            assert!(events.iter().any(|event| event.data["role"] == "system"
+                && event.data["chunk"].as_str().unwrap().contains("无法回退")));
+        }
+    }
+
+    #[test]
+    fn verified_acp_engine_runs_a_task_and_unverified_engines_cannot_be_selected() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "ACP 任务", false, Some(&engine))
+            .unwrap();
+        assert_eq!(core.task(&task).unwrap().engine, engine);
+        core.prompt(&task, "你好").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, 0).unwrap();
+        assert!(events.iter().any(|event| {
+            event.data["role"] == "agent"
+                && event.data["chunk"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("收到：你好"))
+        }));
+        let cursor = events.last().unwrap().seq;
+        core.prompt(&task, "第二次").unwrap();
+        wait(&core, &task);
+        let restored = core.events(&task, cursor).unwrap();
+        assert!(restored
+            .iter()
+            .any(|event| event.kind == "acp.session" && event.data["restored"] == true));
+        let cursor = restored.last().unwrap().seq;
+        core.prompt(&task, "写文件").unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.queue(&task, "排队第一条").unwrap();
+        core.queue(&task, "排队第二条").unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        let replies = core.events(&task, request.seq).unwrap();
+        let replies: Vec<_> = replies
+            .iter()
+            .filter(|event| event.data["role"] == "agent")
+            .map(|event| event.data["chunk"].as_str().unwrap())
+            .collect();
+        assert_eq!(replies, ["收到：排队第一条", "收到：排队第二条"]);
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let bad = core
+            .add_engine("bad", &shell, &["/c".into(), "exit".into()])
+            .unwrap();
+        core.probe_engine(&bad).unwrap();
+        assert!(core
+            .create_with_engine(&repo_id, "bad", false, Some(&bad))
+            .is_err());
+    }
+
+    #[test]
+    fn acp_permission_denial_prevents_writes_and_allow_once_permits_one_write() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "ACP 审批", false, Some(&engine))
+            .unwrap();
+        let file = repo.path().join("vela-acp-probe.txt");
+        for allow in [false, true] {
+            let cursor = core
+                .events(&task, 0)
+                .unwrap()
+                .last()
+                .map_or(0, |event| event.seq);
+            core.prompt(&task, "写文件").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let request = loop {
+                if let Some(event) = core
+                    .events(&task, cursor)
+                    .unwrap()
+                    .into_iter()
+                    .rev()
+                    .find(|event| event.kind == "permission.request")
+                {
+                    break event;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            core.decide(
+                request.data["reqId"].as_str().unwrap(),
+                if allow { "allow_once" } else { "deny" },
+            )
+            .unwrap();
+            wait(&core, &task);
+            if allow {
+                assert_eq!(fs::read_to_string(&file).unwrap(), "probe");
+                fs::remove_file(&file).unwrap();
+            } else {
+                assert!(!file.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn approvals_match_only_the_active_turn_and_exact_grant_target() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "授权范围", false).unwrap();
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        core.set_policy("private:%", "Deny", "保护私有目录")
+            .unwrap();
+        let target = "edit:notes_1%";
+        let answer = core.request_approval(&task, None, "first", target).unwrap();
+        core.decide("first", "allow_session").unwrap();
+        assert_eq!(answer.blocking_recv().unwrap(), "allow_session");
+        assert!(core
+            .request_approval(&task, Some("stale"), "old", target)
+            .is_err());
+        for other in ["edit:notesA1%", "edit:notes_1%.txt", "other:edit:notes_1%"] {
+            let request = id();
+            let answer = core.request_approval(&task, None, &request, other).unwrap();
+            core.decide(&request, "deny").unwrap();
+            assert_eq!(answer.blocking_recv().unwrap(), "deny");
+        }
+        let rule = core.set_policy("edit:%", "Ask", "逐次确认").unwrap();
+        let answer = core.request_approval(&task, None, "ask", target).unwrap();
+        let request = core
+            .events(&task, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.data["reqId"] == "ask")
+            .unwrap();
+        assert_eq!(request.data["ruleName"], rule);
+        assert_eq!(request.data["reason"], "逐次确认");
+        core.set_policy("edit:%", "Deny", "禁止编辑").unwrap();
+        core.set_policy("%", "Allow", "普通操作").unwrap();
+        core.decide("ask", "allow_once").unwrap();
+        assert_eq!(answer.blocking_recv().unwrap(), "deny");
+        assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");
+        core.stop(&task).unwrap();
+        assert!(core.request_approval(&task, None, "late", target).is_err());
+    }
+
+    #[test]
+    fn operator_deny_is_loud_and_session_grants_cannot_override_it() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "策略", false, Some(&engine))
+            .unwrap();
+        core.prompt(&task, "写文件").unwrap();
+        let request = wait_event(&core, &task, "permission.request");
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .unwrap();
+        wait(&core, &task);
+        let policy = core
+            .set_policy("%vela-acp-probe.txt%", "Deny", "L3 禁止写入探针文件")
+            .unwrap();
+        let grants: i64 = core
+            .db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(grants, 1);
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, cursor).unwrap();
+        let decision = events
+            .iter()
+            .find(|event| event.kind == "permission.decision")
+            .unwrap();
+        assert_eq!(decision.data["decision"], "deny");
+        assert_eq!(decision.data["decidedBy"], "operator_policy");
+        assert_eq!(decision.data["rule"], policy);
+        assert_eq!(decision.data["reason"], "L3 禁止写入探针文件");
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "permission.request"));
+        assert!(events
+            .iter()
+            .any(|event| event.data["chunk"].as_str() == Some("L3 硬拦截：L3 禁止写入探针文件")));
+        assert_eq!(core.policies().unwrap().len(), 1);
+        core.remove_policy(&policy).unwrap();
+        assert!(core.policies().unwrap().is_empty());
+    }
+
+    #[test]
+    fn allow_session_grant_reuses_approval_without_a_new_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "会话授权", false, Some(&engine))
+            .unwrap();
+        core.prompt(&task, "写文件").unwrap();
+        let request = wait_event(&core, &task, "permission.request");
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .unwrap();
+        wait(&core, &task);
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件").unwrap();
+        wait(&core, &task);
+        let events = core.events(&task, cursor).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "permission.request"));
+        assert!(events.iter().any(|event| {
+            event.kind == "permission.decision" && event.data["decidedBy"] == "session_grant"
+        }));
+        assert!(repo.path().join("vela-acp-probe.txt").exists());
+        let policies: i64 = core
+            .db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM operator_policies", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(policies, 0, "会话授权不得修改全局策略");
+        let grants: i64 = core
+            .db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(grants, 1);
+    }
+
+    #[test]
+    fn verified_mcp_server_is_not_exposed_directly_to_acp_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let templates = core.mcp_templates();
+        assert_eq!(templates.len(), 2);
+        assert!(templates.iter().any(|template| template.preset == "serena"));
+        assert!(templates
+            .iter()
+            .any(|template| template.preset == "playwright"));
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let mcp = core
+            .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
+            .unwrap();
+        let mcp = core.probe_mcp(&mcp).unwrap();
+        assert_eq!(mcp.status, "verified");
+        assert_eq!(mcp.protocol.as_deref(), Some(mcp::PROTOCOL));
+        assert!(mcp.reason.contains("tools=1"));
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "MCP", false, Some(&engine))
+            .unwrap();
+        core.prompt(&task, "你好").unwrap();
+        wait(&core, &task);
+        assert!(core
+            .events(&task, 0)
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == "acp.session" && event.data["mcpServers"] == 0 }));
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let bad = core
+            .add_mcp("bad", &shell, &["/c".into(), "exit".into()], "")
+            .unwrap();
+        assert_eq!(core.probe_mcp(&bad).unwrap().status, "failed");
+    }
+
+    #[test]
+    fn mcp_tools_call_uses_approval_and_session_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let server = core
+            .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
+            .unwrap();
+        core.probe_mcp(&server).unwrap();
+        let task = core.create(&repo_id, "MCP 调用", false).unwrap();
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        assert!(core.mcp_call(&task, &server, "echo", &json!({})).is_err());
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            format!("mcpServers: [{server}]\n"),
+        )
+        .unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let worker = core.clone();
+        let call_task = task.clone();
+        let call_server = server.clone();
+        let call = std::thread::spawn(move || {
+            worker.mcp_call(&call_task, &call_server, "echo", &json!({"text":"你好"}))
+        });
+        let request = wait_event(&core, &task, "permission.request");
+        assert!(request.data["target"].as_str().unwrap().contains("echo"));
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .unwrap();
+        let result = call.join().unwrap().unwrap();
+        assert_eq!(result["content"][0]["text"], "echo:你好");
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        let second = core
+            .mcp_call(&task, &server, "echo", &json!({"text":"你好"}))
+            .unwrap();
+        assert_eq!(second["content"][0]["text"], "echo:你好");
+        let events = core.events(&task, cursor).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "permission.request"));
+        assert!(events.iter().any(|event| {
+            event.kind == "permission.decision" && event.data["decidedBy"] == "session_grant"
+        }));
+        core.stop(&task).unwrap();
+    }
+
+    #[test]
+    fn stopping_a_task_closes_its_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "停止终端", false).unwrap();
+        let pid = core.terminal_open(&task, 20, 80).unwrap();
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        core.stop(&task).unwrap();
+        assert!(!process_alive(pid));
+        assert!(!core.task(&task).unwrap().terminal_open);
+        assert!(core.events(&task, 0).unwrap().iter().any(|event| {
+            event.kind == "terminal.closed" && event.data["reason"] == "已停止"
+        }));
+    }
+
+    #[test]
+    fn stale_agent_events_cannot_modify_or_stop_the_replacement_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "换轮", false).unwrap();
+        core.prompt(&task, "写文件").unwrap();
+        let request = wait_event(&core, &task, "permission.request");
+        let old = core.active().unwrap()[&task].turn.clone();
+        core.stop(&task).unwrap();
+        core.prompt(&task, "再次写文件").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while core.task(&task).unwrap().state != "NEEDS_YOU" {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cursor = core.events(&task, request.seq).unwrap().last().unwrap().seq;
+        assert!(core
+            .agent_update(&task, &old, &json!({"type":"chunk","text":"旧轮输出"}))
+            .is_err());
+        assert!(core
+            .agent_update(&task, &old, &json!({"type":"steered","steerId":"stale"}))
+            .is_err());
+        assert!(core.complete(&task, &old).is_err());
+        core.interrupt(&task, Some(&old), "旧进程退出").unwrap();
+        assert!(core.events(&task, cursor).unwrap().is_empty());
+        assert_eq!(core.task(&task).unwrap().state, "NEEDS_YOU");
+        core.cancel(&task).unwrap();
+    }
+
+    #[test]
+    fn queue_interrupted_handoff_is_neither_cancelled_nor_replayed() {
+        struct Sender {
+            fail: bool,
+            attempts: Arc<AtomicU64>,
+        }
+        impl Work for Sender {
+            fn accepts_follow_up(&self) -> bool {
+                true
+            }
+            fn follow_up(&mut self, _turn: &str, text: &str) -> Result<()> {
+                assert_eq!(text, "第一条");
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                ensure!(!self.fail, "交接失败");
+                Ok(())
+            }
+            fn cancel(&mut self) {}
+            fn join(self) {}
+        }
+
+        for fail in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let repo = repo();
+            let core = Core::open(home.path().to_owned()).unwrap();
+            let repo_id = core.register(repo.path()).unwrap();
+            let key = core.create(&repo_id, "排队中断", false).unwrap();
+            let attempts = Arc::new(AtomicU64::new(0));
+            core.start(
+                &key,
+                Box::new(Sender {
+                    fail,
+                    attempts: attempts.clone(),
+                }),
+            )
+            .unwrap();
+            let turn = core.active_turn(&key).unwrap();
+            core.queue(&key, "第一条").unwrap();
+            core.queue(&key, "第二条").unwrap();
+            core.db()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON events
+                 WHEN NEW.kind='message.delta' AND json_extract(NEW.payload_json,'$.queued')=1
+                 BEGIN SELECT RAISE(ABORT, 'receipt failed'); END;",
+                )
+                .unwrap();
+            let error = core.complete(&key, &turn).unwrap_err();
+            assert!(error.to_string().contains(if fail {
+                "交接失败"
+            } else {
+                "receipt failed"
+            }));
+            if fail {
+                core.stop(&key).unwrap();
+            }
+            drop(core);
+            for _ in 0..2 {
+                let core = Core::open(home.path().to_owned()).unwrap();
+                let events = core.events(&key, 0).unwrap();
+                let ids = |kind: &str| {
+                    events
+                        .iter()
+                        .filter(|event| event.kind == kind)
+                        .map(|event| event.data["queueId"].clone())
+                        .collect::<Vec<_>>()
+                };
+                let queued = ids("prompt.queued");
+                assert_eq!(ids("prompt.dispatching"), queued[..1]);
+                assert_eq!(ids("prompt.delivery_unknown"), queued[..1]);
+                assert_eq!(ids("prompt.cancelled"), queued[1..]);
+                assert!(!events.iter().any(|event| event.data["queued"] == true));
+                assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn restart_settles_only_unconfirmed_prompts_and_does_not_replay_them() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let key = core.create(&repo_id, "中断恢复", false).unwrap();
+        for request in ["done", "pending"] {
+            core.event(
+                &key,
+                "prompt.queued",
+                json!({"queueId":request,"text":"排队"}),
+            )
+            .unwrap();
+            core.event(
+                &key,
+                "prompt.steer_requested",
+                json!({"turnId":"current","steerId":request,"text":"插话"}),
+            )
+            .unwrap();
+        }
+        core.event(
+            &key,
+            "message.delta",
+            json!({"queueId":"done","queued":true,"role":"user","chunk":"已发送"}),
+        )
+        .unwrap();
+        core.event(
+            &key,
+            "prompt.steered",
+            json!({"turnId":"current","steerId":"done"}),
+        )
+        .unwrap();
+        let cursor = core.events(&key, 0).unwrap().last().unwrap().seq;
+        drop(core);
+        for _ in 0..2 {
+            let reopened = Core::open(home.path().to_owned()).unwrap();
+            let events = reopened.events(&key, cursor).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "prompt.cancelled")
+                    .map(|event| &event.data["queueId"])
+                    .collect::<Vec<_>>(),
+                ["pending"]
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "prompt.steer_rejected")
+                    .map(|event| &event.data["steerId"])
+                    .collect::<Vec<_>>(),
+                ["pending"]
+            );
+            assert!(!events.iter().any(|event| event.data["role"] == "user"));
+            assert_eq!(reopened.task(&key).unwrap().state, "READY_FOR_REVIEW");
+        }
+    }
+
+    #[test]
+    fn cancelled_approval_is_denied_once_and_never_replayed() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "审批中断", false).unwrap();
+        let (cancel, _receiver) = std::sync::mpsc::channel();
+        let (_, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        let worker = core.clone();
+        let key = task.clone();
+        let answer = std::thread::spawn(move || worker.ask(&key, "pending", "demo.txt"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while core.task(&task).unwrap().state != "NEEDS_YOU" {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.cancel(&task).unwrap();
+        assert_eq!(answer.join().unwrap().unwrap(), "deny");
+        assert!(core.decide("pending", "allow_once").is_err());
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let events = core.events(&task, cursor).unwrap();
+        let decisions: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "permission.decision")
+            .collect();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].data["reqId"], "pending");
+        assert_eq!(decisions[0].data["decision"], "deny");
+        assert_eq!(core.task(&task).unwrap().state, "READY_FOR_REVIEW");
+    }
+
+    #[test]
+    fn job_exec_runs_cmd_and_powershell_adapters_with_utf8_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let cmd = home.path().join("adapter.cmd");
+        fs::write(&cmd, "@echo off\r\necho cmd-%1\r\n").unwrap();
+        let output = workspace::job_exec(home.path(), &cmd, &["中文".into()])
+            .unwrap()
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("cmd-中文"), "stdout={stdout}");
+        let ps1 = home.path().join("adapter.ps1");
+        fs::write(&ps1, "param($Name)\r\nWrite-Output \"ps-$Name\"\r\n").unwrap();
+        let output = workspace::job_exec(home.path(), &ps1, &["中文".into()])
+            .unwrap()
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() {
+            assert!(stdout.contains("ps-中文"), "stdout={stdout}");
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("UnauthorizedAccess") && stderr.contains("SecurityError"),
+                "{stderr}"
+            );
+            let baseline = workspace::job(home.path(), "run")
+                .unwrap()
+                .arg(
+                    PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+                )
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(&ps1)
+                .arg("中文")
+                .output()
+                .unwrap();
+            assert!(!baseline.status.success());
+            assert!(String::from_utf8_lossy(&baseline.stderr).contains("UnauthorizedAccess"));
+        }
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 2);
+        assert!(workspace::job_exec(home.path(), &cmd, &["& echo extra".into()]).is_err());
     }
 
     #[test]

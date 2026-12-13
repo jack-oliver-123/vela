@@ -40,8 +40,8 @@ jobs:
         run: cargo +nightly clippy --release --locked -p vela -p vela-core -p vela-native --all-targets -- -D warnings
       - name: Build native release
         run: pnpm build:native
-      - name: Test native core against release binaries
-        run: cargo +nightly test --release --locked -p vela-core -- --test-threads=1
+      - name: Test desktop, core and Job helper against release binaries
+        run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
       - name: Build portable folder and zip
         shell: bash
         run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"

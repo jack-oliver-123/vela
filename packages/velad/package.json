@@ -1,6 +1,6 @@
 {
   "name": "@vela/velad",
-  "version": "0.1.1003",
+  "version": "0.1.1004",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",

@@ -1,14 +1,71 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod desktop;
 mod ui;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--model-fixture") {
+        if vela_core::kernel::run_model_fixture().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|arg| arg == "--mock-agent") {
         if let Err(error) = vela_core::run_mock_agent() {
             eprintln!("{error}");
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--acp-fixture") {
+        if let Err(error) = vela_core::run_fixture() {
+            eprintln!("{error}");
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--mcp-fixture") {
+        if let Err(error) = vela_core::run_mcp_fixture() {
+            eprintln!("{error}");
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--doctor-json") {
+        match vela_core::home().and_then(vela_core::Core::doctor_report) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        };
+        return;
+    }
+    if let Some(index) = std::env::args().position(|arg| arg == "--probe-engine") {
+        let Some(id) = std::env::args().nth(index + 1) else {
+            eprintln!("--probe-engine requires an id");
+            std::process::exit(1);
+        };
+        match vela_core::home().and_then(vela_core::Core::open) {
+            Ok(core) => match core.probe_engine(&id) {
+                Ok(engine) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"id":engine.id,"status":engine.status,"protocol":engine.protocol,"reason":engine.reason})
+                    );
+                    if engine.status != "verified" {
+                        std::process::exit(1);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
         }
         return;
     }

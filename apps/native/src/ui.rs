@@ -1,17 +1,19 @@
+use crate::desktop::{Action as DesktopAction, Desktop};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     v_flex, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::{
+    collections::HashMap,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use vela_core::{Approval, Core, Event, Repository, Task};
+use vela_core::{Approval, Core, Engine, Event, McpServer, Repository, Task};
 
 const INK: u32 = 0x1F1E1C;
 const SECONDARY: u32 = 0x6B6862;
@@ -42,6 +44,10 @@ struct Row {
 #[derive(Clone)]
 enum RowKind {
     User(String),
+    Pending {
+        id: String,
+        label: String,
+    },
     Agent(String),
     System(String),
     Tool {
@@ -49,8 +55,8 @@ enum RowKind {
         label: String,
         status: String,
     },
-    Approval(Approval),
     Verify {
+        key: String,
         name: String,
         status: String,
         duration: u64,
@@ -74,71 +80,193 @@ struct DiffLine {
     path: String,
 }
 
+#[derive(Default)]
+struct Transcript {
+    cursor: i64,
+    diff_seq: i64,
+    approval: Option<Approval>,
+    rows: Vec<Row>,
+}
+
+#[derive(Default)]
+struct TaskProjection {
+    transcripts: HashMap<String, Transcript>,
+    approvals: Vec<Approval>,
+    initialized: bool,
+    last_revision: u64,
+    retry: Option<SyncRetry>,
+}
+
+struct SyncRetry {
+    due: Instant,
+    delay: Duration,
+    error: String,
+}
+
+impl TaskProjection {
+    fn due(&self, revision: u64, now: Instant) -> bool {
+        match &self.retry {
+            Some(retry) => now >= retry.due,
+            None => revision != self.last_revision,
+        }
+    }
+
+    fn finish(&mut self, revision: u64, now: Instant, result: &anyhow::Result<()>) {
+        if let Err(error) = result {
+            let delay = self
+                .retry
+                .as_ref()
+                .map_or(Duration::from_millis(250), |retry| {
+                    (retry.delay * 2).min(Duration::from_secs(4))
+                });
+            self.retry = Some(SyncRetry {
+                due: now + delay,
+                delay,
+                error: format!("工作区同步失败，正在重试：{error:#}"),
+            });
+        } else {
+            self.last_revision = revision;
+            self.retry = None;
+        }
+    }
+
+    fn refresh<'a>(
+        &mut self,
+        tasks: impl IntoIterator<Item = (&'a str, bool)>,
+        selected: Option<&str>,
+        mut read: impl FnMut(&str, i64) -> anyhow::Result<Vec<Event>>,
+    ) -> anyhow::Result<bool> {
+        let mut batches = Vec::new();
+        for (task, sleeping) in tasks {
+            if sleeping && Some(task) != selected {
+                continue;
+            }
+            let cursor = self.transcripts.get(task).map_or(0, |item| item.cursor);
+            batches.push((task, read(task, cursor)?));
+        }
+        let mut approvals = Vec::new();
+        for (task, events) in batches {
+            let transcript = self.transcripts.entry(task.to_owned()).or_default();
+            transcript.apply(task, &events);
+            if let Some(approval) = &transcript.approval {
+                approvals.push(approval.clone());
+            }
+        }
+        let added = self.initialized && has_new_request(&self.approvals, &approvals);
+        self.approvals = approvals;
+        self.initialized = true;
+        Ok(added)
+    }
+}
+
+struct Draft {
+    prompt: Entity<TextareaState>,
+    comment: Entity<InputState>,
+    terminal: Entity<InputState>,
+    commit_message: Entity<InputState>,
+    commit_preview: Option<(vela_core::workspace::CommitPreview, Arc<[DiffLine]>)>,
+    comments: Vec<Comment>,
+    selected_line: Option<(String, u32)>,
+}
+
+impl Draft {
+    fn new(window: &mut Window, cx: &mut Context<VelaApp>) -> Self {
+        Self {
+            prompt: cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder("随便问 — @ 引用文件，/ 使用命令")
+            }),
+            comment: cx.new(|cx| InputState::new(window, cx).placeholder("对这个改动说明意见")),
+            commit_message: cx.new(|cx| InputState::new(window, cx).placeholder("提交说明")),
+            commit_preview: None,
+            terminal: cx.new(|cx| InputState::new(window, cx).placeholder("输入命令，Enter 发送")),
+            comments: Vec::new(),
+            selected_line: None,
+        }
+    }
+}
+
 pub struct VelaApp {
     core: Arc<Core>,
+    desktop: Option<Desktop>,
+    show_commands: bool,
     screen: Screen,
     repos: Vec<Repository>,
     tasks: Vec<Task>,
     selected_repo: Option<String>,
+    engines: Vec<Engine>,
+    mcps: Vec<McpServer>,
+    selected_engine: String,
     selected_task: Option<String>,
-    rows: Vec<Row>,
-    approvals: Vec<Approval>,
-    diff: String,
-    diff_lines: Vec<DiffLine>,
+    projection: TaskProjection,
+    diff_lines: Arc<[DiffLine]>,
     diff_seq: i64,
     right_tab: usize,
-    selected_line: Option<(String, u32)>,
-    comments: Vec<Comment>,
-    prompt: Entity<TextareaState>,
+    draft: Draft,
+    saved_drafts: HashMap<String, Draft>,
     title: Entity<InputState>,
     path: Entity<InputState>,
-    comment: Entity<InputState>,
+    engine_name: Entity<InputState>,
+    engine_command: Entity<InputState>,
+    engine_args: Entity<InputState>,
     show_new_task: bool,
     show_repo: bool,
     sidebar_collapsed: bool,
     error: String,
     trust_hash: String,
     trusted: bool,
-    last_revision: u64,
-    busy_verify: bool,
+    terminal_text: String,
+    terminal_subscription: Option<Subscription>,
 }
 
 impl VelaApp {
     pub fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("随便问 — @ 引用文件，/ 使用命令")
-        });
+        let draft = Draft::new(window, cx);
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("任务标题"));
         let path = cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Code\\project"));
-        let comment = cx.new(|cx| InputState::new(window, cx).placeholder("对这个改动说明意见"));
+        let engine_name = cx.new(|cx| InputState::new(window, cx).placeholder("引擎名称"));
+        let engine_command =
+            cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Tools\\adapter.exe"));
+        let engine_args = cx.new(|cx| InputState::new(window, cx).placeholder("参数，空格分隔"));
+        let (desktop, error) = match Desktop::install(window, cx) {
+            Ok(desktop) => {
+                let warning = desktop.warning();
+                (Some(desktop), warning)
+            }
+            Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
+        };
         let mut this = Self {
             core,
+            desktop,
+            show_commands: false,
             screen: Screen::Vela,
             repos: vec![],
             tasks: vec![],
             selected_repo: None,
+            engines: vec![],
+            mcps: vec![],
+            selected_engine: vela_core::kernel::ENGINE_ID.into(),
             selected_task: None,
-            rows: vec![],
-            approvals: vec![],
-            diff: String::new(),
-            diff_lines: vec![],
+            projection: TaskProjection::default(),
+            diff_lines: Arc::default(),
             diff_seq: -1,
             right_tab: 0,
-            selected_line: None,
-            comments: vec![],
-            prompt,
+            draft,
+            saved_drafts: HashMap::new(),
             title,
             path,
-            comment,
+            engine_name,
+            engine_command,
+            engine_args,
             show_new_task: false,
             show_repo: false,
             sidebar_collapsed: false,
-            error: String::new(),
+            error,
             trust_hash: String::new(),
             trusted: false,
-            last_revision: 0,
-            busy_verify: false,
+            terminal_text: String::new(),
+            terminal_subscription: None,
         };
+        this.subscribe_terminal(window, cx);
         this.reload(cx);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -153,16 +281,65 @@ impl VelaApp {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(desktop) = &mut self.desktop {
+            for action in desktop.actions() {
+                self.command(action, cx);
+            }
+        }
         let revision = self.core.revision();
-        if revision != self.last_revision {
-            self.last_revision = revision;
+        if self.projection.due(revision, Instant::now()) {
             self.reload(cx);
             cx.notify();
         }
-        if self.busy_verify && self.task().is_some_and(|task| task.state != "VERIFYING") {
-            self.busy_verify = false;
-            cx.notify();
+        if let Some(task) = self.task() {
+            if task.terminal_open {
+                match self.core.terminal_snapshot(&task.id) {
+                    Ok(text) if text != self.terminal_text => {
+                        self.terminal_text = text;
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.error = error.to_string(),
+                }
+            }
         }
+    }
+
+    fn command(&mut self, action: DesktopAction, cx: &mut Context<Self>) {
+        self.show_commands = false;
+        match action {
+            DesktopAction::Quit => {
+                self.desktop.take();
+                cx.quit();
+                return;
+            }
+            DesktopAction::Restore => {}
+            DesktopAction::Palette => {
+                if !self.show_new_task && !self.show_repo {
+                    self.show_commands = true;
+                }
+            }
+            DesktopAction::Sidebar => {
+                if self.screen == Screen::Focus {
+                    self.screen = Screen::Vela;
+                    self.sidebar_collapsed = false;
+                } else {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+            }
+            DesktopAction::Review => {
+                if self.screen == Screen::Focus {
+                    self.screen = Screen::Vela;
+                } else if self.task().is_some() {
+                    self.screen = Screen::Focus;
+                    self.diff_seq = -1;
+                } else {
+                    self.error = "请先选择需要审查的任务。".into();
+                }
+            }
+        }
+        self.reload(cx);
+        cx.notify();
     }
 
     fn task(&self) -> Option<Task> {
@@ -170,13 +347,54 @@ impl VelaApp {
             .as_ref()
             .and_then(|id| self.tasks.iter().find(|task| &task.id == id).cloned())
     }
+
+    fn rows(&self) -> &[Row] {
+        self.selected_task
+            .as_ref()
+            .and_then(|id| self.projection.transcripts.get(id))
+            .map_or(&[], |transcript| transcript.rows.as_slice())
+    }
     fn repo(&self, id: &str) -> Option<Repository> {
         self.repos.iter().find(|repo| repo.id == id).cloned()
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        self.repos = self.core.repositories().unwrap_or_default();
-        self.tasks = self.core.tasks().unwrap_or_default();
+    fn reload(&mut self, _cx: &mut Context<Self>) {
+        let revision = self.core.revision();
+        let result = self.sync();
+        self.projection.finish(revision, Instant::now(), &result);
+    }
+
+    fn sync(&mut self) -> anyhow::Result<()> {
+        let repos = self.core.repositories()?;
+        let tasks = self.core.tasks()?;
+        self.engines = self.core.engines()?;
+        self.mcps = self.core.mcp_servers()?;
+        if !self
+            .engines
+            .iter()
+            .any(|engine| engine.id == self.selected_engine)
+        {
+            self.selected_engine = vela_core::kernel::ENGINE_ID.into();
+        }
+        let added = self.projection.refresh(
+            tasks
+                .iter()
+                .map(|task| (task.id.as_str(), task.state == "SLEEPING_DONE")),
+            self.selected_task.as_deref(),
+            |task, cursor| self.core.events(task, cursor),
+        )?;
+        self.projection
+            .transcripts
+            .retain(|key, _| tasks.iter().any(|task| task.id == *key));
+        self.saved_drafts
+            .retain(|key, _| tasks.iter().any(|task| task.id == *key));
+        self.repos = repos;
+        self.tasks = tasks;
+        if let Some(desktop) = &mut self.desktop {
+            if let Err(error) = desktop.attention(!self.projection.approvals.is_empty(), added) {
+                self.error = format!("{error:#}");
+            }
+        }
         if self.selected_repo.is_none() {
             self.selected_repo = self.repos.first().map(|repo| repo.id.clone());
         }
@@ -188,58 +406,116 @@ impl VelaApp {
             self.selected_task = None;
         }
         if let Some(repo) = self.selected_repo.clone() {
-            if let Ok((hash, trusted)) = self.core.preview(&repo) {
-                self.trusted = hash == trusted;
-                self.trust_hash = hash;
+            self.trusted = false;
+            self.trust_hash.clear();
+            match self.core.preview(&repo) {
+                Ok((hash, trusted)) => {
+                    self.trusted = hash == trusted;
+                    self.trust_hash = hash;
+                }
+                Err(error) => self.error = format!("读取仓库配置失败：{error:#}"),
             }
         }
-        self.approvals = vec![];
-        for task in self.tasks.iter().filter(|task| task.state == "NEEDS_YOU") {
-            if let Ok(events) = self.core.events(&task.id, 0) {
-                if let Some(approval) = pending_approval(&task.id, &events) {
-                    self.approvals.push(approval);
-                }
-            }
-        }
-        if let Some(task) = self.task() {
-            if let Ok(events) = self.core.events(&task.id, 0) {
-                self.rows = rows_from_events(&events);
-                let seq = events.last().map(|event| event.seq).unwrap_or(0);
-                if self.screen == Screen::Focus && self.right_tab == 0 && seq != self.diff_seq {
-                    if let Ok(diff) = self.core.diff(&task.id) {
-                        self.diff = diff;
-                        self.diff_lines = parse_diff(&self.diff);
-                        self.diff_seq = seq;
-                    }
-                }
+        if let Some(id) = &self.selected_task {
+            let seq = self.projection.transcripts[id].diff_seq;
+            if self.screen == Screen::Focus && self.right_tab == 0 && seq != self.diff_seq {
+                self.diff_lines = parse_diff(&self.core.diff(id)?).into();
+                self.diff_seq = seq;
             }
         } else {
-            self.rows.clear();
-            self.diff.clear();
-            self.diff_lines.clear();
+            self.diff_lines = Arc::default();
         }
-        let _ = cx;
+        Ok(())
     }
 
-    fn open_task(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected_task = Some(id.to_owned());
-        self.screen = Screen::Vela;
+    fn open_task(&mut self, id: &str, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_task.as_deref() != Some(id) {
+            let draft = self
+                .saved_drafts
+                .remove(id)
+                .unwrap_or_else(|| Draft::new(window, cx));
+            let old = std::mem::replace(&mut self.draft, draft);
+            if let Some(previous) = self.selected_task.replace(id.to_owned()) {
+                self.saved_drafts.insert(previous, old);
+            }
+            self.diff_lines = Arc::default();
+            self.terminal_text.clear();
+            self.right_tab = 0;
+            if let Some(task) = self.task() {
+                self.selected_repo = Some(task.repo);
+            }
+        }
+        self.subscribe_terminal(window, cx);
+        self.screen = screen;
+        self.sidebar_collapsed = screen == Screen::Focus;
         self.diff_seq = -1;
         self.reload(cx);
         cx.notify();
     }
 
-    fn focus_task(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected_task = Some(id.to_owned());
-        self.screen = Screen::Focus;
-        self.sidebar_collapsed = true;
-        self.diff_seq = -1;
+    fn subscribe_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_subscription = Some(cx.subscribe_in(
+            &self.draft.terminal,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.terminal_send(window, cx);
+                }
+            },
+        ));
+    }
+
+    fn terminal_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let text = self.draft.terminal.read(cx).value().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let mut bytes = text.into_bytes();
+        bytes.push(b'\r');
+        match self.core.terminal_write(&task.id, &bytes) {
+            Ok(()) => {
+                self.draft
+                    .terminal
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.error.clear();
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn terminal_open(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        match self.core.terminal_open(&task.id, 30, 120) {
+            Ok(_) => {
+                self.error.clear();
+                self.terminal_text.clear();
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn terminal_close(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        match self.core.terminal_close(&task.id, "用户关闭") {
+            Ok(_) => self.terminal_text.clear(),
+            Err(error) => self.error = error.to_string(),
+        }
         self.reload(cx);
         cx.notify();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.prompt.read(cx).value().to_string();
+        let text = self.draft.prompt.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
@@ -261,13 +537,92 @@ impl VelaApp {
         })();
         match result {
             Ok(()) => {
-                self.prompt
+                self.draft
+                    .prompt
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.reload(cx);
             }
             Err(error) => self.error = error.to_string(),
         }
         cx.notify();
+    }
+
+    fn follow_up(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let text = self.draft.prompt.read(cx).value().to_string();
+        let result = if steer {
+            self.core.steer(&task.id, &text)
+        } else {
+            self.core.queue(&task.id, &text)
+        };
+        match result {
+            Ok(()) => {
+                self.error.clear();
+                self.draft
+                    .prompt
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn prompt_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let actions = h_flex().gap(px(6.));
+        if let Some(task) = self.task() {
+            if task.slot.is_none() {
+                return actions.child(sleep_button(&task, cx));
+            }
+            if task.accepting_prompts || task.state == "VERIFYING" {
+                let actions = actions.child(
+                    Button::new("stop-turn")
+                        .outline()
+                        .small()
+                        .label("停止")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = this.core.stop(&task.id) {
+                                this.error = error.to_string();
+                            }
+                            this.reload(cx);
+                            cx.notify();
+                        })),
+                );
+                if !task.accepting_prompts {
+                    return actions;
+                }
+                return actions
+                    .child(
+                        Button::new("steer-turn")
+                            .outline()
+                            .small()
+                            .label("插话")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.follow_up(true, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("queue-turn")
+                            .primary()
+                            .small()
+                            .label("排队发送")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.follow_up(false, window, cx)
+                                }),
+                            ),
+                    );
+            }
+        }
+        actions.child(
+            Button::new("send-turn")
+                .primary()
+                .small()
+                .icon(IconName::ArrowUp)
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+        )
     }
 
     fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -282,18 +637,112 @@ impl VelaApp {
         } else {
             title.trim()
         };
-        match self.core.create(&repo, title, true) {
+        match self
+            .core
+            .create_with_engine(&repo, title, true, Some(&self.selected_engine))
+        {
             Ok(id) => {
                 self.title
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.show_new_task = false;
-                self.selected_task = Some(id);
-                self.screen = Screen::Agents;
-                self.sidebar_collapsed = false;
+                self.open_task(&id, Screen::Agents, window, cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn add_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.engine_name.read(cx).value().to_string();
+        let command = self.engine_command.read(cx).value().to_string();
+        let args = self
+            .engine_args
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        match self
+            .core
+            .add_engine(&name, std::path::Path::new(command.trim()), &args)
+        {
+            Ok(id) => {
+                self.selected_engine = id;
+                for input in [&self.engine_name, &self.engine_command, &self.engine_args] {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                }
                 self.reload(cx);
             }
             Err(error) => self.error = error.to_string(),
         }
+        cx.notify();
+    }
+
+    fn probe_engine(&mut self, id: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let probe = cx
+            .background_executor()
+            .spawn(async move { core.probe_engine(&id) });
+        cx.spawn(async move |this, cx| match probe.await {
+            Ok(engine) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.selected_engine = engine.id;
+                    this.error.clear();
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("引擎探针失败：{error:#}");
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_mcp_template(&mut self, preset: &str, cx: &mut Context<Self>) {
+        let template = self
+            .core
+            .mcp_templates()
+            .into_iter()
+            .find(|template| template.preset == preset)
+            .unwrap();
+        match self.core.add_mcp_template(&template.preset) {
+            Ok(_) => {
+                self.error.clear();
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn probe_mcp(&mut self, id: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let probe = cx
+            .background_executor()
+            .spawn(async move { core.probe_mcp(&id) });
+        cx.spawn(async move |this, cx| match probe.await {
+            Ok(_) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error.clear();
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("MCP 探针失败：{error:#}");
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -327,30 +776,39 @@ impl VelaApp {
         let Some(task) = self.task() else {
             return;
         };
-        self.busy_verify = true;
         let core = self.core.clone();
         let id = task.id.clone();
         let tier = tier.to_owned();
-        std::thread::spawn(move || {
-            let _ = vela_core::verify(core, id, tier);
-        });
+        let execution = cx
+            .background_executor()
+            .spawn(async move { vela_core::verify(core, id, tier) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = execution.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("{} 验收失败：{error:#}", task.title);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
     fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, line)) = self.selected_line.clone() else {
+        let Some((path, line)) = self.draft.selected_line.clone() else {
             return;
         };
-        let text = self.comment.read(cx).value().to_string();
+        let text = self.draft.comment.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
-        self.comments.push(Comment {
+        self.draft.comments.push(Comment {
             path,
             line,
             text: text.trim().into(),
         });
-        self.comment
+        self.draft
+            .comment
             .update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
     }
@@ -359,11 +817,11 @@ impl VelaApp {
         let Some(task) = self.task() else {
             return;
         };
-        if self.comments.is_empty() {
+        if self.draft.comments.is_empty() {
             return;
         }
         let mut text = String::from("请处理以下审查意见：\n");
-        for comment in &self.comments {
+        for comment in &self.draft.comments {
             text.push_str(&format!(
                 "- {}:{} — {}\n",
                 comment.path, comment.line, comment.text
@@ -371,7 +829,7 @@ impl VelaApp {
         }
         match self.core.prompt(&task.id, &text) {
             Ok(()) => {
-                self.comments.clear();
+                self.draft.comments.clear();
                 self.reload(cx);
             }
             Err(error) => self.error = error.to_string(),
@@ -437,6 +895,11 @@ impl VelaApp {
             )
             .child(
                 div()
+                    .id("commands")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.command(DesktopAction::Palette, cx)),
+                    )
                     .w(px(250.))
                     .h(px(28.))
                     .rounded(px(8.))
@@ -454,7 +917,7 @@ impl VelaApp {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child("搜索或命令"),
+                            .child("命令 · Ctrl+K"),
                     ),
             )
             .child(
@@ -526,7 +989,9 @@ impl VelaApp {
                         .when(active, |this| this.bg(rgb(0xECEAE6)))
                         .hover(|style| style.bg(rgb(SUBTLE)))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_task(&id, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_task(&id, Screen::Vela, window, cx)
+                        }))
                         .child(
                             div()
                                 .size(px(6.))
@@ -654,7 +1119,7 @@ impl VelaApp {
                     .bg(rgb(0xFFFFFF))
                     .child(
                         div().px(px(14.)).pt(px(12.)).child(
-                            Textarea::new(&self.prompt)
+                            Textarea::new(&self.draft.prompt)
                                 .appearance(false)
                                 .bordered(false)
                                 .h(px(72.)),
@@ -756,7 +1221,7 @@ impl VelaApp {
             .overflow_y_scroll()
             .px(px(28.))
             .py(px(22.));
-        if self.rows.is_empty() {
+        if self.rows().is_empty() {
             body = body.child(
                 div()
                     .py(px(90.))
@@ -766,9 +1231,9 @@ impl VelaApp {
                     .child("任务已建立。给 Agent 一个明确目标。"),
             );
         }
-        for row in &self.rows {
+        for row in self.rows() {
             body = body.child(match &row.kind {
-                RowKind::User(text) => h_flex()
+                RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
                     .justify_end()
                     .my(px(8.))
                     .child(
@@ -834,24 +1299,20 @@ impl VelaApp {
                     .child(label.clone())
                     .child(format!("· {status}"))
                     .into_any_element(),
-                RowKind::Approval(approval) => approval_card(approval, cx).into_any_element(),
                 RowKind::Verify {
                     name,
                     status,
                     duration,
                     log,
+                    ..
                 } => div()
                     .my(px(6.))
                     .child(
                         h_flex()
                             .gap(px(6.))
                             .text_size(px(12.))
-                            .text_color(if status == "passed" {
-                                rgb(GREEN)
-                            } else {
-                                rgb(RED)
-                            })
-                            .child(if status == "passed" { "✓" } else { "×" })
+                            .text_color(verify_status(status).0)
+                            .child(verify_status(status).1)
                             .child(name.clone())
                             .child(format!("· {duration}ms")),
                     )
@@ -871,6 +1332,7 @@ impl VelaApp {
             });
         }
         let pending = self
+            .projection
             .approvals
             .iter()
             .find(|approval| approval.task == task_id)
@@ -899,7 +1361,7 @@ impl VelaApp {
                         .bg(rgb(0xFFFFFF))
                         .child(
                             div().px(px(12.)).pt(px(10.)).child(
-                                Textarea::new(&self.prompt)
+                                Textarea::new(&self.draft.prompt)
                                     .appearance(false)
                                     .bordered(false)
                                     .h(px(54.)),
@@ -923,17 +1385,7 @@ impl VelaApp {
                                         .child("工作区读写"),
                                 )
                                 .child(div().ml_auto())
-                                .child(
-                                    Button::new("chat-send")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::ArrowUp)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx)
-                                            }),
-                                        ),
-                                ),
+                                .child(self.prompt_actions(cx)),
                         ),
                 ),
             )
@@ -952,6 +1404,12 @@ impl VelaApp {
             .filter(|task| task.state == "READY_FOR_REVIEW")
             .cloned()
             .collect::<Vec<_>>();
+        let sleeping: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| task.slot.is_none())
+            .cloned()
+            .collect();
         let mut body = v_flex()
             .id("agents-scroll")
             .flex_1()
@@ -959,7 +1417,7 @@ impl VelaApp {
             .px(px(28.))
             .py(px(22.))
             .gap(px(16.));
-        for approval in &self.approvals {
+        for approval in &self.projection.approvals {
             if let Some(task) = self.tasks.iter().find(|task| task.id == approval.task) {
                 body = body.child(
                     div()
@@ -975,7 +1433,8 @@ impl VelaApp {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(AMBER))
-                                .child("● NEEDS YOU · 1"),
+                                .child("● NEEDS YOU")
+                                .child(approval_keys(approval, cx)),
                         )
                         .child(
                             div()
@@ -989,6 +1448,12 @@ impl VelaApp {
                                         .unwrap_or_default(),
                                     task.branch
                                 )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(SECONDARY))
+                                .child(format!("{} · {}", approval.rule, approval.reason)),
                         )
                         .child(
                             div()
@@ -1017,6 +1482,9 @@ impl VelaApp {
                                             move |this, _, _, cx| this.decide(&request, "deny", cx)
                                         })),
                                 )
+                                .when(approval.session, |row| {
+                                    row.child(session_button(approval, cx))
+                                })
                                 .child(
                                     Button::new(format!("allow-{}", approval.request))
                                         .primary()
@@ -1033,6 +1501,40 @@ impl VelaApp {
                 );
             }
         }
+        for task in self.tasks.iter().filter(|task| {
+            task.state == "NEEDS_YOU"
+                && !self
+                    .projection
+                    .approvals
+                    .iter()
+                    .any(|approval| approval.task == task.id)
+        }) {
+            let id = task.id.clone();
+            body = body.child(
+                h_flex()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(rgb(APPROVAL_BG))
+                    .child(
+                        div()
+                            .text_color(rgb(AMBER))
+                            .text_size(px(12.))
+                            .child("NEEDS YOU"),
+                    )
+                    .child(div().flex_1().text_size(px(13.)).child(task.title.clone()))
+                    .child(
+                        Button::new(format!("verify-failed-{id}"))
+                            .outline()
+                            .small()
+                            .label("查看验收结果")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_task(&id, Screen::Focus, window, cx);
+                                this.right_tab = 1;
+                            })),
+                    ),
+            );
+        }
         body = body.child(
             h_flex()
                 .gap(px(16.))
@@ -1040,7 +1542,9 @@ impl VelaApp {
                 .child(column("WORKING", working, cx))
                 .child(column("READY FOR REVIEW", review, cx)),
         );
-        body
+        body.when(!sleeping.is_empty(), |body| {
+            body.child(column("SLEEPING", sleeping, cx))
+        })
     }
 
     fn focus(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1055,9 +1559,9 @@ impl VelaApp {
             .py(px(18.))
             .border_r(px(1.))
             .border_color(rgb(HAIRLINE));
-        for row in &self.rows {
+        for row in self.rows() {
             transcript = transcript.child(match &row.kind {
-                RowKind::User(text) => h_flex()
+                RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
                     .justify_end()
                     .my(px(7.))
                     .child(
@@ -1097,26 +1601,29 @@ impl VelaApp {
                     .child(label.clone())
                     .child(format!("· {status}"))
                     .into_any_element(),
-                RowKind::Approval(approval) => approval_card(approval, cx).into_any_element(),
                 RowKind::Verify {
                     name,
                     status,
                     duration,
-                    log: _,
+                    ..
                 } => h_flex()
                     .gap(px(5.))
                     .py(px(2.))
                     .text_size(px(11.5))
-                    .text_color(if status == "passed" {
-                        rgb(GREEN)
-                    } else {
-                        rgb(RED)
-                    })
-                    .child(if status == "passed" { "✓" } else { "×" })
+                    .text_color(verify_status(status).0)
+                    .child(verify_status(status).1)
                     .child(name.clone())
                     .child(format!("· {duration}ms"))
                     .into_any_element(),
             });
+        }
+        if let Some(approval) = self
+            .projection
+            .approvals
+            .iter()
+            .find(|approval| Some(&approval.task) == self.selected_task.as_ref())
+        {
+            transcript = transcript.child(approval_card(approval, cx));
         }
         transcript = transcript.child(
             div()
@@ -1127,20 +1634,18 @@ impl VelaApp {
                 .bg(rgb(0xFFFFFF))
                 .child(
                     div().px(px(10.)).pt(px(8.)).child(
-                        Textarea::new(&self.prompt)
+                        Textarea::new(&self.draft.prompt)
                             .appearance(false)
                             .bordered(false)
                             .h(px(48.)),
                     ),
                 )
                 .child(
-                    h_flex().px(px(8.)).pb(px(7.)).justify_end().child(
-                        Button::new("focus-send")
-                            .primary()
-                            .small()
-                            .icon(IconName::ArrowUp)
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-                    ),
+                    h_flex()
+                        .px(px(8.))
+                        .pb(px(7.))
+                        .justify_end()
+                        .child(self.prompt_actions(cx)),
                 ),
         );
         let mut panel = v_flex().flex_1().min_w_0().h_full();
@@ -1155,6 +1660,7 @@ impl VelaApp {
                 .child(tab_button("Diff", self.right_tab == 0, 0, cx))
                 .child(tab_button("Verify", self.right_tab == 1, 1, cx))
                 .child(tab_button("Shell", self.right_tab == 2, 2, cx))
+                .child(tab_button("Terminal", self.right_tab == 3, 3, cx))
                 .child(div().ml_auto())
                 .child(
                     Button::new("checkpoint")
@@ -1163,7 +1669,9 @@ impl VelaApp {
                         .label("Checkpoint")
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(task) = this.task() {
-                                let _ = this.core.checkpoint(&task.id, false);
+                                if let Err(error) = this.core.checkpoint(&task.id, false) {
+                                    this.error = error.to_string();
+                                }
                                 this.reload(cx);
                             }
                             cx.notify();
@@ -1192,16 +1700,8 @@ impl VelaApp {
         panel = match self.right_tab {
             0 => panel.child(self.diff_panel(cx)),
             1 => panel.child(self.verify_panel(cx)),
-            _ => panel.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child("Shell 面板仅展示任务内的只读命令输出。"),
-            ),
+            2 => panel.child(self.shell_output()),
+            _ => panel.child(self.terminal_panel(cx)),
         };
         h_flex()
             .flex_1()
@@ -1212,11 +1712,103 @@ impl VelaApp {
     }
 
     fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lines = self.diff_lines.clone();
+        let lines = self
+            .draft
+            .commit_preview
+            .as_ref()
+            .map(|(_, lines)| lines.clone())
+            .unwrap_or_else(|| self.diff_lines.clone());
         let count = lines.len();
         v_flex()
             .flex_1()
             .min_h_0()
+            .when(self.task().is_some_and(|task| task.managed), |panel| {
+                panel.child(
+                    h_flex()
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .when_some(self.draft.commit_preview.as_ref(), |row, (preview, _)| {
+                            let key = preview.task.clone();
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.draft.commit_message).h(px(30.))),
+                            )
+                            .child(
+                                Button::new("cancel-commit")
+                                    .small()
+                                    .outline()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.commit_preview = None;
+                                        this.diff_seq = -1;
+                                        this.reload(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-commit")
+                                    .small()
+                                    .primary()
+                                    .label("确认本地提交")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some((preview, _)) = &this.draft.commit_preview else {
+                                            return;
+                                        };
+                                        if this.selected_task.as_ref() != Some(&key)
+                                            || preview.task != key
+                                        {
+                                            return;
+                                        }
+                                        let message =
+                                            this.draft.commit_message.read(cx).value().to_string();
+                                        match this.core.commit(preview, &message) {
+                                            Ok(_) => {
+                                                this.draft
+                                                    .commit_message
+                                                    .update(cx, |state, cx| {
+                                                        state.set_value("", window, cx)
+                                                    });
+                                                this.error.clear();
+                                            }
+                                            Err(error) => this.error = format!("{error:#}"),
+                                        }
+                                        this.draft.commit_preview = None;
+                                        this.diff_seq = -1;
+                                        this.reload(cx);
+                                    })),
+                            )
+                        })
+                        .when(self.draft.commit_preview.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(SECONDARY))
+                                    .child("仅提交到当前任务分支"),
+                            )
+                            .child(
+                                Button::new("preview-commit")
+                                    .small()
+                                    .outline()
+                                    .label("预览全部未提交变更")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(task) = this.task() else { return };
+                                        match this.core.preview_commit(&task.id) {
+                                            Ok(preview) => {
+                                                let lines = parse_diff(&preview.diff).into();
+                                                this.draft.commit_preview = Some((preview, lines));
+                                                this.error.clear();
+                                            }
+                                            Err(error) => this.error = format!("{error:#}"),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
             .child(
                 div().flex_1().min_h_0().size_full().child(
                     uniform_list(
@@ -1226,7 +1818,7 @@ impl VelaApp {
                             range
                                 .map(|index| {
                                     let line = &lines[index];
-                                    let selected = this.selected_line.as_ref()
+                                    let selected = this.draft.selected_line.as_ref()
                                         == Some(&(
                                             line.path.clone(),
                                             line.new.or(line.old).unwrap_or(0),
@@ -1288,7 +1880,8 @@ impl VelaApp {
                                             let path = line.path.clone();
                                             let number = line.new.or(line.old).unwrap_or(0);
                                             cx.listener(move |this, _, _, cx| {
-                                                this.selected_line = Some((path.clone(), number));
+                                                this.draft.selected_line =
+                                                    Some((path.clone(), number));
                                                 cx.notify();
                                             })
                                         })
@@ -1311,7 +1904,8 @@ impl VelaApp {
                             .items_center()
                             .child(
                                 div().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                                    self.selected_line
+                                    self.draft
+                                        .selected_line
                                         .as_ref()
                                         .map(|(path, line)| format!("{path}:{line}"))
                                         .unwrap_or_else(|| "选择一行添加批注".into()),
@@ -1321,7 +1915,7 @@ impl VelaApp {
                                 div()
                                     .ml_auto()
                                     .w(px(320.))
-                                    .child(Input::new(&self.comment).h(px(30.))),
+                                    .child(Input::new(&self.draft.comment).h(px(30.))),
                             ),
                     )
                     .child(
@@ -1341,10 +1935,13 @@ impl VelaApp {
                                 Button::new("send-comments")
                                     .primary()
                                     .small()
-                                    .label(if self.comments.is_empty() {
+                                    .label(if self.draft.comments.is_empty() {
                                         "发送给 Agent".into()
                                     } else {
-                                        format!("{} 条审查意见 · 发送给 Agent", self.comments.len())
+                                        format!(
+                                            "{} 条审查意见 · 发送给 Agent",
+                                            self.draft.comments.len()
+                                        )
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| this.send_comments(cx))),
                             ),
@@ -1352,9 +1949,145 @@ impl VelaApp {
             )
     }
 
+    fn shell_output(&self) -> impl IntoElement {
+        let mut output = v_flex()
+            .id("shell-log")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(16.))
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(rgb(SECONDARY))
+            .child("验收命令输出 · 只读");
+        for row in self.rows() {
+            if let RowKind::Verify { name, log, .. } = &row.kind {
+                if !log.is_empty() {
+                    output = output
+                        .child(div().text_color(rgb(INK)).child(name.clone()))
+                        .child(div().font_family("Cascadia Code").child(log.clone()));
+                }
+            }
+        }
+        output
+    }
+
+    fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.task().is_some_and(|task| task.terminal_open);
+        let mut panel = v_flex().flex_1().min_h_0().p(px(16.)).gap(px(8.)).child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(SECONDARY))
+                        .child("任务终端 · Job Object 托管"),
+                )
+                .child(div().ml_auto())
+                .when(open, |row| {
+                    row.child(
+                        Button::new("terminal-ctrlc")
+                            .outline()
+                            .small()
+                            .label("Ctrl+C")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(task) = this.task() {
+                                    if let Err(error) = this.core.terminal_write(&task.id, b"\x03")
+                                    {
+                                        this.error = error.to_string();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("terminal-clear")
+                            .outline()
+                            .small()
+                            .label("清屏")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(task) = this.task() {
+                                    if let Err(error) = this.core.terminal_write(&task.id, b"cls\r")
+                                    {
+                                        this.error = error.to_string();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("terminal-close")
+                            .outline()
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| this.terminal_close(cx))),
+                    )
+                })
+                .when(!open, |row| {
+                    row.child(
+                        Button::new("terminal-open")
+                            .primary()
+                            .small()
+                            .label("打开终端")
+                            .on_click(cx.listener(|this, _, _, cx| this.terminal_open(cx))),
+                    )
+                }),
+        );
+        if open {
+            panel = panel
+                .child(
+                    div()
+                        .id("terminal-screen")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .rounded(px(8.))
+                        .bg(rgb(0xFAFAF9))
+                        .border(px(1.))
+                        .border_color(rgb(HAIRLINE))
+                        .p(px(10.))
+                        .font_family("Cascadia Code")
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(rgb(INK))
+                        .child(self.terminal_text.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.draft.terminal).h(px(32.))),
+                        )
+                        .child(
+                            Button::new("terminal-send")
+                                .primary()
+                                .small()
+                                .label("发送")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_send(window, cx)
+                                })),
+                        ),
+                );
+        } else {
+            panel = panel.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("打开后可在任务目录中执行命令。终端随任务停止或关闭释放。"),
+            );
+        }
+        panel
+    }
+
     fn verify_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let results = self
-            .rows
+            .rows()
             .iter()
             .filter_map(|row| {
                 if let RowKind::Verify {
@@ -1362,6 +2095,7 @@ impl VelaApp {
                     status,
                     duration,
                     log,
+                    ..
                 } = &row.kind
                 {
                     Some((name.clone(), status.clone(), *duration, log.clone()))
@@ -1393,14 +2127,17 @@ impl VelaApp {
                         .label("完整验收")
                         .on_click(cx.listener(|this, _, _, cx| this.verify("full", cx))),
                 )
-                .when(self.busy_verify, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(CYAN))
-                            .child("运行中…"),
-                    )
-                }),
+                .when(
+                    self.task().is_some_and(|task| task.state == "VERIFYING"),
+                    |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(CYAN))
+                                .child("运行中…"),
+                        )
+                    },
+                ),
         );
         if results.is_empty() {
             panel = panel.child(
@@ -1425,20 +2162,8 @@ impl VelaApp {
                             .gap(px(7.))
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if status == "passed" {
-                                rgb(GREEN)
-                            } else if status == "failed" {
-                                rgb(RED)
-                            } else {
-                                rgb(CYAN)
-                            })
-                            .child(if status == "passed" {
-                                "✓"
-                            } else if status == "failed" {
-                                "×"
-                            } else {
-                                "◌"
-                            })
+                            .text_color(verify_status(&status).0)
+                            .child(verify_status(&status).1)
                             .child(name)
                             .child(
                                 div()
@@ -1468,22 +2193,218 @@ impl VelaApp {
         panel
     }
 
+    fn engine_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut picker = v_flex().gap(px(6.)).child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child("引擎 · 仅可选择已通过准入探针的适配器"),
+        );
+        for engine in &self.engines {
+            let id = engine.id.clone();
+            let selected = self.selected_engine == id;
+            let probe_id = id.clone();
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        Button::new(format!("engine-{id}"))
+                            .outline()
+                            .small()
+                            .label(format!(
+                                "{} · {} · {}",
+                                engine.name,
+                                engine.status,
+                                engine.version.as_deref().unwrap_or("内置")
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_engine = id.clone();
+                                cx.notify();
+                            })),
+                    )
+                    .when(selected, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(GREEN))
+                                .child("已选"),
+                        )
+                    })
+                    .when(engine.status != "verified", |row| {
+                        row.child(
+                            Button::new(format!("probe-{probe_id}"))
+                                .outline()
+                                .small()
+                                .label("探针")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.probe_engine(probe_id.clone(), cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        picker
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_name).h(px(30.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_command).h(px(30.))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_args).h(px(30.))),
+                    )
+                    .child(
+                        Button::new("register-engine")
+                            .outline()
+                            .small()
+                            .label("注册")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_engine(window, cx)),
+                            ),
+                    ),
+            )
+    }
+
+    fn mcp_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut picker = v_flex().gap(px(6.)).child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child("MCP · 按仓库启用，工具调用经 Vela 审批"),
+        );
+        for template in self.core.mcp_templates() {
+            let preset = template.preset.clone();
+            let label = if template.command.is_some() {
+                format!("添加 {}", template.name)
+            } else {
+                format!("{} 未就绪", template.name)
+            };
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        Button::new(format!("mcp-template-{preset}"))
+                            .outline()
+                            .small()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_mcp_template(&preset, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(template.note),
+                    ),
+            );
+        }
+        for server in &self.mcps {
+            let id = server.id.clone();
+            let probe_id = id.clone();
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .child(div().text_size(px(11.5)).child(format!(
+                                "{} · {} · {}",
+                                server.name, server.status, server.id
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("/mcp {id} 工具名 {{}}")),
+                            ),
+                    )
+                    .when(server.status != "verified", |row| {
+                        row.child(
+                            Button::new(format!("mcp-probe-{probe_id}"))
+                                .outline()
+                                .small()
+                                .label("探针")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.probe_mcp(probe_id.clone(), cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        picker
+    }
+
     fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.show_new_task && !self.show_repo {
+        if !self.show_commands && !self.show_new_task && !self.show_repo {
             return None;
         }
-        let (title, body) =
-            if self.show_new_task {
-                (
+        let (title, body) = if self.show_commands {
+            (
+                "工作区命令",
+                v_flex()
+                    .gap(px(8.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(SECONDARY)).child(
+                        self.desktop.as_ref().map_or_else(
+                            || "托盘不可用，关闭窗口即退出。".into(),
+                            |desktop| desktop.shortcuts(),
+                        ),
+                    ))
+                    .child(
+                        Button::new("toggle-sidebar")
+                            .outline()
+                            .label("切换侧栏 · Ctrl+B")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(DesktopAction::Sidebar, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-review")
+                            .outline()
+                            .label("切换审查区 · Ctrl+\\")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(DesktopAction::Review, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("dismiss-commands")
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_commands = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.show_new_task {
+            (
                     "新建任务",
                     v_flex()
                         .gap(px(12.))
                         .child(Input::new(&self.title).h(px(34.)))
+                        .child(self.engine_picker(cx))
+                        .child(self.mcp_picker(cx))
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child("将创建隔离 Worktree。配置变更后需重新信任。"),
+                                .child("将创建隔离 Worktree。MCP 在 .vela.local.yaml 按服务 ID 启用，配置变更后需重新信任。"),
                         )
                         .child(
                             h_flex()
@@ -1511,39 +2432,41 @@ impl VelaApp {
                         )
                         .into_any_element(),
                 )
-            } else {
-                (
-                    "添加 Git 仓库",
-                    v_flex()
-                        .gap(px(12.))
-                        .child(Input::new(&self.path).h(px(34.)))
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    Button::new("cancel-repo")
-                                        .outline()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_repo = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("add-repo-modal")
-                                        .primary()
-                                        .small()
-                                        .label("添加")
-                                        .on_click(cx.listener(|this, _, window, cx| {
+        } else {
+            (
+                "添加 Git 仓库",
+                v_flex()
+                    .gap(px(12.))
+                    .child(Input::new(&self.path).h(px(34.)))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("cancel-repo")
+                                    .outline()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_repo = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-repo-modal")
+                                    .primary()
+                                    .small()
+                                    .label("添加")
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
                                             this.add_repo(window, cx)
-                                        })),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            };
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        };
         Some(
             div()
                 .absolute()
@@ -1567,7 +2490,7 @@ impl VelaApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
-                        .child(body),
+                        .child(v_flex().max_h(px(560.)).child(body)),
                 )
                 .into_any_element(),
         )
@@ -1593,19 +2516,28 @@ impl Render for VelaApp {
             .text_color(rgb(INK))
             .font_family("Microsoft YaHei UI")
             .child(self.header(cx))
-            .when(!self.error.is_empty(), |this| {
-                this.child(
-                    div()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .bg(rgb(0xFFF7F8))
-                        .border_b(px(1.))
-                        .border_color(rgb(0xF5C2CC))
-                        .text_size(px(11.5))
-                        .text_color(rgb(0xA61B3B))
-                        .child(self.error.clone()),
-                )
-            })
+            .when(
+                self.projection.retry.is_some() || !self.error.is_empty(),
+                |this| {
+                    this.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .bg(rgb(0xFFF7F8))
+                            .border_b(px(1.))
+                            .border_color(rgb(0xF5C2CC))
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xA61B3B))
+                            .child(
+                                self.projection
+                                    .retry
+                                    .as_ref()
+                                    .map_or(&self.error, |retry| &retry.error)
+                                    .clone(),
+                            ),
+                    )
+                },
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -1693,6 +2625,48 @@ fn tab_button(
         .child(label)
 }
 
+fn session_button(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let request = approval.request.clone();
+    Button::new(format!("allow-session-{request}"))
+        .outline()
+        .small()
+        .label("本会话允许")
+        .on_click(cx.listener(move |this, _, _, cx| this.decide(&request, "allow_session", cx)))
+}
+
+fn approval_keys(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let request = approval.request.clone();
+    div()
+        .id(format!("approval-keys-{request}"))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .px(px(6.))
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .text_color(rgb(SECONDARY))
+        .focus(|style| style.bg(rgb(APPROVAL_BORDER)).text_color(rgb(INK)))
+        .child("聚焦后 Enter 允许一次 · Esc 拒绝")
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if !window.is_window_active()
+                || event.is_held
+                || event.keystroke.modifiers.modified()
+                || this.show_commands
+                || this.show_new_task
+                || this.show_repo
+            {
+                return;
+            }
+            let choice = match event.keystroke.key.as_str() {
+                "enter" => "allow_once",
+                "escape" => "deny",
+                _ => return,
+            };
+            cx.stop_propagation();
+            this.decide(&request, choice, cx);
+        }))
+}
+
 fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
     v_flex()
         .my(px(8.))
@@ -1708,13 +2682,14 @@ fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
                 .items_center()
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("需要你的批准"),
+                .child("需要你的批准")
+                .child(approval_keys(approval, cx)),
         )
         .child(
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(SECONDARY))
-                .child(approval.reason.clone()),
+                .child(format!("{} · {}", approval.rule, approval.reason)),
         )
         .child(
             div()
@@ -1739,6 +2714,9 @@ fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
                             move |this, _, _, cx| this.decide(&request, "deny", cx)
                         })),
                 )
+                .when(approval.session, |row| {
+                    row.child(session_button(approval, cx))
+                })
                 .child(
                     Button::new(format!("approval-allow-{}", approval.request))
                         .primary()
@@ -1750,6 +2728,28 @@ fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
                         })),
                 ),
         )
+}
+
+fn sleep_button(task: &Task, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let id = task.id.clone();
+    let sleeping = task.slot.is_none();
+    Button::new(format!("sleep-{id}"))
+        .outline()
+        .small()
+        .label(if sleeping { "唤醒" } else { "休眠" })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let result = if sleeping {
+                this.core.wake(&id)
+            } else {
+                this.core.sleep(&id)
+            };
+            match result {
+                Ok(()) => this.error.clear(),
+                Err(error) => this.error = error.to_string(),
+            }
+            this.reload(cx);
+            cx.notify();
+        }))
 }
 
 fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> impl IntoElement {
@@ -1814,19 +2814,33 @@ fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> i
                                 .child(task.engine.clone()),
                         )
                         .child(div().ml_auto())
+                        .when(
+                            task.managed && !task.accepting_prompts && task.state != "VERIFYING",
+                            |row| row.child(sleep_button(&task, cx)),
+                        )
                         .child(
                             Button::new(format!("focus-{id}"))
                                 .outline()
                                 .small()
                                 .label("审查 Diff")
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.focus_task(&id, cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_task(&id, Screen::Focus, window, cx)
+                                })),
                         ),
                 ),
         );
     }
     col
+}
+
+fn verify_status(status: &str) -> (Rgba, &'static str) {
+    match status {
+        "passed" => (rgb(GREEN), "✓"),
+        "running" => (rgb(CYAN), "运行中"),
+        "cancelled" => (rgb(SECONDARY), "已停止"),
+        "timeout" => (rgb(RED), "超时"),
+        _ => (rgb(RED), "×"),
+    }
 }
 
 fn status_color(state: &str) -> Rgba {
@@ -1856,123 +2870,187 @@ fn relative_time(ms: i64) -> String {
     }
 }
 
-fn pending_approval(task: &str, events: &[Event]) -> Option<Approval> {
-    let mut pending = None;
-    for event in events {
-        if event.kind == "permission.request" {
-            pending = Some(Approval {
-                task: task.into(),
-                request: event.data["reqId"].as_str().unwrap_or_default().into(),
-                target: event.data["target"].as_str().unwrap_or_default().into(),
-                rule: event.data["ruleName"].as_str().unwrap_or_default().into(),
-                reason: event.data["reason"].as_str().unwrap_or_default().into(),
-                session: event.data["allowSessionOption"].as_bool().unwrap_or(false),
-            });
-        } else if event.kind == "permission.decision" {
-            pending = None;
-        }
-    }
-    pending
+fn has_new_request(previous: &[Approval], current: &[Approval]) -> bool {
+    current.iter().any(|approval| {
+        !previous
+            .iter()
+            .any(|old| old.task == approval.task && old.request == approval.request)
+    })
 }
 
-fn rows_from_events(events: &[Event]) -> Vec<Row> {
-    let mut rows: Vec<Row> = vec![];
-    for event in events {
-        match event.kind.as_str() {
-            "message.delta" => {
-                let role = event.data["role"].as_str().unwrap_or("agent");
-                let text = event.data["chunk"].as_str().unwrap_or_default().to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                if role == "agent" {
-                    if let Some(Row {
-                        kind: RowKind::Agent(existing),
-                    }) = rows.last_mut()
-                    {
-                        existing.push_str(&text);
-                    } else {
-                        rows.push(Row {
-                            kind: RowKind::Agent(text),
-                        });
-                    }
-                } else if role == "user" {
-                    rows.push(Row {
-                        kind: RowKind::User(text),
-                    });
-                } else {
-                    rows.push(Row {
-                        kind: RowKind::System(text),
-                    });
-                }
+impl Transcript {
+    fn apply(&mut self, task: &str, events: &[Event]) {
+        let rows = &mut self.rows;
+        for event in events {
+            if event.task != task || event.seq <= self.cursor {
+                continue;
             }
-            "tool.call" => rows.push(Row {
-                kind: RowKind::Tool {
-                    call: event.data["callId"].as_str().unwrap_or_default().into(),
-                    label: event.data["summaryLabel"]
-                        .as_str()
-                        .unwrap_or("工具调用")
-                        .into(),
-                    status: "运行中".into(),
-                },
-            }),
-            "tool.result" => {
-                let call = event.data["callId"].as_str().unwrap_or_default();
-                if let Some(Row {
-                    kind: RowKind::Tool { status, .. },
-                }) = rows
-                    .iter_mut()
-                    .rev()
-                    .find(|row| matches!(&row.kind, RowKind::Tool { call: c, .. } if c == call))
-                {
-                    *status = format!(
-                        "{} · {}ms",
-                        event.data["status"].as_str().unwrap_or("completed"),
-                        event.data["durationMs"].as_u64().unwrap_or_default()
-                    );
-                }
+            self.cursor = event.seq;
+            if matches!(
+                event.kind.as_str(),
+                "task.state_changed"
+                    | "tool.result"
+                    | "checkpoint.created"
+                    | "verify.result"
+                    | "git.committed"
+            ) {
+                self.diff_seq = event.seq;
             }
-            "permission.request" => rows.push(Row {
-                kind: RowKind::Approval(Approval {
-                    task: event.task.clone(),
+            if event.kind == "permission.request" {
+                self.approval = Some(Approval {
+                    task: task.into(),
                     request: event.data["reqId"].as_str().unwrap_or_default().into(),
                     target: event.data["target"].as_str().unwrap_or_default().into(),
                     rule: event.data["ruleName"].as_str().unwrap_or_default().into(),
                     reason: event.data["reason"].as_str().unwrap_or_default().into(),
                     session: event.data["allowSessionOption"].as_bool().unwrap_or(false),
+                });
+            } else if event.kind == "permission.decision"
+                && self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|approval| event.data["reqId"] == approval.request)
+            {
+                self.approval = None;
+            }
+            let instruction = event.data["queueId"]
+                .as_str()
+                .or_else(|| event.data["steerId"].as_str());
+            if let Some(id) = instruction {
+                rows.retain(|row| !matches!(&row.kind, RowKind::Pending { id: pending, .. } if pending == id));
+            }
+            match event.kind.as_str() {
+                "git.committed" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "已提交到本地分支 {} · {}",
+                        event.data["branch"].as_str().unwrap_or_default(),
+                        event.data["commit"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(10)
+                            .collect::<String>()
+                    )),
                 }),
-            }),
-            "permission.decision" => {
-                let request = event.data["reqId"].as_str().unwrap_or_default();
-                rows.retain(
-                    |row| !matches!(&row.kind, RowKind::Approval(a) if a.request == request),
-                );
-            }
-            "verify.result" => {
-                let status = event.data["status"].as_str().unwrap_or("running");
-                let name = event.data["stepName"].as_str().unwrap_or("验收").to_owned();
-                let row = Row {
-                    kind: RowKind::Verify {
-                        name: name.clone(),
-                        status: status.into(),
-                        duration: event.data["durationMs"].as_u64().unwrap_or_default(),
-                        log: event.data["logTail"].as_str().unwrap_or_default().into(),
-                    },
-                };
-                if let Some(existing) = rows
-                    .iter_mut()
-                    .rev()
-                    .find(|row| matches!(&row.kind, RowKind::Verify { name: n, .. } if n == &name))
-                {
-                    *existing = row;
-                } else {
-                    rows.push(row);
+                "prompt.queued" | "prompt.dispatching" | "prompt.steer_requested" => {
+                    let label = match event.kind.as_str() {
+                        "prompt.queued" => "已排队",
+                        "prompt.dispatching" => "交接中",
+                        _ => "插话待确认",
+                    };
+                    rows.push(Row {
+                        kind: RowKind::Pending {
+                            id: instruction.unwrap_or_default().into(),
+                            label: format!(
+                                "{label} · {}",
+                                event.data["text"].as_str().unwrap_or_default()
+                            ),
+                        },
+                    });
                 }
+                "prompt.steered" => rows.push(Row {
+                    kind: RowKind::User(format!(
+                        "本轮插话 · {}",
+                        event.data["text"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.steer_rejected" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "插话未确认：{}",
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.delivery_unknown" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "无法确认追问是否送达，未自动重发：{} · {}",
+                        event.data["text"].as_str().unwrap_or_default(),
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.cancelled" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "排队消息未发送：{}",
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "message.delta" => {
+                    let role = event.data["role"].as_str().unwrap_or("agent");
+                    let text = event.data["chunk"].as_str().unwrap_or_default().to_owned();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if role == "agent" {
+                        if let Some(Row {
+                            kind: RowKind::Agent(existing),
+                        }) = rows.last_mut()
+                        {
+                            existing.push_str(&text);
+                        } else {
+                            rows.push(Row {
+                                kind: RowKind::Agent(text),
+                            });
+                        }
+                    } else if role == "user" {
+                        rows.push(Row {
+                            kind: RowKind::User(text),
+                        });
+                    } else {
+                        rows.push(Row {
+                            kind: RowKind::System(text),
+                        });
+                    }
+                }
+                "tool.call" => rows.push(Row {
+                    kind: RowKind::Tool {
+                        call: event.data["callId"].as_str().unwrap_or_default().into(),
+                        label: event.data["summaryLabel"]
+                            .as_str()
+                            .unwrap_or("工具调用")
+                            .into(),
+                        status: "运行中".into(),
+                    },
+                }),
+                "tool.result" => {
+                    let call = event.data["callId"].as_str().unwrap_or_default();
+                    if let Some(Row {
+                        kind: RowKind::Tool { status, .. },
+                    }) = rows
+                        .iter_mut()
+                        .rev()
+                        .find(|row| matches!(&row.kind, RowKind::Tool { call: c, .. } if c == call))
+                    {
+                        *status = format!(
+                            "{} · {}ms",
+                            event.data["status"].as_str().unwrap_or("completed"),
+                            event.data["durationMs"].as_u64().unwrap_or_default()
+                        );
+                    }
+                }
+                "verify.result" => {
+                    let status = event.data["status"].as_str().unwrap_or("running");
+                    let name = event.data["stepName"].as_str().unwrap_or("验收").to_owned();
+                    let key = format!("{}:{}", event.data["runId"], event.data["stepIndex"]);
+                    let row = Row {
+                        kind: RowKind::Verify {
+                            key: key.clone(),
+                            name,
+                            status: status.into(),
+                            duration: event.data["durationMs"].as_u64().unwrap_or_default(),
+                            log: event.data["logTail"].as_str().unwrap_or_default().into(),
+                        },
+                    };
+                    if let Some(existing) = rows.iter_mut().rev().find(
+                        |row| matches!(&row.kind, RowKind::Verify { key: existing, .. } if existing == &key),
+                    ) {
+                        *existing = row;
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
-    rows
 }
 
 fn parse_diff(diff: &str) -> Vec<DiffLine> {
@@ -2049,4 +3127,271 @@ fn parse_diff(diff: &str) -> Vec<DiffLine> {
         });
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Event, Instant, RowKind, TaskProjection, Transcript};
+    use serde_json::{json, Value};
+
+    fn event(task: &str, seq: i64, kind: &str, data: Value) -> Event {
+        Event {
+            task: task.into(),
+            seq,
+            kind: kind.into(),
+            data,
+        }
+    }
+
+    #[test]
+    fn projection_retries_the_same_revision_after_backoff() {
+        let mut view = TaskProjection::default();
+        let now = Instant::now();
+        view.finish(1, now, &Ok(()));
+        let failure = Err(anyhow::anyhow!("读取失败"));
+        view.finish(2, now, &failure);
+        assert!(!view.due(2, now));
+        let next = now + Duration::from_millis(250);
+        assert!(view.due(2, next));
+        view.finish(2, next, &failure);
+        assert!(!view.due(2, next + Duration::from_millis(250)));
+        assert!(view.due(2, next + Duration::from_millis(500)));
+        view.finish(2, next, &Ok(()));
+        assert!(!view.due(2, next + Duration::from_secs(10)));
+        assert!(view.due(3, next));
+    }
+
+    #[test]
+    fn projection_keeps_the_previous_batch_on_read_failure() {
+        let mut view = TaskProjection::default();
+        let tasks = [("one", false), ("two", false), ("sleep", true)];
+        let baseline = event("one", 1, "permission.request", json!({"reqId":"old"}));
+        assert!(!view
+            .refresh(tasks, None, |_, _| Ok(vec![baseline.clone()]))
+            .unwrap());
+        view.finish(1, Instant::now(), &Ok(()));
+        let read = |task: &str, cursor: i64| {
+            Ok(match task {
+                "one" => vec![event(
+                    task,
+                    4,
+                    "message.delta",
+                    json!({"role":"agent","chunk":"甲"}),
+                )],
+                "two" => vec![event(task, 6, "permission.request", json!({"reqId":"new"}))],
+                _ => vec![event(
+                    task,
+                    8,
+                    "message.delta",
+                    json!({"role":"agent","chunk":"补读"}),
+                )],
+            }
+            .into_iter()
+            .filter(|item| item.seq > cursor)
+            .collect())
+        };
+        assert!(view
+            .refresh(tasks, Some("one"), |task, cursor| {
+                anyhow::ensure!(task != "two", "读取失败");
+                read(task, cursor)
+            })
+            .is_err());
+        assert_eq!(view.transcripts["one"].cursor, 1);
+        assert!(view.refresh(tasks, Some("one"), read).unwrap());
+        assert!(!view.transcripts.contains_key("sleep"));
+        for selected in ["two", "one", "sleep"] {
+            assert!(!view.refresh(tasks, Some(selected), read).unwrap());
+        }
+        assert_eq!(view.transcripts["one"].rows.len(), 1);
+        assert_eq!(view.transcripts["sleep"].cursor, 8);
+        assert_eq!(view.approvals.len(), 2);
+    }
+
+    #[test]
+    fn cursors_skip_replayed_chunks_and_keep_approvals_separate() {
+        let events = [
+            event("one", 1, "permission.request", json!({"reqId":"a"})),
+            event("two", 4, "permission.request", json!({"reqId":"b"})),
+            event("one", 7, "permission.decision", json!({"reqId":"stale"})),
+            event("two", 9, "permission.decision", json!({"reqId":"b"})),
+            event(
+                "two",
+                11,
+                "message.delta",
+                json!({"role":"agent","chunk":"好"}),
+            ),
+            event(
+                "two",
+                16,
+                "message.delta",
+                json!({"role":"agent","chunk":"的"}),
+            ),
+        ];
+        let mut first = Transcript::default();
+        let mut second = Transcript::default();
+        first.apply("one", &events);
+        second.apply("two", &events[..5]);
+        second.apply("two", &events);
+        assert_eq!(first.cursor, 7);
+        assert_eq!(first.approval.unwrap().request, "a");
+        assert_eq!(second.cursor, 16);
+        assert!(second.approval.is_none());
+        assert_eq!(second.rows.len(), 1);
+        assert!(matches!(&second.rows[0].kind, RowKind::Agent(text) if text == "好的"));
+        assert_eq!(second.diff_seq, 0);
+    }
+
+    #[test]
+    fn hidden_background_tasks_keep_streaming_and_approvals_in_order() {
+        let mut transcript = Transcript::default();
+        let background = [
+            event(
+                "background",
+                2,
+                "message.delta",
+                json!({"role":"agent","chunk":"后台"}),
+            ),
+            event(
+                "background",
+                5,
+                "permission.request",
+                json!({"reqId":"approval","target":"write.txt"}),
+            ),
+            event("other", 3, "permission.request", json!({"reqId":"other"})),
+            event(
+                "background",
+                9,
+                "message.delta",
+                json!({"role":"agent","chunk":"继续"}),
+            ),
+        ];
+        transcript.apply("background", &background[..2]);
+        assert_eq!(transcript.cursor, 5);
+        assert_eq!(transcript.approval.as_ref().unwrap().request, "approval");
+        transcript.apply("background", &background);
+        transcript.apply("background", &background);
+        assert_eq!(transcript.cursor, 9);
+        assert_eq!(transcript.rows.len(), 1);
+        assert!(matches!(&transcript.rows[0].kind, RowKind::Agent(text) if text == "后台继续"));
+        assert_eq!(transcript.approval.as_ref().unwrap().request, "approval");
+        transcript.apply(
+            "background",
+            &[event(
+                "background",
+                10,
+                "permission.decision",
+                json!({"reqId":"approval","decision":"allow_once"}),
+            )],
+        );
+        assert!(transcript.approval.is_none());
+    }
+
+    #[test]
+    fn verify_steps_with_the_same_label_do_not_overwrite_other_runs() {
+        let mut transcript = Transcript::default();
+        for (seq, run, index, status) in [
+            (1, "first", 0, "running"),
+            (2, "first", 0, "passed"),
+            (3, "first", 1, "timeout"),
+            (4, "second", 0, "cancelled"),
+        ] {
+            transcript.apply(
+                "task",
+                &[event(
+                    "task",
+                    seq,
+                    "verify.result",
+                    json!({"runId":run,"stepIndex":index,"stepName":"测试","status":status}),
+                )],
+            );
+        }
+        let statuses = transcript
+            .rows
+            .iter()
+            .map(|row| match &row.kind {
+                RowKind::Verify { status, .. } => status.as_str(),
+                _ => panic!("意外的消息类型"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, ["passed", "timeout", "cancelled"]);
+    }
+
+    #[test]
+    fn queue_handoff_stays_visible_until_settled() {
+        let mut transcript = Transcript::default();
+        let events = [
+            event(
+                "one",
+                1,
+                "prompt.queued",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                2,
+                "prompt.dispatching",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                3,
+                "prompt.delivery_unknown",
+                json!({"queueId":"q","text":"追问","reason":"进程中断"}),
+            ),
+        ];
+        transcript.apply("one", &events[..2]);
+        assert!(
+            matches!(transcript.rows.as_slice(), [super::Row { kind: RowKind::Pending { label, .. } }] if label.contains("交接中"))
+        );
+        transcript.apply("one", &events);
+        assert!(
+            matches!(transcript.rows.as_slice(), [super::Row { kind: RowKind::System(text) }] if text.contains("无法确认") && text.contains("追问"))
+        );
+    }
+
+    #[test]
+    fn acknowledged_follow_ups_replace_only_their_own_pending_rows() {
+        let mut transcript = Transcript::default();
+        let events = [
+            event(
+                "one",
+                1,
+                "prompt.queued",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                2,
+                "prompt.steer_requested",
+                json!({"steerId":"s","text":"插话"}),
+            ),
+            event(
+                "one",
+                3,
+                "prompt.steered",
+                json!({"steerId":"s","text":"插话"}),
+            ),
+            event(
+                "one",
+                4,
+                "message.delta",
+                json!({"queueId":"q","role":"user","chunk":"追问"}),
+            ),
+            event(
+                "one",
+                5,
+                "task.state_changed",
+                json!({"nextState":"READY_FOR_REVIEW"}),
+            ),
+        ];
+        transcript.apply("one", &events[..3]);
+        assert!(matches!(&transcript.rows[0].kind, RowKind::Pending { id, .. } if id == "q"));
+        transcript.apply("one", &events);
+        assert_eq!(transcript.diff_seq, 5);
+        assert_eq!(transcript.rows.len(), 2);
+        assert!(
+            matches!(&transcript.rows[0].kind, RowKind::User(text) if text == "本轮插话 · 插话")
+        );
+        assert!(matches!(&transcript.rows[1].kind, RowKind::User(text) if text == "追问"));
+    }
 }

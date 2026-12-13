@@ -15,6 +15,8 @@ use std::{
 pub struct Config {
     worktree: Worktree,
     isolation: Isolation,
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Vec<String>,
     pub verify: BTreeMap<String, Vec<Step>>,
 }
 
@@ -173,7 +175,9 @@ impl Config {
             .map(|(name, port)| (name.clone(), port.to_string()))
             .collect();
         values.insert("VELA_TASK_ID".into(), task.id.clone());
-        values.insert("VELA_SLOT".into(), task.slot.to_string());
+        if let Some(slot) = task.slot {
+            values.insert("VELA_SLOT".into(), slot.to_string());
+        }
         for (name, template) in &self.isolation.env {
             let mut text = template.clone();
             for (key, value) in &values {
@@ -206,18 +210,26 @@ impl Config {
     }
 }
 
+pub(crate) fn binary(name: &str) -> Result<PathBuf> {
+    if cfg!(test) {
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(profile)
+            .join(name));
+    }
+    Ok(std::env::current_exe()?.with_file_name(name))
+}
+
 pub fn helper() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("VELA_NATIVE_HELPER") {
         return Ok(path.into());
     }
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().context("找不到程序目录")?;
-    let dir = if cfg!(test) && dir.ends_with("deps") {
-        dir.parent().context("找不到测试目录")?
-    } else {
-        dir
-    };
-    let path = dir.join("vela-native.exe");
+    let path = binary("vela-native.exe")?;
     if path.is_file() {
         return Ok(path);
     }
@@ -245,8 +257,66 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
     Ok(child)
 }
 
+pub fn job_exec(cwd: &Path, program: &Path, args: &[String]) -> Result<Command> {
+    ensure!(program.is_absolute() && program.is_file(), "适配器路径无效");
+    let extension = program
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "cmd" || extension == "bat" {
+        let mut line = batch_arg(&program.to_string_lossy())?;
+        for arg in args {
+            line.push(' ');
+            line.push_str(&batch_arg(arg)?);
+        }
+        let mut command = job(cwd, "shell")?;
+        command.arg(line);
+        return Ok(command);
+    }
+    if extension == "ps1" {
+        let mut command = job(cwd, "run")?;
+        command
+            .arg(
+                Path::new(&std::env::var_os("SystemRoot").context("缺少 SystemRoot")?)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe"),
+            )
+            .env("VELA_ADAPTER_SCRIPT", program)
+            .env("VELA_ADAPTER_ARGS", serde_json::to_string(args)?)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false); $values=@(ConvertFrom-Json -InputObject $env:VELA_ADAPTER_ARGS); & $env:VELA_ADAPTER_SCRIPT @values; if ($LASTEXITCODE) { exit $LASTEXITCODE }"]);
+        return Ok(command);
+    }
+    let mut command = job(cwd, "run")?;
+    command.arg(program).args(args);
+    Ok(command)
+}
+
+fn batch_arg(value: &str) -> Result<String> {
+    ensure!(
+        !value.contains(['\r', '\n', '"', '%', '!', '&', '|', '^', '<', '>', '(', ')']),
+        "批处理参数包含不安全字符"
+    );
+    if value.is_empty() || value.contains([' ', '\t']) {
+        Ok(format!("\"{value}\""))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     let mut child = job(path, "run")?;
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        child.env_remove(key);
+    }
     child
         .args([
             "git",
@@ -321,4 +391,88 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-N", "--all"])?;
     run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])
+}
+
+#[derive(Clone)]
+pub struct CommitPreview {
+    pub task: String,
+    pub diff: String,
+    head: String,
+    tree: String,
+}
+
+pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
+    let path = &task.path;
+    let head = git(path, &["rev-parse", "HEAD"])?;
+    ensure!(
+        git(path, &["diff", "--cached", "--name-only", "-z", &head])?.is_empty(),
+        "已有暂存内容，请先在终端处理"
+    );
+    let dir = index_directory(path)?;
+    let index = dir.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&index));
+    run(&["read-tree", &head])?;
+    let files = run(&[
+        "ls-files",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ])?;
+    for name in files.split_terminator('\0') {
+        ensure!(
+            !name.split('/').any(crate::kernel::protected),
+            "受保护文件不能自动提交：{name}"
+        );
+        safe_path(path, name)?;
+    }
+    run(&["add", "-A", "--", "."])?;
+    let tree = run(&["write-tree"])?;
+    let diff = run(&["diff", "--no-ext-diff", "--no-textconv", &head, &tree, "--"])?;
+    ensure!(!diff.is_empty(), "没有待提交的变更");
+    Ok(CommitPreview {
+        task: task.id.clone(),
+        head,
+        tree,
+        diff,
+    })
+}
+
+pub(crate) fn commit(task: &crate::Task, preview: &CommitPreview, message: &str) -> Result<String> {
+    let current = preview_commit(task)?;
+    ensure!(
+        current.head == preview.head && current.tree == preview.tree,
+        "变更已更新，请重新审查"
+    );
+    let reference = format!("refs/heads/{}", task.branch);
+    let path = &task.path;
+    ensure!(
+        git(path, &["symbolic-ref", "HEAD"])? == reference,
+        "工作树分支已变更"
+    );
+    let oid = git(
+        path,
+        &[
+            "commit-tree",
+            &preview.tree,
+            "-p",
+            &preview.head,
+            "-m",
+            message,
+        ],
+    )?;
+    git(
+        path,
+        &[
+            "update-ref",
+            "-m",
+            "Vela local commit",
+            &reference,
+            &oid,
+            &preview.head,
+        ],
+    )?;
+    git(path, &["read-tree", "-m", &preview.head, &preview.tree])
+        .with_context(|| format!("已提交 {oid}，但暂存区发生变化，请检查 git status"))?;
+    Ok(oid)
 }

@@ -25,17 +25,17 @@ writeFileSync(join(stage, 'README.txt'), `Vela ${label} — native Windows x64
 No Node.js, browser, Tauri or WebView2 runtime is required.
 
   Vela.exe                 Native GPUI workspace
-  vela-native.exe doctor   Check Windows, Credential Manager and Job Object
+  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP
 
 Data: %USERPROFILE%\\.vela\\native.db and .vela\\wt
 Override the profile with VELA_HOME.
 
-Closing the window exits this candidate build. Managed tasks use a Windows Job
-Object and are recovered as interrupted on the next start; writes and commands
-are never replayed automatically.
+Closing the window hides Vela when the tray is available. Use Quit in the
+tray menu to exit. Managed tasks use a Windows Job Object. On restart,
+interrupted writes and commands are never replayed automatically.
 
-The built-in mock agent is explicitly a simulator. Configure a verified external
-agent before treating replies as model output.
+Mock is a simulator. The built-in kernel runs local tools unless a trusted
+JSONL model is configured. External ACP and MCP programs require verification.
 `);
 const files = readdirSync(stage, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile()).map((entry) => relative(stage, join(entry.parentPath, entry.name))).sort();

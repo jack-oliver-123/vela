@@ -77,5 +77,5 @@ jobs:
         run: cargo +nightly clippy --release -p vela -p vela-core -p vela-native --all-targets -- -D warnings
       - name: Build native release
         run: cargo +nightly build --release --locked -p vela -p vela-native
-      - name: Test native core against release binaries
-        run: cargo +nightly test --release --locked -p vela-core -- --test-threads=1
+      - name: Test desktop, core and Job helper against release binaries
+        run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
