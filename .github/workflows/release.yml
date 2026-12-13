@@ -53,7 +53,10 @@ jobs:
           test -f "$folder/Vela.exe"
           test -f "$folder/vela-native.exe"
           test ! -e "$folder/node.exe"
-          "$folder/vela-native.exe" doctor
+          case "$GITHUB_REF_NAME" in
+            v*-native-preview.*) node scripts/smoke-native-preview.mjs "$folder" ;;
+            *) "$folder/vela-native.exe" doctor ;;
+          esac
       - name: Publish release
         shell: bash
         env:
