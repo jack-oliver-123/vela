@@ -77,5 +77,7 @@ jobs:
         run: cargo +nightly clippy --release -p vela -p vela-core -p vela-native --all-targets -- -D warnings
       - name: Build native release
         run: cargo +nightly build --release --locked -p vela -p vela-native
+      - name: Check native preview diagnostics with an empty profile
+        run: node scripts/smoke-native-preview.mjs target/release
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
