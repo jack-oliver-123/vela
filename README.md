@@ -1,6 +1,6 @@
 # Vela
 
-面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 端优先（Web + Tauri 2 桌面端）。
+面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 端优先（原生 Rust 桌面）。
 
 ## 核心文档
 - 版本路线与拆版范围：`ROADMAP.md`
@@ -9,17 +9,28 @@
 - 活跃避坑错题本：`LESSONS.md`
 - 完整需求、架构与详细设计：`docs/`
 
-## 0.1.1002 本机 Web
+## 0.1.1003 全栈 Rust 原生桌面
 
-Windows x64，需 Git 和 Node `22.13+`（22.x）、24.x 或 26+；使用 `pnpm@9.15.0`。
+Windows 11 x64。发布包运行**不需要 Node.js、浏览器、Tauri 或 WebView2**。源码构建需要 Rust nightly MSVC（GPUI 宏需要 nightly）、Visual Studio C++ Build Tools 与 Windows SDK；`gpui-fast` 使用 Direct3D。
 
 ```powershell
 pnpm install --frozen-lockfile
-pnpm build:portable --label 0.1.1002-preview.1
-.\release\vela-0.1.1002-preview.1-win-x64\vela.cmd
+pnpm build:native
+.\target\release\vela.exe
 ```
 
-打开 `http://127.0.0.1:47810/`。包内 `app/web` 来自可独立复用的 `apps/web/dist`；源码验收也可先运行 `pnpm --filter @vela/web build`，将 `VELA_WEB_DIR` 指向该绝对路径，再运行 `pnpm --filter @vela/cli start start`。用同一入口的 `status`、`stop` 查看或停止守护进程。
+生成便携包：
+
+```powershell
+pnpm build:portable --label 0.1.1003-native-preview.1
+.\release\vela-0.1.1003-native-preview.1-win-x64\Vela.exe
+```
+
+原生版由 `apps/native`（GPUI Kit）和 `crates/vela-core`（SQLite、Git Worktree、Job Object、审批与事件）组成。界面按 [五张 UI 定稿](docs/design/mockups/README.md) 实现首页、对话、Agents 总览、专注 Diff 和 Verify。数据写入 `%USERPROFILE%\.vela\native.db` 与 `.vela\wt`，可用 `VELA_HOME` 隔离。
+
+当前内置 Agent 明确标记为模拟器；尚未通过审批覆盖自检的外部适配器会被拒绝启动。托盘、Toast、全局热键和外部 ACP 适配器仍待接入。旧 Tauri/Web 预览保留在 `build:portable:legacy`，不要与原生版同时写入同一数据目录。
+
+原生版路线与验收：[1003 路线](docs/roadmap/v0.1.1003.md) · [原生候选包记录](docs/release/v0.1.1003-native-preview.1.md) · [PRD](docs/prd/vela-v0.1.1003-prd.md) · [设计](docs/design/vela-v0.1.1003-detailed-design.md) · [计划](docs/plan/vela-v0.1.1003-implementation-plan.md)。
 
 在 Web 注册本机 Git 仓库，核对并信任配置后再建任务。仓库级示例见 [.vela.yaml](.vela.yaml)，本机覆盖写入 `.vela.local.yaml`；`DB_SCHEMA` 等隔离变量由每个任务的配置展开，Vela 不自动建删数据库。默认 Agent 为内置 Mock；使用 `ACP 自检` 查看外部适配器能否协商及确认写入审批覆盖。
 
@@ -30,9 +41,9 @@ pnpm build:portable --label 0.1.1002-preview.1
 ```powershell
 npm install --prefix C:\Tools\vela-claude '@agentclientprotocol/claude-agent-acp@0.117.0'
 $env:VELA_CLAUDE_ACP_DIR = 'C:\Tools\vela-claude'
-.\release\vela-0.1.1002-preview.1-win-x64\vela.cmd
+.\release\vela-0.1.1003-preview.1-win-x64\vela.cmd
 ```
 
-该模式只开放 `Read / Write / Edit`，强制 `default` 审批模式，关闭自动/旁路模式，设置源为空并禁用外部 MCP；`Write`/`Edit` 在执行前请求 Vela 审批。不要同时设置 `VELA_AGENT_COMMAND`。这是审批边界，不是 OS 沙箱；Job Object 与进程树回收仍由 1003 交付。适配器及其 Claude CLI 可使用自己的配置目录，Vela 不读取登录凭据。
+以上旧版说明仅适用于保留的 preview.1 兼容入口。原生版当前不启动未验证的外部适配器。
 
-见 [1002 需求](docs/prd/vela-v0.1.1002-prd.md)、[详细设计](docs/design/vela-v0.1.1002-detailed-design.md) 和 [验收计划](docs/plan/vela-v0.1.1002-implementation-plan.md)。这是本机 Web 构建入口，不等同于正式发布；受管 Worktree 的 Windows Job Object 门槛仍见 [1003](docs/roadmap/v0.1.1003.md)。
+见 [1002 Web 需求](docs/prd/vela-v0.1.1002-prd.md)、[1003 原生桌面路线与验收门槛](docs/roadmap/v0.1.1003.md)。本机候选包不等同于正式发布。

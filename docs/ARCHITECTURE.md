@@ -15,7 +15,10 @@ vela/
 │   └── lessons-archive.md      # 历史冷归档复盘（不默认注入上下文）
 ├── apps/
 │   ├── web/                    # Vue 3 + shadcn-vue + Tailwind 前端（浏览器与 Tauri 共用）
-│   └── desktop/                # Tauri 2 + WebView2 桌面壳（Windows 11 无边框顶栏/托盘/拉起 velad）
+│   ├── native/                 # 1003 主线：GPUI Kit 原生桌面（首页/对话/Agents/Diff/Verify）
+│   └── desktop/                # preview.1 历史 Tauri 对照，不是原生包运行依赖
+├── crates/
+│   └── vela-core/              # 1003 主线：Rust 进程内核心（SQLite/事件/Git Worktree/审批/验收）
 └── packages/
     ├── protocol/               # 共享 TypeScript 类型：归一化事件、REST/WS 契约、状态机枚举
     ├── worktree-win/           # Git Worktree、Windows Directory Junction、Job Object 进程树回收、三态 Diff、Checkpoint
@@ -30,9 +33,13 @@ vela/
 ```
 flowchart TD
   desktop["apps/desktop (Tauri 2)"] --> web["apps/web (Vue 3 + shadcn-vue)"]
+  native["apps/native (GPUI)"] --> core["crates/vela-core (Rust)"]
+  core --> worktree
+  core --> protocol
   web --> protocol["packages/protocol"]
   cli["packages/cli (vela / doctor)"] --> protocol
   cli --> velad["packages/velad (Daemon)"]
+  cli -->|doctor| worktree
   velad --> protocol
   velad --> worktree["packages/worktree-win"]
   velad --> agent["packages/vela-agent (Built-in ACP)"]
@@ -70,7 +77,7 @@ flowchart TD
 
 ### 链路 B：窗口关闭重开与断线增量补齐
 
-1. 用户关闭 Tauri 窗口或刷新浏览器时，仅断开 WebSocket 订阅，`velad` 与所有 ACP 子进程继续后台运行并将事件持续顺序写入 SQLite `events(seq)`。
+1. 关闭 Tauri 窗口只隐藏至托盘，保留 WebView2 与 WebSocket；退出桌面端或刷新浏览器时断开订阅。`velad` 与 ACP 子进程继续后台运行并将事件持续顺序写入 SQLite `events(seq)`。
 
 2. 客户端重连后携带本地最后消费的 `last_seq` 订阅 `/ws?after_seq=<last_seq>`，`velad` 一次性补发断线期间的全部增量事件与当前挂起审批卡片，前端零丢消息无感恢复。
 
@@ -86,4 +93,4 @@ flowchart TD
 | **M4 审查与交付闭环** | 三态 Diff、行级批注打包、Checkpoint 回滚、`fast / full` 验收面板、一键 Commit、`Open in IDE` | 在真实仓库完成“批注回传 → Agent 二次修改 → 验收通过 → 提交” |
 | **M5 端到端验收与硬化** | 断线续传回归、L3 安全回归、20 轮建删零 `EBUSY`、性能与日志基线 | V0.1 DoD 全绿（`ROADMAP.md` 三条 + 工程基线） |
 
-> **V0.1 范围边界**：上表 M1–M5 即 `ROADMAP.md` 的 V0.1 最小闭环。自研 `vela-agent` 内核与统一 MCP Client 属 **V0.2**（原 M3 内容）；Tauri 2 桌面壳、WSL 双环境与 `vela doctor` 属 **V0.3**（原 M5 内容）。PRD 中的 P0 仅表示版本内优先级，不代表进入 V0.1。
+> **版本边界**：上表为早期切片。现行版本以 [路线图](../ROADMAP.md) 为准；Tauri 2 桌面端、Rust 原生加固和基础 `vela doctor` 属于 [v0.1.1003](roadmap/v0.1.1003.md)，不含 WSL 或自研内核。

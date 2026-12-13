@@ -31,6 +31,7 @@ function argValue(name, fallback) {
 }
 
 const skipWeb = process.argv.includes('--skip-web');
+if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Build the portable package on Windows x64');
 const noZip = process.argv.includes('--no-zip');
 const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const label = argValue('--label', `${rootPkg.version}-preview.1`);
@@ -73,7 +74,8 @@ if (skipWeb) {
   run('pnpm --filter @vela/web build');
 }
 
-console.log('[2/5] bundling the launcher');
+console.log('[2/5] building Windows binaries and bundling the launcher');
+run('pnpm build:desktop');
 resetOutput(work);
 mkdirSync(join(work, 'app/src'), { recursive: true });
 mkdirSync(join(work, 'app/mock'), { recursive: true });
@@ -113,6 +115,8 @@ cpSync(join(work, 'app'), join(stage, 'app'), { recursive: true });
 cpSync(join(ROOT, 'apps/web/dist'), join(stage, 'app/web'), { recursive: true });
 cpSync(join(ROOT, 'packages/velad/sql'), join(stage, 'app/sql'), { recursive: true });
 cpSync(process.execPath, join(stage, 'node.exe'));
+cpSync(join(ROOT, 'target/release/vela-native.exe'), join(stage, 'vela-native.exe'));
+cpSync(join(ROOT, 'target/release/vela-desktop.exe'), join(stage, 'Vela.exe'));
 
 writeFileSync(
   join(stage, 'vela.cmd'),
@@ -123,8 +127,8 @@ writeFileSync(
   `Vela ${label} — Windows x64 portable build
 
 Quick start
-  1. Double-click vela.cmd  (or run it from a terminal)
-  2. velad starts in the background and your browser opens http://127.0.0.1:47810/
+  1. Double-click Vela.exe (Windows 11 + WebView2) or vela.cmd for the browser.
+  2. Closing the desktop window hides it to the tray. Quit there, then use vela.cmd stop to stop velad.
   3. Data, logs and the local token live in %USERPROFILE%\\.vela
 
 Commands
@@ -136,15 +140,14 @@ Commands
   vela.cmd doctor
 
 Known limits of this preview
-  - Browser UI only: there is no desktop shell yet (Tauri arrives in v0.1.1003).
+  - Run vela.cmd doctor to check WebView2, Job Object and Credential Manager.
   - With no agent configured, the built-in Mock ACP agent is used so the UI can
     be walked end to end. It is not a model: set VELA_AGENT_COMMAND /
     VELA_AGENT_ARGS / VELA_AGENT_ENV to run a real ACP agent.
   - External Agent self-check reports protocol and permission coverage. Agents
     whose pre-write approval coverage cannot be verified are not started in
     Vela's approval-enforced modes.
-  - Managed worktrees do not yet bind a Windows Job Object (v0.1.1003), so process
-    tree recovery is best-effort.
+  - Keep vela-native.exe next to Vela.exe. Missing Job Object support blocks task launch.
   - After daemon restart the browser reacquires authorization in memory. In-flight
     operations are not replayed automatically.
   - Single user, loopback only (127.0.0.1). The token is stored in plain text at

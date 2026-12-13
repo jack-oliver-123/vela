@@ -27,6 +27,10 @@
   const deadline = performance.now() + 12000;
   const sample = (time) => {
     frames.push(time);
+    if (window.velaDesktop) {
+      const scroller = document.querySelector('main section .overflow-y-auto.scrollbar-thin');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight - Math.round(120 * (1 + Math.sin(time / 250)));
+    }
     if (performance.now() < deadline) requestAnimationFrame(sample);
   };
   requestAnimationFrame(sample);

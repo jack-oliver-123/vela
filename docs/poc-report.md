@@ -1,7 +1,19 @@
 # Vela v0.1.1001 Windows ACP PoC（M0-3）
 
-**结论：真实外部 ACP 验收阻塞。** 以下已通过的 ACP 检查使用 Vela 的 Mock（独立子进程、真实 ACP stdio），不是对真实模型 Agent 的验收。<br>
-基线：`876cf7e`；集成分支：`legion/delta-1001` @ `484a768`（含 Charlie `a8fa7e0`）；日期：2026-12-11。
+**预览版复验结论**：发布包已通过 Claude Code 的真实 ACP v1 接入和显式审批验收，默认写入审批覆盖仍有缺口。复验使用 Windows x64 上从 GitHub 下载并核对 SHA-256 的 `v0.1.1001-preview.1`，运行 `@agentclientprotocol/claude-agent-acp@0.117.0`，使用本机已有的 Claude 登录和一次性 Git 仓库。见 [GitHub 预览版](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1001-preview.1)。
+
+| 复验项 | 观察结果 |
+| --- | --- |
+| 真实 ACP 会话 | `initialize`、`session/new`、`session/prompt` 走通。浏览器点击发送并显示 Claude 的中文流式回复。 |
+| 显式审批 | 在测试仓库的 `.claude/settings.json` 设置 `permissions.defaultMode` 为 `default`、`permissions.ask` 为 `["Write"]`。Vela 收到真实审批回调和 `L1_LOCAL_REVERSIBLE` 的规则名、原因。API 拒绝后目标文件未创建，允许一次后文件创建成功，Git Diff 显示实际改动，提交只落在 Worktree 分支。审批挂起时取消成功。 |
+| 默认审批覆盖 | 同一发布包在未设置项目级 `Write` 审批规则时，Claude 成功写入测试文件，Vela 收到 0 条审批请求。该配置的写入审批覆盖仍待收口，见 [v0.1.1002](roadmap/v0.1.1002.md)。 |
+| 信任、鉴权与清理 | 拒绝未信任仓库创建任务、缺失 Token、非法 Origin 和重放引导码。删除有未提交改动的 Worktree 返回 409，提交后清理成功，分支保留，daemon 正常退出。 |
+
+这轮只复验了 Claude ACP v1。浏览器验证覆盖发送和转录，审批、取消、Diff、提交与清理通过本机 API 验证。
+
+## 早期 Mock PoC
+
+以下记录来自发布前的 Mock PoC。基线为 `876cf7e`，集成提交为 `484a768`（含 `a8fa7e0`），记录日期为 2026-12-11。
 
 ## 环境与阻塞证据
 
@@ -50,6 +62,6 @@ pnpm dev:velad
 
 `vitest@5.1.2` 要求 `^22.12.0 || ^24.0.0 || >=26.0.0`，`node:sqlite` 从 Node 22.13 起不再需要实验标志，原 `engines: >=22.0.0` 与事实不符。选择把仅用于测试的 `jsdom` 降到 `26.1.0`（`>=18`）、`eslint` 降到 `9.39.5`（`>=21.1`），并将根 `engines` 改为 `^22.13.0 || ^24.0.0 || >=26.0.0`；`main` 的 CI 使用浮动的 `node-version: 22`，会解析到满足该范围的 22.x，无需改动。若后续把 CI 固定到具体小版本，应写 `22.13.0` 或更高。
 
-## 补齐真实验收的步骤
+## 真实 Agent 复验步骤
 
-提供已安装、获准使用且可发出 ACP 审批的 Agent 后，在同样隔离的一次性 Git 仓库中，用 `VELA_AGENT_COMMAND` 指定其可执行入口（Windows 可使用 `.exe`，或 `node` 加绝对脚本路径），`VELA_AGENT_ARGS` 传 JSON 字符串数组；若 Agent 要求额外环境配置，用 `VELA_AGENT_ENV` 传 JSON 字符串映射，不记录值。按实施计划 §7.1 重跑并采集：实际版本、ACP 协议/能力、建会话与中文转录、允许/拒绝、长任务取消、Agent 自己产生的 Git Diff、Worktree 分支上的本地提交。未取得这些证据前，不能把本报告当作真实 Agent 或 Windows 正式发布验收。
+提供已安装、获准使用且可发出 ACP 审批的 Agent 后，在同样隔离的一次性 Git 仓库中，用 `VELA_AGENT_COMMAND` 指定其可执行入口（Windows 可使用 `.exe`，或 `node` 加绝对脚本路径），`VELA_AGENT_ARGS` 传 JSON 字符串数组；若 Agent 要求额外环境配置，用 `VELA_AGENT_ENV` 传 JSON 字符串映射，不记录值。按 [实施计划 §7.1](plan/vela-v0.1.1001-implementation-plan.md) 采集实际版本、ACP 协议和能力、建会话与中文转录、允许和拒绝、任务取消、Agent 产生的 Git Diff 以及 Worktree 分支上的本地提交。记录审批规则和无项目级规则时的结果。Windows 受管 Worktree 的正式发布验收见 [v0.1.1003](roadmap/v0.1.1003.md)。

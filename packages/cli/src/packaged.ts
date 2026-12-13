@@ -63,9 +63,9 @@ async function serve(): Promise<void> {
   await import('../../velad/src/main.js');
 }
 
-async function launch(port: number): Promise<number> {
+async function launch(port: number, desktop = false): Promise<number> {
   const existing = readLock();
-  if (existing && await probeLock(existing)) {
+  if (!desktop && existing && await probeLock(existing)) {
     process.stdout.write(`velad is already running (pid ${existing.pid}, port ${existing.port})\n`);
     openBrowser(existing.port);
     return 0;
@@ -83,6 +83,18 @@ async function launch(port: number): Promise<number> {
     return result.code;
   }
   const lock = readLock();
+  if (desktop) {
+    if (!lock || lock.version !== CLI_VERSION || !await probeLock(lock)) {
+      throw new Error('velad 版本不匹配或未就绪，请先退出旧版服务。');
+    }
+    const origin = `http://127.0.0.1:${lock.port}`;
+    const page = await fetch(origin, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+    if (!page.ok || !(await page.text()).includes('name="vela-bootstrap"')) {
+      throw new Error('当前 velad 未提供 Web 产物，请停止旧服务后重试。');
+    }
+    process.stdout.write(JSON.stringify({ port: lock.port, pid: lock.pid }));
+    return 0;
+  }
   process.stdout.write(`velad listening on http://127.0.0.1:${lock?.port ?? port}/\n`);
   openBrowser(lock?.port ?? port);
   return 0;
@@ -120,6 +132,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === undefined) return await launch(DEFAULT_PORT);
+  if (command === '--desktop') return await launch(parsePort(argv), true);
   if (command === 'start') return await launch(parsePort(argv));
   if (command === 'help' || command === '--help' || command === '-h') {
     process.stdout.write(PACKAGED_HELP);

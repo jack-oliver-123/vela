@@ -19,21 +19,7 @@ const cleanup: string[] = [];
 
 afterEach(() => {
   for (const path of cleanup.splice(0)) {
-    try {
-      rmSync(path, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 200,
-      });
-    } catch (error) {
-      // The mock ACP child can outlive the 1s stop grace on Windows until the
-      // 1003 Job Object lands; leaking an OS temp dir must not fail assertions.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOTEMPTY') {
-        throw error;
-      }
-    }
+    rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 

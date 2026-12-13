@@ -1,0 +1,478 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::TcpListener,
+    os::windows::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    worktree: Worktree,
+    isolation: Isolation,
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Vec<String>,
+    pub verify: BTreeMap<String, Vec<Step>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Worktree {
+    shared_directories: Vec<String>,
+    copy_files: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Isolation {
+    ports: BTreeMap<String, Port>,
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Port {
+    base: u16,
+    stride: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub name: String,
+    pub run: String,
+    pub cwd: Option<String>,
+    pub timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub when: Vec<String>,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+}
+
+fn merge(base: &mut serde_yaml::Value, next: serde_yaml::Value) {
+    match (base, next) {
+        (serde_yaml::Value::Mapping(map), serde_yaml::Value::Mapping(extra)) => {
+            for (key, value) in extra {
+                merge(map.entry(key).or_insert(serde_yaml::Value::Null), value);
+            }
+        }
+        (base, value) => *base = value,
+    }
+}
+
+pub fn load(root: &Path) -> Result<(Config, String)> {
+    let mut hash = Sha256::new();
+    let mut raw = serde_yaml::Value::Mapping(Default::default());
+    for name in [".vela.yaml", ".vela.local.yaml"] {
+        let path = root.join(name);
+        if !path.try_exists()? {
+            continue;
+        }
+        ensure!(
+            path.symlink_metadata()?.file_attributes() & 0x400 == 0,
+            "配置不允许使用链接"
+        );
+        let bytes = fs::read(path)?;
+        hash.update(format!("{}:{name}{}:", name.len(), bytes.len()));
+        hash.update(&bytes);
+        let value: serde_yaml::Value = serde_yaml::from_slice(&bytes)?;
+        if !value.is_null() {
+            merge(&mut raw, value);
+        }
+    }
+    let config: Config = serde_yaml::from_value(raw)?;
+    for key in config
+        .isolation
+        .ports
+        .keys()
+        .chain(config.isolation.env.keys())
+    {
+        let upper = key.to_ascii_uppercase();
+        ensure!(
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !["VELA_", "CLAUDE_", "ANTHROPIC_", "GIT_", "NODE_"]
+                    .iter()
+                    .any(|prefix| upper.starts_with(prefix))
+                && !matches!(
+                    upper.as_str(),
+                    "PATH" | "PATHEXT" | "COMSPEC" | "SYSTEMROOT" | "WINDIR" | "USERPROFILE"
+                ),
+            "不安全的环境变量：{key}"
+        );
+    }
+    for path in &config.worktree.shared_directories {
+        ensure!(
+            !path
+                .to_lowercase()
+                .split(['/', '\\'])
+                .any(|part| matches!(part, "target" | "build" | "dist" | "out" | "bin" | "obj")),
+            "禁止共享构建产物：{path}"
+        );
+    }
+    Ok((config, format!("{:x}", hash.finalize())))
+}
+
+pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for part in relative.split(['/', '\\']) {
+        ensure!(
+            !part.is_empty()
+                && !part.contains([':', '\0'])
+                && !part.ends_with(['.', ' '])
+                && !matches!(part.to_ascii_lowercase().as_str(), ".git" | ".ssh"),
+            "路径越界或受保护：{relative}"
+        );
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "拒绝链接路径：{relative}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(path)
+}
+
+pub type Ports = BTreeMap<String, u16>;
+
+impl Config {
+    pub fn allocate(&self, slot: u16, mut reserved: Vec<u16>) -> Result<Ports> {
+        let mut ports = Ports::new();
+        for (name, spec) in &self.isolation.ports {
+            let stride = spec.stride.unwrap_or(10);
+            ensure!(spec.base > 0 && stride > 0, "无效的端口配置");
+            let port = (0..50u16)
+                .filter_map(|index| {
+                    spec.base
+                        .checked_add(slot)?
+                        .checked_add(index.checked_mul(stride)?)
+                })
+                .find(|port| {
+                    !reserved.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok()
+                })
+                .context("没有可用端口")?;
+            reserved.push(port);
+            ports.insert(name.clone(), port);
+        }
+        Ok(ports)
+    }
+
+    pub fn environment(&self, task: &crate::Task) -> BTreeMap<String, String> {
+        let mut values: BTreeMap<_, _> = task
+            .ports
+            .iter()
+            .map(|(name, port)| (name.clone(), port.to_string()))
+            .collect();
+        values.insert("VELA_TASK_ID".into(), task.id.clone());
+        if let Some(slot) = task.slot {
+            values.insert("VELA_SLOT".into(), slot.to_string());
+        }
+        for (name, template) in &self.isolation.env {
+            let mut text = template.clone();
+            for (key, value) in &values {
+                text = text.replace(&format!("${{{key}}}"), value);
+            }
+            values.insert(name.clone(), text);
+        }
+        values
+    }
+
+    pub fn prepare(&self, root: &Path, path: &Path) -> Result<()> {
+        for name in &self.worktree.copy_files {
+            let from = safe_path(root, name)?;
+            let to = safe_path(path, name)?;
+            if from.try_exists()? && !to.try_exists()? {
+                ensure!(from.is_file(), "仅支持复制普通文件");
+                fs::create_dir_all(to.parent().context("无效目标目录")?)?;
+                fs::copy(from, to)?;
+            }
+        }
+        for name in &self.worktree.shared_directories {
+            let from = safe_path(root, name)?;
+            let to = safe_path(path, name)?;
+            if from.is_dir() && !to.try_exists()? {
+                fs::create_dir_all(to.parent().context("无效共享目录")?)?;
+                junction::create(from, to)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn binary(name: &str) -> Result<PathBuf> {
+    if cfg!(test) {
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(profile)
+            .join(name));
+    }
+    Ok(std::env::current_exe()?.with_file_name(name))
+}
+
+pub fn helper() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("VELA_NATIVE_HELPER") {
+        return Ok(path.into());
+    }
+    let path = binary("vela-native.exe")?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        let fallback = PathBuf::from(manifest).join("../../target/debug/vela-native.exe");
+        if fallback.is_file() {
+            return Ok(fallback);
+        }
+    }
+    bail!("缺少同目录的 vela-native.exe，禁止在没有 Job Object 时运行")
+}
+
+pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
+    let mut child = Command::new(helper()?);
+    child
+        .arg(mode)
+        .arg(std::process::id().to_string())
+        .current_dir(cwd)
+        .creation_flags(0x08000000)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("FORCE_COLOR", "0");
+    Ok(child)
+}
+
+pub fn job_exec(cwd: &Path, program: &Path, args: &[String]) -> Result<Command> {
+    ensure!(program.is_absolute() && program.is_file(), "适配器路径无效");
+    let extension = program
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "cmd" || extension == "bat" {
+        let mut line = batch_arg(&program.to_string_lossy())?;
+        for arg in args {
+            line.push(' ');
+            line.push_str(&batch_arg(arg)?);
+        }
+        let mut command = job(cwd, "shell")?;
+        command.arg(line);
+        return Ok(command);
+    }
+    if extension == "ps1" {
+        let mut command = job(cwd, "run")?;
+        command
+            .arg(
+                Path::new(&std::env::var_os("SystemRoot").context("缺少 SystemRoot")?)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe"),
+            )
+            .env("VELA_ADAPTER_SCRIPT", program)
+            .env("VELA_ADAPTER_ARGS", serde_json::to_string(args)?)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false); $values=@(ConvertFrom-Json -InputObject $env:VELA_ADAPTER_ARGS); & $env:VELA_ADAPTER_SCRIPT @values; if ($LASTEXITCODE) { exit $LASTEXITCODE }"]);
+        return Ok(command);
+    }
+    let mut command = job(cwd, "run")?;
+    command.arg(program).args(args);
+    Ok(command)
+}
+
+fn batch_arg(value: &str) -> Result<String> {
+    ensure!(
+        !value.contains(['\r', '\n', '"', '%', '!', '&', '|', '^', '<', '>', '(', ')']),
+        "批处理参数包含不安全字符"
+    );
+    if value.is_empty() || value.contains([' ', '\t']) {
+        Ok(format!("\"{value}\""))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+    let mut child = job(path, "run")?;
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        child.env_remove(key);
+    }
+    child
+        .args([
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(index) = index {
+        child
+            .env("GIT_INDEX_FILE", index)
+            .env("GIT_AUTHOR_NAME", "Vela")
+            .env("GIT_AUTHOR_EMAIL", "vela@localhost")
+            .env("GIT_COMMITTER_NAME", "Vela")
+            .env("GIT_COMMITTER_EMAIL", "vela@localhost");
+    }
+    let output = child.output()?;
+    if !output.status.success() {
+        bail!(
+            "Git {}：{}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?
+        .trim_end_matches(['\n', '\r'])
+        .to_string())
+}
+
+pub fn git(path: &Path, args: &[&str]) -> Result<String> {
+    git_env(path, args, None)
+}
+
+fn index_directory(path: &Path) -> Result<tempfile::TempDir> {
+    let dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(tempfile::Builder::new()
+        .prefix("vela-index-")
+        .tempdir_in(dir)?)
+}
+
+pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
+    ensure!(
+        reference.starts_with("refs/vela/checkpoints/"),
+        "无效检查点"
+    );
+    let dir = index_directory(path)?;
+    let temp = dir.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    run(&["add", "-A"])?;
+    if restore {
+        run(&["read-tree", "--reset", "-u", reference])?;
+    } else {
+        let tree = run(&["write-tree"])?;
+        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        run(&["update-ref", reference, &commit])?;
+    }
+    Ok(())
+}
+
+pub fn diff(path: &Path, base: &str) -> Result<String> {
+    let dir = index_directory(path)?;
+    let temp = dir.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    run(&["read-tree", "HEAD"])?;
+    run(&["add", "-N", "--all"])?;
+    run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])
+}
+
+#[derive(Clone)]
+pub struct CommitPreview {
+    pub task: String,
+    pub diff: String,
+    head: String,
+    tree: String,
+}
+
+pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
+    let path = &task.path;
+    let head = git(path, &["rev-parse", "HEAD"])?;
+    ensure!(
+        git(path, &["diff", "--cached", "--name-only", "-z", &head])?.is_empty(),
+        "已有暂存内容，请先在终端处理"
+    );
+    let dir = index_directory(path)?;
+    let index = dir.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&index));
+    run(&["read-tree", &head])?;
+    let files = run(&[
+        "ls-files",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ])?;
+    for name in files.split_terminator('\0') {
+        ensure!(
+            !name.split('/').any(crate::kernel::protected),
+            "受保护文件不能自动提交：{name}"
+        );
+        safe_path(path, name)?;
+    }
+    run(&["add", "-A", "--", "."])?;
+    let tree = run(&["write-tree"])?;
+    let diff = run(&["diff", "--no-ext-diff", "--no-textconv", &head, &tree, "--"])?;
+    ensure!(!diff.is_empty(), "没有待提交的变更");
+    Ok(CommitPreview {
+        task: task.id.clone(),
+        head,
+        tree,
+        diff,
+    })
+}
+
+pub(crate) fn commit(task: &crate::Task, preview: &CommitPreview, message: &str) -> Result<String> {
+    let current = preview_commit(task)?;
+    ensure!(
+        current.head == preview.head && current.tree == preview.tree,
+        "变更已更新，请重新审查"
+    );
+    let reference = format!("refs/heads/{}", task.branch);
+    let path = &task.path;
+    ensure!(
+        git(path, &["symbolic-ref", "HEAD"])? == reference,
+        "工作树分支已变更"
+    );
+    let oid = git(
+        path,
+        &[
+            "commit-tree",
+            &preview.tree,
+            "-p",
+            &preview.head,
+            "-m",
+            message,
+        ],
+    )?;
+    git(
+        path,
+        &[
+            "update-ref",
+            "-m",
+            "Vela local commit",
+            &reference,
+            &oid,
+            &preview.head,
+        ],
+    )?;
+    git(path, &["read-tree", "-m", &preview.head, &preview.tree])
+        .with_context(|| format!("已提交 {oid}，但暂存区发生变化，请检查 git status"))?;
+    Ok(oid)
+}

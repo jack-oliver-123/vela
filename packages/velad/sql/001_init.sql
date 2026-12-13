@@ -49,6 +49,33 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at          INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS engine_profiles (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  command             TEXT NOT NULL,
+  args_json           TEXT NOT NULL DEFAULT '[]',
+  env_json            TEXT NOT NULL DEFAULT '{}',
+  status              TEXT NOT NULL CHECK (status IN ('unverified','verified','failed')),
+  protocol_version    INTEGER,
+  adapter_version     TEXT,
+  digest              TEXT NOT NULL,
+  reason              TEXT NOT NULL DEFAULT '',
+  updated_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_profiles (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  command             TEXT NOT NULL,
+  args_json           TEXT NOT NULL DEFAULT '[]',
+  preset              TEXT NOT NULL DEFAULT '',
+  status              TEXT NOT NULL CHECK (status IN ('unverified','verified','failed')),
+  protocol_version    TEXT,
+  digest              TEXT NOT NULL,
+  reason              TEXT NOT NULL DEFAULT '',
+  updated_at          INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
   seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

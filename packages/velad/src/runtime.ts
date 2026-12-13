@@ -39,6 +39,7 @@ import {
   runGit,
   shortId,
   tryRunGit,
+  waitForPortRelease,
   worktreeBase,
   type LoadedConfig,
   type VerifyCommand,
@@ -1147,9 +1148,7 @@ export class VelaRuntime {
         await live.agent.stop();
         live.agent = null;
       }
-      const occupied = (await Promise.all(Object.values(task.ports).map(async (port) =>
-        await isPortAvailable(port) ? null : port,
-      ))).filter((port) => port !== null);
+      const occupied = await waitForPortRelease(Object.values(task.ports));
       if (occupied.length) {
         throw new TaskConflictError(`Task ports are still in use (${occupied.join(', ')}); release them and retry`);
       }

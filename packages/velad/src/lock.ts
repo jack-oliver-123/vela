@@ -59,8 +59,8 @@ export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 
@@ -69,9 +69,12 @@ export async function probeLock(lock: VelaLock): Promise<boolean> {
   try {
     const response = await fetch(`http://127.0.0.1:${lock.port}/api/v1/health`, {
       headers: { 'X-Vela-Token': lock.token },
+      redirect: 'error',
       signal: AbortSignal.timeout(800),
     });
-    return response.ok;
+    if (!response.ok) return false;
+    const health = await response.json() as { pid: number; port: number; version: string };
+    return health.pid === lock.pid && health.port === lock.port && health.version === lock.version;
   } catch {
     return false;
   }

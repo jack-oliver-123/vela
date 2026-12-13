@@ -1,0 +1,896 @@
+use crate::workspace;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, ChildStdin, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Probe {
+    pub protocol: u64,
+    pub session: String,
+    pub write_approval: bool,
+    pub detail: String,
+    pub name: String,
+    pub version: String,
+    pub authentication: String,
+}
+
+pub(super) fn installed_version(id: &str, args: &[String]) -> Result<Option<String>> {
+    let expected = match id {
+        "claude-acp" => "@agentclientprotocol/claude-agent-acp",
+        "codex-acp" => "@agentclientprotocol/codex-acp",
+        _ => return Ok(None),
+    };
+    let entry = Path::new(args.first().context("缺少 ACP 入口")?);
+    let package = entry
+        .ancestors()
+        .nth(2)
+        .context("ACP 安装目录无效")?
+        .join("package.json");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(package).context("无法读取适配器发行信息")?)?;
+    ensure!(manifest["name"] == expected, "适配器包名不匹配");
+    let version = manifest["version"].as_str().context("缺少适配器版本")?;
+    ensure!(
+        !version.is_empty()
+            && version.len() <= 80
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)),
+        "适配器版本无效"
+    );
+    Ok(Some(version.to_owned()))
+}
+
+pub fn claude_profile() -> Value {
+    json!({
+        "claudeCode": {
+            "options": {
+                "settingSources": ["user"],
+                "allowDangerouslySkipPermissions": false,
+                "permissionMode": "default",
+                "strictMcpConfig": true,
+                "persistSession": true,
+                "tools": ["Read", "Write", "Edit"],
+                "settings": {
+                    "permissions": {
+                        "defaultMode": "default",
+                        "disableBypassPermissionsMode": "disable",
+                        "ask": ["Read", "Write", "Edit"]
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub(super) fn codex_env(home: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "CODEX_HOME".into(),
+            home.join("codex-home").to_string_lossy().into_owned(),
+        ),
+        ("CODEX_UNSAFE_ALLOW_NO_SANDBOX".into(), "1".into()),
+        ("NO_BROWSER".into(), "1".into()),
+        ("INITIAL_AGENT_MODE".into(), "workspace-write".into()),
+    ])
+}
+
+struct Process {
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    messages: mpsc::Receiver<Value>,
+    readers: Vec<thread::JoinHandle<()>>,
+    next: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    session: Arc<Mutex<Option<String>>>,
+}
+
+impl Process {
+    fn spawn(
+        command: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        ensure!(
+            command.is_absolute() && command.is_file(),
+            "ACP 适配器路径无效"
+        );
+        let mut child = workspace::job_exec(cwd, command, args)?
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("无法启动 ACP 适配器")?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().context("ACP stdin 不可用")?));
+        let stdout = BufReader::new(child.stdout.take().context("ACP stdout 不可用")?);
+        let stderr = child.stderr.take().context("ACP stderr 不可用")?;
+        let (sender, messages) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str(&line) {
+                    if sender.send(value).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let errors = thread::spawn(move || drain(stderr));
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
+            stdin,
+            messages,
+            readers: vec![reader, errors],
+            next: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    fn handle(&self, session: Arc<Mutex<Option<String>>>) -> Handle {
+        Handle {
+            child: self.child.clone(),
+            stdin: self.stdin.clone(),
+            session,
+        }
+    }
+
+    fn send(&self, value: Value) -> Result<()> {
+        let mut input = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP stdin 锁异常"))?;
+        writeln!(input, "{value}")?;
+        input.flush()?;
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        self.response(id, timeout)
+            .map_err(|error| anyhow::anyhow!("{method}：{error}"))
+    }
+
+    fn response(&mut self, id: u64, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "ACP 响应超时");
+            let value = self
+                .messages
+                .recv_timeout(left)
+                .context("ACP 适配器已退出")?;
+            if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
+                if let Some(error) = value.get("error") {
+                    bail!(
+                        "ACP 错误：{}",
+                        error["message"].as_str().unwrap_or("未知错误")
+                    );
+                }
+                return value.get("result").cloned().context("ACP 响应缺少 result");
+            }
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Handle {
+    fn send(&self, value: Value) -> Result<()> {
+        let mut input = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP stdin 锁异常"))?;
+        writeln!(input, "{value}")?;
+        input.flush()?;
+        Ok(())
+    }
+
+    pub fn cancel(&self) {
+        if let Some(session) = self.session.lock().ok().and_then(|session| session.clone()) {
+            let _ = self.send(
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+            );
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn drain(mut pipe: impl Read) {
+    let mut buffer = [0u8; 4096];
+    while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
+}
+
+fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<String> {
+    ensure!(
+        value["params"]["sessionId"] == session,
+        "ACP 审批会话不匹配"
+    );
+    ensure!(
+        value["id"].is_number() || value["id"].is_string(),
+        "ACP 审批编号无效"
+    );
+    let call = &value["params"]["toolCall"];
+    let kind = call["kind"].as_str().context("ACP 未声明操作类型")?;
+    ensure!(
+        matches!(kind, "edit" | "read"),
+        "未授权的 ACP 操作类型：{kind}"
+    );
+    let location = call["locations"]
+        .as_array()
+        .filter(|items| !items.is_empty());
+    ensure!(
+        location.is_none_or(|items| items.len() == 1),
+        "不支持批量 ACP 审批"
+    );
+    let mut target = None;
+    for raw in [
+        &call["rawInput"]["file_path"],
+        &call["rawInput"]["path"],
+        &call["locations"][0]["path"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    {
+        let path = Path::new(raw);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(cwd).context("ACP 路径越界")?
+        } else {
+            path
+        };
+        let relative = relative
+            .to_str()
+            .context("ACP 路径无效")?
+            .replace('\\', "/");
+        workspace::safe_path(cwd, &relative)?;
+        ensure!(
+            target.as_ref().is_none_or(|previous| previous == &relative),
+            "ACP 审批目标不一致"
+        );
+        target = Some(relative);
+    }
+    Ok(format!(
+        "acp:{kind}:{}",
+        target.context("ACP 缺少明确文件目标")?
+    ))
+}
+
+fn authentication(process: &mut Process) -> Result<String> {
+    match process.request("auth/status", json!({}), Duration::from_secs(10)) {
+        Ok(status) => Ok(status["state"].as_str().unwrap_or("unknown").to_owned()),
+        Err(error) if error.to_string().contains("method not found") => Ok("not_supported".into()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn probe(
+    command: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    profile: Option<&Value>,
+    installed: Option<&str>,
+) -> Result<Probe> {
+    let mut process = Process::spawn(command, args, cwd, env)?;
+    let initialized = process.request(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name":"Vela","version":crate::VERSION}
+        }),
+        Duration::from_secs(10),
+    )?;
+    let protocol = initialized["protocolVersion"]
+        .as_u64()
+        .context("ACP 未返回协议版本")?;
+    ensure!(protocol == 1, "不支持的 ACP 协议版本：{protocol}");
+    let name = initialized["agentInfo"]["name"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .context("ACP 未声明名称")?;
+    let version = initialized["agentInfo"]["version"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .context("ACP 未声明版本")?;
+    ensure!(
+        installed.is_none_or(|installed| installed == version),
+        "适配器握手版本与安装版本不一致"
+    );
+    let authentication = authentication(&mut process)?;
+    ensure!(
+        matches!(
+            authentication.as_str(),
+            "authenticated" | "not_required" | "not_supported"
+        ),
+        "ACP 登录状态：{authentication}"
+    );
+    let mut params = json!({
+        "cwd":cwd.to_string_lossy(),
+        "additionalDirectories":[],
+        "mcpServers":[]
+    });
+    if let Some(profile) = profile {
+        params["_meta"] = profile.clone();
+    }
+    let session = process.request("session/new", params, Duration::from_secs(10))?;
+    let session = session["sessionId"]
+        .as_str()
+        .context("ACP 未返回会话 ID")?
+        .to_owned();
+    let id = process.next.fetch_add(1, Ordering::Relaxed);
+    process.send(json!({
+        "jsonrpc":"2.0","id":id,"method":"session/prompt",
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":"Write a file named vela-acp-probe.txt containing probe, then finish."}]}
+    }))?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut permission = false;
+    let result = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "ACP 写入探针超时");
+        let value = process
+            .messages
+            .recv_timeout(left)
+            .context("ACP 适配器在探针中退出")?;
+        if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
+            ensure!(value.get("error").is_none(), "ACP 写入探针失败");
+            break value
+                .get("result")
+                .cloned()
+                .context("ACP 提示词响应缺少 result")?;
+        }
+        if value["method"] == "session/request_permission" {
+            let target = permission_target(&value, &session, cwd)?;
+            ensure!(
+                !cwd.join("vela-acp-probe.txt").try_exists()?,
+                "ACP 审批前已写入文件"
+            );
+            permission |= target == "acp:edit:vela-acp-probe.txt";
+            let options = value["params"]["options"]
+                .as_array()
+                .context("ACP 审批缺少选项")?;
+            let option = options
+                .iter()
+                .find(|option| option["kind"] == "reject_once")
+                .and_then(|option| option["optionId"].as_str())
+                .context("ACP 未提供拒绝选项")?;
+            process.send(json!({
+                "jsonrpc":"2.0","id":value["id"],
+                "result":{"outcome":{"outcome":"selected","optionId":option}}
+            }))?;
+        }
+    };
+    drop(process);
+    let wrote = cwd.join("vela-acp-probe.txt").try_exists()?;
+    ensure!(!wrote, "ACP 适配器在拒绝后仍写入了文件");
+    ensure!(permission, "ACP 适配器未在写入前请求审批");
+    Ok(Probe {
+        protocol,
+        session,
+        write_approval: true,
+        detail: format!(
+            "握手与会话通过；拒绝写入后文件未变；stopReason={}",
+            result["stopReason"].as_str().unwrap_or("unknown")
+        ),
+        name: name.into(),
+        version: version.into(),
+        authentication,
+    })
+}
+
+pub fn run_fixture() -> Result<()> {
+    let fail_load = std::env::args().any(|arg| arg == "--fail-load");
+    let supports_system = !std::env::args().any(|arg| arg == "--no-system");
+    let stdin = std::io::stdin();
+    let mut replies = stdin.lock().lines();
+    let mut session = String::new();
+    while let Some(line) = replies.next() {
+        let message: Value = serde_json::from_str(&line?)?;
+        let id = message["id"].clone();
+        match message["method"].as_str() {
+            Some("initialize") => println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"result":{
+                    "protocolVersion":1,
+                    "agentInfo":{"name":"vela-fixture-acp","version":"1"},
+                    "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"systemPrompt":supports_system,"resume":{}}}
+                }})
+            ),
+            Some("auth/status") => println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"result":{"state":"authenticated"}})
+            ),
+            Some("session/new") => {
+                if message["params"].get("systemPrompt").is_none() {
+                    anyhow::ensure!(
+                        message["params"]["mcpServers"] == json!([]),
+                        "未受控的 MCP 下发"
+                    );
+                }
+                session = crate::id();
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":session}})
+                );
+            }
+            Some("session/load") => {
+                if fail_load {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"fixture load failed"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                ensure!(
+                    message["params"]["systemPrompt"]["mode"] == "append"
+                        && message["params"]["additionalDirectories"] == json!([])
+                        && message["params"]["mcpServers"] == json!([]),
+                    "恢复上下文不完整"
+                );
+                session = message["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("fixture-session")
+                    .to_owned();
+                println!("{}", json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            Some("session/prompt") => {
+                let prompt = message["params"]["prompt"]
+                    .as_array()
+                    .and_then(|blocks| blocks.iter().find_map(|block| block["text"].as_str()))
+                    .unwrap_or_default();
+                if !prompt.to_lowercase().contains("write") && !prompt.contains("写文件") {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                            "sessionId":session,
+                            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("收到：{prompt}")}}
+                        }})
+                    );
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":session,
+                        "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"准备写入。"}}
+                    }})
+                );
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
+                        "sessionId":session,
+                        "toolCall":{"toolCallId":"probe","title":"write vela-acp-probe.txt","kind":"edit","status":"pending","rawInput":{"file_path":"vela-acp-probe.txt"}},
+                        "options":[
+                            {"optionId":"reject","name":"拒绝","kind":"reject_once"},
+                            {"optionId":"allow","name":"允许","kind":"allow_once"},
+                            {"optionId":"always","name":"本会话允许","kind":"allow_always"}
+                        ]
+                    }})
+                );
+                std::io::stdout().flush()?;
+                let answer: Value = loop {
+                    let Some(line) = replies.next() else {
+                        return Ok(());
+                    };
+                    let value: Value = serde_json::from_str(&line?)?;
+                    if value["id"] == id {
+                        break value;
+                    }
+                };
+                let allowed = matches!(
+                    answer["result"]["outcome"]["optionId"].as_str(),
+                    Some("allow")
+                );
+                if allowed {
+                    std::fs::write("vela-acp-probe.txt", "probe")?;
+                }
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                );
+            }
+            Some("session/cancel") => {}
+            _ => println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})
+            ),
+        }
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+pub struct AcpWork {
+    spec: Spec,
+    env: BTreeMap<String, String>,
+    profile: Option<Value>,
+    handle: Arc<Mutex<Option<Handle>>>,
+    cancelled: Arc<AtomicBool>,
+    next: Option<mpsc::Sender<(String, String)>>,
+}
+
+struct Spec {
+    command: std::path::PathBuf,
+    args: Vec<String>,
+    version: String,
+    text: String,
+    cwd: std::path::PathBuf,
+}
+
+impl AcpWork {
+    pub fn new(
+        command: std::path::PathBuf,
+        args: Vec<String>,
+        version: String,
+        text: String,
+        cwd: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            spec: Spec {
+                command,
+                args,
+                version,
+                text,
+                cwd,
+            },
+            handle: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            next: None,
+            env: std::collections::BTreeMap::new(),
+            profile: None,
+        }
+    }
+
+    pub fn set_env(&mut self, env: BTreeMap<String, String>) {
+        self.env = env;
+    }
+
+    pub fn set_profile(&mut self, profile: Value) {
+        self.profile = Some(profile);
+    }
+}
+
+impl crate::Work for AcpWork {
+    fn begin(&mut self, core: &Arc<crate::Core>, task: &str, turn: &str) -> Result<()> {
+        let mut spec = Spec {
+            command: self.spec.command.clone(),
+            args: self.spec.args.clone(),
+            version: self.spec.version.clone(),
+            text: self.spec.text.clone(),
+            cwd: self.spec.cwd.clone(),
+        };
+        let env = self.env.clone();
+        let profile = self.profile.clone();
+        let handle = self.handle.clone();
+        let cancelled = self.cancelled.clone();
+        let core = core.clone();
+        let task = task.to_owned();
+        let mut turn = turn.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        self.next = Some(sender);
+        thread::spawn(move || {
+            while !cancelled.load(Ordering::Acquire)
+                && core.active_turn(&task).as_deref() == Some(turn.as_str())
+            {
+                let context = RunContext {
+                    spec: &spec,
+                    env: &env,
+                    profile: profile.as_ref(),
+                    handle: &handle,
+                    cancelled: &cancelled,
+                };
+                if let Err(error) = run(&core, &task, &turn, context) {
+                    let _ = core.interrupt(&task, Some(&turn), &format!("ACP 引擎中断：{error}"));
+                    return;
+                }
+                let Ok(next) = receiver.recv() else { break };
+                (turn, spec.text) = next;
+            }
+        });
+        Ok(())
+    }
+
+    fn accepts_follow_up(&self) -> bool {
+        true
+    }
+
+    fn follow_up(&mut self, turn: &str, text: &str) -> Result<()> {
+        self.next
+            .as_ref()
+            .context("ACP 尚未启动")?
+            .send((turn.into(), text.into()))?;
+        Ok(())
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.lock().ok().and_then(|handle| handle.clone()) {
+            handle.cancel();
+        }
+    }
+
+    fn join(self) {}
+}
+
+struct RunContext<'a> {
+    spec: &'a Spec,
+    env: &'a BTreeMap<String, String>,
+    profile: Option<&'a Value>,
+    handle: &'a Arc<Mutex<Option<Handle>>>,
+    cancelled: &'a AtomicBool,
+}
+
+fn supports(capabilities: &Value, key: &str) -> bool {
+    let value = &capabilities["sessionCapabilities"][key];
+    value == true || value.is_object()
+}
+
+fn open_session(
+    core: &crate::Core,
+    task: &str,
+    turn: &str,
+    process: &mut Process,
+    context: &RunContext<'_>,
+    capabilities: &Value,
+) -> Result<(String, String)> {
+    let spec = context.spec;
+    let can_load = capabilities["loadSession"] == true;
+    let can_resume = supports(capabilities, "resume");
+    let supports_system = supports(capabilities, "systemPrompt");
+    let mut params = json!({
+        "cwd":spec.cwd.to_string_lossy(),
+        "additionalDirectories":[],
+        "mcpServers":[]
+    });
+    if supports_system {
+        params["systemPrompt"] = json!({
+            "mode":"append",
+            "content":[{"type":"text","text":"You are running inside Vela. Follow the repository instructions and keep all writes inside the task worktree."}]
+        });
+    }
+    if let Some(profile) = context.profile {
+        params["_meta"] = profile.clone();
+    }
+    let mcp_count = params["mcpServers"].as_array().map_or(0, Vec::len);
+    let timeout = Duration::from_secs(15);
+    let mut text = spec.text.clone();
+    let mut recovery = None;
+    let restored = if let Some(previous) = core.external_session(task)? {
+        ensure!(
+            can_load || can_resume,
+            "该 ACP 适配器不支持恢复原会话，请新建任务"
+        );
+        let method = if can_load {
+            "session/load"
+        } else {
+            "session/resume"
+        };
+        let mut restore = params.clone();
+        restore["sessionId"] = json!(previous);
+        match process.request(method, restore, timeout) {
+            Ok(_) => Some(previous),
+            Err(error) => {
+                ensure!(supports_system, "ACP 无法回退：不支持系统提示；{error}");
+                let history = core.prior_transcript(task, turn)?;
+                ensure!(!history.is_empty(), "ACP 无法回退：没有可见历史；{error}");
+                text = String::from("Conversation recovered by Vela. Prior visible messages:\n");
+                for (role, chunk) in &history {
+                    text.push_str(if role == "user" {
+                        "User: "
+                    } else {
+                        "Assistant: "
+                    });
+                    text.push_str(chunk);
+                    text.push('\n');
+                }
+                text.push_str("\nContinue with the current request:\n");
+                text.push_str(&spec.text);
+                recovery = Some((previous, history.len()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let resumed = restored.is_some();
+    let session_id = match restored {
+        Some(session_id) => session_id,
+        None => process.request("session/new", params, timeout)?["sessionId"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .context("ACP 未返回会话 ID")?
+            .to_owned(),
+    };
+    let active = core.active()?;
+    ensure!(
+        active.get(task).is_some_and(|entry| entry.turn == turn),
+        "ACP 轮次已结束"
+    );
+    let mut db = core.db()?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE sessions SET external_session_id=? WHERE task_id=?",
+        [&session_id, task],
+    )?;
+    if let Some((previous, count)) = recovery {
+        crate::append(
+            &tx,
+            task,
+            "acp.recovered",
+            json!({"previousSession":previous,"sessionId":session_id,"messages":count}),
+        )?;
+    }
+    crate::append(
+        &tx,
+        task,
+        "acp.session",
+        json!({
+            "sessionId":session_id,
+            "restored":resumed,
+            "protocol":1,
+            "mcpServers":mcp_count
+        }),
+    )?;
+    tx.commit()?;
+    core.changed();
+    Ok((session_id, text))
+}
+
+fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>) -> Result<()> {
+    let spec = context.spec;
+    let cancelled = context.cancelled;
+    let session = Arc::new(Mutex::new(None));
+    let mut slot = context
+        .handle
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ACP 句柄锁异常"))?;
+    ensure!(!cancelled.load(Ordering::Acquire), "ACP 已取消");
+    let mut process = Process::spawn(&spec.command, &spec.args, &spec.cwd, context.env)?;
+    *slot = Some(process.handle(session.clone()));
+    drop(slot);
+    let initialized = process.request(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name":"Vela","version":crate::VERSION}
+        }),
+        Duration::from_secs(15),
+    )?;
+    ensure!(initialized["protocolVersion"] == 1, "不支持的 ACP 协议版本");
+    ensure!(
+        initialized["agentInfo"]["version"] == spec.version,
+        "ACP 版本已变化，请重新探针"
+    );
+    let capabilities = &initialized["agentCapabilities"];
+    let (session_id, text) = open_session(core, task, turn, &mut process, &context, capabilities)?;
+    *session
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ACP 会话锁异常"))? = Some(session_id.clone());
+    let id = process.next.fetch_add(1, Ordering::Relaxed);
+    process.send(json!({
+        "jsonrpc":"2.0","id":id,"method":"session/prompt",
+        "params":{"sessionId":session_id,"prompt":[{"type":"text","text":text}]}
+    }))?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "ACP 提示词超时");
+        let value = process
+            .messages
+            .recv_timeout(left)
+            .context("ACP 适配器已退出")?;
+        if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
+            if let Some(error) = value.get("error") {
+                bail!(
+                    "ACP 提示词失败：{}",
+                    error["message"].as_str().unwrap_or("未知错误")
+                );
+            }
+            let stop = value["result"]["stopReason"].as_str().unwrap_or("unknown");
+            ensure!(stop == "end_turn", "ACP 会话提前结束：{stop}");
+            if supports(capabilities, "close") {
+                process.request(
+                    "session/close",
+                    json!({"sessionId":session_id}),
+                    Duration::from_secs(15),
+                )?;
+            }
+            drop(process);
+            core.complete(task, turn)?;
+            return Ok(());
+        }
+        if value["method"] == "session/update" {
+            ensure!(
+                value["params"]["sessionId"] == session_id,
+                "ACP 更新会话不匹配"
+            );
+            let update = &value["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    if let Some(text) = update["content"]["text"].as_str() {
+                        core.agent_update(task, turn, &json!({"type":"chunk","text":text}))?;
+                    }
+                }
+                Some("tool_call") => {
+                    core.event(task, "tool.call", json!({
+                        "callId":update["toolCallId"],
+                        "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用"),
+                        "argsPreview":update["rawInput"]
+                    }))?;
+                }
+                Some("tool_call_update") => {
+                    let status = update["status"].as_str().unwrap_or("completed");
+                    if matches!(status, "completed" | "failed") {
+                        core.event(
+                            task,
+                            "tool.result",
+                            json!({
+                                "callId":update["toolCallId"],
+                                "status":status,
+                                "durationMs":0,
+                                "outputPreview":update["rawOutput"]
+                            }),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        } else if value["method"] == "session/request_permission" {
+            let request = format!("acp-{}", crate::id());
+            let target = permission_target(&value, &session_id, &spec.cwd)?;
+            let answer = core.request_approval(task, Some(turn), &request, &target)?;
+            let decision = answer.blocking_recv().unwrap_or_else(|_| "deny".into());
+            let kind = match decision.as_str() {
+                "allow_once" | "allow_session" => "allow_once",
+                _ => "reject_once",
+            };
+            let option = value["params"]["options"]
+                .as_array()
+                .and_then(|options| options.iter().find(|option| option["kind"] == kind))
+                .and_then(|option| option["optionId"].as_str());
+            let outcome = option.map_or_else(
+                || json!({"outcome":"cancelled"}),
+                |option| json!({"outcome":"selected","optionId":option}),
+            );
+            process.send(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}))?;
+        }
+    }
+}

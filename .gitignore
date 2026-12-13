@@ -3,6 +3,7 @@ dist/
 /release/
 build/
 target/
+/apps/desktop/gen/
 .vela.local.yaml
 *.db
 *.db-wal

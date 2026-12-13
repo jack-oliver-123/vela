@@ -106,6 +106,27 @@ afterEach(() => {
 });
 
 describe('web entry', () => {
+  it('routes desktop controls, suppresses replay toasts and clears resolved badges', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('velaDesktop', invoke);
+    localStorage.setItem('vela:notifications', 'true');
+    const socket = await startApp();
+    socket.receive({ type: 'events', events: replay });
+    socket.receive({ type: 'sync.complete', latest_seq: 3 });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('attention'));
+    expect(invoke).not.toHaveBeenCalledWith('toast');
+    document.querySelector<HTMLButtonElement>('[title="隐藏到托盘"]')!.click();
+    expect(invoke).toHaveBeenCalledWith('hide');
+    window.dispatchEvent(new CustomEvent('vela:shortcut', { detail: 'layout.toggleSidebar' }));
+    await vi.waitFor(() => expect(document.querySelector('[title="展开侧栏 (Ctrl+B)"]')).not.toBeNull());
+    invoke.mockClear();
+    socket.receive({ type: 'event', event: { ...eventBase, seq: 4, kind: 'task.state_changed',
+      payload: { prevState: 'NEEDS_YOU', nextState: 'WORKING', reason: 'resolved' } } });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('clear'));
+    socket.receive({ type: 'events', events: [{ ...replay[2], seq: 5 }, { ...replay[2], seq: 5 }] });
+    await vi.waitFor(() => expect(invoke.mock.calls.filter(([action]) => action === 'toast')).toHaveLength(1));
+  });
+
   it('keeps slash commands local, attaches pasted text and resolves a selected @ file', async () => {
     const socket = await startApp();
     socket.receive({ type: 'event', event: { ...eventBase, seq: 1, kind: 'task.state_changed',

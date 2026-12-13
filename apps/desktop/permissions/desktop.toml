@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Allow window controls and attention indicators for the local Vela workspace."
+commands.allow = ["desktop"]

@@ -8,10 +8,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { VelaRuntime } from '../packages/velad/src/runtime.js';
 import { createServer } from '../packages/velad/src/server.js';
 import { randomBytes } from 'node:crypto';
+import { VELA_VERSION } from '../packages/protocol/src/index.js';
 
 const profile = mkdtempSync(join(tmpdir(), 'vela-browser-bench-'));
 const runtime = new VelaRuntime({ databasePath: ':memory:' });
-const app = createServer(runtime, randomBytes(32).toString('hex'), Date.now(), undefined, {
+const token = randomBytes(32).toString('hex');
+const app = createServer(runtime, token, Date.now(), undefined, {
   webDir: resolve('apps/web/dist'),
 });
 let running: NodeJS.Timeout | undefined;
@@ -70,7 +72,11 @@ try {
     }
   }, 20);
   const binary = process.env.AGENT_BROWSER_BIN;
-  if (binary) {
+  if (process.argv.includes('--desktop')) {
+    const { checkDesktop } = await import('./accept-1003-desktop.mjs');
+    await checkDesktop({ pid: process.pid, port: Number(new URL(url).port), version: VELA_VERSION, token, startedAt: Date.now() });
+    await clean();
+  } else if (binary) {
     const chrome = async (...args: string[]) => (await promisify(execFile)(binary,
       ['--session', `vela-bench-${process.pid}`, ...args], { windowsHide: true, encoding: 'utf8', timeout: 35_000 })).stdout;
     try {

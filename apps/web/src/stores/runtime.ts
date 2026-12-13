@@ -127,6 +127,7 @@ export const useRuntimeStore = defineStore('runtime', {
       }
       const batch = message.type === 'event' ? [message.event] : message.events;
       this.pendingEvents.push(...batch);
+      if (window.velaDesktop && document.hidden) return this.flushEvents();
       if (!this.frame) this.frame = window.requestAnimationFrame(() => this.flushEvents());
     },
     watchHeartbeat(socket: WebSocket) {
@@ -160,9 +161,15 @@ export const useRuntimeStore = defineStore('runtime', {
         if (event.kind === 'task.state_changed') {
           workspace.applyState(event.taskId, event.payload.nextState, event.payload.unreadAttention);
           if (!this.syncing && event.payload.nextState === 'NEEDS_YOU' && event.payload.prevState !== 'NEEDS_YOU'
-            && this.notifications && typeof Notification !== 'undefined' && Notification.permission === 'granted'
-            && (document.hidden || workspace.activeTaskId !== event.taskId)) {
-            new Notification('Vela 有任务需要处理', { tag: `vela:${event.taskId}` });
+            && this.notifications) {
+            if (window.velaDesktop) {
+              if (document.hidden || !document.hasFocus()) {
+                void window.velaDesktop('toast').catch((error) => { this.error = `桌面通知失败：${error}`; });
+              }
+            } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted'
+              && (document.hidden || workspace.activeTaskId !== event.taskId)) {
+              new Notification('Vela 有任务需要处理', { tag: `vela:${event.taskId}` });
+            }
           }
         }
       }
@@ -170,6 +177,8 @@ export const useRuntimeStore = defineStore('runtime', {
     async toggleNotifications() {
       if (this.notifications) {
         this.notifications = false;
+      } else if (window.velaDesktop) {
+        this.notifications = true;
       } else {
         if (typeof Notification === 'undefined') throw new Error('此浏览器不支持通知。');
         if (await Notification.requestPermission() !== 'granted') throw new Error('浏览器未授予通知权限。');

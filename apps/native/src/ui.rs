@@ -1,0 +1,3397 @@
+use crate::desktop::{Action as DesktopAction, Desktop};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    v_flex, Icon, Sizable as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use vela_core::{Approval, Core, Engine, Event, McpServer, Repository, Task};
+
+const INK: u32 = 0x1F1E1C;
+const SECONDARY: u32 = 0x6B6862;
+const MUTED: u32 = 0x9C9890;
+const HAIRLINE: u32 = 0xE8E6E1;
+const SIDEBAR: u32 = 0xF7F7F6;
+const SUBTLE: u32 = 0xF2F1EE;
+const APPROVAL_BG: u32 = 0xFDF8F0;
+const APPROVAL_BORDER: u32 = 0xF2D9B1;
+const AMBER: u32 = 0xD97706;
+const BLUE: u32 = 0x4F46E5;
+const GREEN: u32 = 0x059669;
+const CYAN: u32 = 0x0891B2;
+const RED: u32 = 0xE11D48;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Vela,
+    Agents,
+    Focus,
+}
+
+#[derive(Clone)]
+struct Row {
+    kind: RowKind,
+}
+
+#[derive(Clone)]
+enum RowKind {
+    User(String),
+    Pending {
+        id: String,
+        label: String,
+    },
+    Agent(String),
+    System(String),
+    Tool {
+        call: String,
+        label: String,
+        status: String,
+    },
+    Verify {
+        key: String,
+        name: String,
+        status: String,
+        duration: u64,
+        log: String,
+    },
+}
+
+#[derive(Clone)]
+struct Comment {
+    path: String,
+    line: u32,
+    text: String,
+}
+
+#[derive(Clone)]
+struct DiffLine {
+    text: String,
+    kind: char,
+    old: Option<u32>,
+    new: Option<u32>,
+    path: String,
+}
+
+#[derive(Default)]
+struct Transcript {
+    cursor: i64,
+    diff_seq: i64,
+    approval: Option<Approval>,
+    rows: Vec<Row>,
+}
+
+#[derive(Default)]
+struct TaskProjection {
+    transcripts: HashMap<String, Transcript>,
+    approvals: Vec<Approval>,
+    initialized: bool,
+    last_revision: u64,
+    retry: Option<SyncRetry>,
+}
+
+struct SyncRetry {
+    due: Instant,
+    delay: Duration,
+    error: String,
+}
+
+impl TaskProjection {
+    fn due(&self, revision: u64, now: Instant) -> bool {
+        match &self.retry {
+            Some(retry) => now >= retry.due,
+            None => revision != self.last_revision,
+        }
+    }
+
+    fn finish(&mut self, revision: u64, now: Instant, result: &anyhow::Result<()>) {
+        if let Err(error) = result {
+            let delay = self
+                .retry
+                .as_ref()
+                .map_or(Duration::from_millis(250), |retry| {
+                    (retry.delay * 2).min(Duration::from_secs(4))
+                });
+            self.retry = Some(SyncRetry {
+                due: now + delay,
+                delay,
+                error: format!("工作区同步失败，正在重试：{error:#}"),
+            });
+        } else {
+            self.last_revision = revision;
+            self.retry = None;
+        }
+    }
+
+    fn refresh<'a>(
+        &mut self,
+        tasks: impl IntoIterator<Item = (&'a str, bool)>,
+        selected: Option<&str>,
+        mut read: impl FnMut(&str, i64) -> anyhow::Result<Vec<Event>>,
+    ) -> anyhow::Result<bool> {
+        let mut batches = Vec::new();
+        for (task, sleeping) in tasks {
+            if sleeping && Some(task) != selected {
+                continue;
+            }
+            let cursor = self.transcripts.get(task).map_or(0, |item| item.cursor);
+            batches.push((task, read(task, cursor)?));
+        }
+        let mut approvals = Vec::new();
+        for (task, events) in batches {
+            let transcript = self.transcripts.entry(task.to_owned()).or_default();
+            transcript.apply(task, &events);
+            if let Some(approval) = &transcript.approval {
+                approvals.push(approval.clone());
+            }
+        }
+        let added = self.initialized && has_new_request(&self.approvals, &approvals);
+        self.approvals = approvals;
+        self.initialized = true;
+        Ok(added)
+    }
+}
+
+struct Draft {
+    prompt: Entity<TextareaState>,
+    comment: Entity<InputState>,
+    terminal: Entity<InputState>,
+    commit_message: Entity<InputState>,
+    commit_preview: Option<(vela_core::workspace::CommitPreview, Arc<[DiffLine]>)>,
+    comments: Vec<Comment>,
+    selected_line: Option<(String, u32)>,
+}
+
+impl Draft {
+    fn new(window: &mut Window, cx: &mut Context<VelaApp>) -> Self {
+        Self {
+            prompt: cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder("随便问 — @ 引用文件，/ 使用命令")
+            }),
+            comment: cx.new(|cx| InputState::new(window, cx).placeholder("对这个改动说明意见")),
+            commit_message: cx.new(|cx| InputState::new(window, cx).placeholder("提交说明")),
+            commit_preview: None,
+            terminal: cx.new(|cx| InputState::new(window, cx).placeholder("输入命令，Enter 发送")),
+            comments: Vec::new(),
+            selected_line: None,
+        }
+    }
+}
+
+pub struct VelaApp {
+    core: Arc<Core>,
+    desktop: Option<Desktop>,
+    show_commands: bool,
+    screen: Screen,
+    repos: Vec<Repository>,
+    tasks: Vec<Task>,
+    selected_repo: Option<String>,
+    engines: Vec<Engine>,
+    mcps: Vec<McpServer>,
+    selected_engine: String,
+    selected_task: Option<String>,
+    projection: TaskProjection,
+    diff_lines: Arc<[DiffLine]>,
+    diff_seq: i64,
+    right_tab: usize,
+    draft: Draft,
+    saved_drafts: HashMap<String, Draft>,
+    title: Entity<InputState>,
+    path: Entity<InputState>,
+    engine_name: Entity<InputState>,
+    engine_command: Entity<InputState>,
+    engine_args: Entity<InputState>,
+    show_new_task: bool,
+    show_repo: bool,
+    sidebar_collapsed: bool,
+    error: String,
+    trust_hash: String,
+    trusted: bool,
+    terminal_text: String,
+    terminal_subscription: Option<Subscription>,
+}
+
+impl VelaApp {
+    pub fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let draft = Draft::new(window, cx);
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("任务标题"));
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Code\\project"));
+        let engine_name = cx.new(|cx| InputState::new(window, cx).placeholder("引擎名称"));
+        let engine_command =
+            cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Tools\\adapter.exe"));
+        let engine_args = cx.new(|cx| InputState::new(window, cx).placeholder("参数，空格分隔"));
+        let (desktop, error) = match Desktop::install(window, cx) {
+            Ok(desktop) => {
+                let warning = desktop.warning();
+                (Some(desktop), warning)
+            }
+            Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
+        };
+        let mut this = Self {
+            core,
+            desktop,
+            show_commands: false,
+            screen: Screen::Vela,
+            repos: vec![],
+            tasks: vec![],
+            selected_repo: None,
+            engines: vec![],
+            mcps: vec![],
+            selected_engine: vela_core::kernel::ENGINE_ID.into(),
+            selected_task: None,
+            projection: TaskProjection::default(),
+            diff_lines: Arc::default(),
+            diff_seq: -1,
+            right_tab: 0,
+            draft,
+            saved_drafts: HashMap::new(),
+            title,
+            path,
+            engine_name,
+            engine_command,
+            engine_args,
+            show_new_task: false,
+            show_repo: false,
+            sidebar_collapsed: false,
+            error,
+            trust_hash: String::new(),
+            trusted: false,
+            terminal_text: String::new(),
+            terminal_subscription: None,
+        };
+        this.subscribe_terminal(window, cx);
+        this.reload(cx);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(desktop) = &mut self.desktop {
+            for action in desktop.actions() {
+                self.command(action, cx);
+            }
+        }
+        let revision = self.core.revision();
+        if self.projection.due(revision, Instant::now()) {
+            self.reload(cx);
+            cx.notify();
+        }
+        if let Some(task) = self.task() {
+            if task.terminal_open {
+                match self.core.terminal_snapshot(&task.id) {
+                    Ok(text) if text != self.terminal_text => {
+                        self.terminal_text = text;
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.error = error.to_string(),
+                }
+            }
+        }
+    }
+
+    fn command(&mut self, action: DesktopAction, cx: &mut Context<Self>) {
+        self.show_commands = false;
+        match action {
+            DesktopAction::Quit => {
+                self.desktop.take();
+                cx.quit();
+                return;
+            }
+            DesktopAction::Restore => {}
+            DesktopAction::Palette => {
+                if !self.show_new_task && !self.show_repo {
+                    self.show_commands = true;
+                }
+            }
+            DesktopAction::Sidebar => {
+                if self.screen == Screen::Focus {
+                    self.screen = Screen::Vela;
+                    self.sidebar_collapsed = false;
+                } else {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+            }
+            DesktopAction::Review => {
+                if self.screen == Screen::Focus {
+                    self.screen = Screen::Vela;
+                } else if self.task().is_some() {
+                    self.screen = Screen::Focus;
+                    self.diff_seq = -1;
+                } else {
+                    self.error = "请先选择需要审查的任务。".into();
+                }
+            }
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn task(&self) -> Option<Task> {
+        self.selected_task
+            .as_ref()
+            .and_then(|id| self.tasks.iter().find(|task| &task.id == id).cloned())
+    }
+
+    fn rows(&self) -> &[Row] {
+        self.selected_task
+            .as_ref()
+            .and_then(|id| self.projection.transcripts.get(id))
+            .map_or(&[], |transcript| transcript.rows.as_slice())
+    }
+    fn repo(&self, id: &str) -> Option<Repository> {
+        self.repos.iter().find(|repo| repo.id == id).cloned()
+    }
+
+    fn reload(&mut self, _cx: &mut Context<Self>) {
+        let revision = self.core.revision();
+        let result = self.sync();
+        self.projection.finish(revision, Instant::now(), &result);
+    }
+
+    fn sync(&mut self) -> anyhow::Result<()> {
+        let repos = self.core.repositories()?;
+        let tasks = self.core.tasks()?;
+        self.engines = self.core.engines()?;
+        self.mcps = self.core.mcp_servers()?;
+        if !self
+            .engines
+            .iter()
+            .any(|engine| engine.id == self.selected_engine)
+        {
+            self.selected_engine = vela_core::kernel::ENGINE_ID.into();
+        }
+        let added = self.projection.refresh(
+            tasks
+                .iter()
+                .map(|task| (task.id.as_str(), task.state == "SLEEPING_DONE")),
+            self.selected_task.as_deref(),
+            |task, cursor| self.core.events(task, cursor),
+        )?;
+        self.projection
+            .transcripts
+            .retain(|key, _| tasks.iter().any(|task| task.id == *key));
+        self.saved_drafts
+            .retain(|key, _| tasks.iter().any(|task| task.id == *key));
+        self.repos = repos;
+        self.tasks = tasks;
+        if let Some(desktop) = &mut self.desktop {
+            if let Err(error) = desktop.attention(!self.projection.approvals.is_empty(), added) {
+                self.error = format!("{error:#}");
+            }
+        }
+        if self.selected_repo.is_none() {
+            self.selected_repo = self.repos.first().map(|repo| repo.id.clone());
+        }
+        if self
+            .selected_task
+            .as_ref()
+            .is_some_and(|id| !self.tasks.iter().any(|task| &task.id == id))
+        {
+            self.selected_task = None;
+        }
+        if let Some(repo) = self.selected_repo.clone() {
+            self.trusted = false;
+            self.trust_hash.clear();
+            match self.core.preview(&repo) {
+                Ok((hash, trusted)) => {
+                    self.trusted = hash == trusted;
+                    self.trust_hash = hash;
+                }
+                Err(error) => self.error = format!("读取仓库配置失败：{error:#}"),
+            }
+        }
+        if let Some(id) = &self.selected_task {
+            let seq = self.projection.transcripts[id].diff_seq;
+            if self.screen == Screen::Focus && self.right_tab == 0 && seq != self.diff_seq {
+                self.diff_lines = parse_diff(&self.core.diff(id)?).into();
+                self.diff_seq = seq;
+            }
+        } else {
+            self.diff_lines = Arc::default();
+        }
+        Ok(())
+    }
+
+    fn open_task(&mut self, id: &str, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_task.as_deref() != Some(id) {
+            let draft = self
+                .saved_drafts
+                .remove(id)
+                .unwrap_or_else(|| Draft::new(window, cx));
+            let old = std::mem::replace(&mut self.draft, draft);
+            if let Some(previous) = self.selected_task.replace(id.to_owned()) {
+                self.saved_drafts.insert(previous, old);
+            }
+            self.diff_lines = Arc::default();
+            self.terminal_text.clear();
+            self.right_tab = 0;
+            if let Some(task) = self.task() {
+                self.selected_repo = Some(task.repo);
+            }
+        }
+        self.subscribe_terminal(window, cx);
+        self.screen = screen;
+        self.sidebar_collapsed = screen == Screen::Focus;
+        self.diff_seq = -1;
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn subscribe_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_subscription = Some(cx.subscribe_in(
+            &self.draft.terminal,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.terminal_send(window, cx);
+                }
+            },
+        ));
+    }
+
+    fn terminal_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let text = self.draft.terminal.read(cx).value().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let mut bytes = text.into_bytes();
+        bytes.push(b'\r');
+        match self.core.terminal_write(&task.id, &bytes) {
+            Ok(()) => {
+                self.draft
+                    .terminal
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.error.clear();
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn terminal_open(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        match self.core.terminal_open(&task.id, 30, 120) {
+            Ok(_) => {
+                self.error.clear();
+                self.terminal_text.clear();
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn terminal_close(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        match self.core.terminal_close(&task.id, "用户关闭") {
+            Ok(_) => self.terminal_text.clear(),
+            Err(error) => self.error = error.to_string(),
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.draft.prompt.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.error.clear();
+        let result = (|| -> anyhow::Result<()> {
+            let id = if let Some(task) = self.task() {
+                task.id
+            } else {
+                let repo = self
+                    .selected_repo
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("先添加一个 Git 仓库"))?;
+                let title = text.chars().take(36).collect::<String>();
+                let id = self.core.create(&repo, &title, false)?;
+                self.selected_task = Some(id.clone());
+                id
+            };
+            self.core.prompt(&id, text.trim())
+        })();
+        match result {
+            Ok(()) => {
+                self.draft
+                    .prompt
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn follow_up(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let text = self.draft.prompt.read(cx).value().to_string();
+        let result = if steer {
+            self.core.steer(&task.id, &text)
+        } else {
+            self.core.queue(&task.id, &text)
+        };
+        match result {
+            Ok(()) => {
+                self.error.clear();
+                self.draft
+                    .prompt
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn prompt_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let actions = h_flex().gap(px(6.));
+        if let Some(task) = self.task() {
+            if task.slot.is_none() {
+                return actions.child(sleep_button(&task, cx));
+            }
+            if task.accepting_prompts || task.state == "VERIFYING" {
+                let actions = actions.child(
+                    Button::new("stop-turn")
+                        .outline()
+                        .small()
+                        .label("停止")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = this.core.stop(&task.id) {
+                                this.error = error.to_string();
+                            }
+                            this.reload(cx);
+                            cx.notify();
+                        })),
+                );
+                if !task.accepting_prompts {
+                    return actions;
+                }
+                return actions
+                    .child(
+                        Button::new("steer-turn")
+                            .outline()
+                            .small()
+                            .label("插话")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.follow_up(true, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("queue-turn")
+                            .primary()
+                            .small()
+                            .label("排队发送")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.follow_up(false, window, cx)
+                                }),
+                            ),
+                    );
+            }
+        }
+        actions.child(
+            Button::new("send-turn")
+                .primary()
+                .small()
+                .icon(IconName::ArrowUp)
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+        )
+    }
+
+    fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.selected_repo.clone() else {
+            self.error = "先添加仓库".into();
+            cx.notify();
+            return;
+        };
+        let title = self.title.read(cx).value().to_string();
+        let title = if title.trim().is_empty() {
+            "新任务"
+        } else {
+            title.trim()
+        };
+        match self
+            .core
+            .create_with_engine(&repo, title, true, Some(&self.selected_engine))
+        {
+            Ok(id) => {
+                self.title
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_new_task = false;
+                self.open_task(&id, Screen::Agents, window, cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn add_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.engine_name.read(cx).value().to_string();
+        let command = self.engine_command.read(cx).value().to_string();
+        let args = self
+            .engine_args
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        match self
+            .core
+            .add_engine(&name, std::path::Path::new(command.trim()), &args)
+        {
+            Ok(id) => {
+                self.selected_engine = id;
+                for input in [&self.engine_name, &self.engine_command, &self.engine_args] {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn probe_engine(&mut self, id: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let probe = cx
+            .background_executor()
+            .spawn(async move { core.probe_engine(&id) });
+        cx.spawn(async move |this, cx| match probe.await {
+            Ok(engine) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.selected_engine = engine.id;
+                    this.error.clear();
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("引擎探针失败：{error:#}");
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_mcp_template(&mut self, preset: &str, cx: &mut Context<Self>) {
+        let template = self
+            .core
+            .mcp_templates()
+            .into_iter()
+            .find(|template| template.preset == preset)
+            .unwrap();
+        match self.core.add_mcp_template(&template.preset) {
+            Ok(_) => {
+                self.error.clear();
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn probe_mcp(&mut self, id: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let probe = cx
+            .background_executor()
+            .spawn(async move { core.probe_mcp(&id) });
+        cx.spawn(async move |this, cx| match probe.await {
+            Ok(_) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error.clear();
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("MCP 探针失败：{error:#}");
+                    this.reload(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path.read(cx).value().to_string();
+        if path.trim().is_empty() {
+            return;
+        }
+        match self.core.register(std::path::Path::new(path.trim())) {
+            Ok(id) => {
+                self.selected_repo = Some(id);
+                self.path
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_repo = false;
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn decide(&mut self, request: &str, choice: &str, cx: &mut Context<Self>) {
+        match self.core.decide(request, choice) {
+            Ok(()) => self.reload(cx),
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn verify(&mut self, tier: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let core = self.core.clone();
+        let id = task.id.clone();
+        let tier = tier.to_owned();
+        let execution = cx
+            .background_executor()
+            .spawn(async move { vela_core::verify(core, id, tier) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = execution.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("{} 验收失败：{error:#}", task.title);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line)) = self.draft.selected_line.clone() else {
+            return;
+        };
+        let text = self.draft.comment.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.draft.comments.push(Comment {
+            path,
+            line,
+            text: text.trim().into(),
+        });
+        self.draft
+            .comment
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn send_comments(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        if self.draft.comments.is_empty() {
+            return;
+        }
+        let mut text = String::from("请处理以下审查意见：\n");
+        for comment in &self.draft.comments {
+            text.push_str(&format!(
+                "- {}:{} — {}\n",
+                comment.path, comment.line, comment.text
+            ));
+        }
+        match self.core.prompt(&task.id, &text) {
+            Ok(()) => {
+                self.draft.comments.clear();
+                self.reload(cx);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let task = self.task();
+        let title = match self.screen {
+            Screen::Vela => task
+                .as_ref()
+                .map(|task| {
+                    format!(
+                        "{} / {}",
+                        self.repo(&task.repo)
+                            .map(|repo| repo.name)
+                            .unwrap_or_default(),
+                        task.title
+                    )
+                })
+                .unwrap_or_else(|| "Vela".into()),
+            Screen::Agents => "Agents · 总览".into(),
+            Screen::Focus => task
+                .as_ref()
+                .map(|task| format!("Agents / {}", task.branch))
+                .unwrap_or_else(|| "Agents".into()),
+        };
+        h_flex()
+            .id("titlebar")
+            .h(px(44.))
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(10.))
+            .border_b(px(1.))
+            .border_color(rgb(HAIRLINE))
+            .bg(rgb(0xFAFAF9))
+            .child(
+                div()
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .bg(rgb(INK))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xFFFFFF))
+                    .text_size(px(15.))
+                    .child("V"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(rgb(SECONDARY))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("commands")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.command(DesktopAction::Palette, cx)),
+                    )
+                    .w(px(250.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .bg(rgb(SUBTLE))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(9.))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .with_size(px(13.))
+                            .text_color(rgb(MUTED)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("命令 · Ctrl+K"),
+                    ),
+            )
+            .child(
+                Button::new("new")
+                    .primary()
+                    .small()
+                    .label("新建任务")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_new_task = true;
+                        cx.notify();
+                    })),
+            )
+            .child(window_button(
+                IconName::WindowMinimize,
+                WindowControlArea::Min,
+            ))
+            .child(window_button(
+                IconName::WindowMaximize,
+                WindowControlArea::Max,
+            ))
+            .child(window_button(
+                IconName::WindowClose,
+                WindowControlArea::Close,
+            ))
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let vela_active = self.screen != Screen::Agents;
+        let agents_active = self.screen == Screen::Agents;
+        let mut list = v_flex()
+            .id("sidebar-list")
+            .flex_1()
+            .overflow_y_scroll()
+            .px(px(8.))
+            .gap(px(2.));
+        for repo in &self.repos {
+            let tasks = self
+                .tasks
+                .iter()
+                .filter(|task| task.repo == repo.id)
+                .collect::<Vec<_>>();
+            list = list.child(
+                h_flex()
+                    .h(px(34.))
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(7.))
+                    .text_size(px(12.5))
+                    .text_color(rgb(INK))
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(px(14.))
+                            .text_color(rgb(SECONDARY)),
+                    )
+                    .child(div().truncate().child(repo.name.clone())),
+            );
+            for task in tasks {
+                let id = task.id.clone();
+                let active = self.selected_task.as_ref() == Some(&id);
+                list = list.child(
+                    div()
+                        .id(format!("task-{id}"))
+                        .h(px(32.))
+                        .rounded(px(7.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(active, |this| this.bg(rgb(0xECEAE6)))
+                        .hover(|style| style.bg(rgb(SUBTLE)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_task(&id, Screen::Vela, window, cx)
+                        }))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(status_color(&task.state)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(rgb(INK))
+                                .child(task.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(MUTED))
+                                .child(relative_time(task.updated)),
+                        ),
+                );
+            }
+        }
+        v_flex()
+            .w(px(220.))
+            .h_full()
+            .flex_shrink_0()
+            .border_r(px(1.))
+            .border_color(rgb(HAIRLINE))
+            .bg(rgb(SIDEBAR))
+            .child(
+                v_flex()
+                    .px(px(12.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .text_color(rgb(INK))
+                            .child("Windows 本地")
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .with_size(px(13.))
+                                    .text_color(rgb(SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(3.))
+                            .rounded(px(9.))
+                            .bg(rgb(0xECEAE6))
+                            .gap(px(2.))
+                            .child(segment("Vela", vela_active, Screen::Vela, cx))
+                            .child(segment("Agents", agents_active, Screen::Agents, cx)),
+                    ),
+            )
+            .child(list)
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .px(px(14.))
+                    .border_t(px(1.))
+                    .border_color(rgb(HAIRLINE))
+                    .items_center()
+                    .gap(px(7.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(format!("v{} · 已连接", vela_core::VERSION)),
+                    ),
+            )
+    }
+
+    fn home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let trust = if !self.trusted && self.selected_repo.is_some() {
+            Some(self.trust_hash.clone())
+        } else {
+            None
+        };
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px(px(24.))
+            .child(
+                div()
+                    .size(px(58.))
+                    .rounded(px(14.))
+                    .bg(rgb(INK))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xFFFFFF))
+                    .text_size(px(30.))
+                    .child("∞"),
+            )
+            .child(
+                div()
+                    .mt(px(26.))
+                    .text_size(px(32.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(INK))
+                    .child("今天推进什么？"),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(13.5))
+                    .text_color(rgb(SECONDARY))
+                    .child("一个想法、一段报错或一份文档——剩下交给 Vela。"),
+            )
+            .child(
+                div()
+                    .mt(px(26.))
+                    .w_full()
+                    .max_w(px(640.))
+                    .rounded(px(12.))
+                    .border(px(1.))
+                    .border_color(rgb(HAIRLINE))
+                    .bg(rgb(0xFFFFFF))
+                    .child(
+                        div().px(px(14.)).pt(px(12.)).child(
+                            Textarea::new(&self.draft.prompt)
+                                .appearance(false)
+                                .bordered(false)
+                                .h(px(72.)),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .px(px(12.))
+                            .pb(px(10.))
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(IconName::Paperclip)
+                                    .with_size(px(14.))
+                                    .text_color(rgb(SECONDARY)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(MUTED))
+                                    .child("High"),
+                            )
+                            .child(div().ml_auto())
+                            .child(
+                                Button::new("send")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ArrowUp)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(trust, |this, hash| {
+                this.child(
+                    h_flex()
+                        .mt(px(12.))
+                        .w_full()
+                        .max_w(px(640.))
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(9.))
+                        .bg(rgb(APPROVAL_BG))
+                        .border(px(1.))
+                        .border_color(rgb(APPROVAL_BORDER))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(rgb(SECONDARY))
+                                .child("仓库配置尚未信任，创建受管任务前需核对 .vela.yaml。"),
+                        )
+                        .child(
+                            Button::new("trust")
+                                .outline()
+                                .small()
+                                .label("信任配置")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(repo) = this.selected_repo.clone() {
+                                        if this.core.trust(&repo, &hash).is_ok() {
+                                            this.reload(cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.repos.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .mt(px(14.))
+                        .gap(px(8.))
+                        .w_full()
+                        .max_w(px(640.))
+                        .child(div().flex_1().child(Input::new(&self.path).h(px(32.))))
+                        .child(
+                            Button::new("add-repo")
+                                .outline()
+                                .small()
+                                .label("添加 Git 仓库")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.add_repo(window, cx)),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let task_id = self.task().map(|task| task.id).unwrap_or_default();
+        let mut body = v_flex()
+            .id("chat-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(28.))
+            .py(px(22.));
+        if self.rows().is_empty() {
+            body = body.child(
+                div()
+                    .py(px(90.))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(rgb(MUTED))
+                    .child("任务已建立。给 Agent 一个明确目标。"),
+            );
+        }
+        for row in self.rows() {
+            body = body.child(match &row.kind {
+                RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
+                    .justify_end()
+                    .my(px(8.))
+                    .child(
+                        div()
+                            .max_w(px(620.))
+                            .rounded(px(12.))
+                            .bg(rgb(SUBTLE))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .text_size(px(14.))
+                            .line_height(px(23.))
+                            .child(text.clone()),
+                    )
+                    .into_any_element(),
+                RowKind::Agent(text) => h_flex()
+                    .gap(px(10.))
+                    .my(px(10.))
+                    .items_start()
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(rgb(SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("V"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .max_w(px(700.))
+                            .text_size(px(14.))
+                            .line_height(px(23.))
+                            .child(text.clone()),
+                    )
+                    .into_any_element(),
+                RowKind::System(text) => div()
+                    .my(px(8.))
+                    .rounded(px(8.))
+                    .border(px(1.))
+                    .border_color(rgb(0xF5C2CC))
+                    .bg(rgb(0xFFF7F8))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xA61B3B))
+                    .child(text.clone())
+                    .into_any_element(),
+                RowKind::Tool {
+                    call: _,
+                    label,
+                    status,
+                } => h_flex()
+                    .gap(px(6.))
+                    .py(px(3.))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(Icon::new(IconName::ChevronRight).with_size(px(11.)))
+                    .child(Icon::new(IconName::Wrench).with_size(px(11.)))
+                    .child(label.clone())
+                    .child(format!("· {status}"))
+                    .into_any_element(),
+                RowKind::Verify {
+                    name,
+                    status,
+                    duration,
+                    log,
+                    ..
+                } => div()
+                    .my(px(6.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(verify_status(status).0)
+                            .child(verify_status(status).1)
+                            .child(name.clone())
+                            .child(format!("· {duration}ms")),
+                    )
+                    .when(!log.is_empty() && status != "passed", |this| {
+                        this.child(
+                            div()
+                                .mt(px(4.))
+                                .rounded(px(6.))
+                                .bg(rgb(0xFAFAF9))
+                                .p(px(8.))
+                                .text_size(px(11.))
+                                .text_color(rgb(SECONDARY))
+                                .child(log.clone()),
+                        )
+                    })
+                    .into_any_element(),
+            });
+        }
+        let pending = self
+            .projection
+            .approvals
+            .iter()
+            .find(|approval| approval.task == task_id)
+            .cloned();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(body)
+            .when_some(pending, |this, approval| {
+                this.child(
+                    div()
+                        .px(px(28.))
+                        .pb(px(6.))
+                        .child(approval_card(&approval, cx)),
+                )
+            })
+            .child(
+                div().px(px(28.)).pb(px(18.)).pt(px(8.)).child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.))
+                        .mx_auto()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(rgb(HAIRLINE))
+                        .bg(rgb(0xFFFFFF))
+                        .child(
+                            div().px(px(12.)).pt(px(10.)).child(
+                                Textarea::new(&self.draft.prompt)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(px(54.)),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .px(px(10.))
+                                .pb(px(8.))
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Icon::new(IconName::Paperclip)
+                                        .with_size(px(14.))
+                                        .text_color(rgb(SECONDARY)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(MUTED))
+                                        .child("工作区读写"),
+                                )
+                                .child(div().ml_auto())
+                                .child(self.prompt_actions(cx)),
+                        ),
+                ),
+            )
+    }
+
+    fn agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let working = self
+            .tasks
+            .iter()
+            .filter(|task| task.state == "WORKING" || task.state == "VERIFYING")
+            .cloned()
+            .collect::<Vec<_>>();
+        let review = self
+            .tasks
+            .iter()
+            .filter(|task| task.state == "READY_FOR_REVIEW")
+            .cloned()
+            .collect::<Vec<_>>();
+        let sleeping: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| task.slot.is_none())
+            .cloned()
+            .collect();
+        let mut body = v_flex()
+            .id("agents-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .px(px(28.))
+            .py(px(22.))
+            .gap(px(16.));
+        for approval in &self.projection.approvals {
+            if let Some(task) = self.tasks.iter().find(|task| task.id == approval.task) {
+                body = body.child(
+                    div()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(rgb(APPROVAL_BORDER))
+                        .bg(rgb(APPROVAL_BG))
+                        .p(px(16.))
+                        .child(
+                            h_flex()
+                                .gap(px(7.))
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(AMBER))
+                                .child("● NEEDS YOU")
+                                .child(approval_keys(approval, cx)),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!(
+                                    "{} / {}",
+                                    self.repo(&task.repo)
+                                        .map(|repo| repo.name)
+                                        .unwrap_or_default(),
+                                    task.branch
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(SECONDARY))
+                                .child(format!("{} · {}", approval.rule, approval.reason)),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .rounded(px(7.))
+                                .bg(rgb(0xFFFFFF))
+                                .border(px(1.))
+                                .border_color(rgb(APPROVAL_BORDER))
+                                .px(px(9.))
+                                .py(px(6.))
+                                .text_size(px(11.5))
+                                .child(format!("$ {}", approval.target)),
+                        )
+                        .child(
+                            h_flex()
+                                .mt(px(10.))
+                                .gap(px(7.))
+                                .justify_end()
+                                .child(
+                                    Button::new(format!("deny-{}", approval.request))
+                                        .outline()
+                                        .small()
+                                        .label("拒绝")
+                                        .on_click(cx.listener({
+                                            let request = approval.request.clone();
+                                            move |this, _, _, cx| this.decide(&request, "deny", cx)
+                                        })),
+                                )
+                                .when(approval.session, |row| {
+                                    row.child(session_button(approval, cx))
+                                })
+                                .child(
+                                    Button::new(format!("allow-{}", approval.request))
+                                        .primary()
+                                        .small()
+                                        .label("允许一次")
+                                        .on_click(cx.listener({
+                                            let request = approval.request.clone();
+                                            move |this, _, _, cx| {
+                                                this.decide(&request, "allow_once", cx)
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+        for task in self.tasks.iter().filter(|task| {
+            task.state == "NEEDS_YOU"
+                && !self
+                    .projection
+                    .approvals
+                    .iter()
+                    .any(|approval| approval.task == task.id)
+        }) {
+            let id = task.id.clone();
+            body = body.child(
+                h_flex()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(rgb(APPROVAL_BG))
+                    .child(
+                        div()
+                            .text_color(rgb(AMBER))
+                            .text_size(px(12.))
+                            .child("NEEDS YOU"),
+                    )
+                    .child(div().flex_1().text_size(px(13.)).child(task.title.clone()))
+                    .child(
+                        Button::new(format!("verify-failed-{id}"))
+                            .outline()
+                            .small()
+                            .label("查看验收结果")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_task(&id, Screen::Focus, window, cx);
+                                this.right_tab = 1;
+                            })),
+                    ),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .gap(px(16.))
+                .items_start()
+                .child(column("WORKING", working, cx))
+                .child(column("READY FOR REVIEW", review, cx)),
+        );
+        body.when(!sleeping.is_empty(), |body| {
+            body.child(column("SLEEPING", sleeping, cx))
+        })
+    }
+
+    fn focus(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let task = self.task();
+        let mut transcript = v_flex()
+            .id("focus-scroll")
+            .w(px(520.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(24.))
+            .py(px(18.))
+            .border_r(px(1.))
+            .border_color(rgb(HAIRLINE));
+        for row in self.rows() {
+            transcript = transcript.child(match &row.kind {
+                RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
+                    .justify_end()
+                    .my(px(7.))
+                    .child(
+                        div()
+                            .max_w(px(440.))
+                            .rounded(px(11.))
+                            .bg(rgb(SUBTLE))
+                            .px(px(12.))
+                            .py(px(9.))
+                            .text_size(px(13.))
+                            .line_height(px(21.))
+                            .child(text.clone()),
+                    )
+                    .into_any_element(),
+                RowKind::Agent(text) => div()
+                    .my(px(8.))
+                    .text_size(px(13.))
+                    .line_height(px(21.))
+                    .child(text.clone())
+                    .into_any_element(),
+                RowKind::System(text) => div()
+                    .my(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(RED))
+                    .child(text.clone())
+                    .into_any_element(),
+                RowKind::Tool {
+                    call: _,
+                    label,
+                    status,
+                } => h_flex()
+                    .gap(px(5.))
+                    .py(px(2.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(MUTED))
+                    .child("▸")
+                    .child(label.clone())
+                    .child(format!("· {status}"))
+                    .into_any_element(),
+                RowKind::Verify {
+                    name,
+                    status,
+                    duration,
+                    ..
+                } => h_flex()
+                    .gap(px(5.))
+                    .py(px(2.))
+                    .text_size(px(11.5))
+                    .text_color(verify_status(status).0)
+                    .child(verify_status(status).1)
+                    .child(name.clone())
+                    .child(format!("· {duration}ms"))
+                    .into_any_element(),
+            });
+        }
+        if let Some(approval) = self
+            .projection
+            .approvals
+            .iter()
+            .find(|approval| Some(&approval.task) == self.selected_task.as_ref())
+        {
+            transcript = transcript.child(approval_card(approval, cx));
+        }
+        transcript = transcript.child(
+            div()
+                .mt(px(12.))
+                .rounded(px(11.))
+                .border(px(1.))
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(0xFFFFFF))
+                .child(
+                    div().px(px(10.)).pt(px(8.)).child(
+                        Textarea::new(&self.draft.prompt)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(48.)),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .px(px(8.))
+                        .pb(px(7.))
+                        .justify_end()
+                        .child(self.prompt_actions(cx)),
+                ),
+        );
+        let mut panel = v_flex().flex_1().min_w_0().h_full();
+        panel = panel.child(
+            h_flex()
+                .h(px(42.))
+                .px(px(16.))
+                .gap(px(18.))
+                .border_b(px(1.))
+                .border_color(rgb(HAIRLINE))
+                .items_center()
+                .child(tab_button("Diff", self.right_tab == 0, 0, cx))
+                .child(tab_button("Verify", self.right_tab == 1, 1, cx))
+                .child(tab_button("Shell", self.right_tab == 2, 2, cx))
+                .child(tab_button("Terminal", self.right_tab == 3, 3, cx))
+                .child(div().ml_auto())
+                .child(
+                    Button::new("checkpoint")
+                        .outline()
+                        .small()
+                        .label("Checkpoint")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(task) = this.task() {
+                                if let Err(error) = this.core.checkpoint(&task.id, false) {
+                                    this.error = error.to_string();
+                                }
+                                this.reload(cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .rounded(px(7.))
+                        .bg(rgb(0xECFDF5))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .text_size(px(10.5))
+                        .text_color(rgb(GREEN))
+                        .child(
+                            task.as_ref()
+                                .map(|task| {
+                                    format!(
+                                        ":{}",
+                                        task.ports.values().next().copied().unwrap_or_default()
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        ),
+                ),
+        );
+        panel = match self.right_tab {
+            0 => panel.child(self.diff_panel(cx)),
+            1 => panel.child(self.verify_panel(cx)),
+            2 => panel.child(self.shell_output()),
+            _ => panel.child(self.terminal_panel(cx)),
+        };
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .items_stretch()
+            .child(transcript)
+            .child(panel)
+    }
+
+    fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lines = self
+            .draft
+            .commit_preview
+            .as_ref()
+            .map(|(_, lines)| lines.clone())
+            .unwrap_or_else(|| self.diff_lines.clone());
+        let count = lines.len();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .when(self.task().is_some_and(|task| task.managed), |panel| {
+                panel.child(
+                    h_flex()
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .when_some(self.draft.commit_preview.as_ref(), |row, (preview, _)| {
+                            let key = preview.task.clone();
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.draft.commit_message).h(px(30.))),
+                            )
+                            .child(
+                                Button::new("cancel-commit")
+                                    .small()
+                                    .outline()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.commit_preview = None;
+                                        this.diff_seq = -1;
+                                        this.reload(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-commit")
+                                    .small()
+                                    .primary()
+                                    .label("确认本地提交")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some((preview, _)) = &this.draft.commit_preview else {
+                                            return;
+                                        };
+                                        if this.selected_task.as_ref() != Some(&key)
+                                            || preview.task != key
+                                        {
+                                            return;
+                                        }
+                                        let message =
+                                            this.draft.commit_message.read(cx).value().to_string();
+                                        match this.core.commit(preview, &message) {
+                                            Ok(_) => {
+                                                this.draft
+                                                    .commit_message
+                                                    .update(cx, |state, cx| {
+                                                        state.set_value("", window, cx)
+                                                    });
+                                                this.error.clear();
+                                            }
+                                            Err(error) => this.error = format!("{error:#}"),
+                                        }
+                                        this.draft.commit_preview = None;
+                                        this.diff_seq = -1;
+                                        this.reload(cx);
+                                    })),
+                            )
+                        })
+                        .when(self.draft.commit_preview.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(SECONDARY))
+                                    .child("仅提交到当前任务分支"),
+                            )
+                            .child(
+                                Button::new("preview-commit")
+                                    .small()
+                                    .outline()
+                                    .label("预览全部未提交变更")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(task) = this.task() else { return };
+                                        match this.core.preview_commit(&task.id) {
+                                            Ok(preview) => {
+                                                let lines = parse_diff(&preview.diff).into();
+                                                this.draft.commit_preview = Some((preview, lines));
+                                                this.error.clear();
+                                            }
+                                            Err(error) => this.error = format!("{error:#}"),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div().flex_1().min_h_0().size_full().child(
+                    uniform_list(
+                        "diff-lines",
+                        count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|index| {
+                                    let line = &lines[index];
+                                    let selected = this.draft.selected_line.as_ref()
+                                        == Some(&(
+                                            line.path.clone(),
+                                            line.new.or(line.old).unwrap_or(0),
+                                        ));
+                                    h_flex()
+                                        .h(px(20.))
+                                        .w_full()
+                                        .font_family("Cascadia Code")
+                                        .text_size(px(11.5))
+                                        .bg(if selected {
+                                            rgb(0xFFF4DD)
+                                        } else if line.kind == '+' {
+                                            rgb(0xF0FDF4)
+                                        } else if line.kind == '-' {
+                                            rgb(0xFFF1F2)
+                                        } else {
+                                            rgb(0xFFFFFF)
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(44.))
+                                                .pr(px(8.))
+                                                .text_right()
+                                                .text_color(rgb(MUTED))
+                                                .child(
+                                                    line.old
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(44.))
+                                                .pr(px(8.))
+                                                .text_right()
+                                                .text_color(rgb(MUTED))
+                                                .child(
+                                                    line.new
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_color(if line.kind == '+' {
+                                                    rgb(0x166534)
+                                                } else if line.kind == '-' {
+                                                    rgb(0x9F1239)
+                                                } else {
+                                                    rgb(INK)
+                                                })
+                                                .child(line.text.clone()),
+                                        )
+                                        .id(("line", index))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let path = line.path.clone();
+                                            let number = line.new.or(line.old).unwrap_or(0);
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.draft.selected_line =
+                                                    Some((path.clone(), number));
+                                                cx.notify();
+                                            })
+                                        })
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .h_full(),
+                ),
+            )
+            .child(
+                v_flex()
+                    .border_t(px(1.))
+                    .border_color(rgb(HAIRLINE))
+                    .p(px(12.))
+                    .gap(px(7.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                                    self.draft
+                                        .selected_line
+                                        .as_ref()
+                                        .map(|(path, line)| format!("{path}:{line}"))
+                                        .unwrap_or_else(|| "选择一行添加批注".into()),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .w(px(320.))
+                                    .child(Input::new(&self.draft.comment).h(px(30.))),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("add-comment")
+                                    .outline()
+                                    .small()
+                                    .label("添加批注")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_comment(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("send-comments")
+                                    .primary()
+                                    .small()
+                                    .label(if self.draft.comments.is_empty() {
+                                        "发送给 Agent".into()
+                                    } else {
+                                        format!(
+                                            "{} 条审查意见 · 发送给 Agent",
+                                            self.draft.comments.len()
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_comments(cx))),
+                            ),
+                    ),
+            )
+    }
+
+    fn shell_output(&self) -> impl IntoElement {
+        let mut output = v_flex()
+            .id("shell-log")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(16.))
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(rgb(SECONDARY))
+            .child("验收命令输出 · 只读");
+        for row in self.rows() {
+            if let RowKind::Verify { name, log, .. } = &row.kind {
+                if !log.is_empty() {
+                    output = output
+                        .child(div().text_color(rgb(INK)).child(name.clone()))
+                        .child(div().font_family("Cascadia Code").child(log.clone()));
+                }
+            }
+        }
+        output
+    }
+
+    fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.task().is_some_and(|task| task.terminal_open);
+        let mut panel = v_flex().flex_1().min_h_0().p(px(16.)).gap(px(8.)).child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(SECONDARY))
+                        .child("任务终端 · Job Object 托管"),
+                )
+                .child(div().ml_auto())
+                .when(open, |row| {
+                    row.child(
+                        Button::new("terminal-ctrlc")
+                            .outline()
+                            .small()
+                            .label("Ctrl+C")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(task) = this.task() {
+                                    if let Err(error) = this.core.terminal_write(&task.id, b"\x03")
+                                    {
+                                        this.error = error.to_string();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("terminal-clear")
+                            .outline()
+                            .small()
+                            .label("清屏")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(task) = this.task() {
+                                    if let Err(error) = this.core.terminal_write(&task.id, b"cls\r")
+                                    {
+                                        this.error = error.to_string();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("terminal-close")
+                            .outline()
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| this.terminal_close(cx))),
+                    )
+                })
+                .when(!open, |row| {
+                    row.child(
+                        Button::new("terminal-open")
+                            .primary()
+                            .small()
+                            .label("打开终端")
+                            .on_click(cx.listener(|this, _, _, cx| this.terminal_open(cx))),
+                    )
+                }),
+        );
+        if open {
+            panel = panel
+                .child(
+                    div()
+                        .id("terminal-screen")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .rounded(px(8.))
+                        .bg(rgb(0xFAFAF9))
+                        .border(px(1.))
+                        .border_color(rgb(HAIRLINE))
+                        .p(px(10.))
+                        .font_family("Cascadia Code")
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(rgb(INK))
+                        .child(self.terminal_text.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.draft.terminal).h(px(32.))),
+                        )
+                        .child(
+                            Button::new("terminal-send")
+                                .primary()
+                                .small()
+                                .label("发送")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_send(window, cx)
+                                })),
+                        ),
+                );
+        } else {
+            panel = panel.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("打开后可在任务目录中执行命令。终端随任务停止或关闭释放。"),
+            );
+        }
+        panel
+    }
+
+    fn verify_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let results = self
+            .rows()
+            .iter()
+            .filter_map(|row| {
+                if let RowKind::Verify {
+                    name,
+                    status,
+                    duration,
+                    log,
+                    ..
+                } = &row.kind
+                {
+                    Some((name.clone(), status.clone(), *duration, log.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut panel = v_flex()
+            .id("verify-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .gap(px(10.));
+        panel = panel.child(
+            h_flex()
+                .gap(px(8.))
+                .child(
+                    Button::new("verify-fast")
+                        .primary()
+                        .small()
+                        .label("快速验收")
+                        .on_click(cx.listener(|this, _, _, cx| this.verify("fast", cx))),
+                )
+                .child(
+                    Button::new("verify-full")
+                        .outline()
+                        .small()
+                        .label("完整验收")
+                        .on_click(cx.listener(|this, _, _, cx| this.verify("full", cx))),
+                )
+                .when(
+                    self.task().is_some_and(|task| task.state == "VERIFYING"),
+                    |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(CYAN))
+                                .child("运行中…"),
+                        )
+                    },
+                ),
+        );
+        if results.is_empty() {
+            panel = panel.child(
+                div()
+                    .py(px(40.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("尚未运行验收。结果与证据只显示真实执行记录。"),
+            );
+        }
+        for (name, status, duration, log) in results {
+            panel = panel.child(
+                v_flex()
+                    .rounded(px(9.))
+                    .border(px(1.))
+                    .border_color(rgb(HAIRLINE))
+                    .p(px(12.))
+                    .gap(px(5.))
+                    .child(
+                        h_flex()
+                            .gap(px(7.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(verify_status(&status).0)
+                            .child(verify_status(&status).1)
+                            .child(name)
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{duration}ms")),
+                            ),
+                    )
+                    .when(!log.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("verify-log")
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .rounded(px(6.))
+                                .bg(rgb(0xFAFAF9))
+                                .p(px(8.))
+                                .font_family("Cascadia Code")
+                                .text_size(px(10.5))
+                                .text_color(rgb(SECONDARY))
+                                .child(log),
+                        )
+                    }),
+            );
+        }
+        panel
+    }
+
+    fn engine_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut picker = v_flex().gap(px(6.)).child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child("引擎 · 仅可选择已通过准入探针的适配器"),
+        );
+        for engine in &self.engines {
+            let id = engine.id.clone();
+            let selected = self.selected_engine == id;
+            let probe_id = id.clone();
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        Button::new(format!("engine-{id}"))
+                            .outline()
+                            .small()
+                            .label(format!(
+                                "{} · {} · {}",
+                                engine.name,
+                                engine.status,
+                                engine.version.as_deref().unwrap_or("内置")
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_engine = id.clone();
+                                cx.notify();
+                            })),
+                    )
+                    .when(selected, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(GREEN))
+                                .child("已选"),
+                        )
+                    })
+                    .when(engine.status != "verified", |row| {
+                        row.child(
+                            Button::new(format!("probe-{probe_id}"))
+                                .outline()
+                                .small()
+                                .label("探针")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.probe_engine(probe_id.clone(), cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        picker
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_name).h(px(30.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_command).h(px(30.))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.engine_args).h(px(30.))),
+                    )
+                    .child(
+                        Button::new("register-engine")
+                            .outline()
+                            .small()
+                            .label("注册")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_engine(window, cx)),
+                            ),
+                    ),
+            )
+    }
+
+    fn mcp_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut picker = v_flex().gap(px(6.)).child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child("MCP · 按仓库启用，工具调用经 Vela 审批"),
+        );
+        for template in self.core.mcp_templates() {
+            let preset = template.preset.clone();
+            let label = if template.command.is_some() {
+                format!("添加 {}", template.name)
+            } else {
+                format!("{} 未就绪", template.name)
+            };
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        Button::new(format!("mcp-template-{preset}"))
+                            .outline()
+                            .small()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_mcp_template(&preset, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(template.note),
+                    ),
+            );
+        }
+        for server in &self.mcps {
+            let id = server.id.clone();
+            let probe_id = id.clone();
+            picker = picker.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .child(div().text_size(px(11.5)).child(format!(
+                                "{} · {} · {}",
+                                server.name, server.status, server.id
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("/mcp {id} 工具名 {{}}")),
+                            ),
+                    )
+                    .when(server.status != "verified", |row| {
+                        row.child(
+                            Button::new(format!("mcp-probe-{probe_id}"))
+                                .outline()
+                                .small()
+                                .label("探针")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.probe_mcp(probe_id.clone(), cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        picker
+    }
+
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.show_commands && !self.show_new_task && !self.show_repo {
+            return None;
+        }
+        let (title, body) = if self.show_commands {
+            (
+                "工作区命令",
+                v_flex()
+                    .gap(px(8.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(SECONDARY)).child(
+                        self.desktop.as_ref().map_or_else(
+                            || "托盘不可用，关闭窗口即退出。".into(),
+                            |desktop| desktop.shortcuts(),
+                        ),
+                    ))
+                    .child(
+                        Button::new("toggle-sidebar")
+                            .outline()
+                            .label("切换侧栏 · Ctrl+B")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(DesktopAction::Sidebar, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-review")
+                            .outline()
+                            .label("切换审查区 · Ctrl+\\")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(DesktopAction::Review, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("dismiss-commands")
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_commands = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.show_new_task {
+            (
+                    "新建任务",
+                    v_flex()
+                        .gap(px(12.))
+                        .child(Input::new(&self.title).h(px(34.)))
+                        .child(self.engine_picker(cx))
+                        .child(self.mcp_picker(cx))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child("将创建隔离 Worktree。MCP 在 .vela.local.yaml 按服务 ID 启用，配置变更后需重新信任。"),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("cancel-task")
+                                        .outline()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_new_task = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("create-task")
+                                        .primary()
+                                        .small()
+                                        .label("创建任务")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_task(window, cx)
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+        } else {
+            (
+                "添加 Git 仓库",
+                v_flex()
+                    .gap(px(12.))
+                    .child(Input::new(&self.path).h(px(34.)))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("cancel-repo")
+                                    .outline()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_repo = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-repo-modal")
+                                    .primary()
+                                    .small()
+                                    .label("添加")
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.add_repo(window, cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000033))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w(px(420.))
+                        .rounded(px(12.))
+                        .bg(rgb(0xFFFFFF))
+                        .border(px(1.))
+                        .border_color(rgb(HAIRLINE))
+                        .p(px(18.))
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(v_flex().max_h(px(560.)).child(body)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for VelaApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.screen {
+            Screen::Vela => {
+                if self.task().is_some() {
+                    self.chat(cx).into_any_element()
+                } else {
+                    self.home(cx).into_any_element()
+                }
+            }
+            Screen::Agents => self.agents(cx).into_any_element(),
+            Screen::Focus => self.focus(cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .bg(rgb(0xFFFFFF))
+            .text_color(rgb(INK))
+            .font_family("Microsoft YaHei UI")
+            .child(self.header(cx))
+            .when(
+                self.projection.retry.is_some() || !self.error.is_empty(),
+                |this| {
+                    this.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .bg(rgb(0xFFF7F8))
+                            .border_b(px(1.))
+                            .border_color(rgb(0xF5C2CC))
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xA61B3B))
+                            .child(
+                                self.projection
+                                    .retry
+                                    .as_ref()
+                                    .map_or(&self.error, |retry| &retry.error)
+                                    .clone(),
+                            ),
+                    )
+                },
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .when(
+                        !self.sidebar_collapsed && self.screen != Screen::Focus,
+                        |this| this.child(self.sidebar(cx)),
+                    )
+                    .child(content),
+            )
+            .children(self.overlay(cx))
+    }
+}
+
+fn window_button(icon: IconName, area: WindowControlArea) -> impl IntoElement {
+    div()
+        .w(px(46.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .hover(|style| style.bg(rgb(SUBTLE)))
+        .child(
+            Icon::new(icon)
+                .with_size(px(14.))
+                .text_color(rgb(SECONDARY)),
+        )
+}
+
+fn segment(
+    label: &'static str,
+    active: bool,
+    screen: Screen,
+    cx: &mut Context<VelaApp>,
+) -> impl IntoElement {
+    div()
+        .id(format!("segment-{label}"))
+        .flex_1()
+        .h(px(26.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .cursor_pointer()
+        .when(active, |this| {
+            this.bg(rgb(0xFFFFFF))
+                .text_color(rgb(INK))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |this| this.text_color(rgb(SECONDARY)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.screen = screen;
+            this.sidebar_collapsed = false;
+            this.reload(cx);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn tab_button(
+    label: &'static str,
+    active: bool,
+    index: usize,
+    cx: &mut Context<VelaApp>,
+) -> impl IntoElement {
+    div()
+        .id(format!("tab-{label}"))
+        .h_full()
+        .flex()
+        .items_center()
+        .text_size(px(12.5))
+        .cursor_pointer()
+        .border_b(px(2.))
+        .border_color(if active { rgb(INK) } else { rgba(0x00000000) })
+        .text_color(if active { rgb(INK) } else { rgb(SECONDARY) })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.right_tab = index;
+            this.diff_seq = -1;
+            this.reload(cx);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn session_button(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let request = approval.request.clone();
+    Button::new(format!("allow-session-{request}"))
+        .outline()
+        .small()
+        .label("本会话允许")
+        .on_click(cx.listener(move |this, _, _, cx| this.decide(&request, "allow_session", cx)))
+}
+
+fn approval_keys(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let request = approval.request.clone();
+    div()
+        .id(format!("approval-keys-{request}"))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .px(px(6.))
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .text_color(rgb(SECONDARY))
+        .focus(|style| style.bg(rgb(APPROVAL_BORDER)).text_color(rgb(INK)))
+        .child("聚焦后 Enter 允许一次 · Esc 拒绝")
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if !window.is_window_active()
+                || event.is_held
+                || event.keystroke.modifiers.modified()
+                || this.show_commands
+                || this.show_new_task
+                || this.show_repo
+            {
+                return;
+            }
+            let choice = match event.keystroke.key.as_str() {
+                "enter" => "allow_once",
+                "escape" => "deny",
+                _ => return,
+            };
+            cx.stop_propagation();
+            this.decide(&request, choice, cx);
+        }))
+}
+
+fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    v_flex()
+        .my(px(8.))
+        .rounded(px(12.))
+        .border(px(1.))
+        .border_color(rgb(APPROVAL_BORDER))
+        .bg(rgb(APPROVAL_BG))
+        .p(px(14.))
+        .gap(px(7.))
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("需要你的批准")
+                .child(approval_keys(approval, cx)),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(SECONDARY))
+                .child(format!("{} · {}", approval.rule, approval.reason)),
+        )
+        .child(
+            div()
+                .rounded(px(6.))
+                .bg(rgb(0xFFFFFF))
+                .px(px(8.))
+                .py(px(5.))
+                .text_size(px(11.))
+                .child(approval.target.clone()),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap(px(7.))
+                .child(
+                    Button::new(format!("approval-deny-{}", approval.request))
+                        .outline()
+                        .small()
+                        .label("拒绝")
+                        .on_click(cx.listener({
+                            let request = approval.request.clone();
+                            move |this, _, _, cx| this.decide(&request, "deny", cx)
+                        })),
+                )
+                .when(approval.session, |row| {
+                    row.child(session_button(approval, cx))
+                })
+                .child(
+                    Button::new(format!("approval-allow-{}", approval.request))
+                        .primary()
+                        .small()
+                        .label("允许一次")
+                        .on_click(cx.listener({
+                            let request = approval.request.clone();
+                            move |this, _, _, cx| this.decide(&request, "allow_once", cx)
+                        })),
+                ),
+        )
+}
+
+fn sleep_button(task: &Task, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let id = task.id.clone();
+    let sleeping = task.slot.is_none();
+    Button::new(format!("sleep-{id}"))
+        .outline()
+        .small()
+        .label(if sleeping { "唤醒" } else { "休眠" })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let result = if sleeping {
+                this.core.wake(&id)
+            } else {
+                this.core.sleep(&id)
+            };
+            match result {
+                Ok(()) => this.error.clear(),
+                Err(error) => this.error = error.to_string(),
+            }
+            this.reload(cx);
+            cx.notify();
+        }))
+}
+
+fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> impl IntoElement {
+    let mut col = v_flex()
+        .flex_1()
+        .rounded(px(11.))
+        .border(px(1.))
+        .border_color(rgb(HAIRLINE))
+        .p(px(10.))
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(SECONDARY))
+                .child(format!("{title} ({})", tasks.len())),
+        );
+    for task in tasks {
+        let id = task.id.clone();
+        col = col.child(
+            v_flex()
+                .rounded(px(9.))
+                .border(px(1.))
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(0xFFFFFF))
+                .p(px(12.))
+                .gap(px(7.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(status_color(&task.state)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(task.branch.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(SECONDARY))
+                        .child(task.title.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .rounded(px(5.))
+                                .bg(rgb(SUBTLE))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .text_size(px(10.))
+                                .text_color(rgb(SECONDARY))
+                                .child(task.engine.clone()),
+                        )
+                        .child(div().ml_auto())
+                        .when(
+                            task.managed && !task.accepting_prompts && task.state != "VERIFYING",
+                            |row| row.child(sleep_button(&task, cx)),
+                        )
+                        .child(
+                            Button::new(format!("focus-{id}"))
+                                .outline()
+                                .small()
+                                .label("审查 Diff")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_task(&id, Screen::Focus, window, cx)
+                                })),
+                        ),
+                ),
+        );
+    }
+    col
+}
+
+fn verify_status(status: &str) -> (Rgba, &'static str) {
+    match status {
+        "passed" => (rgb(GREEN), "✓"),
+        "running" => (rgb(CYAN), "运行中"),
+        "cancelled" => (rgb(SECONDARY), "已停止"),
+        "timeout" => (rgb(RED), "超时"),
+        _ => (rgb(RED), "×"),
+    }
+}
+
+fn status_color(state: &str) -> Rgba {
+    rgb(match state {
+        "WORKING" => BLUE,
+        "NEEDS_YOU" => AMBER,
+        "VERIFYING" => CYAN,
+        "READY_FOR_REVIEW" => GREEN,
+        _ => 0x8C8881,
+    })
+}
+
+fn relative_time(ms: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let minutes = (now - ms).max(0) / 60_000;
+    if minutes < 1 {
+        "刚刚".into()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 1440 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{}d", minutes / 1440)
+    }
+}
+
+fn has_new_request(previous: &[Approval], current: &[Approval]) -> bool {
+    current.iter().any(|approval| {
+        !previous
+            .iter()
+            .any(|old| old.task == approval.task && old.request == approval.request)
+    })
+}
+
+impl Transcript {
+    fn apply(&mut self, task: &str, events: &[Event]) {
+        let rows = &mut self.rows;
+        for event in events {
+            if event.task != task || event.seq <= self.cursor {
+                continue;
+            }
+            self.cursor = event.seq;
+            if matches!(
+                event.kind.as_str(),
+                "task.state_changed"
+                    | "tool.result"
+                    | "checkpoint.created"
+                    | "verify.result"
+                    | "git.committed"
+            ) {
+                self.diff_seq = event.seq;
+            }
+            if event.kind == "permission.request" {
+                self.approval = Some(Approval {
+                    task: task.into(),
+                    request: event.data["reqId"].as_str().unwrap_or_default().into(),
+                    target: event.data["target"].as_str().unwrap_or_default().into(),
+                    rule: event.data["ruleName"].as_str().unwrap_or_default().into(),
+                    reason: event.data["reason"].as_str().unwrap_or_default().into(),
+                    session: event.data["allowSessionOption"].as_bool().unwrap_or(false),
+                });
+            } else if event.kind == "permission.decision"
+                && self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|approval| event.data["reqId"] == approval.request)
+            {
+                self.approval = None;
+            }
+            let instruction = event.data["queueId"]
+                .as_str()
+                .or_else(|| event.data["steerId"].as_str());
+            if let Some(id) = instruction {
+                rows.retain(|row| !matches!(&row.kind, RowKind::Pending { id: pending, .. } if pending == id));
+            }
+            match event.kind.as_str() {
+                "git.committed" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "已提交到本地分支 {} · {}",
+                        event.data["branch"].as_str().unwrap_or_default(),
+                        event.data["commit"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(10)
+                            .collect::<String>()
+                    )),
+                }),
+                "prompt.queued" | "prompt.dispatching" | "prompt.steer_requested" => {
+                    let label = match event.kind.as_str() {
+                        "prompt.queued" => "已排队",
+                        "prompt.dispatching" => "交接中",
+                        _ => "插话待确认",
+                    };
+                    rows.push(Row {
+                        kind: RowKind::Pending {
+                            id: instruction.unwrap_or_default().into(),
+                            label: format!(
+                                "{label} · {}",
+                                event.data["text"].as_str().unwrap_or_default()
+                            ),
+                        },
+                    });
+                }
+                "prompt.steered" => rows.push(Row {
+                    kind: RowKind::User(format!(
+                        "本轮插话 · {}",
+                        event.data["text"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.steer_rejected" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "插话未确认：{}",
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.delivery_unknown" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "无法确认追问是否送达，未自动重发：{} · {}",
+                        event.data["text"].as_str().unwrap_or_default(),
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "prompt.cancelled" => rows.push(Row {
+                    kind: RowKind::System(format!(
+                        "排队消息未发送：{}",
+                        event.data["reason"].as_str().unwrap_or_default()
+                    )),
+                }),
+                "message.delta" => {
+                    let role = event.data["role"].as_str().unwrap_or("agent");
+                    let text = event.data["chunk"].as_str().unwrap_or_default().to_owned();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if role == "agent" {
+                        if let Some(Row {
+                            kind: RowKind::Agent(existing),
+                        }) = rows.last_mut()
+                        {
+                            existing.push_str(&text);
+                        } else {
+                            rows.push(Row {
+                                kind: RowKind::Agent(text),
+                            });
+                        }
+                    } else if role == "user" {
+                        rows.push(Row {
+                            kind: RowKind::User(text),
+                        });
+                    } else {
+                        rows.push(Row {
+                            kind: RowKind::System(text),
+                        });
+                    }
+                }
+                "tool.call" => rows.push(Row {
+                    kind: RowKind::Tool {
+                        call: event.data["callId"].as_str().unwrap_or_default().into(),
+                        label: event.data["summaryLabel"]
+                            .as_str()
+                            .unwrap_or("工具调用")
+                            .into(),
+                        status: "运行中".into(),
+                    },
+                }),
+                "tool.result" => {
+                    let call = event.data["callId"].as_str().unwrap_or_default();
+                    if let Some(Row {
+                        kind: RowKind::Tool { status, .. },
+                    }) = rows
+                        .iter_mut()
+                        .rev()
+                        .find(|row| matches!(&row.kind, RowKind::Tool { call: c, .. } if c == call))
+                    {
+                        *status = format!(
+                            "{} · {}ms",
+                            event.data["status"].as_str().unwrap_or("completed"),
+                            event.data["durationMs"].as_u64().unwrap_or_default()
+                        );
+                    }
+                }
+                "verify.result" => {
+                    let status = event.data["status"].as_str().unwrap_or("running");
+                    let name = event.data["stepName"].as_str().unwrap_or("验收").to_owned();
+                    let key = format!("{}:{}", event.data["runId"], event.data["stepIndex"]);
+                    let row = Row {
+                        kind: RowKind::Verify {
+                            key: key.clone(),
+                            name,
+                            status: status.into(),
+                            duration: event.data["durationMs"].as_u64().unwrap_or_default(),
+                            log: event.data["logTail"].as_str().unwrap_or_default().into(),
+                        },
+                    };
+                    if let Some(existing) = rows.iter_mut().rev().find(
+                        |row| matches!(&row.kind, RowKind::Verify { key: existing, .. } if existing == &key),
+                    ) {
+                        *existing = row;
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_diff(diff: &str) -> Vec<DiffLine> {
+    let mut lines = vec![];
+    let mut path = String::new();
+    let mut old = 0u32;
+    let mut new = 0u32;
+    for text in diff.lines() {
+        if let Some(rest) = text.strip_prefix("diff --git ") {
+            if let Some(b) = rest.split(" b/").nth(1) {
+                path = b.to_owned();
+            }
+            lines.push(DiffLine {
+                text: text.into(),
+                kind: ' ',
+                old: None,
+                new: None,
+                path: path.clone(),
+            });
+            continue;
+        }
+        if text.starts_with("@@") {
+            let mut parts = text.split(' ');
+            let old_part = parts
+                .find(|part| part.starts_with('-'))
+                .unwrap_or("-0")
+                .trim_start_matches('-');
+            let new_part = parts
+                .find(|part| part.starts_with('+'))
+                .unwrap_or("+0")
+                .trim_start_matches('+');
+            old = old_part
+                .split(',')
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            new = new_part
+                .split(',')
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            lines.push(DiffLine {
+                text: text.into(),
+                kind: '@',
+                old: None,
+                new: None,
+                path: path.clone(),
+            });
+            continue;
+        }
+        let (kind, old_no, new_no) = if text.starts_with('+') && !text.starts_with("+++") {
+            let n = new;
+            new += 1;
+            ('+', None, Some(n))
+        } else if text.starts_with('-') && !text.starts_with("---") {
+            let n = old;
+            old += 1;
+            ('-', Some(n), None)
+        } else if text.starts_with(' ') {
+            let o = old;
+            let n = new;
+            old += 1;
+            new += 1;
+            (' ', Some(o), Some(n))
+        } else {
+            (' ', None, None)
+        };
+        lines.push(DiffLine {
+            text: text.into(),
+            kind,
+            old: old_no,
+            new: new_no,
+            path: path.clone(),
+        });
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Event, Instant, RowKind, TaskProjection, Transcript};
+    use serde_json::{json, Value};
+
+    fn event(task: &str, seq: i64, kind: &str, data: Value) -> Event {
+        Event {
+            task: task.into(),
+            seq,
+            kind: kind.into(),
+            data,
+        }
+    }
+
+    #[test]
+    fn projection_retries_the_same_revision_after_backoff() {
+        let mut view = TaskProjection::default();
+        let now = Instant::now();
+        view.finish(1, now, &Ok(()));
+        let failure = Err(anyhow::anyhow!("读取失败"));
+        view.finish(2, now, &failure);
+        assert!(!view.due(2, now));
+        let next = now + Duration::from_millis(250);
+        assert!(view.due(2, next));
+        view.finish(2, next, &failure);
+        assert!(!view.due(2, next + Duration::from_millis(250)));
+        assert!(view.due(2, next + Duration::from_millis(500)));
+        view.finish(2, next, &Ok(()));
+        assert!(!view.due(2, next + Duration::from_secs(10)));
+        assert!(view.due(3, next));
+    }
+
+    #[test]
+    fn projection_keeps_the_previous_batch_on_read_failure() {
+        let mut view = TaskProjection::default();
+        let tasks = [("one", false), ("two", false), ("sleep", true)];
+        let baseline = event("one", 1, "permission.request", json!({"reqId":"old"}));
+        assert!(!view
+            .refresh(tasks, None, |_, _| Ok(vec![baseline.clone()]))
+            .unwrap());
+        view.finish(1, Instant::now(), &Ok(()));
+        let read = |task: &str, cursor: i64| {
+            Ok(match task {
+                "one" => vec![event(
+                    task,
+                    4,
+                    "message.delta",
+                    json!({"role":"agent","chunk":"甲"}),
+                )],
+                "two" => vec![event(task, 6, "permission.request", json!({"reqId":"new"}))],
+                _ => vec![event(
+                    task,
+                    8,
+                    "message.delta",
+                    json!({"role":"agent","chunk":"补读"}),
+                )],
+            }
+            .into_iter()
+            .filter(|item| item.seq > cursor)
+            .collect())
+        };
+        assert!(view
+            .refresh(tasks, Some("one"), |task, cursor| {
+                anyhow::ensure!(task != "two", "读取失败");
+                read(task, cursor)
+            })
+            .is_err());
+        assert_eq!(view.transcripts["one"].cursor, 1);
+        assert!(view.refresh(tasks, Some("one"), read).unwrap());
+        assert!(!view.transcripts.contains_key("sleep"));
+        for selected in ["two", "one", "sleep"] {
+            assert!(!view.refresh(tasks, Some(selected), read).unwrap());
+        }
+        assert_eq!(view.transcripts["one"].rows.len(), 1);
+        assert_eq!(view.transcripts["sleep"].cursor, 8);
+        assert_eq!(view.approvals.len(), 2);
+    }
+
+    #[test]
+    fn cursors_skip_replayed_chunks_and_keep_approvals_separate() {
+        let events = [
+            event("one", 1, "permission.request", json!({"reqId":"a"})),
+            event("two", 4, "permission.request", json!({"reqId":"b"})),
+            event("one", 7, "permission.decision", json!({"reqId":"stale"})),
+            event("two", 9, "permission.decision", json!({"reqId":"b"})),
+            event(
+                "two",
+                11,
+                "message.delta",
+                json!({"role":"agent","chunk":"好"}),
+            ),
+            event(
+                "two",
+                16,
+                "message.delta",
+                json!({"role":"agent","chunk":"的"}),
+            ),
+        ];
+        let mut first = Transcript::default();
+        let mut second = Transcript::default();
+        first.apply("one", &events);
+        second.apply("two", &events[..5]);
+        second.apply("two", &events);
+        assert_eq!(first.cursor, 7);
+        assert_eq!(first.approval.unwrap().request, "a");
+        assert_eq!(second.cursor, 16);
+        assert!(second.approval.is_none());
+        assert_eq!(second.rows.len(), 1);
+        assert!(matches!(&second.rows[0].kind, RowKind::Agent(text) if text == "好的"));
+        assert_eq!(second.diff_seq, 0);
+    }
+
+    #[test]
+    fn hidden_background_tasks_keep_streaming_and_approvals_in_order() {
+        let mut transcript = Transcript::default();
+        let background = [
+            event(
+                "background",
+                2,
+                "message.delta",
+                json!({"role":"agent","chunk":"后台"}),
+            ),
+            event(
+                "background",
+                5,
+                "permission.request",
+                json!({"reqId":"approval","target":"write.txt"}),
+            ),
+            event("other", 3, "permission.request", json!({"reqId":"other"})),
+            event(
+                "background",
+                9,
+                "message.delta",
+                json!({"role":"agent","chunk":"继续"}),
+            ),
+        ];
+        transcript.apply("background", &background[..2]);
+        assert_eq!(transcript.cursor, 5);
+        assert_eq!(transcript.approval.as_ref().unwrap().request, "approval");
+        transcript.apply("background", &background);
+        transcript.apply("background", &background);
+        assert_eq!(transcript.cursor, 9);
+        assert_eq!(transcript.rows.len(), 1);
+        assert!(matches!(&transcript.rows[0].kind, RowKind::Agent(text) if text == "后台继续"));
+        assert_eq!(transcript.approval.as_ref().unwrap().request, "approval");
+        transcript.apply(
+            "background",
+            &[event(
+                "background",
+                10,
+                "permission.decision",
+                json!({"reqId":"approval","decision":"allow_once"}),
+            )],
+        );
+        assert!(transcript.approval.is_none());
+    }
+
+    #[test]
+    fn verify_steps_with_the_same_label_do_not_overwrite_other_runs() {
+        let mut transcript = Transcript::default();
+        for (seq, run, index, status) in [
+            (1, "first", 0, "running"),
+            (2, "first", 0, "passed"),
+            (3, "first", 1, "timeout"),
+            (4, "second", 0, "cancelled"),
+        ] {
+            transcript.apply(
+                "task",
+                &[event(
+                    "task",
+                    seq,
+                    "verify.result",
+                    json!({"runId":run,"stepIndex":index,"stepName":"测试","status":status}),
+                )],
+            );
+        }
+        let statuses = transcript
+            .rows
+            .iter()
+            .map(|row| match &row.kind {
+                RowKind::Verify { status, .. } => status.as_str(),
+                _ => panic!("意外的消息类型"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, ["passed", "timeout", "cancelled"]);
+    }
+
+    #[test]
+    fn queue_handoff_stays_visible_until_settled() {
+        let mut transcript = Transcript::default();
+        let events = [
+            event(
+                "one",
+                1,
+                "prompt.queued",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                2,
+                "prompt.dispatching",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                3,
+                "prompt.delivery_unknown",
+                json!({"queueId":"q","text":"追问","reason":"进程中断"}),
+            ),
+        ];
+        transcript.apply("one", &events[..2]);
+        assert!(
+            matches!(transcript.rows.as_slice(), [super::Row { kind: RowKind::Pending { label, .. } }] if label.contains("交接中"))
+        );
+        transcript.apply("one", &events);
+        assert!(
+            matches!(transcript.rows.as_slice(), [super::Row { kind: RowKind::System(text) }] if text.contains("无法确认") && text.contains("追问"))
+        );
+    }
+
+    #[test]
+    fn acknowledged_follow_ups_replace_only_their_own_pending_rows() {
+        let mut transcript = Transcript::default();
+        let events = [
+            event(
+                "one",
+                1,
+                "prompt.queued",
+                json!({"queueId":"q","text":"追问"}),
+            ),
+            event(
+                "one",
+                2,
+                "prompt.steer_requested",
+                json!({"steerId":"s","text":"插话"}),
+            ),
+            event(
+                "one",
+                3,
+                "prompt.steered",
+                json!({"steerId":"s","text":"插话"}),
+            ),
+            event(
+                "one",
+                4,
+                "message.delta",
+                json!({"queueId":"q","role":"user","chunk":"追问"}),
+            ),
+            event(
+                "one",
+                5,
+                "task.state_changed",
+                json!({"nextState":"READY_FOR_REVIEW"}),
+            ),
+        ];
+        transcript.apply("one", &events[..3]);
+        assert!(matches!(&transcript.rows[0].kind, RowKind::Pending { id, .. } if id == "q"));
+        transcript.apply("one", &events);
+        assert_eq!(transcript.diff_seq, 5);
+        assert_eq!(transcript.rows.len(), 2);
+        assert!(
+            matches!(&transcript.rows[0].kind, RowKind::User(text) if text == "本轮插话 · 插话")
+        );
+        assert!(matches!(&transcript.rows[1].kind, RowKind::User(text) if text == "追问"));
+    }
+}
