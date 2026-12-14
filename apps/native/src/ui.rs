@@ -4,6 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    text::{MarkdownNode, TextView},
     v_flex, Icon, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,7 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vela_core::bridge::{self, Endpoint};
-use vela_core::{Approval, Core, Engine, Event, McpServer, Repository, Task};
+use vela_core::{Approval, Core, Engine, Event, EvidenceEntry, McpServer, Repository, Task};
 
 const INK: u32 = 0x1F1E1C;
 const SECONDARY: u32 = 0x6B6862;
@@ -90,6 +91,7 @@ enum RowKind {
     Verify {
         key: String,
         run: String,
+        tier: String,
         step: u64,
         files: Vec<String>,
         exit: Option<i64>,
@@ -97,6 +99,8 @@ enum RowKind {
         status: String,
         duration: u64,
         log: String,
+        hook: bool,
+        optional: bool,
     },
 }
 
@@ -197,6 +201,7 @@ impl TaskProjection {
 
 struct Draft {
     evidence: Option<Preview>,
+    filter: Entity<InputState>,
     html: Option<tempfile::NamedTempFile>,
     prompt: Entity<TextareaState>,
     comment: Entity<InputState>,
@@ -209,13 +214,68 @@ struct Draft {
 
 enum Preview {
     Text(String),
+    Markdown(String),
     Picture(Arc<Image>),
+}
+
+/// Markdown 证据用 GPUI 原生富文本渲染；`mermaid` 围栏先显示源码，接管点留给 v0.1.1011。
+fn markdown_view(text: &str) -> TextView {
+    TextView::markdown("evidence-markdown", text.to_owned())
+        .markdown_block_parser(|node, cx| {
+            let markdown::mdast::Node::Code(code) = node else {
+                return None;
+            };
+            if code.lang.as_deref() != Some("mermaid") {
+                return None;
+            }
+            Some(
+                MarkdownNode::new("mermaid-unrendered", ())
+                    .text(code.value.clone())
+                    .markdown(cx.node_source(node).unwrap_or_default())
+                    .accessibility_label("Mermaid 未渲染"),
+            )
+        })
+        .markdown_block_renderer("mermaid-unrendered", |node, _, _| {
+            div()
+                .rounded(px(6.))
+                .bg(rgb(SUBTLE))
+                .p(px(8.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(MUTED))
+                        .child("Mermaid 未渲染 · v0.1.1011 接管"),
+                )
+                .child(
+                    div()
+                        .font_family("Cascadia Code")
+                        .text_size(px(10.5))
+                        .child(node.as_text().to_owned()),
+                )
+        })
+}
+
+/// 一步验收的展示数据。只拼 `verify.result` 事件里真实存在的字段，不推测无数据源的计数。
+#[derive(Clone)]
+struct VerifyStep {
+    run: String,
+    tier: String,
+    step: u64,
+    name: String,
+    status: String,
+    duration: u64,
+    log: String,
+    files: Vec<String>,
+    exit: Option<i64>,
+    hook: bool,
+    optional: bool,
 }
 
 impl Draft {
     fn new(window: &mut Window, cx: &mut Context<VelaApp>) -> Self {
         Self {
             evidence: None,
+            filter: cx.new(|cx| InputState::new(window, cx).placeholder("按文件名过滤证据")),
             html: None,
             prompt: cx.new(|cx| {
                 TextareaState::new(window, cx).placeholder("随便问 — @ 引用文件，/ 使用命令")
@@ -268,6 +328,12 @@ pub struct VelaApp {
     projection: TaskProjection,
     diff_lines: Arc<[DiffLine]>,
     diff_seq: i64,
+    evidence_index: HashMap<String, Vec<EvidenceEntry>>,
+    evidence_errors: HashMap<String, String>,
+    thumbs: HashMap<String, Arc<Image>>,
+    evidence_pick: Option<(String, u64, usize)>,
+    selected_run: Option<String>,
+    show_runs: bool,
     right_tab: usize,
     draft: Draft,
     saved_drafts: HashMap<String, Draft>,
@@ -324,6 +390,12 @@ impl VelaApp {
             projection: TaskProjection::default(),
             diff_lines: Arc::default(),
             diff_seq: -1,
+            evidence_index: HashMap::new(),
+            evidence_errors: HashMap::new(),
+            thumbs: HashMap::new(),
+            evidence_pick: None,
+            selected_run: None,
+            show_runs: false,
             right_tab: 0,
             draft,
             saved_drafts: HashMap::new(),
@@ -342,6 +414,16 @@ impl VelaApp {
             terminal_subscription: None,
         };
         this.subscribe_terminal(window, cx);
+        cx.subscribe_in(
+            &this.draft.filter,
+            window,
+            |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         this.reload(cx);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -652,6 +734,47 @@ impl VelaApp {
         self.projection.finish(revision, Instant::now(), &result);
     }
 
+    /// 只给最近一轮验收获取证据元数据；失败原因按「错误必须响亮」保留在界面上。
+    fn reload_evidence_index(&mut self) -> anyhow::Result<()> {
+        self.evidence_index.clear();
+        self.evidence_errors.clear();
+        let Some(task) = self.selected_task.clone() else {
+            return Ok(());
+        };
+        let latest = self
+            .rows()
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::Verify { run, .. } => Some(run.clone()),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_default();
+        if latest.is_empty() {
+            return Ok(());
+        }
+        let mut seen = Vec::new();
+        for row in self.rows() {
+            if let RowKind::Verify { run, step, .. } = &row.kind {
+                if run == &latest && !seen.contains(step) {
+                    seen.push(*step);
+                }
+            }
+        }
+        for step in seen {
+            let key = format!("{latest}:{step}");
+            match self.core.evidence_index(&task, &latest, step) {
+                Ok(entries) => {
+                    self.evidence_index.insert(key, entries);
+                }
+                Err(error) => {
+                    self.evidence_errors.insert(key, format!("{error:#}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> anyhow::Result<()> {
         if self.today.is_some() {
             self.today = Some(self.core.today()?);
@@ -678,6 +801,7 @@ impl VelaApp {
         self.projection
             .transcripts
             .retain(|key, _| tasks.iter().any(|task| task.id == *key));
+        self.reload_evidence_index()?;
         self.saved_drafts
             .retain(|key, _| tasks.iter().any(|task| task.id == *key));
         self.repos = repos;
@@ -1074,6 +1198,11 @@ impl VelaApp {
         let Some(task) = self.task() else {
             return;
         };
+        if task.state == "VERIFYING" {
+            self.error = "验收正在运行，请等待完成再重新运行".to_owned();
+            cx.notify();
+            return;
+        }
         let core = self.core.clone();
         let id = task.id.clone();
         let tier = tier.to_owned();
@@ -2404,7 +2533,7 @@ impl VelaApp {
                     .justify_center()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child("打开后可在任务目录中执行命令。终端随任务停止或关闭释放。"),
+                    .child("任务目录 · 随任务停止释放"),
             );
         }
         panel
@@ -2436,7 +2565,10 @@ impl VelaApp {
             _ => None,
         };
         self.draft.evidence = Some(if let Some(format) = picture {
-            Preview::Picture(Arc::new(Image::from_bytes(format, bytes)))
+            let image = Arc::new(Image::from_bytes(format, bytes));
+            self.thumbs
+                .insert(format!("{run}:{step}:{name}"), image.clone());
+            Preview::Picture(image)
         } else if matches!(extension.as_str(), "html" | "htm") {
             let mut file = tempfile::Builder::new().suffix(".html").tempfile()?;
             file.write_all(&bytes)?;
@@ -2446,6 +2578,8 @@ impl VelaApp {
             cx.open_url(url.as_str());
             self.draft.html = Some(file);
             Preview::Text(format!("已交给外部浏览器：{name}"))
+        } else if matches!(extension.as_str(), "md" | "markdown") {
+            Preview::Markdown(String::from_utf8_lossy(&bytes).into_owned())
         } else {
             let limit = bytes.len().min(65536);
             let text = String::from_utf8_lossy(&bytes[..limit]);
@@ -2460,12 +2594,13 @@ impl VelaApp {
     }
 
     fn verify_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let results = self
+        let steps = self
             .rows()
             .iter()
-            .filter_map(|row| {
-                if let RowKind::Verify {
+            .filter_map(|row| match &row.kind {
+                RowKind::Verify {
                     run,
+                    tier,
                     step,
                     files,
                     exit,
@@ -2473,30 +2608,53 @@ impl VelaApp {
                     status,
                     duration,
                     log,
+                    hook,
+                    optional,
                     ..
-                } = &row.kind
-                {
-                    Some((
-                        name.clone(),
-                        status.clone(),
-                        *duration,
-                        log.clone(),
-                        run.clone(),
-                        *step,
-                        files.clone(),
-                        *exit,
-                    ))
-                } else {
-                    None
-                }
+                } => Some(VerifyStep {
+                    run: run.clone(),
+                    tier: tier.clone(),
+                    step: *step,
+                    name: name.clone(),
+                    status: status.clone(),
+                    duration: *duration,
+                    log: log.clone(),
+                    files: files.clone(),
+                    exit: *exit,
+                    hook: *hook,
+                    optional: *optional,
+                }),
+                _ => None,
             })
             .collect::<Vec<_>>();
+        let latest = steps
+            .last()
+            .map(|step| step.run.clone())
+            .unwrap_or_default();
+        let mut runs = Vec::new();
+        for step in steps.iter().rev() {
+            if !runs.contains(&step.run) {
+                runs.push(step.run.clone());
+            }
+        }
+        let run = self
+            .selected_run
+            .clone()
+            .filter(|picked| runs.contains(picked))
+            .unwrap_or_else(|| latest.clone());
+        let current = steps
+            .iter()
+            .filter(|step| step.run == run)
+            .cloned()
+            .collect::<Vec<_>>();
+        let running = self.task().is_some_and(|task| task.state == "VERIFYING")
+            || current.iter().any(|step| step.status == "running");
         let mut panel = v_flex()
             .id("verify-scroll")
             .flex_1()
             .overflow_y_scroll()
             .p(px(20.))
-            .gap(px(10.));
+            .gap(px(14.));
         panel = panel.child(
             h_flex()
                 .gap(px(8.))
@@ -2514,26 +2672,112 @@ impl VelaApp {
                         .label("完整验收")
                         .on_click(cx.listener(|this, _, _, cx| this.verify("full", cx))),
                 )
-                .when(
-                    self.task().is_some_and(|task| task.state == "VERIFYING"),
-                    |this| {
-                        this.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(CYAN))
-                                .child("运行中…"),
-                        )
-                    },
-                ),
+                .when(running, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(CYAN))
+                            .child("运行中…"),
+                    )
+                }),
         );
-        if results.is_empty() {
+        let filter = self
+            .draft
+            .filter
+            .read(cx)
+            .value()
+            .to_string()
+            .to_lowercase();
+        panel = panel.child(
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Button::new("run-picker")
+                        .small()
+                        .label(format!("轮次 {}", run.chars().take(8).collect::<String>()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_runs = !this.show_runs;
+                            cx.notify();
+                        })),
+                )
+                .when(self.show_runs, |this| {
+                    this.children(runs.iter().filter(|picked| **picked != run).map(|picked| {
+                        let id = picked.clone();
+                        let label = id.chars().take(8).collect::<String>();
+                        Button::new(format!("run-{id}"))
+                            .small()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_run = Some(id.clone());
+                                this.show_runs = false;
+                                cx.notify();
+                                this.reload(cx);
+                            }))
+                    }))
+                })
+                .when(current.len() >= 8, |this| {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.draft.filter).h(px(28.))),
+                    )
+                }),
+        );
+        if current.is_empty() {
             panel = panel.child(
                 div()
                     .py(px(40.))
                     .text_center()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child("尚未运行验收。结果与证据只显示真实执行记录。"),
+                    .child("尚未运行验收"),
+            );
+        }
+        if !current.is_empty() {
+            let (color, summary) = verify_summary(&current);
+            let total = current.iter().map(|step| step.duration).sum::<u64>();
+            let tier = current
+                .last()
+                .map(|step| step.tier.clone())
+                .unwrap_or_default();
+            let tint = if color == rgb(GREEN) {
+                0xF2F8F5
+            } else {
+                0xFDF3F5
+            };
+            panel = panel.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .bg(rgb(tint))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("耗时 {}", format_duration(total))),
+                    )
+                    .child(
+                        div().ml_auto().child(
+                            Button::new("verify-rerun")
+                                .outline()
+                                .small()
+                                .label("重新运行")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.verify(&tier, cx)),
+                                ),
+                        ),
+                    ),
             );
         }
         if let Some(preview) = &self.draft.evidence {
@@ -2561,15 +2805,22 @@ impl VelaApp {
                         .text_size(px(12.))
                         .child(text.clone()),
                 ),
+                Preview::Markdown(text) => panel.child(
+                    div()
+                        .id("evidence-markdown-scroll")
+                        .max_h(px(360.))
+                        .overflow_y_scroll()
+                        .p(px(8.))
+                        .child(markdown_view(text)),
+                ),
             };
         }
-        if let Some((_, _, _, _, run, _, _, _)) = results.last() {
-            if results
-                .iter()
-                .any(|item| item.4 == *run && item.1 == "failed" && item.7.is_some())
-                && self.task().is_some_and(|task| task.state == "NEEDS_YOU")
-            {
-                let run = run.clone();
+        let failed_step = current.iter().find(|step| {
+            !step.hook && !step.optional && step.status != "passed" && step.exit.is_some()
+        });
+        if let Some(failed_step) = failed_step {
+            if self.task().is_some_and(|task| task.state == "NEEDS_YOU") {
+                let run = failed_step.run.clone();
                 panel = panel.child(
                     Button::new("repair")
                         .small()
@@ -2586,68 +2837,283 @@ impl VelaApp {
                 );
             }
         }
-        for (name, status, duration, log, run, step, files, exit) in results.into_iter().rev() {
-            let empty = !files.iter().any(|path| path.starts_with("artifacts/"));
-            let code = exit
-                .map(|code| format!(" · 退出码 {code}"))
-                .unwrap_or_default();
+        for step in current.iter().rev() {
+            let (status_color, _) = verify_status(&step.status);
+            let subtitle = verify_subtitle(step);
+            let key = format!("{}:{}", step.run, step.step);
+            let entries = self.evidence_index.get(&key);
+            let index_error = self.evidence_errors.get(&key).cloned();
             panel = panel.child(
                 v_flex()
                     .rounded(px(9.))
                     .border(px(1.))
                     .border_color(rgb(HAIRLINE))
                     .p(px(12.))
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .child(
                         h_flex()
-                            .gap(px(7.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(verify_status(&status).0)
-                            .child(verify_status(&status).1)
-                            .child(format!("{name}{code}"))
+                            .items_start()
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .ml_auto()
+                                    .text_size(px(12.))
+                                    .text_color(status_color)
+                                    .child(verify_status(&step.status).1),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(INK))
+                                            .child(step.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(MUTED))
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .text_size(px(11.))
                                     .text_color(rgb(MUTED))
-                                    .child(format!("{duration}ms")),
+                                    .child(format_duration(step.duration)),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "轮次 {} · 步骤 {}{}",
-                                run.chars().take(8).collect::<String>(),
-                                step + 1,
-                                if empty { " · 暂无附加证据" } else { "" }
-                            )),
-                    )
-                    .children(files.into_iter().enumerate().map(|(index, path)| {
-                        let round = run.clone();
-                        let html =
-                            matches!(path.to_lowercase().rsplit('.').next(), Some("htm" | "html"));
-                        let label = if html {
-                            format!("外部浏览器打开（仅限可信页面） · {path}")
-                        } else {
-                            path.clone()
-                        };
-                        Button::new(format!("evidence-{run}-{step}-{index}"))
-                            .small()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(error) = this.preview_evidence(&round, step, &path, cx) {
-                                    this.error = error.to_string();
-                                }
-                                cx.notify();
-                            }))
-                    }))
-                    .when(!log.is_empty(), |this| {
-                        this.child(
+                    .when_some(index_error, |card, error| {
+                        card.child(
                             div()
-                                .id(SharedString::from(format!("verify-log-{run}-{step}")))
+                                .text_size(px(11.))
+                                .text_color(rgb(RED))
+                                .child(format!("证据索引读取失败：{error}")),
+                        )
+                    })
+                    .when_some(entries, |card, entries| {
+                        let images = entries
+                            .iter()
+                            .filter(|entry| entry.kind == "image")
+                            .filter(|entry| {
+                                filter.is_empty() || entry.name.to_lowercase().contains(&filter)
+                            })
+                            .collect::<Vec<_>>();
+                        let others = entries
+                            .iter()
+                            .filter(|entry| entry.kind != "image")
+                            .filter(|entry| {
+                                filter.is_empty() || entry.name.to_lowercase().contains(&filter)
+                            })
+                            .collect::<Vec<_>>();
+                        let count =
+                            |kind: &str| entries.iter().filter(|entry| entry.kind == kind).count();
+                        let mut card = card.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(INK))
+                                        .child(format!("证据产物 ({})", entries.len())),
+                                )
+                                .child(evidence_chip(format!("图片 {}", count("image"))))
+                                .child(evidence_chip(format!("报告 {}", count("report"))))
+                                .child(evidence_chip(format!("日志 {}", count("log"))))
+                                .child(evidence_chip("Console 报错 未采集"))
+                                .child(evidence_chip("网络 404 未采集")),
+                        );
+                        if images.is_empty() && others.is_empty() {
+                            card =
+                                card.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                                    if entries.is_empty() {
+                                        "暂无附加证据"
+                                    } else {
+                                        "没有匹配的证据"
+                                    },
+                                ));
+                        }
+                        if !images.is_empty() {
+                            let names = images
+                                .iter()
+                                .map(|entry| entry.name.clone())
+                                .collect::<Vec<_>>();
+                            let run = step.run.clone();
+                            let index_step = step.step;
+                            let mut grid = h_flex()
+                                .id(SharedString::from(format!("evidence-cards-{key}")))
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .focusable()
+                                .tab_stop(true)
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if !window.is_window_active()
+                                            || event.is_held
+                                            || event.keystroke.modifiers.modified()
+                                        {
+                                            return;
+                                        }
+                                        let delta = match event.keystroke.key.as_str() {
+                                            "up" => -1isize,
+                                            "down" => 1,
+                                            _ => return,
+                                        };
+                                        cx.stop_propagation();
+                                        let current = this
+                                            .evidence_pick
+                                            .as_ref()
+                                            .filter(|(picked_run, picked_step, _)| {
+                                                picked_run == &run && *picked_step == index_step
+                                            })
+                                            .map(|(_, _, index)| *index)
+                                            .unwrap_or(0);
+                                        let next = (current as isize + delta)
+                                            .rem_euclid(names.len() as isize)
+                                            as usize;
+                                        if let Err(error) = this.preview_evidence(
+                                            &run,
+                                            index_step,
+                                            &names[next],
+                                            cx,
+                                        ) {
+                                            this.error = error.to_string();
+                                        }
+                                        this.evidence_pick = Some((run.clone(), index_step, next));
+                                        cx.notify();
+                                    },
+                                ));
+                            for (index, entry) in images.iter().enumerate() {
+                                let round = step.run.clone();
+                                let index_step = step.step;
+                                let name = entry.name.clone();
+                                let thumb =
+                                    self.thumbs.get(&format!("{key}:{}", entry.name)).cloned();
+                                let picture = if let Some(image) = thumb {
+                                    img(image)
+                                        .h(px(96.))
+                                        .w_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .h(px(96.))
+                                        .w_full()
+                                        .rounded(px(5.))
+                                        .bg(rgb(SUBTLE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(MUTED))
+                                        .child("点击加载截图")
+                                        .into_any_element()
+                                };
+                                grid = grid.child(
+                                    div()
+                                        .w(px(176.))
+                                        .flex_grow(1.)
+                                        .gap(px(4.))
+                                        .rounded(px(8.))
+                                        .border(px(1.))
+                                        .border_color(rgb(HAIRLINE))
+                                        .p(px(6.))
+                                        .child(picture)
+                                        .child(
+                                            Button::new(format!(
+                                                "evidence-card-{}-{}-{}",
+                                                step.run, step.step, index
+                                            ))
+                                            .small()
+                                            .label(name.clone())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(error) = this
+                                                    .preview_evidence(&round, index_step, &name, cx)
+                                                {
+                                                    this.error = error.to_string();
+                                                }
+                                                this.evidence_pick =
+                                                    Some((round.clone(), index_step, index));
+                                                cx.notify();
+                                            })),
+                                        ),
+                                );
+                            }
+                            card = card.child(
+                                grid.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(MUTED))
+                                        .child("聚焦截图卡片后按上下键切换"),
+                                ),
+                            );
+                        }
+                        for entry in others {
+                            let round = step.run.clone();
+                            let index_step = step.step;
+                            let name = entry.name.clone();
+                            let html = matches!(
+                                name.to_lowercase().rsplit('.').next(),
+                                Some("htm" | "html")
+                            );
+                            let label = if html {
+                                format!("外部浏览器打开（仅限可信页面） · {name}")
+                            } else {
+                                name.clone()
+                            };
+                            card = card.child(
+                                Button::new(format!(
+                                    "evidence-{}-{}-{}",
+                                    step.run, step.step, name
+                                ))
+                                .small()
+                                .label(label)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Err(error) =
+                                            this.preview_evidence(&round, index_step, &name, cx)
+                                        {
+                                            this.error = error.to_string();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        card
+                    })
+                    .when(entries.is_none(), |card| {
+                        card.children(step.files.iter().enumerate().map(|(index, path)| {
+                            let round = step.run.clone();
+                            let index_step = step.step;
+                            let path = path.clone();
+                            Button::new(format!("evidence-{}-{}-{}", step.run, step.step, index))
+                                .small()
+                                .label(path.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) =
+                                        this.preview_evidence(&round, index_step, &path, cx)
+                                    {
+                                        this.error = error.to_string();
+                                    }
+                                    cx.notify();
+                                }))
+                        }))
+                    })
+                    .when(!step.log.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "verify-log-{}-{}",
+                                    step.run, step.step
+                                )))
                                 .max_h(px(160.))
                                 .overflow_y_scroll()
                                 .rounded(px(6.))
@@ -2656,7 +3122,7 @@ impl VelaApp {
                                 .font_family("Cascadia Code")
                                 .text_size(px(10.5))
                                 .text_color(rgb(SECONDARY))
-                                .child(log),
+                                .child(step.log.clone()),
                         )
                     }),
             );
@@ -2669,7 +3135,7 @@ impl VelaApp {
             div()
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
-                .child("引擎 · 仅可选择已通过准入探针的适配器"),
+                .child("引擎"),
         );
         for engine in &self.engines {
             let id = engine.id.clone();
@@ -2683,24 +3149,14 @@ impl VelaApp {
                         Button::new(format!("engine-{id}"))
                             .outline()
                             .small()
-                            .label(format!(
-                                "{} · {} · {}",
-                                engine.name,
-                                engine.status,
-                                engine.version.as_deref().unwrap_or("内置")
-                            ))
+                            .label(engine.name.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_engine = id.clone();
                                 cx.notify();
                             })),
                     )
                     .when(selected, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(GREEN))
-                                .child("已选"),
-                        )
+                        row.child(div().text_size(px(11.)).text_color(rgb(GREEN)).child("✓"))
                     })
                     .when(engine.status != "verified", |row| {
                         row.child(
@@ -2755,7 +3211,7 @@ impl VelaApp {
             div()
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
-                .child("MCP · 按仓库启用，工具调用经 Vela 审批"),
+                .child("MCP · 按仓库启用"),
         );
         for template in &self.templates {
             let preset = template.preset.clone();
@@ -2765,24 +3221,15 @@ impl VelaApp {
                 format!("{} 未就绪", template.name)
             };
             picker = picker.child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        Button::new(format!("mcp-template-{preset}"))
-                            .outline()
-                            .small()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_mcp_template(&preset, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
-                            .child(template.note.clone()),
-                    ),
+                h_flex().gap(px(6.)).items_center().child(
+                    Button::new(format!("mcp-template-{preset}"))
+                        .outline()
+                        .small()
+                        .label(label)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.add_mcp_template(&preset, cx)),
+                        ),
+                ),
             );
         }
         for server in &self.mcps {
@@ -2793,17 +3240,11 @@ impl VelaApp {
                     .gap(px(6.))
                     .items_center()
                     .child(
-                        v_flex()
-                            .child(div().text_size(px(11.5)).child(format!(
-                                "{} · {} · {}",
-                                server.name, server.status, server.id
-                            )))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("/mcp {id} 工具名 {{}}")),
-                            ),
+                        v_flex().child(
+                            div()
+                                .text_size(px(11.5))
+                                .child(format!("{} · {}", server.name, server.id)),
+                        ),
                     )
                     .when(server.status != "verified", |row| {
                         row.child(
@@ -2857,9 +3298,10 @@ impl VelaApp {
                 v_flex()
                     .gap(px(10.))
                     .child(
-                        div().text_size(px(12.)).text_color(rgb(SECONDARY)).child(
-                            "开启后，两份索引会随新消息发给当前引擎。关闭不会撤回已发送内容。",
-                        ),
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(SECONDARY))
+                            .child("随消息发送索引 · 关闭不撤回已发送内容"),
                     )
                     .child(
                         Button::new("memory-switch")
@@ -3054,10 +3496,11 @@ impl VelaApp {
         if !self.show_commands && !self.show_new_task && !self.show_repo {
             return None;
         }
-        let (title, body) = if self.show_commands {
-            self.palette(cx)
-        } else if self.show_new_task {
-            (
+        let (title, body) =
+            if self.show_commands {
+                self.palette(cx)
+            } else if self.show_new_task {
+                (
                     "新建任务",
                     v_flex()
                         .gap(px(12.))
@@ -3068,7 +3511,7 @@ impl VelaApp {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child("将创建隔离 Worktree。MCP 在 .vela.local.yaml 按服务 ID 启用，配置变更后需重新信任。"),
+                                .child("隔离 Worktree · 配置变更后需重新信任"),
                         )
                         .child(
                             h_flex()
@@ -3096,41 +3539,39 @@ impl VelaApp {
                         )
                         .into_any_element(),
                 )
-        } else {
-            (
-                "添加 Git 仓库",
-                v_flex()
-                    .gap(px(12.))
-                    .child(Input::new(&self.path).h(px(34.)))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                Button::new("cancel-repo")
-                                    .outline()
-                                    .small()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_repo = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("add-repo-modal")
-                                    .primary()
-                                    .small()
-                                    .label("添加")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
+            } else {
+                (
+                    "添加 Git 仓库",
+                    v_flex()
+                        .gap(px(12.))
+                        .child(Input::new(&self.path).h(px(34.)))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("cancel-repo")
+                                        .outline()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_repo = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("add-repo-modal")
+                                        .primary()
+                                        .small()
+                                        .label("添加")
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_repo(window, cx)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            )
-        };
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            };
         Some(
             div()
                 .absolute()
@@ -3497,6 +3938,70 @@ fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> i
     col
 }
 
+fn verify_word(status: &str) -> &'static str {
+    match status {
+        "passed" => "已通过",
+        "running" => "运行中",
+        "cancelled" => "已停止",
+        "skipped" => "已跳过",
+        "timeout" => "超时",
+        _ => "失败",
+    }
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn evidence_chip(label: impl Into<String>) -> impl IntoElement {
+    div()
+        .rounded(px(5.))
+        .bg(rgb(SUBTLE))
+        .px(px(6.))
+        .py(px(3.))
+        .text_size(px(10.5))
+        .text_color(rgb(SECONDARY))
+        .child(label.into())
+}
+
+fn verify_subtitle(step: &VerifyStep) -> String {
+    let mut parts = vec![verify_word(&step.status).to_owned()];
+    if let Some(code) = step.exit {
+        parts.push(format!("退出码 {code}"));
+    }
+    if step.hook {
+        parts.push("钩子".into());
+    }
+    if step.optional {
+        parts.push("可选".into());
+    }
+    parts.push(format!("步骤 {}", step.step + 1));
+    parts.join(" · ")
+}
+
+/// 汇总口径按 design.md D10：任一必选步骤未通过即失败；`optional` 失败不翻转结论。
+fn verify_summary(steps: &[VerifyStep]) -> (Rgba, String) {
+    if steps.iter().any(|step| step.status == "running") {
+        return (rgb(CYAN), "运行中".to_owned());
+    }
+    let failed = steps
+        .iter()
+        .filter(|step| !step.optional && !matches!(step.status.as_str(), "passed" | "skipped"))
+        .count();
+    let skipped = steps.iter().filter(|step| step.status == "skipped").count();
+    if failed > 0 {
+        (rgb(RED), format!("验收失败 · {failed} 项未通过"))
+    } else if skipped > 0 {
+        (rgb(GREEN), format!("全部通过（含 {skipped} 项跳过）"))
+    } else {
+        (rgb(GREEN), "全部验收通过".to_owned())
+    }
+}
+
 fn verify_status(status: &str) -> (Rgba, &'static str) {
     match status {
         "passed" => (rgb(GREEN), "✓"),
@@ -3712,7 +4217,10 @@ impl Transcript {
                         kind: RowKind::Verify {
                             key: key.clone(),
                             run: event.data["runId"].as_str().unwrap_or_default().into(),
+                            tier: event.data["tier"].as_str().unwrap_or_default().into(),
                             step: event.data["stepIndex"].as_u64().unwrap_or_default(),
+                            hook: event.data["hook"].as_bool().unwrap_or(false),
+                            optional: event.data["optional"].as_bool().unwrap_or(false),
                             exit: event.data["exitCode"].as_i64(),
                             files: event.data["artifactPaths"]
                                 .as_array()

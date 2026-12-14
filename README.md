@@ -30,7 +30,7 @@ pnpm build:portable --label 0.1.1003-native-preview.1
 
 当前内置 Agent 明确标记为模拟器；尚未通过审批覆盖自检的外部适配器会被拒绝启动。托盘、Toast、全局热键和外部 ACP 适配器仍待接入。旧 Tauri/Web 预览保留在 `build:portable:legacy`，不要与原生版同时写入同一数据目录。
 
-原生版路线与验收：[1003 路线](docs/roadmap/v0.1.1003.md) · [原生候选包记录](docs/release/v0.1.1003-native-preview.1.md) · [PRD](docs/prd/vela-v0.1.1003-prd.md) · [设计](docs/design/vela-v0.1.1003-detailed-design.md) · [计划](docs/plan/vela-v0.1.1003-implementation-plan.md)。
+原生版路线与验收：[1003 路线](docs/roadmap/v0.1.1003.md) · [原生候选包记录](docs/release/v0.1.1003-native-preview.1.md) · [PRD](docs/archive/legacy/prd/vela-v0.1.1003-prd.md) · [设计](docs/archive/legacy/design/vela-v0.1.1003-detailed-design.md) · [计划](docs/archive/legacy/plan/vela-v0.1.1003-implementation-plan.md)。
 
 在 Web 注册本机 Git 仓库，核对并信任配置后再建任务。仓库级示例见 [.vela.yaml](.vela.yaml)，本机覆盖写入 `.vela.local.yaml`；`DB_SCHEMA` 等隔离变量由每个任务的配置展开，Vela 不自动建删数据库。默认 Agent 为内置 Mock；使用 `ACP 自检` 查看外部适配器能否协商及确认写入审批覆盖。
 
@@ -46,4 +46,4 @@ $env:VELA_CLAUDE_ACP_DIR = 'C:\Tools\vela-claude'
 
 以上旧版说明仅适用于保留的 preview.1 兼容入口。原生版当前不启动未验证的外部适配器。
 
-见 [1002 Web 需求](docs/prd/vela-v0.1.1002-prd.md)、[1003 原生桌面路线与验收门槛](docs/roadmap/v0.1.1003.md)。本机候选包不等同于正式发布。
+见 [1002 Web 需求](docs/archive/legacy/prd/vela-v0.1.1002-prd.md)、[1003 原生桌面路线与验收门槛](docs/roadmap/v0.1.1003.md)。本机候选包不等同于正式发布。

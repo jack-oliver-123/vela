@@ -9,14 +9,15 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const label = process.argv.includes('--label') ? process.argv[process.argv.indexOf('--label') + 1] : `${pkg.version}-preview.1`;
 if (!/^\d+\.\d+\.\d+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.test(label)) throw new Error('Invalid version label');
+const winOnly = process.argv.includes('--win-only');
 const name = `vela-${label}-win-x64`;
 const stage = join(root, 'release', name);
 const release = join(root, 'release');
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Build the native package on Windows x64');
 if (!existsSync(join(root, 'target/release/vela-native.exe'))) throw new Error('Run pnpm build:native first');
 const wsl = join(root, 'target/wsl/vela-wsl');
-if (!existsSync(wsl) || !readFileSync(wsl).subarray(0, 4).equals(Buffer.from([127, 69, 76, 70]))) {
-  throw new Error('Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl');
+if (!winOnly && (!existsSync(wsl) || !readFileSync(wsl).subarray(0, 4).equals(Buffer.from([127, 69, 76, 70])))) {
+  throw new Error('Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl, or pass --win-only');
 }
 if (!label.startsWith(`${pkg.version}-`) && label !== pkg.version) throw new Error('Version label does not match package.json');
 
@@ -25,21 +26,19 @@ if (existsSync(stage)) rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 cpSync(join(root, 'target/release/vela.exe'), join(stage, 'Vela.exe'));
 cpSync(join(root, 'target/release/vela-native.exe'), join(stage, 'vela-native.exe'));
-cpSync(wsl, join(stage, 'vela-wsl'));
-writeFileSync(join(stage, 'README.txt'), `Vela ${label} — native Windows x64
+if (!winOnly) cpSync(wsl, join(stage, 'vela-wsl'));
+writeFileSync(join(stage, 'README.txt'), `Vela ${label} — native Windows x64${winOnly ? ' (Windows only)' : ''}
 
 No Node.js, browser, Tauri or WebView2 runtime is required.
 
   Vela.exe                 Native GPUI workspace
-  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP
-  vela-wsl                 Optional Linux x64 core for WSL2 (Ubuntu 24.04)
-
-From the unpacked directory in PowerShell, install the optional Linux core:
+  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP${winOnly ? '' : '\n  vela-wsl                 Optional Linux x64 core for WSL2 (Ubuntu 24.04)'}
+${winOnly ? '' : `From the unpacked directory in PowerShell, install the optional Linux core:
   wsl -d Ubuntu --exec bash -c 'install -Dm755 ./vela-wsl "$HOME/.local/bin/vela-wsl"'
   .\\vela-native.exe doctor
 Use Ctrl+K to select a distribution. Use Linux repository paths under /home,
 not /mnt/c or UNC shares. Linux data is stored in ~/.vela inside that distribution.
-
+`}
 Data: %USERPROFILE%\\.vela\\native.db and .vela\\wt
 Override the profile with VELA_HOME.
 

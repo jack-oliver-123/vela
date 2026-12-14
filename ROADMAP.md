@@ -2,11 +2,15 @@
 
 > 版本号采用 `MAJOR.MINOR.xxxx`（4 位无前导零递增）。各版本的范围与验收标准见下表。
 >
+> **规划真相源**：从本次迁移起，需求与验收以 `openspec/specs/` 为唯一真相源，规划文档使用 OpenSpec 四件套（`proposal` / `specs` / `design` / `tasks`）。v0.1.1001–1005 的历史三件套（PRD / 详细设计 / 实施计划）已归档到 `docs/archive/legacy/`，仅作历史记录，不再演进。本表只负责版本轴与缺口排期。
+>
 > `v0.1.1001` 和 `v0.1.1002` 是 Web MVP 历史基线；从 `v0.1.1003` 起主线切换为 **全栈 Rust 原生桌面**。`v0.1.1004` 及之后不再以 Tauri、Vue、WebView2 或 Node 作为桌面运行依赖。按现行 [AGENTS.md §3](AGENTS.md)，Windows 受管 Worktree 必须绑定 Windows Job Object 回收进程树；原生候选包未完成正式发布验收前，不宣称满足正式发布门槛。
 
 ## 后续版本统一约束
 
 - 桌面界面统一使用 `apps/native`（GPUI Kit），任务状态统一来自 `crates/vela-core` 的归一化事件。
+- 1006 起每个版本的需求与验收写入 OpenSpec change，归档后沉淀为 `openspec/specs/<capability>/spec.md`；`docs/roadmap/` 只记录版本目标、承接缺口与边界。
+- 每版开工前按 [AGENTS.md §3.6](AGENTS.md) 先检索现成实现；检索关键词、候选项目与不采用原因写入对应 change 的 `design.md`。
 - 1004 先收口 1003 遗留的系统托盘、Toast、全局热键、任务栏角标和外部 ACP 适配器，再扩展并行编排。
 - Windows 子进程必须经过 `vela-native.exe` Job Object 启动器；清理前验证进程、端口和工作树均已释放。
 - 每版都区分“自动化通过”“本机实测通过”和“未验证”，不以构建通过或 Mock 结果替代真实 ACP、性能与恢复验收。
@@ -17,5 +21,59 @@
 | **`v0.1.1002`** | 完整 Web 闭环与可选 Herdr Core PoC | `本地实现与验收完成` | [v0.1.1002](docs/roadmap/v0.1.1002.md) |
 | **`v0.1.1003`** | 全栈 Rust 原生桌面与 Windows 加固 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1003-native-preview.1) | [v0.1.1003](docs/roadmap/v0.1.1003.md) |
 | **`v0.1.1004`** | 原生多任务与 ACP 生态 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1004-native-preview.1) | [v0.1.1004](docs/roadmap/v0.1.1004.md) |
-| **`v0.1.1005`** | WSL 原生核心与质量闭环 | [本地预览候选，待真实 ACP、远端交付验收和发布授权](docs/release/v0.1.1005-native-preview.1.md) | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
-| **`v0.1.1006`** | 高阶智能协调与原生画布 | `远期规划，DoD 待定` | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
+| **`v0.1.1005`** | WSL 原生核心与质量闭环 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1005-native-preview.1)（2 项 DoD 未核验，见[发布说明](docs/release/v0.1.1005-native-preview.1.md)） | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
+| **`v0.1.1006`** | 原生 Artifacts 证据台（文档阅读 + 截图相册） | [预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1006-native-preview.1)（14 项真机验收未核验，延至 1007 后补，见[发布说明](docs/release/v0.1.1006-native-preview.1.md)） | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
+| **`v0.1.1007`** | 多 Worktree DAG 编排 + 对外工具面 | `1006 收口后优先启动，DoD 待 OpenSpec change 定稿` | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
+| **`v0.1.1008`** | 技能库与跨 Agent 协作 | `远期规划，DoD 待定` | [v0.1.1008](docs/roadmap/v0.1.1008.md) |
+| **`v0.1.1009`** | 自动技能沉淀与持续进化 | `远期规划，DoD 待定` | [v0.1.1009](docs/roadmap/v0.1.1009.md) |
+| **`v0.1.1010`** | 可视化工作流图谱与自主循环 | `远期规划，DoD 待定` | [v0.1.1010](docs/roadmap/v0.1.1010.md) |
+| **`v0.1.1011`** | 图表与公式在文档内成图 | `远期规划，DoD 待定` | [v0.1.1011](docs/roadmap/v0.1.1011.md) |
+| **`v0.1.1012`** | Design Mode 点选元素回传样式建议 | `远期规划，DoD 待定` | [v0.1.1012](docs/roadmap/v0.1.1012.md) |
+| **`v0.1.1013`** | 证据规模：索引、缩略图与传输换代 | `远期规划，DoD 待定` | [v0.1.1013](docs/roadmap/v0.1.1013.md) |
+
+## 版本号重排说明
+
+早期规划稿（1003 仍为 Tauri 2 的时期）曾把 1006–1008 定为「高阶智能协调 / 自动技能沉淀 / 可视化工作流」。原生线落地后版本内容已重排，对应关系：
+
+| 早期稿 | 现行 | 重排理由 |
+| :--- | :--- | :--- |
+| `v0.1.1006` 高阶智能协调 | [v0.1.1007](docs/roadmap/v0.1.1007.md) 多 Worktree DAG 编排 | 同一能力，但必须先补 1004 的 3–5 并发验收 |
+| `v0.1.1006`（画布类设想） | [v0.1.1006](docs/roadmap/v0.1.1006.md) 原生 Artifacts 证据台 | 画布是唯一不依赖并发改造的下一版候选，因此先做「读」的部分 |
+| `v0.1.1007` 自动技能沉淀 | [v0.1.1009](docs/roadmap/v0.1.1009.md) | 蒸馏以统一技能库为前提，而技能库在 1008 |
+| `v0.1.1008` 可视化可编辑工作流 | [v0.1.1010](docs/roadmap/v0.1.1010.md) 可视化工作流图谱与自主循环 | 工作流画布需先有 1009 的蒸馏数据；画布视口在 1010 自建，不依赖 1006 的文档阅读区。模型从「以循环为轴」改为「节点 + 边的有向图，`loop` 仅为节点之一」 |
+
+原稿中的 `velad` / `@vue-flow/core` 技术口径自 v0.1.1003 起已失效：执行引擎与熔断器落在 `crates/vela-core`，画布落在 `apps/native`（GPUI）。
+
+相关能力进一步按**技术路线**拆版，不按「一个功能叫画布」打包：`v0.1.1006` 只做「读」，界面叫**证据台**（文档成文渲染 + 截图相册）；`v0.1.1010` 做「画」，也只有它叫**画布**（无限画布与图编辑）；`v0.1.1011` 做图表与公式成图，`v0.1.1012` 做 Design Mode 点选，`v0.1.1013` 做证据规模。四条路线各有独立技术决策与验收口径，合在同一个版本里会让 DoD 无法收口。
+
+## 未排期缺口
+
+以下条目在 v0.1.1001–1005 中未核验，且不归属 1006–1013 的任何一条主线，需要单独排期或明确废弃：
+
+- **系统托盘 / Windows Toast / 全局热键 / 任务栏角标实机验收**：实现已在 `apps/native/src/desktop.rs` 落地，缺的是「托盘隐藏后制造流式输出与待审事件、重开窗口按 `events.seq` 零丢失」的实测与视觉验收（v0.1.1004 未勾项）。不绑定证据台主线，单列待排。
+- **后台定时例程 Automations**：每日 PR 预审、依赖巡检并汇入 `Today`。依赖交付闭环的真实远端验收，暂不排期。
+- **真实远端交付**：Push 与创建 PR/MR 在真实 GitHub / GitLab 上的验收，以及凭据链（v0.1.1005 未勾项，仅本地裸仓库验证了失败重试）。
+- **可选 Herdr Core 只读观察 PoC**：v0.1.1002 未开展，已并入下文「外部项目复用」重新排期。
+- **Web 线历史能力**：`web-workbench` 已冻结在 v0.1.1001–1002 行为（见 `openspec/specs/web-workbench/`），不再演进，不排期。
+
+## 外部项目复用
+
+- **[herdr-core](https://github.com/jack-oliver-123/herdr-core)**：终端层可外包，ACP 层不换。语义对齐进 [v0.1.1008](docs/roadmap/v0.1.1008.md)（零依赖），终端层评估与只读接入进 [v0.1.1010](docs/roadmap/v0.1.1010.md) 前置。结论、四条可测指标与硬约束见 [herdr-core 接入评估](docs/herdr-core-evaluation.md)。
+- **已排除的接法**：crate 依赖（`publish = false`、锁死依赖、vendored libghostty 需 Zig 构建）；整体替换终端与 ACP（破审批分表、`events.seq` 与 `Ask`/`Deny` 透传三条红线）。
+- **[openteams](https://github.com/openteams-lab/openteams)**（Apache-2.0）：工作流模型参考，代码不复用。技术栈为 Tauri + React + React Flow，撞 v0.1.1003 起的原生红线。四项机制（每节点预算分配、reviewer 循环不变式、节点跳过、prompt 安全）已补入 [v0.1.1010](docs/roadmap/v0.1.1010.md)，检索记录见 [workflow-canvas-evaluation](docs/workflow-canvas-evaluation.md)。
+- 重启该议题时按 [AGENTS.md §3.6](AGENTS.md) 重新检索；fork `master` 当前为 `2df14d7`，不等于候选 `d214843`，任何接入都需先固定到具体提交 SHA。
+
+## 规划真相源
+
+```
+  openspec/specs/<capability>/spec.md   能力基线与验收场景（唯一真相源）
+  openspec/changes/<change>/            进行中的变更：proposal / specs / design / tasks
+  openspec/changes/archive/             已归档变更（含 v0.1.1001–1005 五份）
+  docs/roadmap/v0.1.xxxx.md             版本目标、承接缺口与边界
+  docs/release/                         发布说明与实测证据
+  docs/herdr-core-evaluation.md         外部项目复用评估（herdr-core）
+  docs/workflow-canvas-evaluation.md    外部项目复用评估（可视化工作流画布）
+  docs/archive/legacy/                  v0.1.1001–1005 历史三件套（冻结）
+```
+
+历史三件套与 OpenSpec 的对应关系：`proposal` 来自该版 roadmap 目标与发布结论，`specs/` 只收已核验能力（未核验项留在 proposal 与版本缺口），`design.md` 来自详细设计的关键决策，`tasks.md` 保留 roadmap 的勾选状态作为证据。

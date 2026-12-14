@@ -1,0 +1,87 @@
+# repository-workspace Specification
+
+## Purpose
+仓库注册、信任门禁与受管 Worktree 的创建、隔离与安全清理。该能力覆盖多仓注册、双执行模式、配置合并、共享目录与端口槽位分配。
+## Requirements
+### Requirement: 单仓注册与基线选择
+
+系统 SHALL 支持注册一个本地 Git 仓库并选择 `base_ref`，作为受管 Worktree 与 Diff 的比较基线。
+
+#### Scenario: 注册并选择基线
+
+- **WHEN** 用户注册一个本地 Git 仓库并选择一个分支作为 `base_ref`
+- **THEN** 仓库进入已注册状态，后续 Worktree 与 Diff 均以该基线为准
+
+### Requirement: 受管 Worktree 落盘与安全清理
+
+受管 Worktree SHALL 创建在 `%USERPROFILE%\.vela\wt\<short-id>` 短路径下；停止任务时 MUST 回收本任务启动的进程并校验端口、句柄与 Git 状态后再清理。
+
+#### Scenario: 创建受管 Worktree
+
+- **WHEN** 用户在某仓库上创建任务
+- **THEN** 在 `%USERPROFILE%\.vela\wt\<short-id>` 生成独立 Worktree，并记录其分支
+
+#### Scenario: 有未提交改动时拒绝清理
+
+- **WHEN** 停止任务且 Worktree 存在未提交改动或未合并分支
+- **THEN** 清理被拒绝并说明原因，改动不被丢弃
+
+### Requirement: 未信任仓库配置冻结
+
+仓库获得显式信任前，系统 SHALL 冻结 `.vela.yaml` 中的可执行命令、`.vela/hooks/` 与第三方 `SKILL.md`，不得执行。
+
+#### Scenario: 未信任仓库不执行配置命令
+
+- **WHEN** 未信任仓库的 `.vela.yaml` 声明了启动或验收命令
+- **THEN** 系统不执行这些命令，并显示仓库尚未信任
+
+### Requirement: 信任状态与配置哈希校验
+
+系统 SHALL 在执行配置声明的命令前校验信任状态与配置哈希；执行相关配置发生变更时 MUST 要求重新确认。
+
+#### Scenario: 配置变更后要求重新确认
+
+- **WHEN** 已信任仓库的 `.vela.yaml` 可执行段发生变更
+- **THEN** 下一次执行前要求重新确认，未确认时拒绝执行
+
+### Requirement: 多仓与双执行模式
+
+系统 SHALL 支持注册多个仓库、`Worktree` 与 `Local` 双执行模式，并能发现与纳管外部 Worktree。
+
+#### Scenario: 纳管外部 Worktree
+
+- **WHEN** 用户把一个已有 Worktree 交给 Vela 纳管
+- **THEN** 该 Worktree 出现在任务列表中，绑定关系可解除
+
+### Requirement: 配置合并与 Junction 共享
+
+系统 SHALL 合并 `.vela.yaml` 与 `.vela.local.yaml`，`sharedDirectories` 优先使用 Directory Junction 并在失败时降级为拷贝，且 MUST 拒绝共享 `target/`、`build/` 等编译产物目录。
+
+#### Scenario: 共享 node_modules 用 Junction
+
+- **WHEN** 仓库把 `node_modules` 配为共享目录
+- **THEN** Worktree 内以 Junction 指向源目录，Dev Server 与类型检查可用
+
+#### Scenario: 拒绝共享编译产物目录
+
+- **WHEN** 配置把 `target/` 或 `build/` 列为共享目录
+- **THEN** 配置被拒绝并说明原因
+
+### Requirement: 端口槽位分配
+
+系统 SHALL 为并发任务分配互不冲突的端口槽位，并在任务释放时归还。
+
+#### Scenario: 十个并发任务零冲突
+
+- **WHEN** 同时创建 10 个任务
+- **THEN** 每个任务获得互异端口，释放后可被复用
+
+### Requirement: 归档对账幂等
+
+归档时若 Git 已移除目录而数据库写入中断，重启后对账 SHALL 依据证据判定，不得再次删除目录。
+
+#### Scenario: 中断的归档不重复删除
+
+- **WHEN** 归档过程中进程中断，目录已删除但数据库仍记录为存在
+- **THEN** 重启对账把记录修正为已归档，不重复执行删除
+

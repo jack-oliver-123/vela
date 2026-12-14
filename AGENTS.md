@@ -36,13 +36,18 @@
    - `System Prompt → 固定排序工具 Schema → 仓库 AGENTS.md` 必须保持 Append-Only 稳定前缀；动态时间与任务状态一律追加在最新 `user` 消息尾部。
 5. **UI 与视觉红线**：
    - 前端改动必须遵守 `DESIGN.md`：单侧栏可收起、无边框内联工具折叠、仅基于 `shadcn-vue` 源码定制；**严禁**引入 Aceternity UI 炫技动效、紫色霓虹渐变或双重侧边栏。
+6. **复用优先（禁止重复造轮子）**：
+   - 新增任何能力前，**必须先在 GitHub 检索现成实现**（含上游项目、fork、现有依赖与同类竞品）；有成熟可用方案就集成，确实没有才自研。
+   - 引用外部项目前必须核验：许可证、最近提交与维护活跃度、Windows x64 支持、能否固定到具体提交 SHA，以及是否破坏本节其它红线。
+   - 自研决定必须写入 OpenSpec 的 `design.md`：列出检索关键词、候选项目与不采用的具体原因。**禁止只写结论不写依据**。
+   - 不得以「可控性」「自己写更快」为由跳过检索；也不得为复用而引入破坏红线的依赖（如需要 Node 运行时、WebView 或常驻外进程）。
 
 ## 4. 按需查阅文档（Progressive Disclosure）
 
-- 完整需求、架构契约与数据模型：`docs/vela-v0.1-prd.md`
-- Monorepo 包边界、依赖拓扑与 V0.1 切片计划：`docs/ARCHITECTURE.md`
-- V0.1 详细设计（DDL / REST & WS 契约 / 隔离与内核详设）：`docs/vela-v0.1-detailed-design.md`
-- 分版本演进路线与各版 DoD：`ROADMAP.md`
+- 能力基线与验收场景（需求唯一真相源）：`openspec/specs/`；进行中的变更：`openspec/changes/`
+- 分版本演进路线、缺口排期与规划真相源：`ROADMAP.md` + `docs/roadmap/`
+- Monorepo 包边界与依赖拓扑：`docs/ARCHITECTURE.md`
+- 历史三件套（PRD / 详细设计 / 实施计划，v0.1.1001–1005，已冻结）：`docs/archive/legacy/`
 - 视觉 Token、排版与组件禁忌：`DESIGN.md`（凡改前端/样式必读）
 - 活跃避坑清单：`LESSONS.md`（每次开工前必速览）
 - 仓库工作区与验收配置：`.vela.yaml`

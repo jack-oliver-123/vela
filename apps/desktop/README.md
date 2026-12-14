@@ -2,7 +2,7 @@
 
 **当前原生主线已迁至 [`apps/native`](../native) + [`crates/vela-core`](../../crates/vela-core)，发布包不再加载 WebView2。** 本目录仅保留 preview.1 的 Tauri 对照实现，不再作为 1003 交付入口。
 
-[1003 详细设计](../../docs/design/vela-v0.1.1003-detailed-design.md) · [本机验收](../../docs/plan/vela-v0.1.1003-implementation-plan.md)
+[1003 详细设计](../../docs/archive/legacy/design/vela-v0.1.1003-detailed-design.md) · [本机验收](../../docs/archive/legacy/plan/vela-v0.1.1003-implementation-plan.md)
 
 在仓库根目录执行 `pnpm build:portable --no-zip`，从 `release/vela-0.1.1003-preview.1-win-x64` 启动 `Vela.exe`。不要单独复制 EXE 或直接运行 `target/release/vela-desktop.exe`：它需要同目录的 `node.exe`、`vela-native.exe` 和 `app/`。`vela.cmd doctor` 检查原生环境。`VELA_HOME` 可隔离数据，`VELA_PORT` 指定无现存服务时的端口。
 

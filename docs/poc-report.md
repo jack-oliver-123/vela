@@ -64,4 +64,4 @@ pnpm dev:velad
 
 ## 真实 Agent 复验步骤
 
-提供已安装、获准使用且可发出 ACP 审批的 Agent 后，在同样隔离的一次性 Git 仓库中，用 `VELA_AGENT_COMMAND` 指定其可执行入口（Windows 可使用 `.exe`，或 `node` 加绝对脚本路径），`VELA_AGENT_ARGS` 传 JSON 字符串数组；若 Agent 要求额外环境配置，用 `VELA_AGENT_ENV` 传 JSON 字符串映射，不记录值。按 [实施计划 §7.1](plan/vela-v0.1.1001-implementation-plan.md) 采集实际版本、ACP 协议和能力、建会话与中文转录、允许和拒绝、任务取消、Agent 产生的 Git Diff 以及 Worktree 分支上的本地提交。记录审批规则和无项目级规则时的结果。Windows 受管 Worktree 的正式发布验收见 [v0.1.1003](roadmap/v0.1.1003.md)。
+提供已安装、获准使用且可发出 ACP 审批的 Agent 后，在同样隔离的一次性 Git 仓库中，用 `VELA_AGENT_COMMAND` 指定其可执行入口（Windows 可使用 `.exe`，或 `node` 加绝对脚本路径），`VELA_AGENT_ARGS` 传 JSON 字符串数组；若 Agent 要求额外环境配置，用 `VELA_AGENT_ENV` 传 JSON 字符串映射，不记录值。按 [实施计划 §7.1](archive/legacy/plan/vela-v0.1.1001-implementation-plan.md) 采集实际版本、ACP 协议和能力、建会话与中文转录、允许和拒绝、任务取消、Agent 产生的 Git Diff 以及 Worktree 分支上的本地提交。记录审批规则和无项目级规则时的结果。Windows 受管 Worktree 的正式发布验收见 [v0.1.1003](roadmap/v0.1.1003.md)。

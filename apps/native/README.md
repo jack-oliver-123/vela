@@ -27,4 +27,4 @@ pnpm build:native
 - `vela-native.exe doctor` 除 Windows、凭据与 Job 外，还报告 ACP/MCP profile 状态及 MCP 运行时 PATH；profile 检查使用隔离数据目录，不占用运行中的数据库。
 - 新任务默认使用 `vela-builtin`：固定稳定前缀加上仓库 AGENTS.md，内置 `read_file`/`glob`/`grep`/`write_file`，动态信息只附在最新用户消息；写入前必须审批。支持 `/status`、`/compact` 与估算 token 记账；真实模型路由和成本计算尚未启用。
 
-构建 GPUI 宏需要 Rust nightly；发布产物运行不需要 nightly。测试步骤与未验证项见 [1004 实施与验收计划](../../docs/plan/vela-v0.1.1004-implementation-plan.md)。
+构建 GPUI 宏需要 Rust nightly；发布产物运行不需要 nightly。测试步骤与未验证项见 [1004 实施与验收计划](../../docs/archive/legacy/plan/vela-v0.1.1004-implementation-plan.md)。

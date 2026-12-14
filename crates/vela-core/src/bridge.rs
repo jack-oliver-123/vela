@@ -1,4 +1,7 @@
-use crate::{workspace::CommitPreview, Core, Engine, Event, McpServer, Repository, Task, VERSION};
+use crate::{
+    workspace::CommitPreview, Core, Engine, Event, EvidenceEntry, McpServer, Repository, Task,
+    VERSION,
+};
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -165,6 +168,7 @@ operations! {
     wake(task: &str => String; borrow) -> ();
     archive(task: &str => String; borrow) -> ();
     evidence(task: &str => String; borrow, run: &str => String; borrow, step: u64 => u64, name: &str => String; borrow) -> String;
+    evidence_index(task: &str => String; borrow, run: &str => String; borrow, step: u64 => u64) -> Vec<EvidenceEntry>;
     repair(task: &str => String; borrow, run: &str => String; borrow) -> ();
     review_action(task: &str => String; borrow, action: &str => String; borrow) -> ();
     today() -> String;

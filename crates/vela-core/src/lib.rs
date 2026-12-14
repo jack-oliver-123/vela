@@ -36,6 +36,7 @@ use workspace::{git, Config, Ports};
 
 pub use acp::run_fixture;
 pub use agent::run_mock_agent;
+pub use evidence::EvidenceEntry;
 pub use jobs::{verify, Work};
 pub use mcp::run_fixture as run_mcp_fixture;
 pub use terminal::process_alive;
