@@ -137,7 +137,7 @@ impl crate::Work for Mock {
             .stdin
             .lock()
             .map(|mut input| writeln!(input, "{}", json!({"type":"cancel"})));
-        let _ = self.child.kill();
+        let _ = crate::workspace::terminate(&mut self.child);
         let _ = self.child.wait();
     }
     fn join(mut self) {

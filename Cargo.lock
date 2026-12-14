@@ -8671,15 +8671,17 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vela"
-version = "0.1.1004"
+version = "0.1.1005"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "gpui-kit",
  "raw-window-handle",
  "serde_json",
  "tauri-winres",
  "tempfile",
  "tray-icon",
+ "url",
  "vela-core",
  "windows 0.61.3",
  "winreg",
@@ -8687,11 +8689,14 @@ dependencies = [
 
 [[package]]
 name = "vela-core"
-version = "0.1.1004"
+version = "0.1.1005"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "globset",
+ "hmac",
  "junction",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8705,7 +8710,7 @@ dependencies = [
 
 [[package]]
 name = "vela-desktop"
-version = "0.1.1004"
+version = "0.1.1005"
 dependencies = [
  "serde",
  "serde_json",
@@ -8717,7 +8722,7 @@ dependencies = [
 
 [[package]]
 name = "vela-native"
-version = "0.1.1004"
+version = "0.1.1005"
 dependencies = [
  "base64 0.22.1",
  "serde_json",

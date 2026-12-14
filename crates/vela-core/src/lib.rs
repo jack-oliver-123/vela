@@ -1,11 +1,20 @@
 mod acp;
 mod agent;
 mod archive;
+pub mod bridge;
+mod delivery;
+mod evidence;
 mod jobs;
 pub mod kernel;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod mcp;
+mod personal;
 mod queue;
+#[cfg(windows)]
 mod terminal;
+#[cfg(target_os = "linux")]
+use linux as terminal;
 pub mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -15,7 +24,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -37,7 +45,8 @@ pub fn home() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("VELA_HOME").filter(|value| !value.is_empty()) {
         return Ok(std::path::absolute(path)?);
     }
-    Ok(PathBuf::from(std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?).join(".vela"))
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    Ok(PathBuf::from(std::env::var_os(variable).context("缺少用户主目录")?).join(".vela"))
 }
 
 fn now() -> i64 {
@@ -63,7 +72,7 @@ fn json_column<T: serde::de::DeserializeOwned>(
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Repository {
     pub id: String,
     pub name: String,
@@ -71,7 +80,7 @@ pub struct Repository {
     pub trusted: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Task {
     pub id: String,
     pub repo: String,
@@ -89,12 +98,13 @@ pub struct Task {
     pub terminal_open: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Engine {
     pub id: String,
     pub name: String,
     pub command: Option<PathBuf>,
     pub args: Vec<String>,
+    #[serde(skip)]
     pub env: BTreeMap<String, String>,
     pub status: String,
     pub protocol: Option<u64>,
@@ -103,7 +113,7 @@ pub struct Engine {
     pub reason: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct McpServer {
     pub id: String,
     pub name: String,
@@ -116,7 +126,7 @@ pub struct McpServer {
     pub reason: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct McpTemplate {
     pub preset: String,
     pub name: String,
@@ -125,7 +135,7 @@ pub struct McpTemplate {
     pub note: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub seq: i64,
     pub task: String,
@@ -133,7 +143,7 @@ pub struct Event {
     pub data: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Approval {
     pub task: String,
     pub request: String,
@@ -150,6 +160,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Active {
+    retry: Option<String>,
     turn: String,
     mcp: Option<Arc<Mutex<std::process::Child>>>,
     steering: HashMap<String, String>,
@@ -209,7 +220,13 @@ impl Core {
     }
 
     pub fn open_with_probe(home: PathBuf, _prefer_profile: bool) -> Result<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        linux::native_path(&home)?;
         fs::create_dir_all(&home)?;
+        #[cfg(target_os = "linux")]
+        for name in ["native.db", "native.lock", "wt"] {
+            workspace::safe_path(&home, name)?;
+        }
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -340,19 +357,21 @@ impl Core {
         } else {
             "vela-builtin-estimate"
         };
+        let cost = personal::cost(budget)?;
         tx.execute(
-            "INSERT INTO usage_ledger(task_id,session_id,engine_id,model_id,fresh_input_tokens,cached_input_tokens,output_tokens,created_at) VALUES(?1,'session-'||?1,?2,?3,?4,?5,?6,?7)",
-            params![task, kernel::ENGINE_ID, source, budget.input - budget.cached, budget.cached, budget.output, now()],
+            "INSERT INTO usage_ledger(task_id,session_id,engine_id,model_id,fresh_input_tokens,cached_input_tokens,output_tokens,created_at,estimated_cost_usd) VALUES(?1,'session-'||?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![task, kernel::ENGINE_ID, source, budget.input - budget.cached, budget.cached, budget.output, now(), cost.unwrap_or_default()],
         )?;
         append(
             &tx,
             task,
             "kernel.usage",
-            json!({"turnId":turn,"source":source,"input":budget.input,"cached":budget.cached,"output":budget.output}),
+            json!({"turnId":turn,"source":source,"input":budget.input,"cached":budget.cached,"output":budget.output,"estimatedCostUsd":cost}),
         )?;
         tx.commit()?;
+        let budget_result = personal::check_budget(&db, task);
         self.changed();
-        Ok(())
+        budget_result
     }
     fn workspace_lock(&self) -> Result<MutexGuard<'_, ()>> {
         self.workspace_lock
@@ -445,6 +464,9 @@ impl Core {
     }
 
     fn seed_engine_profiles(db: &Connection, home: &Path) -> Result<()> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let Some(node) = find_executable("node.exe").or_else(|| {
             Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")).filter(|path| path.is_file())
         }) else {
@@ -593,6 +615,8 @@ impl Core {
             }
         }
         for path in files {
+            #[cfg(target_os = "linux")]
+            linux::native_path(&path)?;
             let mut file = File::open(&path)
                 .with_context(|| format!("无法打开程序组件 {}", path.display()))?;
             hash.update(file.metadata()?.len().to_le_bytes());
@@ -734,12 +758,17 @@ impl Core {
             Some(cli) => {
                 let cli = PathBuf::from(cli);
                 (
-                    find_executable("node.exe").filter(|_| cli.is_absolute() && cli.is_file()),
+                    find_executable(if cfg!(windows) { "node.exe" } else { "node" })
+                        .filter(|_| cli.is_absolute() && cli.is_file()),
                     vec![cli.to_string_lossy().into_owned()],
                 )
             }
             None => (
-                find_any(&["npx.exe", "npx.cmd"]),
+                if cfg!(windows) {
+                    find_any(&["npx.exe", "npx.cmd"])
+                } else {
+                    find_executable("npx")
+                },
                 vec!["-y".into(), "@playwright/mcp@0.0.82".into()],
             ),
         };
@@ -751,7 +780,7 @@ impl Core {
             McpTemplate {
                 preset: "serena".into(),
                 name: "Serena".into(),
-                command: find_executable("uvx.exe"),
+                command: find_executable(if cfg!(windows) { "uvx.exe" } else { "uvx" }),
                 args: vec![
                     "--no-config".into(),
                     "--from".into(),
@@ -1015,8 +1044,17 @@ impl Core {
 
     pub fn register(&self, path: &Path) -> Result<String> {
         let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?);
+        #[cfg(target_os = "linux")]
+        {
+            linux::native_path(&root)?;
+            linux::native_path(Path::new(&git(
+                &root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?))?;
+        }
+        let environment = if cfg!(windows) { "windows" } else { "wsl" };
         let name = root.file_name().context("无效 Git 目录")?.to_string_lossy();
-        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at) VALUES(?1,?2,?3,'windows','HEAD',?4) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id",params![id(),name,root.to_string_lossy(),now()],|row|row.get(0))?;
+        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id",params![id(),name,root.to_string_lossy(),environment,now()],|row|row.get(0))?;
         self.changed();
         Ok(repo)
     }
@@ -1119,12 +1157,13 @@ impl Core {
         drop(db);
         let entry = active.remove(task).context("任务未运行")?;
         drop(active);
+        drop(entry.pending);
         self.changed();
         if let Some(child) = entry.mcp {
             let mut child = child
                 .lock()
                 .map_err(|_| anyhow::anyhow!("MCP 进程锁异常"))?;
-            let _ = child.kill();
+            let _ = workspace::terminate(&mut child);
             child.wait()?;
         }
         if let Some(mut work) = entry.work {
@@ -1220,6 +1259,9 @@ impl Core {
                 } else {
                     "deny"
                 };
+                if choice == "deny" {
+                    entry.retry = None;
+                }
                 if granted {
                     append(
                         &tx,
@@ -1310,6 +1352,9 @@ impl Core {
             }
             transition(&tx, task, "WORKING", "审批已处理")?;
             tx.commit()?;
+            if choice == "deny" {
+                entry.retry = None;
+            }
             entry.pending.take().context("审批已处理")?
         };
         self.changed();
@@ -1320,8 +1365,13 @@ impl Core {
     }
 
     pub fn prompt(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
-        ensure!(!text.trim().is_empty(), "消息不能为空");
         let _guard = self.workspace_lock()?;
+        self.prompt_locked(task, text)
+    }
+
+    fn prompt_locked(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        personal::check_budget(&*self.db()?, task)?;
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.active()?.contains_key(task), "任务正在运行");
@@ -1438,7 +1488,7 @@ impl Core {
         entry.queued.push(self, task, text.trim())
     }
 
-    fn complete(&self, task: &str, turn: &str) -> Result<Option<String>> {
+    fn complete(self: &Arc<Self>, task: &str, turn: &str) -> Result<Option<String>> {
         let _guard = self.workspace_lock()?;
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务已停止")?;
@@ -1458,10 +1508,24 @@ impl Core {
             return Ok(Some(entry.turn.clone()));
         }
         self.state(task, "READY_FOR_REVIEW", "回复完成")?;
+        let retry = entry.retry.take();
         let work = active.remove(task).and_then(|entry| entry.work);
         drop(active);
         if let Some(mut work) = work {
             work.cancel();
+        }
+        if let Some(tier) = retry {
+            let core = self.clone();
+            let key = task.to_owned();
+            std::thread::spawn(move || {
+                if let Err(error) = verify(core.clone(), key.clone(), tier) {
+                    if let Err(record) =
+                        core.event(&key, "verify.error", json!({"reason":error.to_string()}))
+                    {
+                        eprintln!("无法记录复验失败：{record}");
+                    }
+                }
+            });
         }
         Ok(None)
     }
@@ -1585,7 +1649,7 @@ impl Core {
         let key = id()[..8].to_owned();
         let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let (path, branch, mode, exec) = if managed {
-            let target = self.home.join("wt").join(&key);
+            let target = workspace::safe_path(&self.home, &format!("wt/{key}"))?;
             ensure!(
                 !target.try_exists()? && target.to_string_lossy().len() < 100,
                 "工作树路径过长或已存在"
@@ -1648,7 +1712,7 @@ impl Core {
         ensure!(task.path.try_exists()?, "工作树目录已丢失");
         ensure!(
             task.path == self.home.join("wt").join(&task.id)
-                && task.path.symlink_metadata()?.file_attributes() & 0x400 == 0,
+                && !workspace::linked(&task.path.symlink_metadata()?),
             "无法确认工作树归属"
         );
         let root = self.repo(&task.repo)?.root;
@@ -1796,6 +1860,7 @@ impl Core {
         Ok(reference)
     }
 
+    #[cfg(windows)]
     pub fn terminal_open(self: &Arc<Self>, key: &str, rows: u16, cols: u16) -> Result<u32> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
@@ -1825,6 +1890,7 @@ impl Core {
         Ok(pid)
     }
 
+    #[cfg(windows)]
     pub fn terminal_write(&self, key: &str, bytes: &[u8]) -> Result<()> {
         self.terminals
             .lock()
@@ -1834,6 +1900,7 @@ impl Core {
             .write(bytes)
     }
 
+    #[cfg(windows)]
     pub fn terminal_resize(&self, key: &str, rows: u16, cols: u16) -> Result<()> {
         self.terminals
             .lock()
@@ -1843,6 +1910,7 @@ impl Core {
             .resize(rows, cols)
     }
 
+    #[cfg(windows)]
     pub fn terminal_snapshot(&self, key: &str) -> Result<String> {
         self.terminals
             .lock()
@@ -1852,6 +1920,7 @@ impl Core {
             .snapshot()
     }
 
+    #[cfg(windows)]
     pub fn terminal_size(&self, key: &str) -> Result<(u16, u16)> {
         self.terminals
             .lock()
@@ -1861,6 +1930,12 @@ impl Core {
             .size()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn terminal_close(&self, _key: &str, _reason: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(windows)]
     pub fn terminal_close(&self, key: &str, reason: &str) -> Result<bool> {
         let terminal = self
             .terminals
@@ -1927,7 +2002,7 @@ fn find_any(names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|name| find_executable(name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::{

@@ -1,18 +1,48 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     collections::BTreeMap,
     fs,
     net::TcpListener,
-    os::windows::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(unix)]
+    {
+        meta.is_symlink()
+    }
+}
+
+pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        child.kill()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if child.try_wait()?.is_none()
+            && unsafe { libc::kill(child.id() as i32, libc::SIGTERM) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip)]
+    pub(crate) hooks: BTreeMap<String, String>,
     worktree: Worktree,
     isolation: Isolation,
     #[serde(rename = "mcpServers")]
@@ -74,10 +104,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         if !path.try_exists()? {
             continue;
         }
-        ensure!(
-            path.symlink_metadata()?.file_attributes() & 0x400 == 0,
-            "配置不允许使用链接"
-        );
+        ensure!(!linked(&path.symlink_metadata()?), "配置不允许使用链接");
         let bytes = fs::read(path)?;
         hash.update(format!("{}:{name}{}:", name.len(), bytes.len()));
         hash.update(&bytes);
@@ -86,7 +113,26 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
             merge(&mut raw, value);
         }
     }
-    let config: Config = serde_yaml::from_value(raw)?;
+    let mut config: Config = serde_yaml::from_value(raw)?;
+    for event in ["PreTaskExec", "PostTaskExec"] {
+        let relative = format!(".vela/hooks/{event}");
+        let path = safe_path(root, &relative)?;
+        if path.try_exists()? {
+            ensure!(
+                path.is_file() && path.metadata()?.len() <= 8192,
+                "钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"
+            );
+            let text = fs::read_to_string(path)?;
+            let command = text.trim();
+            ensure!(
+                !command.is_empty() && !command.contains(['\r', '\n', '\0']),
+                "钩子只接受一行命令：{relative}"
+            );
+            hash.update(format!("{}:{relative}{}:", relative.len(), text.len()));
+            hash.update(text.as_bytes());
+            config.hooks.insert(event.into(), command.into());
+        }
+    }
     for key in config
         .isolation
         .ports
@@ -133,10 +179,7 @@ pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
         );
         path.push(part);
         match path.symlink_metadata() {
-            Ok(meta) => ensure!(
-                meta.file_attributes() & 0x400 == 0,
-                "拒绝链接路径：{relative}"
-            ),
+            Ok(meta) => ensure!(!linked(&meta), "拒绝链接路径：{relative}"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
@@ -203,7 +246,10 @@ impl Config {
             let to = safe_path(path, name)?;
             if from.is_dir() && !to.try_exists()? {
                 fs::create_dir_all(to.parent().context("无效共享目录")?)?;
+                #[cfg(windows)]
                 junction::create(from, to)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(from, to)?;
             }
         }
         Ok(())
@@ -225,6 +271,7 @@ pub(crate) fn binary(name: &str) -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(name))
 }
 
+#[cfg(windows)]
 pub fn helper() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("VELA_NATIVE_HELPER") {
         return Ok(path.into());
@@ -243,12 +290,21 @@ pub fn helper() -> Result<PathBuf> {
 }
 
 pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
+    #[cfg(windows)]
     let mut child = Command::new(helper()?);
+    #[cfg(windows)]
+    child.creation_flags(0x08000000);
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        crate::linux::native_path(cwd)?;
+        let mut command = Command::new(crate::linux::executable()?);
+        command.arg("--job");
+        command
+    };
     child
         .arg(mode)
         .arg(std::process::id().to_string())
         .current_dir(cwd)
-        .creation_flags(0x08000000)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
         .env("PYTHONUTF8", "1")
@@ -259,24 +315,28 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
 
 pub fn job_exec(cwd: &Path, program: &Path, args: &[String]) -> Result<Command> {
     ensure!(program.is_absolute() && program.is_file(), "适配器路径无效");
-    let extension = program
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if extension == "cmd" || extension == "bat" {
-        let mut line = batch_arg(&program.to_string_lossy())?;
-        for arg in args {
-            line.push(' ');
-            line.push_str(&batch_arg(arg)?);
+    #[cfg(target_os = "linux")]
+    crate::linux::native_path(program)?;
+    #[cfg(windows)]
+    {
+        let extension = program
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if extension == "cmd" || extension == "bat" {
+            let mut line = batch_arg(&program.to_string_lossy())?;
+            for arg in args {
+                line.push(' ');
+                line.push_str(&batch_arg(arg)?);
+            }
+            let mut command = job(cwd, "shell")?;
+            command.arg(line);
+            return Ok(command);
         }
-        let mut command = job(cwd, "shell")?;
-        command.arg(line);
-        return Ok(command);
-    }
-    if extension == "ps1" {
-        let mut command = job(cwd, "run")?;
-        command
+        if extension == "ps1" {
+            let mut command = job(cwd, "run")?;
+            command
             .arg(
                 Path::new(&std::env::var_os("SystemRoot").context("缺少 SystemRoot")?)
                     .join("System32")
@@ -288,13 +348,15 @@ pub fn job_exec(cwd: &Path, program: &Path, args: &[String]) -> Result<Command> 
             .env("VELA_ADAPTER_ARGS", serde_json::to_string(args)?)
             .args(["-NoProfile", "-NonInteractive", "-Command",
                 "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false); $values=@(ConvertFrom-Json -InputObject $env:VELA_ADAPTER_ARGS); & $env:VELA_ADAPTER_SCRIPT @values; if ($LASTEXITCODE) { exit $LASTEXITCODE }"]);
-        return Ok(command);
+            return Ok(command);
+        }
     }
     let mut command = job(cwd, "run")?;
     command.arg(program).args(args);
     Ok(command)
 }
 
+#[cfg(windows)]
 fn batch_arg(value: &str) -> Result<String> {
     ensure!(
         !value.contains(['\r', '\n', '"', '%', '!', '&', '|', '^', '<', '>', '(', ')']),
@@ -393,7 +455,24 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])
 }
 
-#[derive(Clone)]
+pub(crate) fn changed_files(task: &crate::Task) -> Result<Vec<String>> {
+    let dir = index_directory(&task.path)?;
+    let temp = dir.path().join("index");
+    let run = |args: &[&str]| git_env(&task.path, args, Some(&temp));
+    run(&["read-tree", "HEAD"])?;
+    run(&["add", "-N", "--all"])?;
+    let files = run(&[
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        &task.base,
+        "--",
+    ])?;
+    Ok(files.split_terminator('\0').map(String::from).collect())
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CommitPreview {
     pub task: String,
     pub diff: String,

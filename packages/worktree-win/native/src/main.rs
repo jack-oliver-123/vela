@@ -349,6 +349,7 @@ fn doctor() -> i32 {
             credential_probe().map(|_| "read/write/delete".into()),
         ),
         ("Job Object", Ok("kill-on-close".into())),
+        ("WSL2", wsl_check()),
         ("ACP profiles", acp),
         ("MCP profiles", mcp),
         ("MCP runtimes", mcp_runtimes()),
@@ -369,6 +370,24 @@ fn doctor() -> i32 {
 }
 
 type CheckResult = std::result::Result<String, Box<dyn std::error::Error>>;
+
+fn wsl_check() -> CheckResult {
+    let output = Command::new(std::env::current_exe()?.with_file_name("vela.exe"))
+        .arg("--wsl-doctor")
+        .output()?;
+    if !output.status.success() {
+        return Err(check_err(
+            String::from_utf8_lossy(&output.stderr)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        ));
+    }
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .collect::<Vec<_>>()
+        .join("; "))
+}
 
 fn profile_checks() -> (CheckResult, CheckResult) {
     let Ok(exe) = std::env::current_exe().map(|path| path.with_file_name("vela.exe")) else {

@@ -4,7 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    v_flex, Icon, Sizable as _,
+    v_flex, Icon, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use vela_core::bridge::{self, Endpoint};
 use vela_core::{Approval, Core, Engine, Event, McpServer, Repository, Task};
 
 const INK: u32 = 0x1F1E1C;
@@ -28,6 +29,37 @@ const BLUE: u32 = 0x4F46E5;
 const GREEN: u32 = 0x059669;
 const CYAN: u32 = 0x0891B2;
 const RED: u32 = 0xE11D48;
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rgb(color: u32) -> Rgba {
+    gpui_kit::rgb(if DARK.get() {
+        match color {
+            INK => 0xF2F1EE,
+            SECONDARY => 0xC8C5BE,
+            MUTED => 0xB3AFA6,
+            HAIRLINE => 0x44413C,
+            SIDEBAR | 0xFAFAF9 => 0x252422,
+            SUBTLE | 0xECEAE6 => 0x34322F,
+            0xFFFFFF => 0x1B1A19,
+            APPROVAL_BG | 0xFFF4DD => 0x423521,
+            APPROVAL_BORDER => 0x806031,
+            AMBER => 0xF5B765,
+            BLUE => 0xABA5FF,
+            CYAN => 0x71D6E4,
+            GREEN | 0x166534 => 0x72D6AB,
+            0xECFDF5 | 0xF0FDF4 => 0x193B2D,
+            RED | 0x9F1239 | 0xA61B3B => 0xFF98A9,
+            0xF5C2CC => 0x80434F,
+            0xFFF1F2 | 0xFFF7F8 => 0x40252A,
+            _ => color,
+        }
+    } else {
+        color
+    })
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -57,6 +89,10 @@ enum RowKind {
     },
     Verify {
         key: String,
+        run: String,
+        step: u64,
+        files: Vec<String>,
+        exit: Option<i64>,
         name: String,
         status: String,
         duration: u64,
@@ -160,6 +196,8 @@ impl TaskProjection {
 }
 
 struct Draft {
+    evidence: Option<Preview>,
+    html: Option<tempfile::NamedTempFile>,
     prompt: Entity<TextareaState>,
     comment: Entity<InputState>,
     terminal: Entity<InputState>,
@@ -169,9 +207,16 @@ struct Draft {
     selected_line: Option<(String, u32)>,
 }
 
+enum Preview {
+    Text(String),
+    Picture(Arc<Image>),
+}
+
 impl Draft {
     fn new(window: &mut Window, cx: &mut Context<VelaApp>) -> Self {
         Self {
+            evidence: None,
+            html: None,
             prompt: cx.new(|cx| {
                 TextareaState::new(window, cx).placeholder("随便问 — @ 引用文件，/ 使用命令")
             }),
@@ -185,10 +230,33 @@ impl Draft {
     }
 }
 
+struct Environment {
+    core: Arc<Endpoint>,
+    draft: Draft,
+    drafts: HashMap<String, Draft>,
+    selected: Option<String>,
+    repo: Option<String>,
+}
+
+struct MemoryEditor {
+    task: String,
+    project: bool,
+    enabled: bool,
+    original: String,
+    input: Entity<TextareaState>,
+}
+
 pub struct VelaApp {
-    core: Arc<Core>,
+    core: Arc<Endpoint>,
+    environment: String,
+    environments: HashMap<String, Environment>,
+    distros: Vec<String>,
+    connecting: bool,
+    templates: Vec<vela_core::McpTemplate>,
     desktop: Option<Desktop>,
     show_commands: bool,
+    today: Option<String>,
+    memory: Option<MemoryEditor>,
     screen: Screen,
     repos: Vec<Repository>,
     tasks: Vec<Task>,
@@ -235,9 +303,16 @@ impl VelaApp {
             Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
         };
         let mut this = Self {
-            core,
+            core: Arc::new(Endpoint::Local(core)),
+            environment: String::new(),
+            environments: HashMap::new(),
+            distros: Vec::new(),
+            connecting: false,
+            templates: vec![],
             desktop,
             show_commands: false,
+            today: None,
+            memory: None,
             screen: Screen::Vela,
             repos: vec![],
             tasks: vec![],
@@ -280,20 +355,219 @@ impl VelaApp {
         this
     }
 
+    fn environment_name(&self) -> String {
+        if self.environment.is_empty() {
+            "Windows 本地".into()
+        } else {
+            format!("WSL · {}", self.environment)
+        }
+    }
+
+    fn theme(&mut self, cx: &mut Context<Self>) {
+        DARK.set(!DARK.get());
+        Theme::change(
+            if DARK.get() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        Theme::update(cx, |theme| {
+            theme.background = rgb(0xFFFFFF).into();
+            theme.foreground = rgb(INK).into();
+            theme.border = rgb(HAIRLINE).into();
+            theme.input = rgb(HAIRLINE).into();
+            theme.muted = rgb(SIDEBAR).into();
+            theme.muted_foreground = rgb(SECONDARY).into();
+            theme.title_bar = rgb(0xFAFAF9).into();
+        });
+        cx.notify();
+    }
+
+    fn open_today(&mut self, cx: &mut Context<Self>) {
+        match self.core.today() {
+            Ok(report) => {
+                self.show_commands = true;
+                self.today = Some(report);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn edit_memory(&mut self, project: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task() else {
+            return;
+        };
+        let result = (|| {
+            let original = self.core.memory(&task.id, project)?;
+            let enabled = self.core.memory_enabled(&task.id)?;
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            input.update(cx, |state, cx| {
+                state.set_value(original.clone(), window, cx)
+            });
+            anyhow::Ok(MemoryEditor {
+                task: task.id,
+                project,
+                original,
+                input,
+                enabled,
+            })
+        })();
+        match result {
+            Ok(editor) => self.memory = Some(editor),
+            Err(error) => self.error = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn list_distros(&mut self, cx: &mut Context<Self>) {
+        let scan = cx
+            .background_executor()
+            .spawn(async { bridge::distributions() });
+        cx.spawn(async move |this, cx| {
+            let result = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(names) if !names.is_empty() => this.distros = names,
+                    Ok(_) => this.error = "未找到用户 WSL 发行版".into(),
+                    Err(error) => this.error = format!("{error:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting || (self.environment == name && !self.core.disconnected()) {
+            return;
+        }
+        self.connecting = true;
+        let saved = self.environments.get(&name).map(|env| env.core.clone());
+        let target = name.clone();
+        let connect = cx.background_executor().spawn(async move {
+            let core = match saved {
+                Some(core) if core.revision().is_ok() => core,
+                _ => Arc::new(bridge::connect(&target)?),
+            };
+            core.tasks()?;
+            core.repositories()?;
+            anyhow::Ok(core)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = connect.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.connecting = false;
+                this.show_commands = false;
+                this.today = None;
+                this.memory = None;
+                let core = match result {
+                    Ok(core) => core,
+                    Err(error) => {
+                        this.error =
+                            format!("切换失败，仍在 {}：{error:#}", this.environment_name());
+                        cx.notify();
+                        return;
+                    }
+                };
+                if name == this.environment {
+                    this.core = core;
+                    this.error.clear();
+                    this.projection = TaskProjection::default();
+                    this.diff_seq = -1;
+                    this.reload(cx);
+                    cx.notify();
+                    return;
+                }
+                let next = this
+                    .environments
+                    .remove(&name)
+                    .unwrap_or_else(|| Environment {
+                        core: core.clone(),
+                        draft: Draft::new(window, cx),
+                        drafts: HashMap::new(),
+                        selected: None,
+                        repo: None,
+                    });
+                this.environments.insert(
+                    std::mem::replace(&mut this.environment, name),
+                    Environment {
+                        core: std::mem::replace(&mut this.core, core),
+                        draft: std::mem::replace(&mut this.draft, next.draft),
+                        drafts: std::mem::replace(&mut this.saved_drafts, next.drafts),
+                        selected: std::mem::replace(&mut this.selected_task, next.selected),
+                        repo: std::mem::replace(&mut this.selected_repo, next.repo),
+                    },
+                );
+                this.projection = TaskProjection::default();
+                this.tasks.clear();
+                this.repos.clear();
+                this.engines.clear();
+                this.mcps.clear();
+                this.templates.clear();
+                this.error.clear();
+                this.trusted = false;
+                this.trust_hash.clear();
+                this.selected_engine = vela_core::kernel::ENGINE_ID.into();
+                this.screen = Screen::Vela;
+                this.right_tab = 0;
+                this.diff_lines = Arc::default();
+                this.diff_seq = -1;
+                this.terminal_text.clear();
+                this.show_new_task = false;
+                this.show_repo = false;
+                for input in [&this.title, &this.engine_args, &this.engine_name] {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                let local = this.environment.is_empty();
+                this.path = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(if local {
+                        r"C:\Code\project"
+                    } else {
+                        "/home/user/project"
+                    })
+                });
+                this.engine_command = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(if local {
+                        r"C:\Tools\adapter.exe"
+                    } else {
+                        "/usr/bin/adapter"
+                    })
+                });
+                this.subscribe_terminal(window, cx);
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         if let Some(desktop) = &mut self.desktop {
             for action in desktop.actions() {
                 self.command(action, cx);
             }
         }
-        let revision = self.core.revision();
-        if self.projection.due(revision, Instant::now()) {
+        if self.projection.retry.is_some() && !self.projection.due(0, Instant::now()) {
+            return;
+        }
+        if self.core.revision().map_or(true, |revision| {
+            self.projection.due(revision, Instant::now())
+        }) {
             self.reload(cx);
             cx.notify();
         }
         if let Some(task) = self.task() {
             if task.terminal_open {
-                match self.core.terminal_snapshot(&task.id) {
+                match self
+                    .core
+                    .windows()
+                    .and_then(|core| core.terminal_snapshot(&task.id))
+                {
                     Ok(text) if text != self.terminal_text => {
                         self.terminal_text = text;
                         cx.notify();
@@ -306,6 +580,13 @@ impl VelaApp {
     }
 
     fn command(&mut self, action: DesktopAction, cx: &mut Context<Self>) {
+        if action == DesktopAction::Theme {
+            self.theme(cx);
+            return;
+        }
+        if self.memory.is_some() && self.show_commands && action != DesktopAction::Quit {
+            return;
+        }
         self.show_commands = false;
         match action {
             DesktopAction::Quit => {
@@ -314,8 +595,12 @@ impl VelaApp {
                 return;
             }
             DesktopAction::Restore => {}
+            DesktopAction::Today if !self.show_new_task && !self.show_repo => self.open_today(cx),
+            DesktopAction::Today | DesktopAction::Theme => {}
             DesktopAction::Palette => {
                 if !self.show_new_task && !self.show_repo {
+                    self.today = None;
+                    self.memory = None;
                     self.show_commands = true;
                 }
             }
@@ -359,16 +644,23 @@ impl VelaApp {
     }
 
     fn reload(&mut self, _cx: &mut Context<Self>) {
-        let revision = self.core.revision();
-        let result = self.sync();
+        let mut revision = self.projection.last_revision;
+        let result = self.core.revision().and_then(|current| {
+            revision = current;
+            self.sync()
+        });
         self.projection.finish(revision, Instant::now(), &result);
     }
 
     fn sync(&mut self) -> anyhow::Result<()> {
+        if self.today.is_some() {
+            self.today = Some(self.core.today()?);
+        }
         let repos = self.core.repositories()?;
         let tasks = self.core.tasks()?;
         self.engines = self.core.engines()?;
         self.mcps = self.core.mcp_servers()?;
+        self.templates = self.core.mcp_templates()?;
         if !self
             .engines
             .iter()
@@ -475,7 +767,11 @@ impl VelaApp {
         }
         let mut bytes = text.into_bytes();
         bytes.push(b'\r');
-        match self.core.terminal_write(&task.id, &bytes) {
+        match self
+            .core
+            .windows()
+            .and_then(|core| core.terminal_write(&task.id, &bytes))
+        {
             Ok(()) => {
                 self.draft
                     .terminal
@@ -491,7 +787,11 @@ impl VelaApp {
         let Some(task) = self.task() else {
             return;
         };
-        match self.core.terminal_open(&task.id, 30, 120) {
+        match self
+            .core
+            .windows()
+            .and_then(|core| core.terminal_open(&task.id, 30, 120))
+        {
             Ok(_) => {
                 self.error.clear();
                 self.terminal_text.clear();
@@ -506,7 +806,11 @@ impl VelaApp {
         let Some(task) = self.task() else {
             return;
         };
-        match self.core.terminal_close(&task.id, "用户关闭") {
+        match self
+            .core
+            .windows()
+            .and_then(|core| core.terminal_close(&task.id, "用户关闭"))
+        {
             Ok(_) => self.terminal_text.clear(),
             Err(error) => self.error = error.to_string(),
         }
@@ -705,13 +1009,7 @@ impl VelaApp {
     }
 
     fn add_mcp_template(&mut self, preset: &str, cx: &mut Context<Self>) {
-        let template = self
-            .core
-            .mcp_templates()
-            .into_iter()
-            .find(|template| template.preset == preset)
-            .unwrap();
-        match self.core.add_mcp_template(&template.preset) {
+        match self.core.add_mcp_template(preset) {
             Ok(_) => {
                 self.error.clear();
                 self.reload(cx);
@@ -781,7 +1079,7 @@ impl VelaApp {
         let tier = tier.to_owned();
         let execution = cx
             .background_executor()
-            .spawn(async move { vela_core::verify(core, id, tier) });
+            .spawn(async move { core.verify(id, tier) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = execution.await {
                 let _ = this.update(cx, |this, cx| {
@@ -894,6 +1192,15 @@ impl VelaApp {
                     .child(title),
             )
             .child(
+                Button::new("environment")
+                    .small()
+                    .label(self.environment_name())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command(DesktopAction::Palette, cx);
+                        this.list_distros(cx);
+                    })),
+            )
+            .child(
                 div()
                     .id("commands")
                     .cursor_pointer()
@@ -945,6 +1252,13 @@ impl VelaApp {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (color, status) = if self.core.disconnected() {
+            (RED, "已断开 · 重选发行版连接")
+        } else if self.projection.retry.is_some() {
+            (AMBER, "同步失败")
+        } else {
+            (GREEN, "已连接")
+        };
         let vela_active = self.screen != Screen::Agents;
         let agents_active = self.screen == Screen::Agents;
         let mut list = v_flex()
@@ -1034,7 +1348,13 @@ impl VelaApp {
                             .gap(px(6.))
                             .text_size(px(13.))
                             .text_color(rgb(INK))
-                            .child("Windows 本地")
+                            .id("sidebar-environment")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(DesktopAction::Palette, cx);
+                                this.list_distros(cx);
+                            }))
+                            .child(self.environment_name())
                             .child(
                                 Icon::new(IconName::ChevronDown)
                                     .with_size(px(13.))
@@ -1060,12 +1380,12 @@ impl VelaApp {
                     .border_color(rgb(HAIRLINE))
                     .items_center()
                     .gap(px(7.))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(MUTED))
-                            .child(format!("v{} · 已连接", vela_core::VERSION)),
+                            .child(format!("v{} · {status}", vela_core::VERSION)),
                     ),
             )
     }
@@ -1973,66 +2293,71 @@ impl VelaApp {
 
     fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.task().is_some_and(|task| task.terminal_open);
-        let mut panel = v_flex().flex_1().min_h_0().p(px(16.)).gap(px(8.)).child(
-            h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(SECONDARY))
-                        .child("任务终端 · Job Object 托管"),
-                )
-                .child(div().ml_auto())
-                .when(open, |row| {
-                    row.child(
-                        Button::new("terminal-ctrlc")
-                            .outline()
-                            .small()
-                            .label("Ctrl+C")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(task) = this.task() {
-                                    if let Err(error) = this.core.terminal_write(&task.id, b"\x03")
-                                    {
-                                        this.error = error.to_string();
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    )
+        let mut panel =
+            v_flex().flex_1().min_h_0().p(px(16.)).gap(px(8.)).child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
                     .child(
-                        Button::new("terminal-clear")
-                            .outline()
-                            .small()
-                            .label("清屏")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(task) = this.task() {
-                                    if let Err(error) = this.core.terminal_write(&task.id, b"cls\r")
-                                    {
-                                        this.error = error.to_string();
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(SECONDARY))
+                            .child("任务终端 · Job Object 托管"),
+                    )
+                    .child(div().ml_auto())
+                    .when(open, |row| {
+                        row.child(
+                            Button::new("terminal-ctrlc")
+                                .outline()
+                                .small()
+                                .label("Ctrl+C")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(task) = this.task() {
+                                        if let Err(error) = this
+                                            .core
+                                            .windows()
+                                            .and_then(|core| core.terminal_write(&task.id, b"\x03"))
+                                        {
+                                            this.error = error.to_string();
+                                        }
                                     }
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("terminal-close")
-                            .outline()
-                            .small()
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, _, cx| this.terminal_close(cx))),
-                    )
-                })
-                .when(!open, |row| {
-                    row.child(
-                        Button::new("terminal-open")
-                            .primary()
-                            .small()
-                            .label("打开终端")
-                            .on_click(cx.listener(|this, _, _, cx| this.terminal_open(cx))),
-                    )
-                }),
-        );
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("terminal-clear")
+                                .outline()
+                                .small()
+                                .label("清屏")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(task) = this.task() {
+                                        if let Err(error) = this.core.windows().and_then(|core| {
+                                            core.terminal_write(&task.id, b"cls\r")
+                                        }) {
+                                            this.error = error.to_string();
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("terminal-close")
+                                .outline()
+                                .small()
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| this.terminal_close(cx))),
+                        )
+                    })
+                    .when(!open, |row| {
+                        row.child(
+                            Button::new("terminal-open")
+                                .primary()
+                                .small()
+                                .label("打开终端")
+                                .on_click(cx.listener(|this, _, _, cx| this.terminal_open(cx))),
+                        )
+                    }),
+            );
         if open {
             panel = panel
                 .child(
@@ -2085,12 +2410,65 @@ impl VelaApp {
         panel
     }
 
+    fn preview_evidence(
+        &mut self,
+        run: &str,
+        step: u64,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use base64::Engine as _;
+        use std::io::Write;
+        let Some(task) = self.task() else {
+            return Ok(());
+        };
+        let encoded = self.core.evidence(&task.id, run, step, name)?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+        let extension = name
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let picture = match extension.as_str() {
+            "png" => Some(ImageFormat::Png),
+            "jpeg" | "jpg" => Some(ImageFormat::Jpeg),
+            "webp" => Some(ImageFormat::Webp),
+            _ => None,
+        };
+        self.draft.evidence = Some(if let Some(format) = picture {
+            Preview::Picture(Arc::new(Image::from_bytes(format, bytes)))
+        } else if matches!(extension.as_str(), "html" | "htm") {
+            let mut file = tempfile::Builder::new().suffix(".html").tempfile()?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            let url = url::Url::from_file_path(file.path())
+                .map_err(|_| anyhow::anyhow!("预览路径无效"))?;
+            cx.open_url(url.as_str());
+            self.draft.html = Some(file);
+            Preview::Text(format!("已交给外部浏览器：{name}"))
+        } else {
+            let limit = bytes.len().min(65536);
+            let text = String::from_utf8_lossy(&bytes[..limit]);
+            let note = if limit < bytes.len() {
+                " · 仅显示前 64 KiB"
+            } else {
+                ""
+            };
+            Preview::Text(format!("{name}{note}\n{text}"))
+        });
+        Ok(())
+    }
+
     fn verify_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let results = self
             .rows()
             .iter()
             .filter_map(|row| {
                 if let RowKind::Verify {
+                    run,
+                    step,
+                    files,
+                    exit,
                     name,
                     status,
                     duration,
@@ -2098,7 +2476,16 @@ impl VelaApp {
                     ..
                 } = &row.kind
                 {
-                    Some((name.clone(), status.clone(), *duration, log.clone()))
+                    Some((
+                        name.clone(),
+                        status.clone(),
+                        *duration,
+                        log.clone(),
+                        run.clone(),
+                        *step,
+                        files.clone(),
+                        *exit,
+                    ))
                 } else {
                     None
                 }
@@ -2149,7 +2536,61 @@ impl VelaApp {
                     .child("尚未运行验收。结果与证据只显示真实执行记录。"),
             );
         }
-        for (name, status, duration, log) in results {
+        if let Some(preview) = &self.draft.evidence {
+            panel = panel.child(
+                Button::new("close-evidence")
+                    .small()
+                    .label("收起证据")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.evidence = None;
+                        cx.notify();
+                    })),
+            );
+            panel = match preview {
+                Preview::Picture(image) => panel.child(
+                    img(image.clone())
+                        .w_full()
+                        .h(px(270.))
+                        .object_fit(ObjectFit::Contain),
+                ),
+                Preview::Text(text) => panel.child(
+                    div()
+                        .id("evidence-text")
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .text_size(px(12.))
+                        .child(text.clone()),
+                ),
+            };
+        }
+        if let Some((_, _, _, _, run, _, _, _)) = results.last() {
+            if results
+                .iter()
+                .any(|item| item.4 == *run && item.1 == "failed" && item.7.is_some())
+                && self.task().is_some_and(|task| task.state == "NEEDS_YOU")
+            {
+                let run = run.clone();
+                panel = panel.child(
+                    Button::new("repair")
+                        .small()
+                        .outline()
+                        .label("发送失败日志摘要给 Agent，修复并复验一次")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(task) = this.task() {
+                                if let Err(error) = this.core.repair(&task.id, &run) {
+                                    this.error = error.to_string();
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        for (name, status, duration, log, run, step, files, exit) in results.into_iter().rev() {
+            let empty = !files.iter().any(|path| path.starts_with("artifacts/"));
+            let code = exit
+                .map(|code| format!(" · 退出码 {code}"))
+                .unwrap_or_default();
             panel = panel.child(
                 v_flex()
                     .rounded(px(9.))
@@ -2164,7 +2605,7 @@ impl VelaApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(verify_status(&status).0)
                             .child(verify_status(&status).1)
-                            .child(name)
+                            .child(format!("{name}{code}"))
                             .child(
                                 div()
                                     .ml_auto()
@@ -2173,10 +2614,40 @@ impl VelaApp {
                                     .child(format!("{duration}ms")),
                             ),
                     )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "轮次 {} · 步骤 {}{}",
+                                run.chars().take(8).collect::<String>(),
+                                step + 1,
+                                if empty { " · 暂无附加证据" } else { "" }
+                            )),
+                    )
+                    .children(files.into_iter().enumerate().map(|(index, path)| {
+                        let round = run.clone();
+                        let html =
+                            matches!(path.to_lowercase().rsplit('.').next(), Some("htm" | "html"));
+                        let label = if html {
+                            format!("外部浏览器打开（仅限可信页面） · {path}")
+                        } else {
+                            path.clone()
+                        };
+                        Button::new(format!("evidence-{run}-{step}-{index}"))
+                            .small()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = this.preview_evidence(&round, step, &path, cx) {
+                                    this.error = error.to_string();
+                                }
+                                cx.notify();
+                            }))
+                    }))
                     .when(!log.is_empty(), |this| {
                         this.child(
                             div()
-                                .id("verify-log")
+                                .id(SharedString::from(format!("verify-log-{run}-{step}")))
                                 .max_h(px(160.))
                                 .overflow_y_scroll()
                                 .rounded(px(6.))
@@ -2286,7 +2757,7 @@ impl VelaApp {
                 .text_color(rgb(MUTED))
                 .child("MCP · 按仓库启用，工具调用经 Vela 审批"),
         );
-        for template in self.core.mcp_templates() {
+        for template in &self.templates {
             let preset = template.preset.clone();
             let label = if template.command.is_some() {
                 format!("添加 {}", template.name)
@@ -2310,7 +2781,7 @@ impl VelaApp {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(MUTED))
-                            .child(template.note),
+                            .child(template.note.clone()),
                     ),
             );
         }
@@ -2350,15 +2821,199 @@ impl VelaApp {
         picker
     }
 
-    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.show_commands && !self.show_new_task && !self.show_repo {
-            return None;
-        }
-        let (title, body) = if self.show_commands {
+    fn palette(&self, cx: &mut Context<Self>) -> (&'static str, AnyElement) {
+        if let Some(today) = &self.today {
+            (
+                "个人工作台",
+                v_flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("today-lines")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .text_size(px(12.))
+                            .child(today.clone()),
+                    )
+                    .child(
+                        Button::new("today-done")
+                            .small()
+                            .label("返回命令")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.today = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(editor) = &self.memory {
+            let title = if editor.project {
+                "项目记忆 · INDEX.md"
+            } else {
+                "个人记忆 · INDEX.md"
+            };
+            (
+                title,
+                v_flex()
+                    .gap(px(10.))
+                    .child(
+                        div().text_size(px(12.)).text_color(rgb(SECONDARY)).child(
+                            "开启后，两份索引会随新消息发给当前引擎。关闭不会撤回已发送内容。",
+                        ),
+                    )
+                    .child(
+                        Button::new("memory-switch")
+                            .small()
+                            .label(if editor.enabled {
+                                "本会话已开启 · 点击关闭"
+                            } else {
+                                "本会话已关闭 · 点击开启"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(editor) = this.memory.as_mut() {
+                                    match this.core.set_memory(&editor.task, !editor.enabled) {
+                                        Ok(()) => editor.enabled = !editor.enabled,
+                                        Err(error) => this.error = error.to_string(),
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(Textarea::new(&editor.input).h(px(210.)))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(Button::new("memory-back").small().label("取消").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.memory = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                Button::new("memory-save")
+                                    .primary()
+                                    .small()
+                                    .label("保存 Markdown")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(editor) = &this.memory {
+                                            let text = editor.input.read(cx).value().to_string();
+                                            match this.core.save_memory(
+                                                &editor.task,
+                                                editor.project,
+                                                &editor.original,
+                                                &text,
+                                            ) {
+                                                Ok(()) => {
+                                                    this.memory = None;
+                                                    this.error.clear();
+                                                }
+                                                Err(error) => this.error = error.to_string(),
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
             (
                 "工作区命令",
                 v_flex()
                     .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(
+                                Button::new("today")
+                                    .small()
+                                    .label("Today 与账本 · Ctrl+Shift+T")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_today(cx))),
+                            )
+                            .child(
+                                Button::new("theme")
+                                    .small()
+                                    .label(if DARK.get() {
+                                        "浅色 · Ctrl+Shift+D"
+                                    } else {
+                                        "深色 · Ctrl+Shift+D"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.theme(cx))),
+                            ),
+                    )
+                    .when(self.task().is_some(), |panel| {
+                        panel.child(
+                            h_flex()
+                                .gap(px(6.))
+                                .flex_wrap()
+                                .children(
+                                    [(false, "个人记忆"), (true, "项目记忆")].into_iter().map(
+                                        |(project, label)| {
+                                            Button::new(label).small().label(label).on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.edit_memory(project, window, cx)
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                )
+                                .children(
+                                    [
+                                        ("review", "AI 只读预审"),
+                                        ("integrate", "临时集成检查"),
+                                        ("deliver", "申请 Push + 草稿 PR/MR"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(action, label)| {
+                                        Button::new(action).small().label(label).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(task) = this.task() {
+                                                    this.show_commands = false;
+                                                    this.screen = Screen::Vela;
+                                                    if let Err(error) =
+                                                        this.core.review_action(&task.id, action)
+                                                    {
+                                                        this.error = error.to_string();
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(Button::new("local").small().label("Windows 本地").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch(String::new(), window, cx)
+                                }),
+                            ))
+                            .child(
+                                Button::new("wsl-scan")
+                                    .small()
+                                    .label(if self.connecting {
+                                        "正在连接…"
+                                    } else {
+                                        "检测 WSL"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.list_distros(cx))),
+                            )
+                            .children(self.distros.iter().cloned().enumerate().map(
+                                |(index, name)| {
+                                    Button::new(("distro", index))
+                                        .small()
+                                        .label(format!("WSL · {name}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch(name.clone(), window, cx)
+                                        }))
+                                },
+                            )),
+                    )
                     .child(div().text_size(px(11.5)).text_color(rgb(SECONDARY)).child(
                         self.desktop.as_ref().map_or_else(
                             || "托盘不可用，关闭窗口即退出。".into(),
@@ -2392,6 +3047,15 @@ impl VelaApp {
                     )
                     .into_any_element(),
             )
+        }
+    }
+
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.show_commands && !self.show_new_task && !self.show_repo {
+            return None;
+        }
+        let (title, body) = if self.show_commands {
+            self.palette(cx)
         } else if self.show_new_task {
             (
                     "新建任务",
@@ -2838,6 +3502,7 @@ fn verify_status(status: &str) -> (Rgba, &'static str) {
         "passed" => (rgb(GREEN), "✓"),
         "running" => (rgb(CYAN), "运行中"),
         "cancelled" => (rgb(SECONDARY), "已停止"),
+        "skipped" => (rgb(SECONDARY), "已跳过"),
         "timeout" => (rgb(RED), "超时"),
         _ => (rgb(RED), "×"),
     }
@@ -3026,6 +3691,19 @@ impl Transcript {
                         );
                     }
                 }
+                "review.result" => rows.push(Row {
+                    kind: RowKind::System(
+                        event.data["report"]
+                            .as_str()
+                            .unwrap_or("审查结果异常")
+                            .into(),
+                    ),
+                }),
+                "verify.error" => rows.push(Row {
+                    kind: RowKind::System(
+                        event.data["reason"].as_str().unwrap_or("验收失败").into(),
+                    ),
+                }),
                 "verify.result" => {
                     let status = event.data["status"].as_str().unwrap_or("running");
                     let name = event.data["stepName"].as_str().unwrap_or("验收").to_owned();
@@ -3033,6 +3711,15 @@ impl Transcript {
                     let row = Row {
                         kind: RowKind::Verify {
                             key: key.clone(),
+                            run: event.data["runId"].as_str().unwrap_or_default().into(),
+                            step: event.data["stepIndex"].as_u64().unwrap_or_default(),
+                            exit: event.data["exitCode"].as_i64(),
+                            files: event.data["artifactPaths"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|path| path.as_str().map(String::from))
+                                .collect(),
                             name,
                             status: status.into(),
                             duration: event.data["durationMs"].as_u64().unwrap_or_default(),

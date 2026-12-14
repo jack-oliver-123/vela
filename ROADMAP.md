@@ -16,6 +16,6 @@
 | **`v0.1.1001`** | Windows Web MVP | `开发者预览已发布` | [v0.1.1001](docs/roadmap/v0.1.1001.md) |
 | **`v0.1.1002`** | 完整 Web 闭环与可选 Herdr Core PoC | `本地实现与验收完成` | [v0.1.1002](docs/roadmap/v0.1.1002.md) |
 | **`v0.1.1003`** | 全栈 Rust 原生桌面与 Windows 加固 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1003-native-preview.1) | [v0.1.1003](docs/roadmap/v0.1.1003.md) |
-| **`v0.1.1004`** | 原生多任务与 ACP 生态 | `开发中，原生主线` | [v0.1.1004](docs/roadmap/v0.1.1004.md) |
-| **`v0.1.1005`** | WSL 原生核心与质量闭环 | `计划中，原生主线` | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
+| **`v0.1.1004`** | 原生多任务与 ACP 生态 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1004-native-preview.1) | [v0.1.1004](docs/roadmap/v0.1.1004.md) |
+| **`v0.1.1005`** | WSL 原生核心与质量闭环 | [本地预览候选，待真实 ACP、远端交付验收和发布授权](docs/release/v0.1.1005-native-preview.1.md) | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
 | **`v0.1.1006`** | 高阶智能协调与原生画布 | `远期规划，DoD 待定` | [v0.1.1006](docs/roadmap/v0.1.1006.md) |

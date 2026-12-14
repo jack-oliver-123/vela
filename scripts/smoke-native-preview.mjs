@@ -21,6 +21,9 @@ const checks = [
   /^Windows 11: OK \(\d+\)$/,
   /^Credential Manager: OK \(read\/write\/delete\)$/,
   /^Job Object: OK \(kill-on-close\)$/,
+  process.env.VELA_WSL_CORE || process.env.VELA_WSL_HOME
+    ? /^WSL2: OK \(.+"wsl2":true.*\)$/
+    : /^WSL2: (OK \(.+"wsl2":true.*\)|FAILED \((WSL 未安装或无法枚举发行版|未发现用户发行版|.+：无法运行核心，.*No such file or directory)\))$/,
   /^ACP profiles: FAILED \(unconfigured \[\]\)$/,
   /^MCP profiles: FAILED \(unconfigured \[\]\)$/,
   /^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$/,
