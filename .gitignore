@@ -14,3 +14,10 @@ target/
 .DS_Store
 Thumbs.db
 .alma-snapshots
+
+# WebView2 运行时数据（Tauri 开发时误落在仓库根目录）
+AlternativeServices/
+MediaKeyStorage/
+NetworkCache/
+Storage/
+EBWebView/
