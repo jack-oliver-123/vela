@@ -31,7 +31,7 @@ impl Control {
 
     fn terminate(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
+            let _ = crate::workspace::terminate(&mut child);
             let _ = child.wait();
         }
     }

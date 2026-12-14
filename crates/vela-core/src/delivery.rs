@@ -1,0 +1,349 @@
+use crate::{git, jobs, kernel, workspace, Core, Task};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+use std::{
+    fs,
+    process::Stdio,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+
+impl Core {
+    pub fn review_action(self: &Arc<Self>, key: &str, action: &str) -> Result<()> {
+        ensure!(
+            matches!(action, "review" | "integrate" | "deliver"),
+            "未知审查操作"
+        );
+        let _guard = self.workspace_lock()?;
+        let task = self.commit_task(key)?;
+        let (cancel, cancelled) = mpsc::channel();
+        let (done, stopped) = mpsc::channel();
+        let turn = crate::id();
+        self.start_locked(key, Box::new(jobs::Cancel(cancel, stopped)), turn.clone())?;
+        let core = self.clone();
+        let action = action.to_owned();
+        std::thread::spawn(move || {
+            let result = core.review_work(&task, &action, &turn, &cancelled);
+            drop(done);
+            let report = match &result {
+                Ok(text) => text.clone(),
+                Err(error) => format!("操作失败，保留本地分支，可重试：{error:#}"),
+            };
+            let finish = || -> Result<()> {
+                let mut active = core.active()?;
+                if active.get(&task.id).is_some_and(|entry| entry.turn == turn) {
+                    active.remove(&task.id);
+                    core.event(
+                        &task.id,
+                        "review.result",
+                        json!({"action":action,"ok":result.is_ok(),"report":report}),
+                    )?;
+                    core.state(
+                        &task.id,
+                        if result.is_ok() {
+                            "READY_FOR_REVIEW"
+                        } else {
+                            "NEEDS_YOU"
+                        },
+                        "审查操作结束",
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(error) = finish() {
+                eprintln!("审查结果保存失败：{error:#}");
+            }
+        });
+        Ok(())
+    }
+
+    fn review_work(
+        &self,
+        task: &Task,
+        action: &str,
+        turn: &str,
+        cancel: &mpsc::Receiver<()>,
+    ) -> Result<String> {
+        let key = &task.id;
+        let approve = |target: &str| -> Result<()> {
+            let decision = self
+                .request_approval(key, Some(turn), &crate::id(), target)?
+                .blocking_recv()
+                .context("审批取消")?;
+            ensure!(
+                matches!(decision.as_str(), "allow_once" | "allow_session"),
+                "操作未获批准"
+            );
+            ensure!(cancel.try_recv().is_err(), "操作已取消");
+            Ok(())
+        };
+        if action == "review" {
+            let diff = self.diff(key)?;
+            ensure!(!diff.is_empty(), "无待审查的变更");
+            approve(&format!(
+                "review:发送 {} 字节 Diff 和 AGENTS.md 到已配置模型（禁用工具）",
+                diff.len()
+            ))?;
+            return kernel::review(&task.path, &diff);
+        }
+        ensure!(
+            git(&task.path, &["status", "--porcelain"])?.is_empty(),
+            "请先提交任务变更"
+        );
+        let root = self.repo(&task.repo)?.root;
+        let base = git(&root, &["branch", "--show-current"])?;
+        ensure!(
+            !base.is_empty() && base != task.branch && !base.starts_with('-'),
+            "请在主仓库检出目标分支"
+        );
+        let target = git(&root, &["rev-parse", "HEAD"])?;
+        let head = git(&task.path, &["rev-parse", "HEAD"])?;
+        ensure!(head != target && head != task.base, "任务没有独立提交");
+        if action == "integrate" {
+            approve(&format!(
+                "integration:{} → {base}@{target}：临时 rebase + build + test",
+                task.branch
+            ))?;
+            return self.integration(task, &head, &target, cancel);
+        }
+        let url = git(&root, &["remote", "get-url", "--push", "--all", "origin"])?;
+        let (host, repo) = provider(&url)?;
+        approve(&format!(
+            "delivery:Push {head} → {host}/{repo}:{}，创建指向 {base} 的草稿 PR/MR",
+            task.branch
+        ))?;
+        self.check_worktree(task)?;
+        ensure!(
+            git(&task.path, &["rev-parse", "HEAD"])? == head
+                && git(&root, &["rev-parse", "HEAD"])? == target
+                && git(&root, &["branch", "--show-current"])? == base
+                && git(&root, &["remote", "get-url", "--push", "--all", "origin"])? == url,
+            "审批后分支或远端已变化，请重新确认"
+        );
+        push(task, &head)?;
+        self.event(
+            key,
+            "git.pushed",
+            json!({"branch":task.branch,"commit":head,"host":host,"repository":repo}),
+        )?;
+        ensure!(cancel.try_recv().is_err(), "分支已推送，取消创建 PR/MR");
+        let mut command = workspace::job(&task.path, "run")?;
+        let reference = if host == "github.com" {
+            command
+                .args([
+                    "gh",
+                    "pr",
+                    "create",
+                    "--draft",
+                    "--repo",
+                    repo,
+                    "--base",
+                    &base,
+                    "--head",
+                    &task.branch,
+                    "--title",
+                    &task.title,
+                    "--body",
+                    "Created with Vela",
+                ])
+                .env("GH_HOST", host);
+            format!("https://{host}/{repo}/pull/")
+        } else {
+            command
+                .args([
+                    "glab",
+                    "mr",
+                    "create",
+                    "--draft",
+                    "--yes",
+                    "--repo",
+                    repo,
+                    "--target-branch",
+                    &base,
+                    "--source-branch",
+                    &task.branch,
+                    "--title",
+                    &task.title,
+                    "--description",
+                    "Created with Vela",
+                ])
+                .env("GITLAB_HOST", host);
+            format!("https://{host}/{repo}/-/merge_requests/")
+        };
+        let output = command
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .output()
+            .context("已推送，无法启动 gh/glab")?;
+        ensure!(
+            output.status.success(),
+            "已推送，创建草稿失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        let link = stdout
+            .split_whitespace()
+            .find(|text| {
+                text.strip_prefix(&reference)
+                    .is_some_and(|id| id.parse::<u64>().is_ok())
+            })
+            .context("已推送，但未取得可验证的 PR/MR 链接，请检查远端")?;
+        Ok(format!("已推送 {} @ {head}\n{link}", task.branch))
+    }
+
+    fn integration(
+        &self,
+        task: &Task,
+        head: &str,
+        target: &str,
+        cancel: &mpsc::Receiver<()>,
+    ) -> Result<String> {
+        let config = self.trusted_config(&task.repo)?;
+        let steps = config
+            .verify
+            .get("integration")
+            .context("请配置 verify.integration 的 build、test 两步")?;
+        ensure!(
+            steps.len() == 2 && steps[0].name == "build" && steps[1].name == "test",
+            "集成区必须依次配置 build、test"
+        );
+        let folder = workspace::safe_path(&self.home, "wt")?;
+        let path = folder.join(&crate::id()[..8]);
+        ensure!(!path.try_exists()?, "临时集成区已存在");
+        let directory = path.to_str().context("集成区路径无效")?;
+        git(
+            &task.path,
+            &["worktree", "add", "--detach", directory, head],
+        )?;
+        let result = (|| -> Result<String> {
+            git(&path, &["rebase", target]).context("Git rebase 冲突或执行失败")?;
+            for step in steps {
+                ensure!(cancel.try_recv().is_err(), "集成检查已停止");
+                let cwd = match step.cwd.as_deref() {
+                    None | Some(".") => path.clone(),
+                    Some(cwd) => workspace::safe_path(&path, cwd)?,
+                };
+                let logs = tempfile::tempdir()?;
+                let mut command = workspace::job(&cwd, "shell")?;
+                command.envs(config.environment(task)).arg(&step.run);
+                let (status, tail, code) = jobs::run(
+                    &mut command,
+                    Duration::from_secs(step.timeout_sec.unwrap_or(300)),
+                    cancel,
+                    logs.path(),
+                )?;
+                ensure!(
+                    status == "passed",
+                    "Git 合并无冲突，但 {} {status} ({code:?})，请检查接口、迁移和环境：\n{tail}",
+                    step.name
+                );
+            }
+            Ok(format!("{head} → {target}：临时 rebase、build、test 通过"))
+        })();
+        ensure!(
+            path.parent() == Some(folder.as_path())
+                && !workspace::linked(&path.symlink_metadata()?)
+                && fs::canonicalize(&path)?.parent() == Some(fs::canonicalize(&folder)?.as_path()),
+            "无法确认集成区归属：{directory}"
+        );
+        git(&task.path, &["worktree", "remove", "--force", directory])
+            .with_context(|| format!("临时集成区清理失败：{directory}，结果：{result:?}"))?;
+        result
+    }
+}
+
+fn push(task: &Task, head: &str) -> Result<()> {
+    let reference = format!("{head}:refs/heads/{}", task.branch);
+    git(
+        &task.path,
+        &[
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "origin",
+            &reference,
+        ],
+    )
+    .context("Push 未通过，请检查权限或远端分支")?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn push_retries_to_local_bare_repo_without_changing_main() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let origin = temp.path().join("remote.git");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["config", "user.name", "Vela Test"])?;
+    git(&repo, &["config", "user.email", "test@localhost"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"])?;
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    )?;
+    let core = Core::open(temp.path().join("profile"))?;
+    let registered = core.register(&repo)?;
+    core.trust(&registered, &core.preview(&registered)?.0)?;
+    let key = core.create(&registered, "push", true)?;
+    let task = core.task(&key)?;
+    fs::write(task.path.join("sample"), "sample")?;
+    let head = core.commit(&core.preview_commit(&key)?, "test")?;
+    assert!(push(&task, &head).is_err());
+    assert_eq!(git(&task.path, &["rev-parse", "HEAD"])?, head);
+    fs::create_dir(&origin)?;
+    git(&origin, &["init", "--bare"])?;
+    push(&task, &head)?;
+    assert_eq!(git(&origin, &["rev-parse", &task.branch])?, head);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, task.base);
+    Ok(())
+}
+
+fn provider(url: &str) -> Result<(&str, &str)> {
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    for host in ["github.com", "gitlab.com"] {
+        if let Some(repo) = url
+            .strip_prefix(&format!("https://{host}/"))
+            .or_else(|| url.strip_prefix(&format!("git@{host}:")))
+        {
+            let parts = repo.split('/').collect::<Vec<_>>();
+            ensure!(
+                parts.len() >= 2
+                    && (host != "github.com" || parts.len() == 2)
+                    && parts.iter().all(|part| !part.is_empty()
+                        && !part.starts_with(['-', '.'])
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))),
+                "远端仓库名称无效"
+            );
+            return Ok((host, repo));
+        }
+    }
+    bail!("只支持不含凭据的 GitHub/GitLab.com HTTPS 或 SSH origin")
+}
+
+#[test]
+fn provider_rejects_ambiguous_or_credentialed_remotes() {
+    assert_eq!(
+        provider("git@github.com:team/project.git").unwrap(),
+        ("github.com", "team/project")
+    );
+    assert_eq!(
+        provider("https://gitlab.com/team/sub/project").unwrap().1,
+        "team/sub/project"
+    );
+    for url in [
+        "https://user@github.com/a/b",
+        "https://github.com/a/../b",
+        "git@github.com:a/b\nother",
+        "https://other/a/b",
+    ] {
+        assert!(provider(url).is_err());
+    }
+}

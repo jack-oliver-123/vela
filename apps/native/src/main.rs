@@ -41,6 +41,21 @@ fn main() {
         };
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--wsl-doctor") {
+        let result = vela_core::bridge::distributions().and_then(|distros| {
+            anyhow::ensure!(!distros.is_empty(), "未发现用户发行版");
+            for distro in distros {
+                let status = vela_core::bridge::doctor(&distro)?;
+                println!("{distro}: {status}");
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(index) = std::env::args().position(|arg| arg == "--probe-engine") {
         let Some(id) = std::env::args().nth(index + 1) else {
             eprintln!("--probe-engine requires an id");

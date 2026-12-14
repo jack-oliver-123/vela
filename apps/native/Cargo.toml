@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 raw-window-handle = "0.6"
 tray-icon = { version = "0.24", default-features = false }
@@ -13,6 +14,7 @@ vela-core = { path = "../../crates/vela-core" }
 windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_System_Com", "Win32_System_ProcessStatus", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.55"
 tempfile = "3"
+url = "2"
 serde_json = "1"
 
 [build-dependencies]

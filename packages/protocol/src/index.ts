@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = 'vela/v1' as const;
-export const VELA_VERSION = '0.1.1004';
+export const VELA_VERSION = '0.1.1005';
 
 export type TaskMode = 'vela' | 'agents';
 export type ExecMode = 'worktree' | 'local';

@@ -170,7 +170,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            let _ = crate::workspace::terminate(&mut child);
             let _ = child.wait();
         }
         for reader in self.readers.drain(..) {

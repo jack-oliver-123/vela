@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,7 +13,24 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
+  linux-core:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked -p vela-core
+      - run: cargo build --release --locked -p vela-core --bin vela-wsl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vela-wsl
+          path: target/release/vela-wsl
+          if-no-files-found: error
+
   windows-portable:
+    needs: linux-core
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -42,6 +60,10 @@ jobs:
         run: pnpm build:native
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
+      - uses: actions/download-artifact@v4
+        with:
+          name: vela-wsl
+          path: target/wsl
       - name: Build portable folder and zip
         shell: bash
         run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
@@ -52,6 +74,7 @@ jobs:
           folder="release/vela-${GITHUB_REF_NAME#v}-win-x64"
           test -f "$folder/Vela.exe"
           test -f "$folder/vela-native.exe"
+          test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
           case "$GITHUB_REF_NAME" in
             v*-native-preview.*) node scripts/smoke-native-preview.mjs "$folder" ;;

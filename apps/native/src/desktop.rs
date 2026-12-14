@@ -31,6 +31,8 @@ pub enum Action {
     Palette,
     Sidebar,
     Review,
+    Today,
+    Theme,
     Quit,
 }
 
@@ -52,6 +54,23 @@ unsafe extern "system" fn shortcut(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if message == WM_KEYDOWN
+        && data.0 & (1 << 30) == 0
+        && GetForegroundWindow() == hwnd
+        && GetKeyState(VK_CONTROL.0 as i32) < 0
+        && GetKeyState(VK_SHIFT.0 as i32) < 0
+        && GetKeyState(VK_MENU.0 as i32) >= 0
+    {
+        let action = match VIRTUAL_KEY(key.0 as u16) {
+            VK_T => Some(Action::Today),
+            VK_D => Some(Action::Theme),
+            _ => None,
+        };
+        if let Some(action) = action {
+            ACTIONS.with(|actions| actions.borrow_mut().push(action));
+            return LRESULT(0);
+        }
+    }
     if message == WM_HOTKEY {
         if let Some((_, _, action)) = SHORTCUTS.get(key.0.wrapping_sub(1)) {
             ACTIONS.with(|actions| actions.borrow_mut().push(*action));

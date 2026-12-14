@@ -191,7 +191,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            let _ = crate::workspace::terminate(&mut child);
             let _ = child.wait();
         }
         for reader in self.readers.drain(..) {
@@ -218,7 +218,7 @@ impl Handle {
             );
         }
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            let _ = crate::workspace::terminate(&mut child);
             let _ = child.wait();
         }
     }
@@ -798,6 +798,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
     );
     let capabilities = &initialized["agentCapabilities"];
     let (session_id, text) = open_session(core, task, turn, &mut process, &context, capabilities)?;
+    let text = core.with_memory(task, &text)?;
     *session
         .lock()
         .map_err(|_| anyhow::anyhow!("ACP 会话锁异常"))? = Some(session_id.clone());
