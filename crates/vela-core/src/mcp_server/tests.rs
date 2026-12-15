@@ -2,9 +2,28 @@ use super::*;
 use crate::Core;
 use std::sync::Arc;
 
+fn repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Vela Test"]);
+    git(&["config", "user.email", "vela@localhost"]);
+    std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    dir
+}
+
 fn fixture() -> (tempfile::TempDir, tempfile::TempDir, Arc<Core>, String) {
     let home = tempfile::tempdir().unwrap();
-    let repo = crate::tests::repo();
+    let repo = repo();
     let core = Core::open(home.path().to_path_buf()).unwrap();
     let repo_id = core.register(repo.path()).unwrap();
     core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)

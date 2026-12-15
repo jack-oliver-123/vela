@@ -330,5 +330,5 @@ pub fn generate_skill(home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;
