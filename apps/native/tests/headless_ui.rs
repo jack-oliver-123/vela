@@ -1,7 +1,7 @@
-use gpui_kit::{TestAppContext, TestDispatcher};
 use gpui_kit::component::button::Button;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, point, px, Modifiers, Window};
+use gpui_kit::{TestAppContext, TestDispatcher};
 
 struct DismissSmoke {
     dismissed: bool,
