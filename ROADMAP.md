@@ -22,14 +22,49 @@
 | **`v0.1.1003`** | 全栈 Rust 原生桌面与 Windows 加固 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1003-native-preview.1) | [v0.1.1003](docs/roadmap/v0.1.1003.md) |
 | **`v0.1.1004`** | 原生多任务与 ACP 生态 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1004-native-preview.1) | [v0.1.1004](docs/roadmap/v0.1.1004.md) |
 | **`v0.1.1005`** | WSL 原生核心与质量闭环 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1005-native-preview.1)（2 项 DoD 未核验，见[发布说明](docs/release/v0.1.1005-native-preview.1.md)） | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
-| **`v0.1.1006`** | 原生 Artifacts 证据台（文档阅读 + 截图相册） | [预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1006-native-preview.1)（14 项真机验收未核验，延至 1007 后补，见[发布说明](docs/release/v0.1.1006-native-preview.1.md)） | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
-| **`v0.1.1007`** | 多 Worktree DAG 编排 + 对外工具面 | `1006 收口后优先启动，DoD 待 OpenSpec change 定稿` | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
+| **`v0.1.1006`** | 原生 Artifacts 证据台（文档阅读 + 截图相册） | [预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1006-native-preview.1)（14 项验收已以无头测试补齐；真实 DPI 截图、系统重启等边界见[发布说明](docs/release/v0.1.1006-native-preview.1.md)） | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
+| **`v0.1.1007`** | 内置内核工具面 → 对外 MCP → DAG | `I / A1 已归档；A2/A3 待启动；B 待 1004 并发实机验收` | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
 | **`v0.1.1008`** | 技能库与跨 Agent 协作 | `远期规划，DoD 待定` | [v0.1.1008](docs/roadmap/v0.1.1008.md) |
 | **`v0.1.1009`** | 自动技能沉淀与持续进化 | `远期规划，DoD 待定` | [v0.1.1009](docs/roadmap/v0.1.1009.md) |
 | **`v0.1.1010`** | 可视化工作流图谱与自主循环 | `远期规划，DoD 待定` | [v0.1.1010](docs/roadmap/v0.1.1010.md) |
 | **`v0.1.1011`** | 图表与公式在文档内成图 | `远期规划，DoD 待定` | [v0.1.1011](docs/roadmap/v0.1.1011.md) |
 | **`v0.1.1012`** | Design Mode 点选元素回传样式建议 | `远期规划，DoD 待定` | [v0.1.1012](docs/roadmap/v0.1.1012.md) |
 | **`v0.1.1013`** | 证据规模：索引、缩略图与传输换代 | `远期规划，DoD 待定` | [v0.1.1013](docs/roadmap/v0.1.1013.md) |
+| **`v0.1.1014`** | AgentHarness 内核：开口说话、系统提示词、上下文管理 | `远期规划，DoD 待定` | [v0.1.1014](docs/roadmap/v0.1.1014.md) |
+| **`v0.1.1015`** | 工具系统与内置命令框架 | `远期规划，DoD 待定` | [v0.1.1015](docs/roadmap/v0.1.1015.md) |
+| **`v0.1.1016`** | 权限系统：工具层审批门禁 | `远期规划，DoD 待定` | [v0.1.1016](docs/roadmap/v0.1.1016.md) |
+| **`v0.1.1017`** | 记忆系统与 Skill 系统 | `远期规划，DoD 待定` | [v0.1.1017](docs/roadmap/v0.1.1017.md) |
+| **`v0.1.1018`** | Hook 系统：全事件类型 | `远期规划，DoD 待定` | [v0.1.1018](docs/roadmap/v0.1.1018.md) |
+| **`v0.1.1019`** | SubAgent | `远期规划，DoD 待定` | [v0.1.1019](docs/roadmap/v0.1.1019.md) |
+| **`v0.1.1020`** | AgentsTeams 与 MCP 协议 | `远期规划，DoD 待定` | [v0.1.1020](docs/roadmap/v0.1.1020.md) |
+| **`v0.1.1021`** | Worktree 深化 | `远期规划，DoD 待定` | [v0.1.1021](docs/roadmap/v0.1.1021.md) |
+
+## AgentHarness 版本组（1014–1021）
+
+2026-12-14 按用户规划插入。左侧 **Vela** 是自研 AgentHarness（`Screen::Vela` / `chat()`），右侧 **Agents** 才是 ACP 外部 Agent（`Screen::Agents` / `agents()`）。这组版本专门补强左侧 Harness，与右侧生态解耦。
+
+**为何编号从 1014 起**：原 1007–1013 编号已出现在已发布说明、OpenSpec 归档目录与大量交叉引用里，重编号会全线断链。新版本追加编号，历史内容保留。
+
+**14 项能力的现状**（查代码核实，不是从零开始）：
+
+| 能力 | 现状 | 归版 |
+| :--- | :--- | :--- |
+| 让 AI 开口说话 | 已有 chunk → `message.delta`（`kernel.rs:431`） | 1014 深化 |
+| 让 Agent 自己干活 | 已有 turn 循环 + follow_up（`kernel.rs:384-403`） | 1014 深化 |
+| 设计系统提示词 | 已有 `context_prefix` + `append_dynamic` | 1014 深化 |
+| 上下文管理 | 已有 `TurnBudget` / `/compact` / `kernel.compacted` | 1014 深化 |
+| 工具系统 | 已有 4 个文件工具 + 1007 轨道 I 的 6 个 `vela_*` | 1015 扩展 |
+| 内置命令框架 | 已有 `/status` `/compact` `/mcp`（`kernel.rs:726-740`） | 1015 扩展 |
+| 权限系统 | 已有分表 + L3 重查；工具层门禁欠账 | 1016 补齐 |
+| 记忆系统 | 已有双层 memory + INDEX.md（`personal.rs`） | 1017 深化 |
+| Skill 系统 | 无；已定真相源 `~/.vela/skills/` | 1017 新建 |
+| Hook 系统 | 仅 `PreTaskExec` / `PostTaskExec` | 1018 扩展 |
+| SubAgent | 无 | 1019 新建 |
+| AgentsTeams | 无 | 1020 新建 |
+| MCP 协议 | 仅客户端；Server 在 1007 轨道 A1 | 1020 补齐 |
+| Worktree | 1004 已交付；DAG 在 1007 轨道 B | 1021 深化 |
+
+**执行顺序**：1006 收口 → 1007 轨道 I → 1014 → 1015 → 1016 → 1017 → 1018 → 1019 → 1020 → 1021 → 原 1008–1013 未开工项。1007 的 A1/A2/A3 按原顺序穿插，不与 1014+ 并行（都碰 `Core`）。
 
 ## 版本号重排说明
 

@@ -57,47 +57,89 @@ pub(crate) fn list(directory: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-impl Core {
-    /// 取某轮某步已登记的产物名。授权真相源是 `verify.result` 的 `artifactPaths`。
-    fn registered_artifacts(&self, task: &str, run: &str, step: u64) -> Result<Vec<String>> {
-        let mut names: Vec<String> = Vec::new();
-        for event in self.events(task, 0)?.iter().filter(|event| {
-            event.kind == "verify.result"
-                && event.data["runId"] == run
-                && event.data["stepIndex"] == step
-        }) {
-            for path in event.data["artifactPaths"].as_array().into_iter().flatten() {
-                if let Some(path) = path.as_str() {
-                    if !names.iter().any(|name| name == path) {
-                        names.push(path.to_owned());
-                    }
+fn registered_artifacts(
+    db: &rusqlite::Connection,
+    task: &str,
+    run: &str,
+    step: u64,
+) -> Result<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    let mut matched = false;
+    let mut stmt = db.prepare(
+        "SELECT payload_json FROM events WHERE task_id=?1 AND kind='verify.result' ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([task], |row| crate::json_column(row, 0))?;
+    for payload in rows {
+        let payload: serde_json::Value = payload?;
+        if payload["runId"] != run || payload["stepIndex"] != step {
+            continue;
+        }
+        matched = true;
+        for path in payload["artifactPaths"].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                if !names.iter().any(|name| name == path) {
+                    names.push(path.to_owned());
                 }
             }
         }
-        ensure!(!names.is_empty(), "无此任务证据");
-        Ok(names)
+    }
+    ensure!(matched, "无此任务证据");
+    Ok(names)
+}
+
+/// 只读连接上的证据元数据查询，与 `evidence.index` 共用同一授权校验。
+pub(crate) fn index_readonly(
+    db: &rusqlite::Connection,
+    home: &Path,
+    task: &str,
+    run: &str,
+    step: u64,
+) -> Result<Vec<EvidenceEntry>> {
+    metadata(
+        home,
+        task,
+        run,
+        step,
+        registered_artifacts(db, task, run, step)?,
+    )
+}
+
+fn metadata(
+    home: &Path,
+    task: &str,
+    run: &str,
+    step: u64,
+    names: Vec<String>,
+) -> Result<Vec<EvidenceEntry>> {
+    ensure!(names.len() <= 256, "单步证据超过 256 项");
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let file = workspace::safe_path(home, &format!("evidence/{task}/{run}/{step}/{name}"))?;
+        let meta = fs::metadata(&file).with_context(|| format!("证据缺失：{name}"))?;
+        ensure!(meta.is_file(), "证据不是普通文件：{name}");
+        entries.push(EvidenceEntry {
+            run: run.to_owned(),
+            step,
+            kind: classify(&name).to_owned(),
+            size: meta.len(),
+            name,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+impl Core {
+    /// 取某轮某步已登记的产物名。授权真相源是 `verify.result` 的 `artifactPaths`。
+    fn registered_artifacts(&self, task: &str, run: &str, step: u64) -> Result<Vec<String>> {
+        let db = self.db()?;
+        registered_artifacts(&db, task, run, step)
     }
 
     /// 列证据元数据：不读文件内容，只回名称、类型、大小、轮次与步骤。
     pub fn evidence_index(&self, task: &str, run: &str, step: u64) -> Result<Vec<EvidenceEntry>> {
         let names = self.registered_artifacts(task, run, step)?;
-        ensure!(names.len() <= 256, "单步证据超过 256 项");
-        let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            let file =
-                workspace::safe_path(&self.home, &format!("evidence/{task}/{run}/{step}/{name}"))?;
-            let meta = fs::metadata(&file).with_context(|| format!("证据缺失：{name}"))?;
-            ensure!(meta.is_file(), "证据不是普通文件：{name}");
-            entries.push(EvidenceEntry {
-                run: run.to_owned(),
-                step,
-                kind: classify(&name).to_owned(),
-                size: meta.len(),
-                name,
-            });
-        }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(entries)
+        metadata(&self.home, task, run, step, names)
     }
 
     pub fn evidence(&self, task: &str, run: &str, step: u64, name: &str) -> Result<String> {
@@ -218,6 +260,8 @@ mod tests {
         write(&home, "report.md", b"# note");
         write(&home, "run.log", b"boom");
         write(&home, "stray.txt", b"unregistered");
+        let oversized = vec![0xFF; 8 * 1024 * 1024 + 1];
+        fs::write(home.path().join("evidence/t1/r1/0/shot.png"), oversized).unwrap();
 
         let entries = core.evidence_index("t1", "r1", 0).unwrap();
         let named = entries
@@ -229,7 +273,7 @@ mod tests {
             vec![
                 ("report.md", "report", 6),
                 ("run.log", "log", 4),
-                ("shot.png", "image", 3)
+                ("shot.png", "image", 8 * 1024 * 1024 + 1)
             ]
         );
         assert!(entries
@@ -276,5 +320,12 @@ mod tests {
         let (_home, core) = fixture(&["shot.png"]);
         let error = core.evidence_index("t1", "r2", 0).unwrap_err();
         assert!(error.to_string().contains("无此任务证据"), "{error}");
+    }
+
+    #[test]
+    fn index_returns_empty_for_registered_step_without_artifacts() {
+        let (_home, core) = fixture(&[]);
+        let entries = core.evidence_index("t1", "r1", 0).unwrap();
+        assert!(entries.is_empty(), "无产物步骤应返回空列表而不是报错");
     }
 }
