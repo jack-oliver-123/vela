@@ -22,4 +22,4 @@ markdown = "1.0"
 tauri-winres = "0.3"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "test-support"] }
+gpui-fast = { version = "=0.1.22", default-features = false, features = ["test-support"] }

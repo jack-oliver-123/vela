@@ -1,3 +1,4 @@
+use gpui_fast::{TestAppContext, TestDispatcher};
 use gpui_kit::component::button::Button;
 use gpui_kit::*;
 
@@ -7,14 +8,16 @@ struct DismissSmoke {
 
 impl Render for DismissSmoke {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(
-            Button::new("headless-dismiss")
-                .label("关闭")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.dismissed = true;
-                    cx.notify();
-                })),
-        )
+        div()
+            .size_full()
+            .child(
+                Button::new("headless-dismiss")
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismissed = true;
+                        cx.notify();
+                    })),
+            )
     }
 }
 
