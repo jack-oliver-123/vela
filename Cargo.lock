@@ -2583,6 +2583,7 @@ dependencies = [
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
  "html5ever 0.27.0",
+ "image",
  "instant",
  "itertools 0.14.0",
  "jiff 1.1.1",
