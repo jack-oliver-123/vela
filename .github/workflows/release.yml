@@ -14,6 +14,7 @@ env:
 
 jobs:
   linux-core:
+    if: github.ref_name != 'v0.1.1007-native-preview.1'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -30,7 +31,8 @@ jobs:
           if-no-files-found: error
 
   windows-portable:
-    needs: linux-core
+    needs: [linux-core]
+    if: ${{ always() && (github.ref_name != 'v0.1.1007-native-preview.1' || needs.linux-core.result == 'success') }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -61,12 +63,18 @@ jobs:
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
       - uses: actions/download-artifact@v4
+        if: github.ref_name != 'v0.1.1007-native-preview.1'
         with:
           name: vela-wsl
           path: target/wsl
       - name: Build portable folder and zip
         shell: bash
-        run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
+        run: |
+          if [ "$GITHUB_REF_NAME" = "v0.1.1007-native-preview.1" ]; then
+            node scripts/build-native-portable.mjs --label 0.1.1007-native-preview.1 --win-only
+          else
+            node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
+          fi
       - name: Smoke test the packaged build
         shell: bash
         run: |
@@ -75,7 +83,9 @@ jobs:
           test -f "$folder/Vela.exe"
           test -f "$folder/vela-native.exe"
           test -f "$folder/vela-mcp.exe"
-          test -f "$folder/vela-wsl"
+          if [ "$GITHUB_REF_NAME" != "v0.1.1007-native-preview.1" ]; then
+            test -f "$folder/vela-wsl"
+          fi
           test ! -e "$folder/node.exe"
           case "$GITHUB_REF_NAME" in
             v*-native-preview.*) node scripts/smoke-native-preview.mjs "$folder" ;;
