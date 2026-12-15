@@ -1,13 +1,15 @@
 use crate::desktop::{Action as DesktopAction, Desktop};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    text::{MarkdownNode, TextView},
-    v_flex, Icon, Sizable as _, Theme, ThemeMode,
+    text::{MarkdownNode, TextView, TextViewStyle},
+    v_flex, Disableable as _, Icon, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::StyleRefinement;
 use gpui_kit::*;
 use std::{
     collections::HashMap,
@@ -255,7 +257,12 @@ enum Preview {
 
 /// Markdown 证据用 GPUI 原生富文本渲染；`mermaid` 围栏先显示源码，接管点留给 v0.1.1011。
 fn markdown_view(text: &str) -> TextView {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(gpui_kit::Overflow::Scroll);
+    let mut table_cell = StyleRefinement::default();
+    table_cell.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
     TextView::markdown("evidence-markdown", text.to_owned())
+        .style(TextViewStyle::default().table(table).table_cell(table_cell))
         .markdown_block_parser(|node, cx| {
             let markdown::mdast::Node::Code(code) = node else {
                 return None;
@@ -367,6 +374,7 @@ pub struct VelaApp {
     evidence_errors: HashMap<String, String>,
     thumbs: HashMap<String, Arc<Image>>,
     evidence_pick: Option<(String, u64, usize)>,
+    evidence_focus: HashMap<String, FocusHandle>,
     selected_run: Option<String>,
     show_runs: bool,
     right_tab: usize,
@@ -396,12 +404,16 @@ impl VelaApp {
         let engine_command =
             cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Tools\\adapter.exe"));
         let engine_args = cx.new(|cx| InputState::new(window, cx).placeholder("参数，空格分隔"));
-        let (desktop, error) = match Desktop::install(window, cx) {
-            Ok(desktop) => {
-                let warning = desktop.warning();
-                (Some(desktop), warning)
+        let (desktop, error) = if cfg!(test) {
+            (None, String::new())
+        } else {
+            match Desktop::install(window, cx) {
+                Ok(desktop) => {
+                    let warning = desktop.warning();
+                    (Some(desktop), warning)
+                }
+                Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
             }
-            Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
         };
         let mut this = Self {
             core: Arc::new(Endpoint::Local(core)),
@@ -429,6 +441,7 @@ impl VelaApp {
             evidence_errors: HashMap::new(),
             thumbs: HashMap::new(),
             evidence_pick: None,
+            evidence_focus: HashMap::new(),
             selected_run: None,
             show_runs: false,
             right_tab: 0,
@@ -815,6 +828,16 @@ impl VelaApp {
             self.selected_task.as_deref(),
             |task, cursor| self.core.events(task, cursor),
         )?;
+        let verify_keys: Vec<String> = self
+            .rows()
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::Verify { run, step, .. } => Some(format!("{run}:{step}")),
+                _ => None,
+            })
+            .collect();
+        self.evidence_focus
+            .retain(|key, _| verify_keys.contains(key));
         self.projection
             .transcripts
             .retain(|key, _| tasks.iter().any(|task| task.id == *key));
@@ -874,6 +897,7 @@ impl VelaApp {
             self.diff_lines = Arc::default();
             self.terminal_text.clear();
             self.right_tab = 0;
+            self.evidence_focus.clear();
             if let Some(task) = self.task() {
                 self.selected_repo = Some(task.repo);
             }
@@ -2013,7 +2037,7 @@ impl VelaApp {
         })
     }
 
-    fn focus(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn focus(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let task = self.task();
         let mut transcript = v_flex()
             .id("focus-scroll")
@@ -2171,6 +2195,7 @@ impl VelaApp {
         };
         h_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .items_stretch()
             .child(transcript)
@@ -2610,7 +2635,7 @@ impl VelaApp {
         Ok(())
     }
 
-    fn verify_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn verify_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let steps = self
             .rows()
             .iter()
@@ -2651,11 +2676,12 @@ impl VelaApp {
             }
         }
         let run = visible_verify_run(self.rows(), self.selected_run.as_deref()).unwrap_or_default();
-        let current = steps
+        let mut current = steps
             .iter()
             .filter(|step| step.run == run)
             .cloned()
             .collect::<Vec<_>>();
+        current.sort_by_key(|step| step.step);
         let running = self.task().is_some_and(|task| task.state == "VERIFYING")
             || current.iter().any(|step| step.status == "running");
         let mut panel = v_flex()
@@ -2697,6 +2723,14 @@ impl VelaApp {
             .value()
             .to_string()
             .to_lowercase();
+        let evidence_count: usize = current
+            .iter()
+            .filter_map(|step| {
+                self.evidence_index
+                    .get(&format!("{}:{}", step.run, step.step))
+            })
+            .map(Vec::len)
+            .sum();
         panel = panel.child(
             h_flex()
                 .items_center()
@@ -2725,11 +2759,13 @@ impl VelaApp {
                             }))
                     }))
                 })
-                .when(current.len() >= 8, |this| {
+                .when(evidence_count >= 8, |this| {
                     this.child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.draft.filter).h(px(28.))),
+                        div().flex_1().child(
+                            Input::new(&self.draft.filter)
+                                .id("evidence-filter")
+                                .h(px(28.)),
+                        ),
                     )
                 }),
         );
@@ -2768,13 +2804,13 @@ impl VelaApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color)
-                            .child(summary),
+                            .child(verify_text(summary)),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(format!("耗时 {}", format_duration(total))),
+                            .child(verify_text(format!("耗时 {}", format_duration(total)))),
                     )
                     .child(
                         div().ml_auto().child(
@@ -2782,6 +2818,7 @@ impl VelaApp {
                                 .outline()
                                 .small()
                                 .label("重新运行")
+                                .disabled(running)
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.verify(&tier, cx)),
                                 ),
@@ -2801,27 +2838,41 @@ impl VelaApp {
             );
             panel = match preview {
                 Preview::Picture(image) => panel.child(
-                    img(image.clone())
+                    div()
+                        .id("evidence-picture")
+                        .test_support()
                         .w_full()
                         .h(px(270.))
-                        .object_fit(ObjectFit::Contain),
+                        .flex_none()
+                        .child(
+                            img(image.clone())
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 ),
                 Preview::Text(text) => panel.child(
                     div()
                         .id("evidence-text")
+                        .test_support()
                         .max_h(px(280.))
+                        .flex_none()
                         .overflow_y_scroll()
                         .text_size(px(12.))
-                        .child(text.clone()),
+                        .child(verify_text(text.clone())),
                 ),
-                Preview::Markdown(text) => panel.child(
+                Preview::Markdown(text) => panel.child({
+                    let height = (text.lines().count() as f32 * 22.0 + 24.0).clamp(120.0, 360.0);
                     div()
                         .id("evidence-markdown-scroll")
-                        .max_h(px(360.))
+                        .w_full()
+                        .h(px(height))
+                        .flex_none()
                         .overflow_y_scroll()
                         .p(px(8.))
-                        .child(markdown_view(text)),
-                ),
+                        .test_support()
+                        .child(markdown_view(text))
+                }),
             };
         }
         let failed_step = current.iter().find(|step| {
@@ -2846,18 +2897,22 @@ impl VelaApp {
                 );
             }
         }
-        for step in current.iter().rev() {
+        for step in current.iter() {
             let (status_color, _) = verify_status(&step.status);
             let subtitle = verify_subtitle(step);
             let key = format!("{}:{}", step.run, step.step);
+            let focus = self
+                .evidence_focus
+                .entry(key.clone())
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
             let entries = self.evidence_index.get(&key);
             let index_error = self.evidence_errors.get(&key).cloned();
             panel = panel.child(
                 v_flex()
-                    .rounded(px(9.))
-                    .border(px(1.))
+                    .py(px(10.))
+                    .border_b_1()
                     .border_color(rgb(HAIRLINE))
-                    .p(px(12.))
                     .gap(px(6.))
                     .child(
                         h_flex()
@@ -2878,20 +2933,20 @@ impl VelaApp {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(INK))
-                                            .child(step.name.clone()),
+                                            .child(verify_text(step.name.clone())),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .text_color(rgb(MUTED))
-                                            .child(subtitle),
+                                            .child(verify_text(subtitle)),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(MUTED))
-                                    .child(format_duration(step.duration)),
+                                    .child(verify_text(format_duration(step.duration))),
                             ),
                     )
                     .when_some(index_error, |card, error| {
@@ -2899,7 +2954,7 @@ impl VelaApp {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(RED))
-                                .child(format!("证据索引读取失败：{error}")),
+                                .child(verify_text(format!("证据索引读取失败：{error}"))),
                         )
                     })
                     .when_some(entries, |card, entries| {
@@ -2928,7 +2983,10 @@ impl VelaApp {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(INK))
-                                        .child(format!("证据产物 ({})", entries.len())),
+                                        .child(verify_text(format!(
+                                            "证据产物 ({})",
+                                            entries.len()
+                                        ))),
                                 )
                                 .child(evidence_chip(format!("图片 {}", count("image"))))
                                 .child(evidence_chip(format!("报告 {}", count("report"))))
@@ -2939,11 +2997,11 @@ impl VelaApp {
                         if images.is_empty() && others.is_empty() {
                             card =
                                 card.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                                    if entries.is_empty() {
+                                    verify_text(if entries.is_empty() {
                                         "暂无附加证据"
                                     } else {
                                         "没有匹配的证据"
-                                    },
+                                    }),
                                 ));
                         }
                         if !images.is_empty() {
@@ -2955,11 +3013,12 @@ impl VelaApp {
                             let index_step = step.step;
                             let mut grid = h_flex()
                                 .id(SharedString::from(format!("evidence-cards-{key}")))
+                                .test_support()
+                                .track_focus(&focus)
                                 .flex_wrap()
                                 .gap(px(8.))
                                 .max_h(px(360.))
                                 .overflow_y_scroll()
-                                .focusable()
                                 .tab_stop(true)
                                 .on_key_down(cx.listener(
                                     move |this, event: &KeyDownEvent, window, cx| {
@@ -3002,6 +3061,7 @@ impl VelaApp {
                                 let round = step.run.clone();
                                 let index_step = step.step;
                                 let name = entry.name.clone();
+                                let card_focus = focus.clone();
                                 let thumb =
                                     self.thumbs.get(&format!("{key}:{}", entry.name)).cloned();
                                 let picture = if let Some(image) = thumb {
@@ -3021,7 +3081,7 @@ impl VelaApp {
                                         .justify_center()
                                         .text_size(px(10.))
                                         .text_color(rgb(MUTED))
-                                        .child("点击加载截图")
+                                        .child(verify_text("点击加载截图"))
                                         .into_any_element()
                                 };
                                 grid = grid.child(
@@ -3041,7 +3101,7 @@ impl VelaApp {
                                             ))
                                             .small()
                                             .label(name.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Err(error) = this
                                                     .preview_evidence(&round, index_step, &name, cx)
                                                 {
@@ -3049,6 +3109,7 @@ impl VelaApp {
                                                 }
                                                 this.evidence_pick =
                                                     Some((round.clone(), index_step, index));
+                                                window.focus(&card_focus, cx);
                                                 cx.notify();
                                             })),
                                         ),
@@ -3642,13 +3703,13 @@ impl Render for VelaApp {
                             .border_color(rgb(0xF5C2CC))
                             .text_size(px(11.5))
                             .text_color(rgb(0xA61B3B))
-                            .child(
+                            .child(verify_text(
                                 self.projection
                                     .retry
                                     .as_ref()
                                     .map_or(&self.error, |retry| &retry.error)
                                     .clone(),
-                            ),
+                            )),
                     )
                 },
             )
@@ -3966,7 +4027,12 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-fn evidence_chip(label: impl Into<String>) -> impl IntoElement {
+fn verify_text(label: impl Into<SharedString>) -> impl IntoElement {
+    let text = label.into();
+    text.clone().test_text(text)
+}
+
+fn evidence_chip(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .rounded(px(5.))
         .bg(rgb(SUBTLE))
@@ -3974,7 +4040,7 @@ fn evidence_chip(label: impl Into<String>) -> impl IntoElement {
         .py(px(3.))
         .text_size(px(10.5))
         .text_color(rgb(SECONDARY))
-        .child(label.into())
+        .child(verify_text(label))
 }
 
 fn verify_subtitle(step: &VerifyStep) -> String {
@@ -4334,6 +4400,9 @@ fn parse_diff(diff: &str) -> Vec<DiffLine> {
 }
 
 #[cfg(test)]
+mod headless;
+
+#[cfg(test)]
 mod tests {
     use super::{
         load_visible_evidence, visible_verify_run, Duration, Event, Instant, RowKind,
@@ -4591,6 +4660,40 @@ mod tests {
             results[3].1.as_ref().unwrap_err().to_string(),
             "证据缺失：missing.png"
         );
+    }
+
+    #[test]
+    fn verify_summary_follows_skipped_and_optional_rules() {
+        let step = |status: &str, optional: bool| super::VerifyStep {
+            run: "run".into(),
+            tier: "fast".into(),
+            step: 0,
+            name: "检查".into(),
+            status: status.into(),
+            duration: 1000,
+            log: String::new(),
+            files: vec![],
+            exit: Some(0),
+            hook: false,
+            optional,
+        };
+        assert_eq!(
+            super::verify_summary(&[step("passed", false)]).1,
+            "全部验收通过"
+        );
+        assert_eq!(
+            super::verify_summary(&[step("passed", false), step("skipped", false)]).1,
+            "全部通过（含 1 项跳过）"
+        );
+        assert_eq!(
+            super::verify_summary(&[step("failed", true)]).1,
+            "全部验收通过"
+        );
+        assert_eq!(
+            super::verify_summary(&[step("failed", false)]).1,
+            "验收失败 · 1 项未通过"
+        );
+        assert_eq!(super::verify_summary(&[step("running", false)]).1, "运行中");
     }
 
     #[test]

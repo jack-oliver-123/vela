@@ -74,6 +74,7 @@ jobs:
           folder="release/vela-${GITHUB_REF_NAME#v}-win-x64"
           test -f "$folder/Vela.exe"
           test -f "$folder/vela-native.exe"
+          test -f "$folder/vela-mcp.exe"
           test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
           case "$GITHUB_REF_NAME" in

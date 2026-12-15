@@ -22,10 +22,12 @@ if (!winOnly && (!existsSync(wsl) || !readFileSync(wsl).subarray(0, 4).equals(Bu
 if (!label.startsWith(`${pkg.version}-`) && label !== pkg.version) throw new Error('Version label does not match package.json');
 
 execFileSync('cargo', ['+nightly', 'build', '--release', '--locked', '-p', 'vela', '-p', 'vela-native'], { cwd: root, stdio: 'inherit' });
+execFileSync('cargo', ['+nightly', 'build', '--release', '--locked', '-p', 'vela-core', '--bin', 'vela-mcp'], { cwd: root, stdio: 'inherit' });
 if (existsSync(stage)) rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 cpSync(join(root, 'target/release/vela.exe'), join(stage, 'Vela.exe'));
 cpSync(join(root, 'target/release/vela-native.exe'), join(stage, 'vela-native.exe'));
+cpSync(join(root, 'target/release/vela-mcp.exe'), join(stage, 'vela-mcp.exe'));
 if (!winOnly) cpSync(wsl, join(stage, 'vela-wsl'));
 writeFileSync(join(stage, 'README.txt'), `Vela ${label} — native Windows x64${winOnly ? ' (Windows only)' : ''}
 
@@ -33,6 +35,7 @@ No Node.js, browser, Tauri or WebView2 runtime is required.
 
   Vela.exe                 Native GPUI workspace
   vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP${winOnly ? '' : '\n  vela-wsl                 Optional Linux x64 core for WSL2 (Ubuntu 24.04)'}
+  vela-mcp.exe             Read-only stdio MCP server for external agents
 ${winOnly ? '' : `From the unpacked directory in PowerShell, install the optional Linux core:
   wsl -d Ubuntu --exec bash -c 'install -Dm755 ./vela-wsl "$HOME/.local/bin/vela-wsl"'
   .\\vela-native.exe doctor
