@@ -71,7 +71,7 @@ TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after ar
 
 ### Requirement: 文档成文渲染
 
-证据台 SHALL 以 GPUI 原生富文本渲染 Markdown、Spec 与测试报告，呈现标题、列表、表格、代码块、引用与外链；不得把文档正文降级为截断后的纯文本。语法不受支持时 MUST 显式降级为源码视图并说明原因。单个文件超过 8 MiB 上限时 MUST NOT 读取或显示源码，必须给出「请在核心数据目录查看」的可见提示；分块读取属于 v0.1.1013。
+证据台 SHALL 以 GPUI 原生富文本渲染 Markdown、Spec 与测试报告，呈现标题、列表、表格、代码块、引用与外链；不得把文档正文降级为截断后的纯文本。语法不受支持时 MUST 显式降级为源码视图并说明原因。单个文件超过 8 MiB 上限时 MUST NOT 读取或显示源码，必须给出「请在核心数据目录查看」的可见提示；分块读取属于 v0.1.1021。
 
 #### Scenario: Markdown 报告成文显示
 
@@ -123,7 +123,7 @@ TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after ar
 
 ### Requirement: 按需读取与列表虚拟化
 
-证据台 SHALL 在列表阶段只读取证据元数据，文件内容 MUST 在选中时才拉取；卡片区 MUST 使用固定高度滚动容器与按需解码，不得预读未选中文件的内容。真正的虚拟滚动属于 v0.1.1013。
+证据台 SHALL 在列表阶段只读取证据元数据，文件内容 MUST 在选中时才拉取；卡片区 MUST 使用固定高度滚动容器与按需解码，不得预读未选中文件的内容。真正的虚拟滚动属于 v0.1.1021。
 
 #### Scenario: 列表不预读内容
 

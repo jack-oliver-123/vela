@@ -89,7 +89,7 @@
 | `v0.1.1012` | **`v0.1.1020`** | Design Mode 点选元素回传样式建议 | [v0.1.1020](docs/roadmap/v0.1.1020.md) |
 | `v0.1.1013` | **`v0.1.1021`** | 证据规模：索引、缩略图与传输换代 | [v0.1.1021](docs/roadmap/v0.1.1021.md) |
 
-**不可变历史记录兜底说明**：已发布说明（`docs/release/v0.1.1006-native-preview.1.md`、`docs/release/v0.1.1007-native-preview.1.md`）与已归档变更（`openspec/changes/archive/2026-12-15-v0-1-1006-artifact-canvas/`、`openspec/changes/archive/2026-12-15-v0-1-1007-agent-tooling/`）作为历史快照保留原文不改写，其中出现的旧编号 `1010` / `1011` / `1012` / `1013` 均按上表对应现行 `1018` / `1019` / `1020` / `1021`（且均为纯文本编号引用，无相对链接断链）。既有能力基线 `openspec/specs/evidence-canvas/spec.md` 中的 `v0.1.1013` 及源码 `apps/native/src/ui.rs` 中的 `v0.1.1011` 亦按上表分别对应 `v0.1.1021` 与 `v0.1.1019`，留待后续对应变更同步更新。
+**不可变历史记录兜底说明**：已发布说明（`docs/release/v0.1.1006-native-preview.1.md`、`docs/release/v0.1.1007-native-preview.1.md`）与已归档变更（`openspec/changes/archive/2026-12-15-v0-1-1006-artifact-canvas/`、`openspec/changes/archive/2026-12-15-v0-1-1007-agent-tooling/`）作为历史快照保留原文不改写，其中出现的旧编号 `1010` / `1011` / `1012` / `1013` 均按上表对应现行 `1018` / `1019` / `1020` / `1021`（且均为纯文本编号引用，无相对链接断链）。既有能力基线 `openspec/specs/evidence-canvas/spec.md` 与源码 `apps/native/src/ui.rs` 中的对应编号已同步更新为 `v0.1.1021` 与 `v0.1.1019`。
 
 ### 原生线早期重排（Tauri 2 早期稿 → 现行）
 
