@@ -106,6 +106,41 @@ enum RowKind {
     },
 }
 
+fn visible_verify_run<'a>(rows: &'a [Row], selected: Option<&str>) -> Option<&'a str> {
+    let mut runs = rows.iter().filter_map(|row| match &row.kind {
+        RowKind::Verify { run, .. } => Some(run.as_str()),
+        _ => None,
+    });
+    selected
+        .and_then(|selected| runs.clone().find(|run| *run == selected))
+        .or_else(|| runs.next_back())
+}
+
+fn load_visible_evidence<T>(
+    rows: &[Row],
+    selected: Option<&str>,
+    mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<T>>,
+) -> Vec<(String, anyhow::Result<Vec<T>>)> {
+    let Some(visible) = visible_verify_run(rows, selected) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| match &row.kind {
+            RowKind::Verify {
+                run, step, files, ..
+            } if run == visible => {
+                let entries = if files.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    fetch(visible, *step)
+                };
+                Some((format!("{visible}:{step}"), entries))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct Comment {
     path: String,
@@ -747,36 +782,19 @@ impl VelaApp {
         self.projection.finish(revision, Instant::now(), &result);
     }
 
-    /// 只给最近一轮验收获取证据元数据；失败原因按「错误必须响亮」保留在界面上。
-    fn reload_evidence_index(&mut self) -> anyhow::Result<()> {
+    /// 为当前显示轮次获取已登记证据；真正的读取失败保留在界面上。
+    fn reload_evidence_index(&mut self) {
         self.evidence_index.clear();
         self.evidence_errors.clear();
-        let Some(task) = self.selected_task.clone() else {
-            return Ok(());
+        let Some(task) = &self.selected_task else {
+            return;
         };
-        let latest = self
-            .rows()
-            .iter()
-            .filter_map(|row| match &row.kind {
-                RowKind::Verify { run, .. } => Some(run.clone()),
-                _ => None,
-            })
-            .next_back()
-            .unwrap_or_default();
-        if latest.is_empty() {
-            return Ok(());
-        }
-        let mut seen = Vec::new();
-        for row in self.rows() {
-            if let RowKind::Verify { run, step, .. } = &row.kind {
-                if run == &latest && !seen.contains(step) {
-                    seen.push(*step);
-                }
-            }
-        }
-        for step in seen {
-            let key = format!("{latest}:{step}");
-            match self.core.evidence_index(&task, &latest, step) {
+        let outcomes =
+            load_visible_evidence(self.rows(), self.selected_run.as_deref(), |run, step| {
+                self.core.evidence_index(task, run, step)
+            });
+        for (key, result) in outcomes {
+            match result {
                 Ok(entries) => {
                     self.evidence_index.insert(key, entries);
                 }
@@ -785,7 +803,6 @@ impl VelaApp {
                 }
             }
         }
-        Ok(())
     }
 
     fn sync(&mut self) -> anyhow::Result<()> {
@@ -824,7 +841,7 @@ impl VelaApp {
         self.projection
             .transcripts
             .retain(|key, _| tasks.iter().any(|task| task.id == *key));
-        self.reload_evidence_index()?;
+        self.reload_evidence_index();
         self.saved_drafts
             .retain(|key, _| tasks.iter().any(|task| task.id == *key));
         self.repos = repos;
@@ -2652,21 +2669,13 @@ impl VelaApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let latest = steps
-            .last()
-            .map(|step| step.run.clone())
-            .unwrap_or_default();
         let mut runs = Vec::new();
         for step in steps.iter().rev() {
             if !runs.contains(&step.run) {
                 runs.push(step.run.clone());
             }
         }
-        let run = self
-            .selected_run
-            .clone()
-            .filter(|picked| runs.contains(picked))
-            .unwrap_or_else(|| latest.clone());
+        let run = visible_verify_run(self.rows(), self.selected_run.as_deref()).unwrap_or_default();
         let mut current = steps
             .iter()
             .filter(|step| step.run == run)
@@ -4395,7 +4404,10 @@ mod headless;
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Event, Instant, RowKind, TaskProjection, Transcript};
+    use super::{
+        load_visible_evidence, visible_verify_run, Duration, Event, Instant, RowKind,
+        TaskProjection, Transcript,
+    };
     use serde_json::{json, Value};
 
     fn event(task: &str, seq: i64, kind: &str, data: Value) -> Event {
@@ -4578,6 +4590,76 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(statuses, ["passed", "timeout", "cancelled"]);
+    }
+
+    fn verify_event(seq: i64, run: &str, step: u64, status: &str, files: &[&str]) -> Event {
+        event(
+            "task",
+            seq,
+            "verify.result",
+            json!({"runId":run,"stepIndex":step,"status":status,"artifactPaths":files}),
+        )
+    }
+
+    #[test]
+    fn switching_verify_runs_loads_evidence_for_the_visible_run() {
+        let mut transcript = Transcript::default();
+        transcript.apply(
+            "task",
+            &[
+                verify_event(1, "old", 0, "passed", &["old.png"]),
+                verify_event(2, "new", 0, "passed", &["new.png"]),
+            ],
+        );
+
+        for (selected, expected) in [(None, "new"), (Some("old"), "old"), (Some("gone"), "new")] {
+            assert_eq!(
+                visible_verify_run(&transcript.rows, selected),
+                Some(expected)
+            );
+            let mut calls = Vec::new();
+            let results = load_visible_evidence(&transcript.rows, selected, |run, step| {
+                calls.push((run.to_owned(), step));
+                Ok(vec![format!("{run}.png")])
+            });
+            assert_eq!(calls, [(expected.to_owned(), 0)]);
+            let [(key, entries)] = results.as_slice() else {
+                panic!("expected evidence from exactly one step");
+            };
+            assert_eq!(key, &format!("{expected}:0"));
+            assert_eq!(entries.as_ref().unwrap(), &[format!("{expected}.png")]);
+        }
+    }
+
+    #[test]
+    fn empty_verify_steps_do_not_query_evidence_but_real_errors_survive() {
+        let mut transcript = Transcript::default();
+        transcript.apply(
+            "task",
+            &[
+                verify_event(1, "run", 0, "skipped", &[]),
+                verify_event(2, "run", 1, "passed", &[]),
+                verify_event(3, "run", 2, "running", &[]),
+                verify_event(4, "run", 3, "running", &[]),
+                verify_event(5, "run", 3, "passed", &["missing.png"]),
+            ],
+        );
+
+        let mut calls = Vec::new();
+        let results = load_visible_evidence::<()>(&transcript.rows, None, |_, step| {
+            calls.push(step);
+            anyhow::bail!("证据缺失：missing.png")
+        });
+        assert_eq!(calls, [3]);
+        assert_eq!(results.len(), 4);
+        assert!(results[..3]
+            .iter()
+            .all(|(_, entries)| entries.as_ref().is_ok_and(Vec::is_empty)));
+        assert_eq!(results[3].0, "run:3");
+        assert_eq!(
+            results[3].1.as_ref().unwrap_err().to_string(),
+            "证据缺失：missing.png"
+        );
     }
 
     #[test]
