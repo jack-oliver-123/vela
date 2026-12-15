@@ -22,4 +22,6 @@ markdown = "1.0"
 tauri-winres = "0.3"
 
 [dev-dependencies]
-gpui-fast = { version = "=0.1.22", default-features = false, features = ["test-support"] }
+flate2 = "1"
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["test-support"] }
+rusqlite = "0.37"

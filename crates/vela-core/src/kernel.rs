@@ -10,6 +10,8 @@ use std::{
 };
 
 mod model;
+#[cfg(all(test, windows))]
+mod tests;
 
 pub const ENGINE_ID: &str = "vela-builtin";
 pub const MODEL_COMMAND_ENV: &str = "VELA_KERNEL_MODEL_COMMAND";
@@ -53,6 +55,7 @@ pub struct ToolSpec {
 }
 
 pub fn tools() -> Vec<ToolSpec> {
+    let task = json!({"type":"string","minLength":1,"description":"Vela 任务 ID"});
     vec![
         ToolSpec {
             name: "read_file".into(),
@@ -73,6 +76,36 @@ pub fn tools() -> Vec<ToolSpec> {
             name: "write_file".into(),
             description: "写入任务工作区内文件，执行前必须审批。".into(),
             schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+        },
+        ToolSpec {
+            name: "vela_tasks".into(),
+            description: "只读列出 Vela 的受管任务摘要。需要工作树绝对路径时指定 includePaths。".into(),
+            schema: json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "vela_task".into(),
+            description: "只读查询指定 Vela 任务的状态、引擎与工作树详情。".into(),
+            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "vela_events".into(),
+            description: "只读查询指定 Vela 任务在 cursor 之后的事件，使用 nextCursor 续读。".into(),
+            schema: json!({"type":"object","properties":{"task":task,"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "vela_diff".into(),
+            description: "只读查询 Vela 任务的 Git 差异，超过 256 KiB 时标记 truncated。".into(),
+            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "vela_approvals".into(),
+            description: "只读列出 Vela 待审请求，可按任务筛选。".into(),
+            schema: json!({"type":"object","properties":{"task":task},"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "vela_create".into(),
+            description: "写入 Vela，创建受管任务和独立工作树，不派发指令。默认使用当前仓库和内置引擎，可指定仓库 ID 和已验证的引擎 ID。".into(),
+            schema: json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":ENGINE_ID}},"required":["title"],"additionalProperties":false}),
         },
     ]
 }
@@ -516,17 +549,22 @@ impl Turn<'_> {
             };
             format!("{command} {content}")
         } else if let Some(model) = model {
-            for round in 0..=8 {
+            let mut bounded_calls = 0;
+            loop {
                 let reply =
                     control.generate(model, self.cwd, &messages, |chunk| self.chunk(chunk))?;
                 core.record_usage(task, turn, &reply.usage)?;
                 let Some((name, args)) = reply.tool else {
                     return Ok(());
                 };
-                ensure!(round < 8, "达到单轮工具调用上限");
+                // Creation is governed by the user's request and available worktree slots.
+                if name != "vela_create" {
+                    ensure!(bounded_calls < 8, "达到单轮工具调用上限");
+                    bounded_calls += 1;
+                }
                 ensure!(
                     tools.iter().any(|tool| tool.name == name),
-                    "工具未启用：{name}"
+                    "未知或未启用的内置工具：{name}"
                 );
                 let result = self.tool(&name, &args)?;
                 messages.push(Message {
@@ -538,7 +576,6 @@ impl Turn<'_> {
                     content: result.to_string(),
                 });
             }
-            bail!("达到模型调用上限")
         } else if let Some((name, args)) = plan_tool(self.cwd, text)? {
             let result = self.tool(&name, &args)?;
             format!(
@@ -611,13 +648,19 @@ impl Turn<'_> {
             core.active_turn(self.task).as_deref() == Some(self.turn),
             "工具轮次已结束"
         );
+        let target = match name {
+            "vela_create" => &args["title"],
+            _ if name.starts_with("vela_") => &args["task"],
+            _ => &args["path"],
+        };
         core.event(
             self.task,
             "tool.call",
-            json!({"callId":call,"summaryLabel":name,"name":name,"argsPreview":args["path"]}),
+            json!({"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
         )?;
         let result = match name {
             "write_file" => self.write(&call, args),
+            name if name.starts_with("vela_") => self.vela_tool(name, args),
             "mcp_call" => core.mcp_call(
                 self.task,
                 args["server"].as_str().context("缺少 MCP 服务")?,
@@ -636,6 +679,116 @@ impl Turn<'_> {
         };
         core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview}))?;
         result
+    }
+
+    fn vela_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        let core = self.core;
+        ensure!(args.is_object(), "工具参数必须为 JSON 对象");
+        let task = || {
+            args["task"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("缺少任务 ID")
+        };
+        match name {
+            "vela_tasks" => {
+                let include_paths = match args.get("includePaths") {
+                    None => false,
+                    Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
+                };
+                let repos = core.repositories()?;
+                let mut tasks = Vec::new();
+                for entry in core.tasks()?.into_iter().filter(|entry| entry.managed) {
+                    let repo = repos
+                        .iter()
+                        .find(|repo| repo.id == entry.repo)
+                        .context("任务所属仓库不存在")?;
+                    let mut summary = json!({
+                        "id":entry.id, "title":entry.title, "state":entry.state,
+                        "repo":repo.id, "repoName":repo.name, "branch":entry.branch, "engine":entry.engine
+                    });
+                    if include_paths {
+                        summary["path"] = json!(entry.path);
+                    }
+                    tasks.push(summary);
+                }
+                Ok(json!({"tasks":tasks}))
+            }
+            "vela_task" => Ok(json!(core.task(task()?)?)),
+            "vela_events" => {
+                let cursor = match args.get("cursor") {
+                    None => 0,
+                    Some(value) => value
+                        .as_i64()
+                        .filter(|n| *n >= 0)
+                        .context("cursor 必须是非负整数")?,
+                };
+                let limit = match args.get("limit") {
+                    None => 200,
+                    Some(value) => value
+                        .as_u64()
+                        .context("limit 必须是非负整数")?
+                        .clamp(1, 500) as i64,
+                };
+                let id = task()?;
+                core.task(id)?;
+                let events = core.event_page(id, cursor, limit)?;
+                let next = events.last().map_or(cursor, |event| event.seq);
+                Ok(json!({"events":events, "nextCursor":next}))
+            }
+            "vela_diff" => {
+                const LIMIT: usize = 256 * 1024;
+                let mut diff = core.diff(task()?)?;
+                let truncated = diff.len() > LIMIT;
+                if truncated {
+                    diff.truncate(diff.floor_char_boundary(LIMIT));
+                }
+                Ok(json!({"diff":diff, "truncated":truncated}))
+            }
+            "vela_approvals" => {
+                let filter = args.get("task").map(|_| task()).transpose()?;
+                let approvals: Vec<_> = crate::pending_requests(&*core.db()?, filter)?
+                    .into_iter()
+                    .map(|(task, data)| {
+                        json!({
+                            "task":task, "reqId":data["reqId"], "target":data["target"],
+                            "ruleName":data["ruleName"], "reason":data["reason"]
+                        })
+                    })
+                    .collect();
+                Ok(json!({"approvals":approvals}))
+            }
+            "vela_create" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Create {
+                    title: String,
+                    repo: Option<String>,
+                    engine: Option<String>,
+                }
+                let request: Create = serde_json::from_value(args.clone())?;
+                let repo = match request.repo {
+                    Some(repo) => repo,
+                    None => core.task(self.task)?.repo,
+                };
+                let engine = request.engine.as_deref().unwrap_or(ENGINE_ID);
+                // Stop and turn handoff take this same lock. Recheck ownership after waiting.
+                let guard = core.workspace_lock()?;
+                ensure!(
+                    core.active_turn(self.task).as_deref() == Some(self.turn),
+                    "工具轮次已结束"
+                );
+                let id = core.create_with_engine_locked(
+                    &guard,
+                    &repo,
+                    &request.title,
+                    true,
+                    Some(engine),
+                )?;
+                Ok(json!({"task":id, "repo":repo, "engine":engine}))
+            }
+            _ => bail!("未知内置工具：{name}"),
+        }
     }
 
     fn write(&self, call: &str, args: &Value) -> Result<Value> {
