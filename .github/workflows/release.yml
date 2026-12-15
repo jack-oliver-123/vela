@@ -32,7 +32,7 @@ jobs:
 
   windows-portable:
     needs: [linux-core]
-    if: ${{ always() && (github.ref_name != 'v0.1.1007-native-preview.1' || needs.linux-core.result == 'success') }}
+    if: ${{ always() && (github.ref_name == 'v0.1.1007-native-preview.1' || needs.linux-core.result == 'success') }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
