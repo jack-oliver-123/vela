@@ -9,6 +9,7 @@ pub mod kernel;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod mcp;
+pub mod mcp_server;
 mod personal;
 mod queue;
 #[cfg(windows)]
@@ -199,6 +200,27 @@ fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
     Ok(())
 }
 
+// Request IDs may be reused after a decision. Match within a task and only
+// subtract decisions newer than the latest request for that ID.
+fn pending_requests(db: &Connection, task: Option<&str>) -> Result<Vec<(String, Value)>> {
+    let mut stmt = db.prepare(
+        "WITH requests AS (
+            SELECT task_id, json_extract(payload_json,'$.reqId') AS req, MAX(seq) AS seq
+            FROM events WHERE kind='permission.request' AND (?1 IS NULL OR task_id=?1)
+            GROUP BY task_id, req
+         ), pending AS (
+            SELECT seq FROM requests
+            EXCEPT
+            SELECT r.seq FROM requests r JOIN events d ON d.task_id=r.task_id
+            WHERE d.kind='permission.decision' AND d.seq>r.seq
+              AND json_extract(d.payload_json,'$.reqId')=r.req
+         )
+         SELECT task_id,payload_json FROM events WHERE seq IN pending ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([task], |row| Ok((row.get(0)?, json_column(row, 1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<()> {
     let prev: String = db.query_row("SELECT state FROM tasks WHERE id=?", [task], |row| {
         row.get(0)
@@ -278,8 +300,8 @@ impl Core {
                 )?;
             }
             queue::recover(&tx, &task)?;
-            let requests = tx.prepare("SELECT json_extract(payload_json,'$.reqId') FROM events WHERE task_id=?1 AND kind='permission.request' EXCEPT SELECT json_extract(payload_json,'$.reqId') FROM events WHERE task_id=?1 AND kind='permission.decision'")?.query_map([&task],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for request in requests {
+            for (_, data) in pending_requests(&tx, Some(&task))? {
+                let request = data["reqId"].as_str().context("审批事件缺少 reqId")?;
                 append(
                     &tx,
                     &task,
@@ -1591,11 +1613,18 @@ impl Core {
     }
 
     pub fn events(&self, task: &str, cursor: i64) -> Result<Vec<Event>> {
-        let db = self.db()?;
+        self.event_page(task, cursor, -1)
+    }
+
+    fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
+        Self::query_events(&*self.db()?, task, cursor, limit)
+    }
+
+    fn query_events(db: &Connection, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
         let mut stmt = db.prepare(
-            "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq",
+            "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
         )?;
-        let mut rows = stmt.query(params![task, cursor])?;
+        let mut rows = stmt.query(params![task, cursor, limit])?;
         let mut result = vec![];
         while let Some(row) = rows.next()? {
             result.push(Event {
@@ -1619,14 +1648,27 @@ impl Core {
         managed: bool,
         requested: Option<&str>,
     ) -> Result<String> {
+        let guard = self.workspace_lock()?;
+        self.create_with_engine_locked(&guard, repo, title, managed, requested)
+    }
+
+    fn create_with_engine_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+    ) -> Result<String> {
         ensure!(!title.trim().is_empty(), "任务标题不能为空");
-        let _guard = self.workspace_lock()?;
         let engine = match requested {
             Some(id) => {
                 let engine = self.engine(id)?;
                 ensure!(
                     engine.status == "verified",
-                    "引擎未通过准入探针：{}",
+                    "引擎未通过准入探针：{}（{}）{}",
+                    engine.id,
+                    engine.status,
                     engine.reason
                 );
                 if let Some(command) = &engine.command {
@@ -2011,7 +2053,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn repo() -> tempfile::TempDir {
+    pub(super) fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let status = Command::new("git")
@@ -2954,6 +2996,49 @@ verify:
             wait_event_after(&core, &task, compact.seq, "kernel.context").data["history"],
             0
         );
+    }
+
+    #[test]
+    fn prompt_and_commit_are_rejected_while_a_kernel_turn_is_running() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "并发", true, Some(kernel::ENGINE_ID))
+            .unwrap();
+        let cwd = core.task(&task).unwrap().path;
+        fs::write(cwd.join("README.md"), "pending\n").unwrap();
+        let preview = core.preview_commit(&task).unwrap();
+        core.start(
+            &task,
+            Box::new(kernel::KernelWork::fixture("等待", &cwd).unwrap()),
+        )
+        .unwrap();
+        let chunk = wait_event(&core, &task, "message.delta");
+        assert!(core.active().unwrap().contains_key(&task));
+
+        let prompt = core.prompt(&task, "在内核 turn 内再发一条").unwrap_err();
+        assert!(
+            prompt.to_string().contains("任务正在运行"),
+            "prompt 应因 active 检查失败，实际：{prompt}"
+        );
+        let commit = core.commit(&preview, "不应提交").unwrap_err();
+        assert!(
+            commit
+                .to_string()
+                .contains("请先唤醒任务、停止执行并关闭终端"),
+            "commit 应因 active 检查失败，实际：{commit}"
+        );
+
+        core.stop(&task).unwrap();
+        assert!(!core
+            .events(&task, chunk.seq)
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == "prompt.dispatching" || event.kind == "git.committed" }));
     }
 
     #[test]
