@@ -156,6 +156,7 @@ operations! {
     add_mcp_template(preset: &str => String; borrow) -> String;
     probe_mcp(id: &str => String; borrow) -> McpServer;
     prompt(task: &str => String; borrow, text: &str => String; borrow) -> ();
+    prompt_from_mcp(task: &str => String; borrow, text: &str => String; borrow) -> crate::PromptDispatchResult;
     steer(task: &str => String; borrow, text: &str => String; borrow) -> ();
     queue(task: &str => String; borrow, text: &str => String; borrow) -> ();
     stop(task: &str => String; borrow) -> ();
@@ -272,6 +273,24 @@ pub use windows::{connect, distributions, doctor};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_bridge_dispatch_round_trips_the_prompt_result() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = crate::tests::repo();
+        let core = Core::open(home.path().into())?;
+        let task = core.create(&core.register(repo.path())?, "桥接", false)?;
+        let response = dispatch(&core, json!(["prompt_from_mcp", [task, "首轮"]]))?;
+        assert_eq!(response["status"], "pending_approval");
+        let result: crate::PromptDispatchResult = serde_json::from_value(response)?;
+        let crate::PromptDispatchResult::PendingApproval { req_id, .. } = result else {
+            bail!("应返回待审")
+        };
+        dispatch(&core, json!(["decide", [req_id, "deny"]]))?;
+        assert_eq!(core.task(&task)?.state, "READY_FOR_REVIEW");
+        Ok(())
+    }
 
     #[test]
     fn wrong_key_and_replay_are_rejected() -> Result<()> {

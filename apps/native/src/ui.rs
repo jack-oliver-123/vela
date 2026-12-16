@@ -350,6 +350,7 @@ struct MemoryEditor {
 
 pub struct VelaApp {
     core: Arc<Endpoint>,
+    mcp_pipe: Option<vela_core::mcp_pipe::Server>,
     environment: String,
     environments: HashMap<String, Environment>,
     distros: Vec<String>,
@@ -415,8 +416,24 @@ impl VelaApp {
                 Err(error) => (None, format!("系统托盘不可用，关闭窗口将退出：{error:#}")),
             }
         };
+        let core = Arc::new(Endpoint::Local(core));
+        let mut error = error;
+        let mcp_pipe = if cfg!(test) {
+            None
+        } else {
+            match vela_core::home()
+                .and_then(|home| vela_core::mcp_pipe::Server::start(&home, core.clone()))
+            {
+                Ok(server) => Some(server),
+                Err(failure) => {
+                    error.push_str(&format!("MCP 写入通道不可用：{failure:#}"));
+                    None
+                }
+            }
+        };
         let mut this = Self {
-            core: Arc::new(Endpoint::Local(core)),
+            core,
+            mcp_pipe,
             environment: String::new(),
             environments: HashMap::new(),
             distros: Vec::new(),
@@ -603,6 +620,9 @@ impl VelaApp {
                         return;
                     }
                 };
+                if let Some(pipe) = &this.mcp_pipe {
+                    pipe.switch(core.clone());
+                }
                 if name == this.environment {
                     this.core = core;
                     this.error.clear();
