@@ -40,7 +40,7 @@ fn task_path(core: &Core, id: &str) -> PathBuf {
 
 #[test]
 fn catalog_is_read_only_and_names_stable() {
-    let names: Vec<_> = tools().into_iter().map(|t| t.name).collect();
+    let names: Vec<_> = tools(false).into_iter().map(|tool| tool.name).collect();
     assert_eq!(
         names,
         [
@@ -53,6 +53,11 @@ fn catalog_is_read_only_and_names_stable() {
         ]
     );
     assert!(!names.contains(&"prompt_send"));
+    let enabled = tools(true);
+    assert_eq!(enabled.len(), 7);
+    assert_eq!(enabled[6].name, "prompt_send");
+    assert_eq!(enabled[6].schema["required"], json!(["task", "text"]));
+    assert_eq!(enabled[6].schema["additionalProperties"], false);
 }
 
 #[test]
@@ -172,7 +177,7 @@ fn approvals_only_include_unsettled_requests() -> Result<()> {
 #[test]
 fn audit_success_and_failure_gate_results() -> Result<()> {
     let (home, _repo, _core, _id) = fixture();
-    let result = invoke(home.path(), Some("check"), "tasks_list", json!({}));
+    let result = invoke(home.path(), Some("check"), "tasks_list", json!({}), false);
     assert!(result.is_ok());
     let db = open_read_only(home.path()).unwrap();
     let (actions, caller): (i64, String) = db.query_row(
@@ -184,7 +189,7 @@ fn audit_success_and_failure_gate_results() -> Result<()> {
     let writer = Connection::open(home.path().join("native.db"))?;
     writer.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'审计失败'); END")?;
     drop(writer);
-    let failed = invoke(home.path(), None, "tasks_list", json!({}));
+    let failed = invoke(home.path(), None, "tasks_list", json!({}), false);
     assert!(failed.is_err(), "审计失败必须阻止返回数据");
     Ok(())
 }
@@ -192,8 +197,15 @@ fn audit_success_and_failure_gate_results() -> Result<()> {
 #[test]
 fn unknown_tools_and_bad_arguments_confuse_nothing() {
     let (home, _repo, _core, _id) = fixture();
-    assert!(invoke(home.path(), None, "prompt_send", json!({})).is_err());
-    assert!(invoke(home.path(), None, "tasks_list", json!({"unsafe":true})).is_err());
+    assert!(invoke(home.path(), None, "prompt_send", json!({}), false).is_err());
+    assert!(invoke(
+        home.path(),
+        None,
+        "tasks_list",
+        json!({"unsafe":true}),
+        false
+    )
+    .is_err());
     let db = open_read_only(home.path()).unwrap();
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))
@@ -210,8 +222,14 @@ fn skill_sync_protects_modified_files_and_external_dirs() -> Result<()> {
     assert!(content.contains("source: generated\n"));
     assert!(content.contains("version:"));
     assert!(content.contains("trust: product-builtin"));
-    assert!(content.contains("tasks_list"));
-    assert!(!content.contains("prompt_send"));
+    for tool in tools(true) {
+        assert!(content.contains(tool.name));
+    }
+    assert!(content.contains("6 个只读工具"));
+    assert!(content.contains("vela-mcp.exe serve --allow-write"));
+    assert!(content.contains("pending_approval"));
+    assert!(!content.contains("approval_decide"));
+    assert!(!content.contains("commit_create"));
     assert_eq!(generate_skill(home.path())?, file, "重复生成应幂等");
     assert!(!home.path().join(".agents/skills/vela/SKILL.md").exists());
     assert!(!home.path().join(".claude/skills/vela/SKILL.md").exists());
@@ -219,7 +237,7 @@ fn skill_sync_protects_modified_files_and_external_dirs() -> Result<()> {
     assert!(generate_skill(home.path()).is_err());
     // Edited generated body also refuses until restored.
     fs::write(&file, content.trim_end_matches('\n'))?;
-    let _ = generate_skill(home.path());
+    assert!(generate_skill(home.path()).is_err());
     Ok(())
 }
 
@@ -230,5 +248,95 @@ fn skill_edit_is_detected_by_body_hash() -> Result<()> {
     let content = fs::read_to_string(&file)?;
     fs::write(&file, content.replace("tasks_list", "changed"))?;
     assert!(generate_skill(home.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn prompt_send_uses_current_endpoint_and_audits_before_return() -> Result<()> {
+    use crate::{bridge::Endpoint, mcp_pipe::Server};
+    let (home, _repo, core, task) = fixture();
+    let endpoint = Arc::new(Endpoint::Local(core.clone()));
+    let server = Server::start(home.path(), endpoint.clone())?;
+    assert!(Server::start(home.path(), endpoint.clone()).is_err());
+    let text = "敏感指令\n第二行";
+    let send = |text: &str| {
+        invoke(
+            home.path(),
+            Some("test"),
+            "prompt_send",
+            json!({"task":task,"text":text}),
+            true,
+        )
+    };
+    let pending = send(text)?.structured_content.unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    assert_eq!(pending["ruleName"], "MCP_PROMPT_APPROVAL");
+    let request = pending["reqId"].as_str().unwrap();
+    let db = open_read_only(home.path())?;
+    assert_eq!(
+        approvals_list(&db, &json!({}))?["approvals"][0]["reqId"],
+        request
+    );
+    assert_eq!(send(text)?.is_error, Some(true));
+    core.decide(request, "deny")?;
+    let policy = core.set_policy("mcp:%", "Deny", "外部禁令")?;
+    let denied = send(text)?.structured_content.unwrap();
+    assert_eq!(denied["status"], "denied");
+    assert_eq!(denied["ruleName"], policy);
+    assert_eq!(denied["reason"], "外部禁令");
+    core.remove_policy(&policy)?;
+    core.set_policy("mcp:%", "Allow", "测试")?;
+    let dispatched = send("/status")?.structured_content.unwrap();
+    assert_eq!(dispatched["status"], "dispatched");
+    assert!(core.events(&task, 0)?.iter().any(|event| {
+        event.data["turnId"] == dispatched["turn"] && event.data["role"] == "user"
+    }));
+    let other = tempfile::tempdir()?;
+    server.switch(Arc::new(Endpoint::Local(Core::open(other.path().into())?)));
+    let missing = send(text)?;
+    assert!(serde_json::to_string(&missing)?.contains("任务不存在"));
+    server.switch(endpoint);
+    let records = db.prepare("SELECT policy_decision,command_or_target FROM audit_logs WHERE action_type='prompt_send' ORDER BY id")?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        records.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        ["pending_approval", "error", "denied", "allowed", "error"]
+    );
+    assert!(records.iter().all(|row| !row.1.contains("敏感指令")));
+    let target: Value = serde_json::from_str(&records[2].1)?;
+    assert_eq!(target["rule"], policy);
+    assert_eq!(target["reason"], "外部禁令");
+    assert_eq!(target["textLength"], text.chars().count());
+    core.set_policy("mcp:%", "Deny", "不可返回")?;
+    core.db()?.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'审计失败'); END")?;
+    let failure = send(text).unwrap_err();
+    assert!(failure.message.contains("审计写入失败"));
+    assert!(!failure.message.contains("不可返回"));
+    Ok(())
+}
+
+#[test]
+fn desktop_offline_rejects_writes_but_keeps_read_only_tools() -> Result<()> {
+    let (home, _repo, core, task) = fixture();
+    let server = crate::mcp_pipe::Server::start(
+        home.path(),
+        Arc::new(crate::bridge::Endpoint::Local(core)),
+    )?;
+    drop(server);
+    let result = invoke(
+        home.path(),
+        None,
+        "prompt_send",
+        json!({"task":task,"text":"指令"}),
+        true,
+    )?;
+    assert_eq!(result.is_error, Some(true));
+    assert!(serde_json::to_string(&result)?.contains("请先启动 Vela 桌面端"));
+    let list = invoke(home.path(), None, "tasks_list", json!({}), true)?;
+    assert_eq!(list.structured_content.unwrap()["tasks"][0]["id"], task);
+    let db = open_read_only(home.path())?;
+    let audit: String = db.query_row("SELECT group_concat(policy_decision) FROM (SELECT policy_decision FROM audit_logs ORDER BY id)", [], |row| row.get(0))?;
+    assert_eq!(audit, "error,read_only");
     Ok(())
 }

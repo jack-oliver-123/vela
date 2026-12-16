@@ -9,6 +9,8 @@ pub mod kernel;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod mcp;
+#[cfg(windows)]
+pub mod mcp_pipe;
 pub mod mcp_server;
 mod personal;
 mod queue;
@@ -155,6 +157,43 @@ pub struct Approval {
     pub session: bool,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PromptDispatchResult {
+    Dispatched {
+        turn: String,
+    },
+    PendingApproval {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        #[serde(rename = "ruleName")]
+        rule: String,
+        reason: String,
+    },
+    Denied {
+        #[serde(rename = "ruleName")]
+        rule: String,
+        reason: String,
+    },
+}
+
+impl Approval {
+    fn request(&self, db: &Connection) -> Result<()> {
+        let options = if self.session {
+            vec!["allow_once", "allow_session", "deny"]
+        } else {
+            vec!["allow_once", "deny"]
+        };
+        append(
+            db,
+            &self.task,
+            "permission.request",
+            json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options}),
+        )?;
+        transition(db, &self.task, "NEEDS_YOU", "等待批准")
+    }
+}
+
 struct Pending {
     info: Approval,
     reply: oneshot::Sender<String>,
@@ -162,6 +201,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Active {
+    idle_state: Option<String>,
     retry: Option<String>,
     turn: String,
     mcp: Option<Arc<Mutex<std::process::Child>>>,
@@ -335,6 +375,7 @@ impl Core {
         self.active()
             .ok()?
             .get(task)
+            .filter(|entry| entry.idle_state.is_none())
             .map(|entry| entry.turn.clone())
     }
 
@@ -1175,7 +1216,12 @@ impl Core {
             "message.delta",
             json!({"role":"system","chunk":format!("{reason}。"),"turnId":id()}),
         )?;
-        transition(&tx, task, "READY_FOR_REVIEW", reason)?;
+        transition(
+            &tx,
+            task,
+            entry.idle_state.as_deref().unwrap_or("READY_FOR_REVIEW"),
+            reason,
+        )?;
         tx.commit()?;
         drop(db);
         let entry = active.remove(task).context("任务未运行")?;
@@ -1258,15 +1304,13 @@ impl Core {
                 "审批编号重复"
             );
             let entry = active.get_mut(task).context("任务未运行")?;
+            ensure!(entry.idle_state.is_none(), "任务等待派发");
             ensure!(turn.is_none_or(|turn| entry.turn == turn), "审批轮次已失效");
             ensure!(entry.pending.is_none(), "已有待处理审批");
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let policy = matching_policy(&tx, target)?;
-            let granted = policy.is_none() && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_grants WHERE session_id='session-'||?1 AND action_pattern=?2)",
-                params![task, target], |row| row.get::<_, bool>(0),
-            )?;
+            let granted = policy.is_none() && session_granted(&tx, task, target)?;
             let (rule, decision, reason) = policy.unwrap_or_else(|| {
                 (
                     "NATIVE_APPROVAL".into(),
@@ -1300,26 +1344,17 @@ impl Core {
                 let _ = reply.send(choice.into());
                 return Ok(answer);
             }
-            let session = rule == "NATIVE_APPROVAL";
-            append(
-                &tx,
-                task,
-                "permission.request",
-                json!({"reqId":request,"riskLevel":"L2","ruleName":rule,"target":target,"reason":reason,"allowSessionOption":session,"options":if session { vec!["allow_once","allow_session","deny"] } else { vec!["allow_once","deny"] }}),
-            )?;
-            transition(&tx, task, "NEEDS_YOU", "等待批准")?;
+            let info = Approval {
+                task: task.into(),
+                request: request.into(),
+                target: target.into(),
+                session: rule == "NATIVE_APPROVAL",
+                rule,
+                reason,
+            };
+            info.request(&tx)?;
             tx.commit()?;
-            entry.pending = Some(Pending {
-                info: Approval {
-                    task: task.into(),
-                    request: request.into(),
-                    target: target.into(),
-                    rule,
-                    reason,
-                    session,
-                },
-                reply,
-            });
+            entry.pending = Some(Pending { info, reply });
         }
         self.changed();
         Ok(answer)
@@ -1351,7 +1386,16 @@ impl Core {
                 .filter(|(_, decision, _)| decision == "Deny")
             {
                 choice = "deny";
-                policy_decision(&tx, task, request, choice, rule, reason)?;
+                if entry.idle_state.is_some() {
+                    append(
+                        &tx,
+                        task,
+                        "permission.decision",
+                        json!({"reqId":request,"decision":choice,"decidedBy":"operator_policy","rule":rule,"reason":reason}),
+                    )?;
+                } else {
+                    policy_decision(&tx, task, request, choice, rule, reason)?;
+                }
             } else {
                 if choice == "allow_session" {
                     ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
@@ -1373,12 +1417,26 @@ impl Core {
                     json!({"reqId":request,"decision":choice,"decidedBy":"user"}),
                 )?;
             }
-            transition(&tx, task, "WORKING", "审批已处理")?;
+            let remove = match entry.idle_state.as_deref() {
+                Some(previous) if choice == "deny" => {
+                    transition(&tx, task, previous, "审批已拒绝")?;
+                    Some(task.clone())
+                }
+                Some(_) => None,
+                None => {
+                    transition(&tx, task, "WORKING", "审批已处理")?;
+                    None
+                }
+            };
             tx.commit()?;
             if choice == "deny" {
                 entry.retry = None;
             }
-            entry.pending.take().context("审批已处理")?
+            let pending = entry.pending.take().context("审批已处理")?;
+            if let Some(key) = remove {
+                active.remove(&key);
+            }
+            pending
         };
         self.changed();
         pending
@@ -1389,15 +1447,20 @@ impl Core {
 
     pub fn prompt(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
-        self.prompt_locked(task, text)
+        self.prompt_locked(task, text).map(drop)
     }
 
-    fn prompt_locked(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
+    fn prompt_task(&self, task: &str, text: &str) -> Result<Task> {
         ensure!(!text.trim().is_empty(), "消息不能为空");
         personal::check_budget(&*self.db()?, task)?;
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.active()?.contains_key(task), "任务正在运行");
+        Ok(current)
+    }
+
+    fn prompt_locked(self: &Arc<Self>, task: &str, text: &str) -> Result<String> {
+        let current = self.prompt_task(task, text)?;
         let work = self.work_for(&current.engine, text, &current.path)?;
         let turn = id();
         self.state(task, "WORKING", "发送消息")?;
@@ -1406,7 +1469,160 @@ impl Core {
             "message.delta",
             json!({"role":"user","chunk":text,"turnId":turn}),
         )?;
-        self.start_locked(task, work, turn)?;
+        self.start_locked(task, work, turn.clone())?;
+        Ok(turn)
+    }
+
+    pub fn prompt_from_mcp(
+        self: &Arc<Self>,
+        task: &str,
+        text: &str,
+    ) -> Result<PromptDispatchResult> {
+        self.prompt_with_deadline(task, text, std::time::Duration::from_secs(300))
+    }
+
+    fn prompt_with_deadline(
+        self: &Arc<Self>,
+        task: &str,
+        text: &str,
+        timeout: std::time::Duration,
+    ) -> Result<PromptDispatchResult> {
+        let _guard = self.workspace_lock()?;
+        let current = self.prompt_task(task, text)?;
+        let target = format!("mcp:prompt_send:{task}");
+        let mut active = self.active()?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let policy = matching_policy(&tx, &target)?;
+        let session = policy.is_none();
+        let granted = session && session_granted(&tx, task, &target)?;
+        let (rule, decision, reason) = policy.unwrap_or_else(|| {
+            (
+                "MCP_PROMPT_APPROVAL".into(),
+                "Ask".into(),
+                "外部工具请求向任务发送指令，需要人工确认。".into(),
+            )
+        });
+        if decision == "Deny" {
+            return Ok(PromptDispatchResult::Denied { rule, reason });
+        }
+        if granted || decision == "Allow" {
+            tx.commit()?;
+            drop(db);
+            drop(active);
+            let turn = self.prompt_locked(task, text)?;
+            return Ok(PromptDispatchResult::Dispatched { turn });
+        }
+        let req_id = id();
+        let info = Approval {
+            task: task.into(),
+            request: req_id.clone(),
+            target,
+            rule: rule.clone(),
+            reason: reason.clone(),
+            session,
+        };
+        info.request(&tx)?;
+        let (reply, mut answer) = oneshot::channel();
+        let core = Arc::downgrade(self);
+        let key = task.to_owned();
+        let request = req_id.clone();
+        let text = text.to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        std::thread::Builder::new().spawn(move || {
+            let result =
+                runtime.block_on(async { tokio::time::timeout(timeout, &mut answer).await });
+            match result {
+                Ok(Ok(choice)) if choice == "deny" => return,
+                Ok(Err(_)) => return,
+                _ => (),
+            }
+            if let Some(core) = core.upgrade() {
+                if let Err(error) = core.finish_mcp_prompt(&key, &request, &text, result.is_err()) {
+                    eprintln!("MCP 审批收口失败：{error:#}");
+                }
+            }
+        })?;
+        tx.commit()?;
+        let idle_state = if current.state == "WORKING" {
+            "READY_FOR_REVIEW".into()
+        } else {
+            current.state
+        };
+        active.insert(
+            task.into(),
+            Active {
+                turn: req_id.clone(),
+                idle_state: Some(idle_state),
+                pending: Some(Pending { info, reply }),
+                ..Default::default()
+            },
+        );
+        self.changed();
+        Ok(PromptDispatchResult::PendingApproval {
+            req_id,
+            rule,
+            reason,
+        })
+    }
+
+    fn finish_mcp_prompt(
+        self: &Arc<Self>,
+        task: &str,
+        request: &str,
+        text: &str,
+        expired: bool,
+    ) -> Result<()> {
+        if expired {
+            let mut active = self.active()?;
+            if let Some(entry) = active.get(task).filter(|entry| {
+                entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.info.request == request)
+            }) {
+                let previous = entry.idle_state.as_deref().context("缺少审批前状态")?;
+                let mut db = self.db()?;
+                let tx = db.transaction()?;
+                append(
+                    &tx,
+                    task,
+                    "permission.decision",
+                    json!({"reqId":request,"decision":"deny","decidedBy":"timeout","reason":"审批超时"}),
+                )?;
+                transition(&tx, task, previous, "审批超时")?;
+                tx.commit()?;
+                active.remove(task);
+                self.changed();
+                return Ok(());
+            }
+        }
+        let _guard = self.workspace_lock()?;
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get(task)
+            .filter(|entry| entry.turn == request && entry.pending.is_none())
+        else {
+            return Ok(());
+        };
+        let previous = entry.idle_state.clone().context("缺少审批前状态")?;
+        active.remove(task);
+        drop(active);
+        if let Err(error) = self.prompt_locked(task, text) {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            append(
+                &tx,
+                task,
+                "message.delta",
+                json!({"role":"system","chunk":format!("MCP 指令派发失败：{error:#}"),"turnId":request}),
+            )?;
+            transition(&tx, task, &previous, "派发失败")?;
+            tx.commit()?;
+            self.changed();
+        }
         Ok(())
     }
 
@@ -2000,6 +2216,13 @@ fn port_open(port: &u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", *port)).is_err()
 }
 
+fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_grants WHERE session_id='session-'||?1 AND action_pattern=?2)",
+        params![task, target], |row| row.get(0),
+    )?)
+}
+
 fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, String, String)>> {
     Ok(db.query_row(
         "SELECT id,decision,reason FROM operator_policies WHERE scope='global' AND ?1 LIKE action_pattern
@@ -2114,6 +2337,176 @@ mod tests {
             assert!(Instant::now() < deadline, "{task} 未出现 {kind}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn mcp_request(core: &Arc<Core>, task: &str, text: &str) -> Result<String> {
+        let started = Instant::now();
+        let PromptDispatchResult::PendingApproval {
+            req_id,
+            rule,
+            reason,
+        } = core.prompt_from_mcp(task, text)?
+        else {
+            bail!("应返回待审")
+        };
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(rule, "MCP_PROMPT_APPROVAL");
+        assert!(!reason.is_empty());
+        assert_eq!(core.task(task)?.state, "NEEDS_YOU");
+        let event = wait_event(core, task, "permission.request");
+        assert_eq!(event.data["target"], format!("mcp:prompt_send:{task}"));
+        assert!(event.data.get("text").is_none());
+        Ok(req_id)
+    }
+
+    #[test]
+    fn mcp_first_prompt_approval_and_grants_respect_global_policies() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().into())?;
+        let task = core.create(&core.register(repo.path())?, "首轮", false)?;
+        assert_eq!(core.task(&task)?.state, "WORKING");
+        assert!(!core.active()?.contains_key(&task));
+        let policies = core.policies()?;
+        for choice in ["allow_once", "allow_session"] {
+            let request = mcp_request(&core, &task, choice)?;
+            let cursor = core.events(&task, 0)?.last().unwrap().seq;
+            assert!(core.prompt_from_mcp(&task, "不可重复").is_err());
+            assert!(core.events(&task, cursor)?.is_empty());
+            {
+                let _guard = core.workspace_lock()?;
+                core.decide(&request, choice)?;
+                assert!(core.active()?[&task].work.is_none());
+                assert!(core.active_turn(&task).is_none());
+                assert!(core.request_approval(&task, None, "other", "test").is_err());
+            }
+            let event = wait_event_after(&core, &task, cursor, "message.delta");
+            assert_eq!(event.data["chunk"], choice);
+            wait(&core, &task);
+            assert_eq!(core.policies()?, policies);
+        }
+        let target = format!("mcp:prompt_send:{task}");
+        assert!(session_granted(&*core.db()?, &task, &target)?);
+        let PromptDispatchResult::Dispatched { turn } = core.prompt_from_mcp(&task, "免审批")?
+        else {
+            bail!("应直接派发")
+        };
+        wait(&core, &task);
+        assert!(core
+            .events(&task, 0)?
+            .iter()
+            .any(|event| { event.data["turnId"] == turn && event.data["chunk"] == "免审批" }));
+        core.set_policy(&target, "Allow", "允许")?;
+        let deny = core.set_policy("mcp:%", "Deny", "禁止派发")?;
+        let cursor = core.events(&task, 0)?.last().unwrap().seq;
+        assert!(matches!(core.prompt_from_mcp(&task, "禁用")?,
+            PromptDispatchResult::Denied {rule,reason} if rule == deny && reason == "禁止派发"));
+        assert!(core.events(&task, cursor)?.is_empty());
+        assert_eq!(core.task(&task)?.state, "READY_FOR_REVIEW");
+        core.remove_policy(&deny)?;
+        assert!(matches!(
+            core.prompt_from_mcp(&task, "显式允许")?,
+            PromptDispatchResult::Dispatched { .. }
+        ));
+        wait(&core, &task);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_idle_state_after_denial_timeout_stop_and_restart() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        let task = core.create(&repo_id, "回退", false)?;
+        let deny = core.set_policy("mcp:%", "Deny", "禁止")?;
+        assert!(matches!(
+            core.prompt_from_mcp(&task, "禁止")?,
+            PromptDispatchResult::Denied { .. }
+        ));
+        assert_eq!(core.task(&task)?.state, "WORKING");
+        assert!(core.events(&task, 0)?.is_empty());
+        core.remove_policy(&deny)?;
+        for initial in ["WORKING", "READY_FOR_REVIEW"] {
+            for action in ["deny", "recheck", "timeout", "stop"] {
+                core.state(&task, initial, "测试初始态")?;
+                let cursor = core.events(&task, 0)?.last().unwrap().seq;
+                if action == "timeout" {
+                    core.prompt_with_deadline(&task, "保密", Duration::from_millis(20))?;
+                    let _guard = core.workspace_lock()?;
+                    wait(&core, &task);
+                } else {
+                    let request = mcp_request(&core, &task, "保密")?;
+                    match action {
+                        "deny" => core.decide(&request, "deny")?,
+                        "stop" => core.stop(&task)?,
+                        _ => {
+                            let policy = core.set_policy("mcp:%", "Deny", "重查")?;
+                            core.decide(&request, "allow_session")?;
+                            core.remove_policy(&policy)?;
+                        }
+                    }
+                    assert!(core.decide(&request, "allow_once").is_err());
+                }
+                assert_eq!(core.task(&task)?.state, "READY_FOR_REVIEW");
+                assert!(!core.active()?.contains_key(&task));
+                let events = core.events(&task, cursor)?;
+                assert!(!events
+                    .iter()
+                    .any(|event| event.data["nextState"] == "WORKING"
+                        || event.data.to_string().contains("保密")));
+                let decisions = events
+                    .iter()
+                    .filter(|event| event.kind == "permission.decision")
+                    .collect::<Vec<_>>();
+                assert_eq!(decisions.len(), 1);
+                assert_eq!(decisions[0].data["decision"], "deny");
+                if action == "timeout" {
+                    assert_eq!(decisions[0].data["decidedBy"], "timeout");
+                }
+            }
+        }
+        let request = mcp_request(&core, &task, "禁止重放")?;
+        drop(core);
+        let reopened = Core::open(home.path().into())?;
+        assert_eq!(reopened.task(&task)?.state, "READY_FOR_REVIEW");
+        let events = reopened.events(&task, 0)?;
+        assert!(events
+            .iter()
+            .any(|event| { event.data["reqId"] == request && event.data["decision"] == "deny" }));
+        assert!(!events.iter().any(|event| event.data["role"] == "user"));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_checks_slot_active_and_revalidates_after_approval() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+        let task = core.create(&repo_id, "校验", true)?;
+        assert!(core.prompt_from_mcp(&task, "   ").is_err());
+        assert!(core.prompt_from_mcp("missing", "无任务").is_err());
+        core.sleep(&task)?;
+        let cursor = core.events(&task, 0)?.last().unwrap().seq;
+        assert!(core.prompt_from_mcp(&task, "休眠").is_err());
+        assert!(core.events(&task, cursor)?.is_empty());
+        core.wake(&task)?;
+        core.prompt(&task, &"持续输出".repeat(180))?;
+        assert!(core.prompt_from_mcp(&task, "运行中").is_err());
+        core.stop(&task)?;
+        let request = mcp_request(&core, &task, "不应派发")?;
+        core.db()?
+            .execute("UPDATE tasks SET slot=NULL WHERE id=?", [&task])?;
+        core.decide(&request, "allow_once")?;
+        wait(&core, &task);
+        let events = core.events(&task, 0)?;
+        assert!(events.iter().any(|event| event.data["role"] == "system"
+            && event.data["chunk"].to_string().contains("派发失败")));
+        assert!(!events.iter().any(|event| event.data["chunk"] == "不应派发"));
+        assert!(!core.active()?.contains_key(&task));
+        Ok(())
     }
 
     #[test]
