@@ -255,7 +255,7 @@ enum Preview {
     Picture(Arc<Image>),
 }
 
-/// Markdown 证据用 GPUI 原生富文本渲染；`mermaid` 围栏先显示源码，接管点留给 v0.1.1011。
+/// Markdown 证据用 GPUI 原生富文本渲染；`mermaid` 围栏先显示源码，接管点留给 v0.1.1019。
 fn markdown_view(text: &str) -> TextView {
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(gpui_kit::Overflow::Scroll);
@@ -286,7 +286,7 @@ fn markdown_view(text: &str) -> TextView {
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(MUTED))
-                        .child("Mermaid 未渲染 · v0.1.1011 接管"),
+                        .child("Mermaid 未渲染 · v0.1.1019 接管"),
                 )
                 .child(
                     div()
