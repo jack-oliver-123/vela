@@ -30,10 +30,10 @@
 
 ## 6. 前端最小事件消费（`apps/native`）
 
-- [ ] 6.1 在 `apps/native/src/ui.rs` 的 `Transcript::apply` 消费 `kernel.interrupt` 与 `kernel.compacted` 事件，沿用既有无边框系统文本样式展示清晰原因/压缩模式（不新增视觉控件，并与旧系统文本去重避免双行提示）
-- [ ] 6.2 补充无头单测：验证中断与重启恢复任务重新打开后，界面单次展示明确中断原因而非停滞在 `WORKING`
+- [x] 6.1 在 `apps/native/src/ui.rs` 的 `Transcript::apply` 消费 `kernel.interrupt` 与 `kernel.compacted` 事件，沿用既有无边框系统文本样式展示清晰原因/压缩模式（不新增视觉控件，并与旧系统文本去重避免双行提示）
+- [x] 6.2 补充无头单测：验证中断与重启恢复任务重新打开后，界面单次展示明确中断原因而非停滞在 `WORKING`
 
 ## 7. 回归验证与收口
 
-- [ ] 7.1 运行 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets`、`cargo +nightly test --locked -p vela -p vela-core -p vela-native -- --test-threads=1` 与 `openspec validate v0-1-1008-agent-harness-hardening` 全绿
-- [ ] 7.2 更新 `docs/roadmap/v0.1.1008.md` 与验收记录，严格区分「自动化通过 / 本机实测通过 / 未验证」（真实 LLM 提供商 20 turn KV-Cache 曲线与 Windows 11 真机视觉恢复单独标明状态）
+- [x] 7.1 运行 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets`、`cargo +nightly test --locked -p vela -p vela-core -p vela-native -- --test-threads=1` 与 `openspec validate v0-1-1008-agent-harness-hardening` 全绿
+- [x] 7.2 更新 `docs/roadmap/v0.1.1008.md` 与验收记录，严格区分「自动化通过 / 本机实测通过 / 未验证」（真实 LLM 提供商 20 turn KV-Cache 曲线与 Windows 11 真机视觉恢复单独标明状态）

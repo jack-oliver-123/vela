@@ -163,6 +163,8 @@ struct Transcript {
     diff_seq: i64,
     approval: Option<Approval>,
     rows: Vec<Row>,
+    pending_interrupt_reason: Option<String>,
+    pending_manual_compact_turn: Option<String>,
 }
 
 #[derive(Default)]
@@ -1793,7 +1795,7 @@ impl VelaApp {
                     .py(px(7.))
                     .text_size(px(12.))
                     .text_color(rgb(0xA61B3B))
-                    .child(text.clone())
+                    .child(verify_text(text.clone()))
                     .into_any_element(),
                 RowKind::Tool {
                     call: _,
@@ -2096,7 +2098,7 @@ impl VelaApp {
                     .my(px(6.))
                     .text_size(px(11.5))
                     .text_color(rgb(RED))
-                    .child(text.clone())
+                    .child(verify_text(text.clone()))
                     .into_any_element(),
                 RowKind::Tool {
                     call: _,
@@ -4143,6 +4145,61 @@ fn has_new_request(previous: &[Approval], current: &[Approval]) -> bool {
     })
 }
 
+fn format_kernel_interrupt(data: &serde_json::Value) -> String {
+    let kind = data["kind"].as_str().unwrap_or_default();
+    let reason = data["reason"].as_str().unwrap_or_default().trim();
+    let prefix = match kind {
+        "user_stop" => "已停止",
+        "user_cancel" => "已取消",
+        "model_error" => "模型中断",
+        "crash_reopen" => "重启恢复",
+        _ => "任务中断",
+    };
+    if reason.is_empty() || reason.trim_end_matches('。') == prefix {
+        prefix.into()
+    } else {
+        format!("{prefix}：{reason}")
+    }
+}
+
+fn format_kernel_compacted(data: &serde_json::Value) -> String {
+    let mode = data["mode"].as_str().unwrap_or("truncate");
+    let reason = data["reason"].as_str().unwrap_or_default();
+    let label = match (reason, mode) {
+        ("manual", _) => "上下文已手动压缩（游标截断）",
+        (_, "summary") => "上下文已自动压缩（交接摘要）",
+        ("summary_failed", _) => "上下文已自动压缩（降级截断）",
+        _ => "上下文已压缩（游标截断）",
+    };
+    let mut parts = vec![label.to_owned()];
+    if let Some(removed) = data["removed"].as_u64() {
+        parts.push(format!("移出 {removed} 条历史"));
+    }
+    if let Some(fallback) = data["fallbackReason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let single_line = fallback.lines().next().unwrap_or(fallback).trim();
+        if !single_line.is_empty() {
+            parts.push(single_line.to_owned());
+        }
+    }
+    parts.join(" · ")
+}
+
+fn is_duplicate_interrupt_system(reason: &str, chunk: &str) -> bool {
+    let reason = reason.trim();
+    let chunk = chunk.trim();
+    if reason.is_empty() || chunk.is_empty() {
+        return false;
+    }
+    chunk == reason
+        || chunk == format!("{reason}。")
+        || (!reason.trim_end_matches('。').is_empty()
+            && chunk.trim_end_matches('。') == reason.trim_end_matches('。'))
+}
+
 impl Transcript {
     fn apply(&mut self, task: &str, events: &[Event]) {
         let rows = &mut self.rows;
@@ -4151,6 +4208,7 @@ impl Transcript {
                 continue;
             }
             self.cursor = event.seq;
+            let pending_interrupt = self.pending_interrupt_reason.take();
             if matches!(
                 event.kind.as_str(),
                 "task.state_changed"
@@ -4238,6 +4296,28 @@ impl Transcript {
                         event.data["reason"].as_str().unwrap_or_default()
                     )),
                 }),
+                "kernel.interrupt" => {
+                    self.pending_manual_compact_turn = None;
+                    let reason = event.data["reason"].as_str().unwrap_or_default().trim();
+                    self.pending_interrupt_reason = (!reason.is_empty()).then(|| reason.to_owned());
+                    rows.push(Row {
+                        kind: RowKind::System(format_kernel_interrupt(&event.data)),
+                    });
+                }
+                "kernel.compacted" => {
+                    self.pending_manual_compact_turn = (event.data["reason"].as_str()
+                        == Some("manual"))
+                    .then(|| event.data["turnId"].as_str())
+                    .flatten()
+                    .filter(|turn| !turn.is_empty())
+                    .map(str::to_owned);
+                    rows.push(Row {
+                        kind: RowKind::System(format_kernel_compacted(&event.data)),
+                    });
+                }
+                "task.state_changed" => {
+                    self.pending_manual_compact_turn = None;
+                }
                 "message.delta" => {
                     let role = event.data["role"].as_str().unwrap_or("agent");
                     let text = event.data["chunk"].as_str().unwrap_or_default().to_owned();
@@ -4245,6 +4325,17 @@ impl Transcript {
                         continue;
                     }
                     if role == "agent" {
+                        if self
+                            .pending_manual_compact_turn
+                            .as_deref()
+                            .is_some_and(|turn| {
+                                event.data["turnId"].as_str() == Some(turn)
+                                    && text.trim_start().starts_with("compact {")
+                            })
+                        {
+                            self.pending_manual_compact_turn = None;
+                            continue;
+                        }
                         if let Some(Row {
                             kind: RowKind::Agent(existing),
                         }) = rows.last_mut()
@@ -4256,10 +4347,17 @@ impl Transcript {
                             });
                         }
                     } else if role == "user" {
+                        self.pending_manual_compact_turn = None;
                         rows.push(Row {
                             kind: RowKind::User(text),
                         });
                     } else {
+                        if pending_interrupt
+                            .as_deref()
+                            .is_some_and(|reason| is_duplicate_interrupt_system(reason, &text))
+                        {
+                            continue;
+                        }
                         rows.push(Row {
                             kind: RowKind::System(text),
                         });
@@ -4793,5 +4891,209 @@ mod tests {
             matches!(&transcript.rows[0].kind, RowKind::User(text) if text == "本轮插话 · 插话")
         );
         assert!(matches!(&transcript.rows[1].kind, RowKind::User(text) if text == "追问"));
+    }
+
+    #[test]
+    fn kernel_interrupt_renders_clear_reason_once_and_deduplicates_legacy_system_delta() {
+        let mut transcript = Transcript::default();
+        let batch_one = [
+            event(
+                "one",
+                1,
+                "message.delta",
+                json!({"role":"system","chunk":"历史旧提示。"}),
+            ),
+            event(
+                "one",
+                2,
+                "kernel.interrupt",
+                json!({"turnId":"t1","kind":"user_stop","reason":"已停止"}),
+            ),
+            event(
+                "one",
+                3,
+                "message.delta",
+                json!({"role":"system","chunk":"已停止。","turnId":"legacy-1"}),
+            ),
+            event(
+                "one",
+                4,
+                "kernel.interrupt",
+                json!({"turnId":"t2","kind":"user_cancel","reason":"已取消"}),
+            ),
+            event(
+                "one",
+                5,
+                "message.delta",
+                json!({"role":"system","chunk":"已取消。","turnId":"legacy-2"}),
+            ),
+            event(
+                "one",
+                6,
+                "kernel.interrupt",
+                json!({"turnId":"t3","kind":"model_error","reason":"自研内核中断：JSONL 格式无效"}),
+            ),
+        ];
+        let batch_two = [
+            event(
+                "one",
+                7,
+                "message.delta",
+                json!({"role":"system","chunk":"自研内核中断：JSONL 格式无效。","turnId":"legacy-3"}),
+            ),
+            event(
+                "one",
+                8,
+                "message.delta",
+                json!({"role":"system","chunk":"L3 硬拦截：禁止写系统目录","turnId":"deny-1"}),
+            ),
+            event(
+                "one",
+                9,
+                "kernel.interrupt",
+                json!({"turnId":"t4","kind":"crash_reopen","reason":"上次任务已中断，未重放写入或命令。"}),
+            ),
+            event(
+                "one",
+                10,
+                "message.delta",
+                json!({"role":"system","chunk":"上次任务已中断，未重放写入或命令。","turnId":"legacy-4"}),
+            ),
+        ];
+
+        transcript.apply("one", &batch_one);
+        transcript.apply("one", &batch_two);
+
+        let lines: Vec<&str> = transcript
+            .rows
+            .iter()
+            .map(|row| match &row.kind {
+                RowKind::System(text) => text.as_str(),
+                _ => panic!("预期仅渲染系统提示行"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "历史旧提示。",
+                "已停止",
+                "已取消",
+                "模型中断：自研内核中断：JSONL 格式无效",
+                "L3 硬拦截：禁止写系统目录",
+                "重启恢复：上次任务已中断，未重放写入或命令。",
+            ]
+        );
+    }
+
+    #[test]
+    fn kernel_compacted_renders_summary_truncate_and_manual_once() {
+        let mut transcript = Transcript::default();
+        let events = [
+            event(
+                "one",
+                1,
+                "kernel.compacted",
+                json!({
+                    "turnId":"t1",
+                    "mode":"summary",
+                    "summary":"已完成决策：保留蓝色按钮",
+                    "removed":6,
+                    "preserved":3,
+                    "historyRetainedOnDisk":true,
+                    "reason":"context_watermark"
+                }),
+            ),
+            event(
+                "one",
+                2,
+                "message.delta",
+                json!({"role":"agent","chunk":"按摘要继续。","turnId":"t1"}),
+            ),
+            event(
+                "one",
+                3,
+                "kernel.compacted",
+                json!({
+                    "turnId":"t2",
+                    "mode":"truncate",
+                    "summary":null,
+                    "removed":4,
+                    "preserved":3,
+                    "historyRetainedOnDisk":true,
+                    "reason":"summary_failed",
+                    "fallbackReason":"摘要请求超时\n附加日志"
+                }),
+            ),
+            event(
+                "one",
+                4,
+                "message.delta",
+                json!({"role":"agent","chunk":"降级后继续。","turnId":"t2"}),
+            ),
+            event(
+                "one",
+                5,
+                "message.delta",
+                json!({"role":"user","chunk":"/compact","turnId":"t3"}),
+            ),
+            event(
+                "one",
+                6,
+                "kernel.compacted",
+                json!({
+                    "turnId":"t3",
+                    "mode":"truncate",
+                    "summary":null,
+                    "removed":2,
+                    "preserved":3,
+                    "historyRetainedOnDisk":true,
+                    "reason":"manual"
+                }),
+            ),
+            event("one", 7, "kernel.usage", json!({"turnId":"t3","input":10})),
+            event(
+                "one",
+                8,
+                "message.delta",
+                json!({
+                    "role":"agent",
+                    "chunk":"compact {\"historyRetainedOnDisk\":true,\"preserved\":3,\"removedMessages\":2}",
+                    "turnId":"t3"
+                }),
+            ),
+            event(
+                "one",
+                9,
+                "task.state_changed",
+                json!({"nextState":"READY_FOR_REVIEW"}),
+            ),
+        ];
+
+        transcript.apply("one", &events);
+        assert_eq!(transcript.rows.len(), 6);
+        assert!(matches!(
+            &transcript.rows[0].kind,
+            RowKind::System(text) if text == "上下文已自动压缩（交接摘要） · 移出 6 条历史"
+        ));
+        assert!(matches!(
+            &transcript.rows[1].kind,
+            RowKind::Agent(text) if text == "按摘要继续。"
+        ));
+        assert!(matches!(
+            &transcript.rows[2].kind,
+            RowKind::System(text) if text == "上下文已自动压缩（降级截断） · 移出 4 条历史 · 摘要请求超时" && !text.contains('\n')
+        ));
+        assert!(matches!(
+            &transcript.rows[3].kind,
+            RowKind::Agent(text) if text == "降级后继续。"
+        ));
+        assert!(matches!(
+            &transcript.rows[4].kind,
+            RowKind::User(text) if text == "/compact"
+        ));
+        assert!(matches!(
+            &transcript.rows[5].kind,
+            RowKind::System(text) if text == "上下文已手动压缩（游标截断） · 移出 2 条历史"
+        ));
     }
 }
