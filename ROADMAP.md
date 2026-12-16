@@ -24,7 +24,7 @@
 | **`v0.1.1005`** | WSL 原生核心与质量闭环 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1005-native-preview.1)（2 项 DoD 未核验，见[发布说明](docs/release/v0.1.1005-native-preview.1.md)） | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
 | **`v0.1.1006`** | 原生 Artifacts 证据台（文档阅读 + 截图相册） | [预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1006-native-preview.1)（14 项验收已以无头测试补齐；真实 DPI 截图、系统重启等边界见[发布说明](docs/release/v0.1.1006-native-preview.1.md)） | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
 | **`v0.1.1007`** | 内置内核工具面 → 对外 MCP → DAG | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1007-native-preview.2)（I / A1 已归档；A2 已合入并发布 preview.2，6.1 真机待验、暂未归档，见[发布说明](docs/release/v0.1.1007-native-preview.2.md)；A3 待启动；B 待 1004 并发实机验收） | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
-| **`v0.1.1008`** | AgentHarness 内核：开口说话、系统提示词、上下文管理 | `远期规划，DoD 待定` | [v0.1.1008](docs/roadmap/v0.1.1008.md) |
+| **`v0.1.1008`** | AgentHarness 内核：开口说话、系统提示词、上下文管理 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1008-native-preview.1)（已归档 `v0-1-1008-agent-harness-hardening`；真实外部 LLM 20 turn KV-Cache 曲线与 Windows 11 真机视觉恢复待补测，见[发布说明](docs/release/v0.1.1008-native-preview.1.md)） | [v0.1.1008](docs/roadmap/v0.1.1008.md) |
 | **`v0.1.1009`** | 工具系统与内置命令框架 | `远期规划，DoD 待定` | [v0.1.1009](docs/roadmap/v0.1.1009.md) |
 | **`v0.1.1010`** | 权限系统：工具层审批门禁 | `远期规划，DoD 待定` | [v0.1.1010](docs/roadmap/v0.1.1010.md) |
 | **`v0.1.1011`** | 记忆系统与 Skill 系统 | `远期规划，DoD 待定` | [v0.1.1011](docs/roadmap/v0.1.1011.md) |
@@ -64,7 +64,7 @@
 | MCP 协议 | 仅客户端；Server 在 1007 轨道 A1 | 1014 补齐 |
 | Worktree | 1004 已交付；DAG 在 1007 轨道 B | 1015 深化 |
 
-**执行顺序**：1006 收口 → 1007（I / A1 已归档并发布预览）→ 1008 → 1009 → 1010 → 1011 → 1012 → 1013 → 1014 → 1015 → 1016–1021 未开工项。1007 的 A2/A3 按原顺序穿插，不与 1008–1015 并行（都碰 `Core`）。
+**执行顺序**：1006 收口 → 1007（I / A1 已归档，A2 已合入并发布 preview.2）→ 1008（已归档并发布 preview.1）→ 1009 → 1010 → 1011 → 1012 → 1013 → 1014 → 1015 → 1016–1021 未开工项。1007 的 A3 按原顺序穿插，不与 1009–1015 并行（都碰 `Core`）。
 
 ## 版本号重排说明
 
