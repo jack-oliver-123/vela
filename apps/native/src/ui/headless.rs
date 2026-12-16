@@ -63,14 +63,23 @@ impl Fixture {
         &self,
         cx: &mut TestAppContext,
     ) -> (gpui_kit::Entity<VelaApp>, VisualTestContext) {
+        self.open_screen(cx, Screen::Focus, 1)
+    }
+
+    fn open_screen(
+        &self,
+        cx: &mut TestAppContext,
+        screen: Screen,
+        right_tab: usize,
+    ) -> (gpui_kit::Entity<VelaApp>, VisualTestContext) {
         let core = Core::open(self.home.path().to_owned()).unwrap();
         let mut view = None;
         let handle = cx.open_window(size(px(1356.), px(960.)), |window, cx| {
             let entity = cx.new(|cx| {
                 let mut app = VelaApp::new(core, window, cx);
                 app.selected_task = Some("task".into());
-                app.screen = Screen::Focus;
-                app.right_tab = 1;
+                app.screen = screen;
+                app.right_tab = right_tab;
                 app.sync().unwrap();
                 app
             });
@@ -81,6 +90,15 @@ impl Fixture {
         visual.run_until_parked();
         visual.update(|window, cx| window.render_frame(cx));
         (view.unwrap(), visual)
+    }
+
+    fn event(&self, kind: &str, data: Value) {
+        self.db
+            .execute(
+                "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) VALUES('task','session',?1,?2,0)",
+                [kind, &data.to_string()],
+            )
+            .unwrap();
     }
 }
 
@@ -579,5 +597,157 @@ fn reopening_profile_restores_evidence_panel(cx: &mut TestAppContext) {
     reopened.update(|window, _| {
         visible(window, "证据产物 (1)");
         visible(window, "全部验收通过");
+    });
+}
+
+#[gpui_kit::test]
+fn reopened_crashed_task_shows_single_interrupt_reason_and_exits_working(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture
+        .db
+        .execute_batch(
+            "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','vela-builtin',0);
+             UPDATE tasks SET state='WORKING',engine_id='vela-builtin' WHERE id='task';",
+        )
+        .unwrap();
+    fixture.event(
+        "message.delta",
+        json!({"role":"user","chunk":"继续执行长任务","turnId":"turn-crash"}),
+    );
+
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Vela, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let painted = texts(window);
+        let expected = "重启恢复：上次任务已中断，未重放写入或命令。";
+        let matches: Vec<_> = painted
+            .iter()
+            .filter(|item| item.visible() && item.text() == expected)
+            .collect();
+        assert_eq!(matches.len(), 1, "重启恢复原因应仅展示一次");
+        assert!(
+            !painted
+                .iter()
+                .any(|item| item.text() == "上次任务已中断，未重放写入或命令。"),
+            "旧兼容系统文本不应重复渲染"
+        );
+        assert!(
+            window.try_find("stop-turn").is_none(),
+            "重开后的任务不应残留运行中的停止按钮"
+        );
+        app.read_with(cx, |app, _| {
+            let task = app.task().expect("应加载当前任务");
+            assert_eq!(task.state, "READY_FOR_REVIEW");
+            assert!(!task.accepting_prompts);
+            assert!(app.tasks.iter().all(|item| item.state != "WORKING"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn headless_projects_interrupt_and_compacted_events_without_duplicates(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.event(
+        "kernel.interrupt",
+        json!({"turnId":"t1","kind":"user_stop","reason":"已停止"}),
+    );
+    fixture.event(
+        "message.delta",
+        json!({"role":"system","chunk":"已停止。","turnId":"legacy-stop"}),
+    );
+    fixture.event(
+        "kernel.interrupt",
+        json!({"turnId":"t2","kind":"model_error","reason":"自研内核中断：上游超时"}),
+    );
+    fixture.event(
+        "message.delta",
+        json!({"role":"system","chunk":"自研内核中断：上游超时。","turnId":"legacy-err"}),
+    );
+    fixture.event(
+        "kernel.compacted",
+        json!({
+            "turnId":"t3",
+            "mode":"summary",
+            "summary":"已保留核心约束",
+            "removed":6,
+            "preserved":3,
+            "historyRetainedOnDisk":true,
+            "reason":"context_watermark"
+        }),
+    );
+    fixture.event(
+        "kernel.compacted",
+        json!({
+            "turnId":"t4",
+            "mode":"truncate",
+            "summary":null,
+            "removed":4,
+            "preserved":3,
+            "historyRetainedOnDisk":true,
+            "reason":"summary_failed",
+            "fallbackReason":"摘要超预算"
+        }),
+    );
+    fixture.event(
+        "kernel.compacted",
+        json!({
+            "turnId":"t5",
+            "mode":"truncate",
+            "summary":null,
+            "removed":2,
+            "preserved":3,
+            "historyRetainedOnDisk":true,
+            "reason":"manual"
+        }),
+    );
+    fixture.event("kernel.usage", json!({"turnId":"t5","input":12}));
+    fixture.event(
+        "message.delta",
+        json!({
+            "role":"agent",
+            "chunk":"compact {\"historyRetainedOnDisk\":true,\"preserved\":3,\"removedMessages\":2}",
+            "turnId":"t5"
+        }),
+    );
+
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Vela, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let painted = texts(window);
+        let expected_lines = [
+            "已停止",
+            "模型中断：自研内核中断：上游超时",
+            "上下文已自动压缩（交接摘要） · 移出 6 条历史",
+            "上下文已自动压缩（降级截断） · 移出 4 条历史 · 摘要超预算",
+            "上下文已手动压缩（游标截断） · 移出 2 条历史",
+        ];
+        for expected in expected_lines {
+            let count = painted
+                .iter()
+                .filter(|item| item.visible() && item.text() == expected)
+                .count();
+            assert_eq!(count, 1, "预期 {expected:?} 恰好渲染一次，实际 {count} 次");
+        }
+        for duplicate in [
+            "已停止。",
+            "自研内核中断：上游超时。",
+            "compact {\"historyRetainedOnDisk\":true",
+        ] {
+            assert!(
+                !painted.iter().any(|item| item.text().contains(duplicate)),
+                "不应渲染重复兼容文本：{duplicate}"
+            );
+        }
+        app.read_with(cx, |app, _| {
+            let projected: Vec<&str> = app
+                .rows()
+                .iter()
+                .map(|row| match &row.kind {
+                    super::RowKind::System(text) => text.as_str(),
+                    _ => panic!("不应产生多余的重复行"),
+                })
+                .collect();
+            assert_eq!(projected, expected_lines);
+        });
     });
 }
