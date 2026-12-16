@@ -13,8 +13,28 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the tag matches the package version
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          label="${GITHUB_REF_NAME#v}"
+          case "$label" in
+            "$version"|"$version"-*) ;;
+            *) echo "Tag $GITHUB_REF_NAME does not match package.json version $version" >&2; exit 1 ;;
+          esac
+          if [ "$cargo_version" != "$version" ]; then
+            echo "Cargo.toml version $cargo_version does not match package.json version $version" >&2
+            exit 1
+          fi
+
   linux-core:
-    if: github.ref_name != 'v0.1.1007-native-preview.1'
+    needs: preflight
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -31,8 +51,7 @@ jobs:
           if-no-files-found: error
 
   windows-portable:
-    needs: [linux-core]
-    if: ${{ always() && (github.ref_name == 'v0.1.1007-native-preview.1' || needs.linux-core.result == 'success') }}
+    needs: linux-core
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -63,18 +82,12 @@ jobs:
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
       - uses: actions/download-artifact@v4
-        if: github.ref_name != 'v0.1.1007-native-preview.1'
         with:
           name: vela-wsl
           path: target/wsl
       - name: Build portable folder and zip
         shell: bash
-        run: |
-          if [ "$GITHUB_REF_NAME" = "v0.1.1007-native-preview.1" ]; then
-            node scripts/build-native-portable.mjs --label 0.1.1007-native-preview.1 --win-only
-          else
-            node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
-          fi
+        run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
       - name: Smoke test the packaged build
         shell: bash
         run: |
@@ -83,9 +96,7 @@ jobs:
           test -f "$folder/Vela.exe"
           test -f "$folder/vela-native.exe"
           test -f "$folder/vela-mcp.exe"
-          if [ "$GITHUB_REF_NAME" != "v0.1.1007-native-preview.1" ]; then
-            test -f "$folder/vela-wsl"
-          fi
+          test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
           case "$GITHUB_REF_NAME" in
             v*-native-preview.*) node scripts/smoke-native-preview.mjs "$folder" ;;

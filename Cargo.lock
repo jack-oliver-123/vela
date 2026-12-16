@@ -9500,7 +9500,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vela"
-version = "0.1.1007"
+version = "0.1.1008"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9521,7 +9521,7 @@ dependencies = [
 
 [[package]]
 name = "vela-core"
-version = "0.1.1007"
+version = "0.1.1008"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9544,7 +9544,7 @@ dependencies = [
 
 [[package]]
 name = "vela-desktop"
-version = "0.1.1007"
+version = "0.1.1008"
 dependencies = [
  "serde",
  "serde_json",
@@ -9556,7 +9556,7 @@ dependencies = [
 
 [[package]]
 name = "vela-native"
-version = "0.1.1007"
+version = "0.1.1008"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
