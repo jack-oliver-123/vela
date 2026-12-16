@@ -23,7 +23,7 @@
 | **`v0.1.1004`** | 原生多任务与 ACP 生态 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1004-native-preview.1) | [v0.1.1004](docs/roadmap/v0.1.1004.md) |
 | **`v0.1.1005`** | WSL 原生核心与质量闭环 | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1005-native-preview.1)（2 项 DoD 未核验，见[发布说明](docs/release/v0.1.1005-native-preview.1.md)） | [v0.1.1005](docs/roadmap/v0.1.1005.md) |
 | **`v0.1.1006`** | 原生 Artifacts 证据台（文档阅读 + 截图相册） | [预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1006-native-preview.1)（14 项验收已以无头测试补齐；真实 DPI 截图、系统重启等边界见[发布说明](docs/release/v0.1.1006-native-preview.1.md)） | [v0.1.1006](docs/roadmap/v0.1.1006.md) |
-| **`v0.1.1007`** | 内置内核工具面 → 对外 MCP → DAG | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1007-native-preview.1)（I / A1 已归档并纳入预览包，见[发布说明](docs/release/v0.1.1007-native-preview.1.md)；A2/A3 待启动；B 待 1004 并发实机验收） | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
+| **`v0.1.1007`** | 内置内核工具面 → 对外 MCP → DAG | [原生预览版已发布](https://github.com/jack-oliver-123/vela/releases/tag/v0.1.1007-native-preview.2)（I / A1 已归档；A2 已合入并发布 preview.2，6.1 真机待验、暂未归档，见[发布说明](docs/release/v0.1.1007-native-preview.2.md)；A3 待启动；B 待 1004 并发实机验收） | [v0.1.1007](docs/roadmap/v0.1.1007.md) |
 | **`v0.1.1008`** | AgentHarness 内核：开口说话、系统提示词、上下文管理 | `远期规划，DoD 待定` | [v0.1.1008](docs/roadmap/v0.1.1008.md) |
 | **`v0.1.1009`** | 工具系统与内置命令框架 | `远期规划，DoD 待定` | [v0.1.1009](docs/roadmap/v0.1.1009.md) |
 | **`v0.1.1010`** | 权限系统：工具层审批门禁 | `远期规划，DoD 待定` | [v0.1.1010](docs/roadmap/v0.1.1010.md) |
