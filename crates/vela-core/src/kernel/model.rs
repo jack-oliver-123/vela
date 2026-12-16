@@ -41,11 +41,30 @@ impl Control {
         config: &ModelConfig,
         cwd: &Path,
         messages: &[Message],
+        chunk: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Reply> {
+        self.generate_with_timeout(
+            config,
+            cwd,
+            messages,
+            chunk,
+            || Ok(()),
+            Duration::from_secs(120),
+        )
+    }
+
+    pub fn generate_with_timeout(
+        &self,
+        config: &ModelConfig,
+        cwd: &Path,
+        messages: &[Message],
         mut chunk: impl FnMut(&str) -> Result<()>,
+        mut idle: impl FnMut() -> Result<()>,
+        timeout: Duration,
     ) -> Result<Reply> {
         let input = serde_json::to_vec(messages)?;
         ensure!(
-            input.len() <= 1_048_576,
+            input.len() <= super::REQUEST_HARD_LIMIT,
             "上下文超过 1 MiB，请先执行 /compact"
         );
         let mut slot = self.child.lock().unwrap();
@@ -63,7 +82,7 @@ impl Control {
         let stdout = child.stdout.take().context("模型输出管道不可用")?;
         *slot = Some(child);
         drop(slot);
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + timeout;
         thread::scope(|scope| {
             let writer = scope.spawn(move || -> std::io::Result<()> {
                 stdin.write_all(&input)?;
@@ -83,12 +102,17 @@ impl Control {
                 let mut usage = None;
                 let mut bytes = 0;
                 loop {
-                    let line = match receiver
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50));
+                    let line = match receiver.recv_timeout(wait) {
                         Ok(line) => line?,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => bail!("模型响应超时"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            ensure!(Instant::now() < deadline, "模型响应超时");
+                            idle()?;
+                            continue;
+                        }
                     };
                     bytes += line.len() + 1;
                     ensure!(bytes <= 2_097_152, "模型输出超过 2 MiB");
@@ -113,26 +137,7 @@ impl Control {
                         }
                         Some("done") => {
                             let counts = &event["usage"];
-                            let input = counts["input_tokens"].as_u64().context("缺少输入用量")?;
-                            let output =
-                                counts["output_tokens"].as_u64().context("缺少输出用量")?;
-                            let cached = counts
-                                .get("cached_input_tokens")
-                                .map(|count| count.as_u64().context("缓存用量无效"))
-                                .transpose()?
-                                .unwrap_or_default();
-                            ensure!(
-                                cached <= input
-                                    && input <= i64::MAX as u64
-                                    && output <= i64::MAX as u64,
-                                "模型用量无效"
-                            );
-                            usage = Some(TurnBudget {
-                                input,
-                                cached,
-                                output,
-                                measured: true,
-                            });
+                            usage = Some(parse_usage(counts)?);
                         }
                         _ => bail!("模型返回了不支持的事件"),
                     }
@@ -168,4 +173,36 @@ impl Control {
             Ok(reply)
         })
     }
+}
+
+pub(super) fn parse_usage(counts: &Value) -> Result<TurnBudget> {
+    let input = counts["input_tokens"].as_u64().context("缺少输入用量")?;
+    let output = counts["output_tokens"].as_u64().context("缺少输出用量")?;
+    let cached = match counts.get("cached_input_tokens") {
+        Some(count) => count.as_u64().context("缓存用量无效")?,
+        None => counts
+            .get("cache_read_input_tokens")
+            .map(|count| count.as_u64().context("缓存用量无效"))
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    let cache_creation = counts
+        .get("cache_creation_input_tokens")
+        .map(|count| count.as_u64().context("缓存写入用量无效"))
+        .transpose()?;
+    ensure!(
+        cached <= input
+            && input <= i64::MAX as u64
+            && output <= i64::MAX as u64
+            && cache_creation.is_none_or(|value| value <= i64::MAX as u64),
+        "模型用量无效"
+    );
+    Ok(TurnBudget {
+        input,
+        cached,
+        output,
+        measured: true,
+        cache_creation,
+        ..Default::default()
+    })
 }

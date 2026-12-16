@@ -222,3 +222,404 @@ fn successful_and_rejected_calls_have_paired_events() -> Result<()> {
         Ok(())
     })
 }
+
+fn wait_task(core: &Core, task: &str) -> crate::Task {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let current = core.task(task).unwrap();
+        if current.state == "READY_FOR_REVIEW" {
+            return current;
+        }
+        assert!(Instant::now() < deadline, "任务未完成：{}", current.state);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvGuard {
+    fn set(&mut self, name: &'static str, value: Option<&str>) {
+        if !self.0.iter().any(|(saved, _)| *saved == name) {
+            self.0.push((name, std::env::var_os(name)));
+        }
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+fn fixture_task(core: &Core, repo_id: &str, title: &str) -> Result<String> {
+    core.create_with_engine(repo_id, title, false, Some(ENGINE_ID))
+}
+
+fn fixture_model_env() -> EnvGuard {
+    let mut env = EnvGuard(Vec::new());
+    let command = crate::workspace::binary("vela.exe")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    env.set(MODEL_COMMAND_ENV, Some(&command));
+    env.set(MODEL_ARGS_ENV, Some(r#"["--model-fixture","中文 参数"]"#));
+    env
+}
+
+fn mock_turn_padding(
+    core: &Core,
+    repo: &Path,
+    repo_id: &str,
+    task: &str,
+    decision: &str,
+    next: &str,
+) -> Result<(u64, u64)> {
+    let tools = tools_for(core, &core.repo(repo_id)?)?;
+    let prefix = context_prefix(repo, &tools)?;
+    let dynamic = dynamic_context(core, task)?;
+    let total = estimate_messages(&prefix)
+        + estimate_tokens(decision)
+        + estimate_tokens("中文回复")
+        + estimate_tokens(&format!("{next}\n\n{dynamic}"));
+    let summary_tokens = estimate_tokens(SUMMARY_INSTRUCTION);
+    let mut window = 1000;
+    loop {
+        let usable = usable_window(window, DEFAULT_RESERVED_OUTPUT_TOKENS.min(window / 4));
+        let watermark = usable.saturating_mul(AUTO_COMPACT_PERCENT) / 100;
+        if total >= watermark && total + summary_tokens <= usable {
+            return Ok((window, total));
+        }
+        window += 100;
+        assert!(window < 1_000_000, "无法构造压缩测试窗口");
+    }
+}
+
+#[test]
+fn turn_budget_checks_token_watermark_and_byte_fallback() -> Result<()> {
+    let mut budget = TurnBudget {
+        context_tokens: Some(10_000),
+        reserved_output_tokens: 2_000,
+        ..Default::default()
+    };
+    assert_eq!(usable_window(10_000, 2_000), 7_000);
+    let watermark = budget.token_watermark().context("缺少 token 水位")?;
+    assert_eq!(watermark, 5_600);
+    budget.input = watermark - 1;
+    assert!(!budget.should_auto_compact());
+    budget.input = watermark;
+    assert!(budget.should_auto_compact());
+
+    let mut fallback = TurnBudget {
+        request_bytes: BYTE_FALLBACK_WATERMARK - 1,
+        ..Default::default()
+    };
+    assert!(!fallback.should_auto_compact());
+    fallback.request_bytes = BYTE_FALLBACK_WATERMARK;
+    assert!(fallback.should_auto_compact());
+    Ok(())
+}
+
+#[test]
+fn model_usage_supports_both_cache_fields_and_rejects_double_count() -> Result<()> {
+    let current = model::parse_usage(&json!({
+        "input_tokens": 100,
+        "cached_input_tokens": 40,
+        "cache_creation_input_tokens": 7,
+        "output_tokens": 10
+    }))?;
+    assert_eq!(current.cached, 40);
+    assert_eq!(current.cache_creation, Some(7));
+
+    let fallback = model::parse_usage(&json!({
+        "input_tokens": 100,
+        "cache_read_input_tokens": 65,
+        "output_tokens": 10
+    }))?;
+    assert_eq!(fallback.cached, 65);
+    assert_eq!(fallback.cache_creation, None);
+
+    for invalid in [
+        json!({"input_tokens": 10, "cached_input_tokens": 11, "output_tokens": 1}),
+        json!({"input_tokens": 10, "cache_read_input_tokens": 11, "output_tokens": 1}),
+    ] {
+        assert!(model::parse_usage(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn context_prefix_is_byte_stable_and_sorts_mcp_servers() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    fs::write(
+        repo.path().join(".vela.yaml"),
+        "mcpServers:\n  - zeta\n  - alpha\n  - beta\n",
+    )?;
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "前缀")?;
+
+    let first_tools = tools_for(&core, &core.repo(&repo_id)?)?;
+    let second_tools = tools_for(&core, &core.repo(&repo_id)?)?;
+    let mcp = first_tools
+        .iter()
+        .find(|tool| tool.name == "mcp_call")
+        .context("缺少 mcp_call")?;
+    assert_eq!(
+        mcp.schema["properties"]["server"]["enum"],
+        json!(["alpha", "beta", "zeta"])
+    );
+    let first = serde_json::to_vec(&context_prefix(repo.path(), &first_tools)?)?;
+    let second = serde_json::to_vec(&context_prefix(repo.path(), &second_tools)?)?;
+    assert_eq!(first, second);
+
+    core.prompt(&task, "前缀检查")?;
+    wait_task(&core, &task);
+    assert_eq!(
+        serde_json::to_vec(&context_prefix(repo.path(), &first_tools)?)?,
+        first
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamic_context_only_enters_model_request_tail() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "动态")?;
+    let tools = tools_for(&core, &core.repo(&repo_id)?)?;
+    let prefix = serde_json::to_vec(&context_prefix(repo.path(), &tools)?)?;
+
+    core.prompt(&task, "第一轮原文")?;
+    wait_task(&core, &task);
+    core.prompt(&task, "动态检查")?;
+    wait_task(&core, &task);
+
+    let user_chunks: Vec<_> = core
+        .events(&task, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "message.delta" && event.data["role"] == "user")
+        .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(user_chunks, ["第一轮原文", "动态检查"]);
+    assert!(user_chunks
+        .iter()
+        .all(|chunk| !chunk.contains("[动态上下文]")));
+    assert_eq!(
+        serde_json::to_vec(&context_prefix(repo.path(), &tools)?)?,
+        prefix
+    );
+    Ok(())
+}
+
+#[test]
+fn chunk_coalescer_batches_500_chunks_and_survives_reconnect() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "合批")?;
+    core.prompt(&task, "五百")?;
+    wait_task(&core, &task);
+
+    let expected = fixture_500_chunks().concat();
+    let events = core.events(&task, 0)?;
+    let chunks: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "message.delta" && event.data["role"] == "agent")
+        .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(chunks.len() < 50, "合批未生效：{} 条", chunks.len());
+    assert_eq!(chunks.concat(), expected);
+
+    let cursor = events[events.len() / 2].seq;
+    let prefix_text: String = events
+        .iter()
+        .filter(|event| event.seq <= cursor && event.data["role"] == "agent")
+        .map(|event| event.data["chunk"].as_str().unwrap_or_default())
+        .collect();
+    let tail_before: Vec<_> = events
+        .iter()
+        .filter(|event| event.seq > cursor && event.data["role"] == "agent")
+        .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+        .collect();
+    drop(core);
+
+    let reopened = Core::open(home.path().to_owned())?;
+    let tail_after: Vec<_> = reopened
+        .events(&task, cursor)?
+        .into_iter()
+        .filter(|event| event.kind == "message.delta" && event.data["role"] == "agent")
+        .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tail_after, tail_before);
+    assert_eq!(prefix_text + &tail_after.concat(), expected);
+    Ok(())
+}
+
+#[test]
+fn chunk_coalescer_honors_time_and_utf8_byte_thresholds() {
+    let mut coalescer = ChunkCoalescer::default();
+    assert!(coalescer.push("中文").is_none());
+    thread::sleep(CHUNK_FLUSH_INTERVAL + Duration::from_millis(10));
+    assert_eq!(coalescer.due().as_deref(), Some("中文"));
+    let large = "界".repeat(CHUNK_FLUSH_BYTES / "界".len() + 1);
+    assert_eq!(coalescer.push(&large).as_deref(), Some(large.as_str()));
+    assert!(coalescer.take().is_none());
+}
+
+#[test]
+fn auto_compact_summary_carries_decisions_into_next_request() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "摘要")?;
+    let decision = format!("保留蓝色按钮 {}", "x".repeat(1200));
+    core.prompt(&task, &decision)?;
+    wait_task(&core, &task);
+
+    let (window, _) = mock_turn_padding(&core, repo.path(), &repo_id, &task, &decision, "继续")?;
+    let _env = {
+        let mut env = EnvGuard(Vec::new());
+        env.set(MODEL_CONTEXT_TOKENS_ENV, Some(&window.to_string()));
+        env.set(MODEL_RESERVED_OUTPUT_TOKENS_ENV, None);
+        env
+    };
+    core.prompt(&task, "继续")?;
+    wait_task(&core, &task);
+
+    let compacted = core
+        .events(&task, 0)?
+        .into_iter()
+        .find(|event| event.kind == "kernel.compacted")
+        .context("缺少主动压缩事件")?;
+    assert_eq!(compacted.data["mode"], "summary");
+    assert!(compacted.data["summary"]
+        .as_str()
+        .unwrap()
+        .contains("保留蓝色按钮"));
+    assert_eq!(compacted.data["reason"], "context_watermark");
+    Ok(())
+}
+
+#[test]
+fn auto_compact_falls_back_to_truncate_when_summary_fails() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "截断")?;
+    let decision = format!("摘要失败 {}", "x".repeat(1200));
+    core.prompt(&task, &decision)?;
+    wait_task(&core, &task);
+
+    let (window, _) =
+        mock_turn_padding(&core, repo.path(), &repo_id, &task, &decision, "摘要后续")?;
+    let _env = {
+        let mut env = EnvGuard(Vec::new());
+        env.set(MODEL_CONTEXT_TOKENS_ENV, Some(&window.to_string()));
+        env.set(MODEL_RESERVED_OUTPUT_TOKENS_ENV, None);
+        env
+    };
+    core.prompt(&task, "摘要后续")?;
+    wait_task(&core, &task);
+
+    let compacted = core
+        .events(&task, 0)?
+        .into_iter()
+        .find(|event| event.kind == "kernel.compacted")
+        .context("缺少降级压缩事件")?;
+    assert_eq!(compacted.data["mode"], "truncate");
+    assert!(compacted.data["summary"].is_null());
+    assert_eq!(compacted.data["reason"], "summary_failed");
+    Ok(())
+}
+
+#[test]
+fn auto_compact_runs_at_most_once_per_turn() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "单次")?;
+    let _env = {
+        let mut env = EnvGuard(Vec::new());
+        env.set(MODEL_CONTEXT_TOKENS_ENV, Some("1"));
+        env.set(MODEL_RESERVED_OUTPUT_TOKENS_ENV, None);
+        env
+    };
+    core.prompt(&task, "单次保护")?;
+    wait_task(&core, &task);
+    let compacted: Vec<_> = core
+        .events(&task, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "kernel.compacted")
+        .collect();
+    assert_eq!(compacted.len(), 1);
+    assert_eq!(compacted[0].data["mode"], "truncate");
+    Ok(())
+}
+
+#[test]
+fn twenty_turn_usage_curve_and_status_keep_stable_prefix() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "二十轮")?;
+    let tools = tools_for(&core, &core.repo(&repo_id)?)?;
+    let prefix = serde_json::to_vec(&context_prefix(repo.path(), &tools)?)?;
+
+    for index in 0..20 {
+        core.prompt(&task, &format!("第 {index} 轮"))?;
+        wait_task(&core, &task);
+    }
+    let series = core.kernel_usage_series(&task)?;
+    assert_eq!(series.len(), 20);
+    for entry in &series {
+        assert_eq!(entry["input"], 12);
+        assert_eq!(entry["cached"], 9);
+        assert_eq!(entry["output"], 2);
+        assert_eq!(entry["cacheHitRatio"], 0.75);
+        assert!(entry["turnId"].is_string());
+    }
+
+    core.prompt(&task, "/status")?;
+    wait_task(&core, &task);
+    let status = core
+        .events(&task, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "message.delta" && event.data["role"] == "agent")
+        .filter_map(|event| event.data["chunk"].as_str().map(str::to_owned))
+        .find(|chunk| chunk.starts_with("status "))
+        .context("缺少 /status 输出")?;
+    let report: Value = serde_json::from_str(status.trim_start_matches("status "))?;
+    assert_eq!(report["usage"]["turns"], 20);
+    assert_eq!(report["usage"]["cacheHitRatio"], 0.75);
+    assert_eq!(report["usage"]["latest"]["cached"], 9);
+    assert_eq!(
+        serde_json::to_vec(&context_prefix(repo.path(), &tools)?)?,
+        prefix
+    );
+    Ok(())
+}

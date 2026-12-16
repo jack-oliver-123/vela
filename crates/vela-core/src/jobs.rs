@@ -28,6 +28,9 @@ pub trait Work: Send {
     }
     fn cancel(&mut self);
     fn join(self);
+    fn batch_chunks(&self) -> bool {
+        false
+    }
 }
 
 fn output_tail(mut pipe: impl Read, mut raw: File) -> Result<String> {

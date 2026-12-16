@@ -1,5 +1,6 @@
 use crate::Core;
 use anyhow::{bail, ensure, Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -7,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
     thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod model;
@@ -16,6 +18,64 @@ mod tests;
 pub const ENGINE_ID: &str = "vela-builtin";
 pub const MODEL_COMMAND_ENV: &str = "VELA_KERNEL_MODEL_COMMAND";
 pub const MODEL_ARGS_ENV: &str = "VELA_KERNEL_MODEL_ARGS";
+pub const MODEL_CONTEXT_TOKENS_ENV: &str = "VELA_MODEL_CONTEXT_TOKENS";
+pub const MODEL_RESERVED_OUTPUT_TOKENS_ENV: &str = "VELA_MODEL_RESERVED_OUTPUT_TOKENS";
+pub const CHUNK_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+pub const CHUNK_FLUSH_BYTES: usize = 1024;
+pub const REQUEST_HARD_LIMIT: usize = 1_048_576;
+pub const BYTE_FALLBACK_WATERMARK: usize = 768 * 1024;
+pub const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 4096;
+pub const SAFETY_MARGIN_TOKENS: u64 = 1024;
+pub const AUTO_COMPACT_PERCENT: u64 = 80;
+pub const SUMMARY_INSTRUCTION: &str = "请将以上上下文压缩为结构化交接摘要，必须包含「已完成决策」「当前状态」「待续动作」三部分。只输出摘要正文，不要调用工具，不超过 1200 字。";
+
+#[derive(Default, Debug)]
+pub struct ChunkCoalescer {
+    pending: String,
+    since: Option<Instant>,
+}
+
+impl ChunkCoalescer {
+    pub fn push(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        if self.pending.is_empty() {
+            self.since = Some(Instant::now());
+        }
+        self.pending.push_str(text);
+        if self.ready() {
+            self.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn due(&mut self) -> Option<String> {
+        if self.ready() {
+            self.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn take(&mut self) -> Option<String> {
+        self.since = None;
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+
+    fn ready(&self) -> bool {
+        !self.pending.is_empty()
+            && (self.pending.len() >= CHUNK_FLUSH_BYTES
+                || self
+                    .since
+                    .is_some_and(|since| since.elapsed() >= CHUNK_FLUSH_INTERVAL))
+    }
+}
 
 pub struct ModelConfig {
     pub command: PathBuf,
@@ -108,6 +168,22 @@ pub fn tools() -> Vec<ToolSpec> {
             schema: json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":ENGINE_ID}},"required":["title"],"additionalProperties":false}),
         },
     ]
+}
+
+pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<ToolSpec>> {
+    let mut tools = tools();
+    if repo.trusted.is_some() {
+        let mut servers = core.trusted(&repo.id)?.mcp_servers;
+        servers.sort();
+        if !servers.is_empty() {
+            tools.push(ToolSpec {
+                name: "mcp_call".into(),
+                description: "调用已启用的 MCP 工具，每次由 Vela 校验授权。".into(),
+                schema: json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]}),
+            });
+        }
+    }
+    Ok(tools)
 }
 
 pub fn context_prefix(cwd: &Path, tools: &[ToolSpec]) -> Result<Vec<Message>> {
@@ -337,6 +413,10 @@ impl KernelWork {
     }
 }
 
+pub(super) fn fixture_500_chunks() -> Vec<String> {
+    (0..500).map(|index| format!("片段{index:03}·")).collect()
+}
+
 pub fn run_model_fixture() -> Result<()> {
     use std::io::Write;
     ensure!(
@@ -349,6 +429,32 @@ pub fn run_model_fixture() -> Result<()> {
         "缺少上下文前缀"
     );
     let last = messages.last().context("缺少模型输入")?;
+    if last.content.contains("结构化交接摘要") {
+        if messages
+            .iter()
+            .any(|message| message.content.contains("摘要失败"))
+        {
+            println!("invalid-json");
+            return Ok(());
+        }
+        let decision = if messages
+            .iter()
+            .any(|message| message.content.contains("保留蓝色按钮"))
+        {
+            "保留蓝色按钮"
+        } else {
+            "既有决策"
+        };
+        println!(
+            "{}",
+            json!({"type":"chunk","text":format!("交接摘要\n已完成决策：{decision}\n当前状态：进行中\n待续动作：继续执行")})
+        );
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":20,"cache_read_input_tokens":15,"output_tokens":8}})
+        );
+        return Ok(());
+    }
     if messages[2].content == "fixture-review" {
         ensure!(
             messages[1].content == "[]" && !Path::new("AGENTS.md").exists(),
@@ -361,7 +467,18 @@ pub fn run_model_fixture() -> Result<()> {
             );
         }
     }
-    match last.content.as_str() {
+    let base = last
+        .content
+        .split("\n\n[动态上下文]")
+        .next()
+        .unwrap_or(&last.content);
+    ensure!(
+        messages[..3]
+            .iter()
+            .all(|message| !message.content.contains("[动态上下文]")),
+        "动态上下文污染稳定前缀"
+    );
+    match base {
         "异常" => {
             println!("invalid-json");
             return Ok(());
@@ -378,6 +495,62 @@ pub fn run_model_fixture() -> Result<()> {
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"fixture.txt","content":"已批准"}})
         ),
+        "五百" => {
+            for chunk in fixture_500_chunks() {
+                println!("{}", json!({"type":"chunk","text":chunk}));
+                std::io::stdout().flush()?;
+            }
+        }
+        "前缀检查" => {
+            let schema: Value = serde_json::from_str(&messages[1].content)?;
+            let mcp = schema
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["name"] == "mcp_call"))
+                .context("缺少 mcp_call 工具")?;
+            let servers: Vec<String> = mcp["inputSchema"]["properties"]["server"]["enum"]
+                .as_array()
+                .context("缺少 MCP servers 枚举")?
+                .iter()
+                .map(|value| value.as_str().unwrap_or_default().to_owned())
+                .collect();
+            let mut sorted = servers.clone();
+            sorted.sort();
+            ensure!(servers == sorted, "MCP servers 枚举未排序：{servers:?}");
+            ensure!(
+                last.role == "user" && last.content.contains("[动态上下文]"),
+                "缺少动态上下文尾部"
+            );
+        }
+        "动态检查" => {
+            ensure!(
+                last.role == "user" && last.content.contains("[动态上下文]"),
+                "缺少动态上下文尾部"
+            );
+            ensure!(
+                messages[..messages.len() - 1]
+                    .iter()
+                    .all(|message| !message.content.contains("[动态上下文]")),
+                "历史消息被动态上下文污染"
+            );
+        }
+        "继续" => {
+            ensure!(
+                messages.iter().any(|message| {
+                    message.role == "assistant"
+                        && message.content.contains("交接摘要")
+                        && message.content.contains("保留蓝色按钮")
+                }),
+                "缺少交接摘要"
+            );
+        }
+        "摘要后续" => {
+            ensure!(
+                messages
+                    .iter()
+                    .all(|message| !message.content.contains("[交接摘要]")),
+                "降级截断后不应注入交接摘要"
+            );
+        }
         _ => {
             if last.role == "tool" {
                 ensure!(
@@ -385,7 +558,7 @@ pub fn run_model_fixture() -> Result<()> {
                     "工具回传错误"
                 );
             }
-            if last.content == "追问" {
+            if base == "追问" {
                 ensure!(messages.iter().any(|message| message.role == "assistant" && message.content == "中文回复"), "缺少历史回复");
             }
             for chunk in ["中文", "回复"] {
@@ -430,7 +603,12 @@ impl crate::Work for KernelWork {
                 },
                 Ok(None) => break,
                 Err(error) => {
-                    let _ = core.interrupt(&task, Some(&turn), &format!("自研内核中断：{error}"));
+                    let _ = core.interrupt_with_kind(
+                        &task,
+                        Some(&turn),
+                        "model_error",
+                        &format!("自研内核中断：{error}"),
+                    );
                     break;
                 }
             }
@@ -451,6 +629,9 @@ impl crate::Work for KernelWork {
         self.control.cancel();
     }
     fn join(self) {}
+    fn batch_chunks(&self) -> bool {
+        true
+    }
 }
 
 struct Turn<'a> {
@@ -468,12 +649,27 @@ impl Turn<'_> {
 
     fn history(&self) -> Result<Vec<Message>> {
         let db = self.core.db()?;
+        let compacted: Option<(i64, Option<String>)> = db
+            .query_row(
+                "SELECT seq,json_extract(payload_json,'$.summary') FROM events
+                 WHERE task_id=?1 AND kind='kernel.compacted' ORDER BY seq DESC LIMIT 1",
+                [self.task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (compacted_seq, summary) = compacted.unwrap_or((0, None));
+        let mut history = Vec::new();
+        if let Some(summary) = summary.filter(|summary| !summary.trim().is_empty()) {
+            history.push(Message {
+                role: "assistant".into(),
+                content: format!("[交接摘要]\n{summary}"),
+            });
+        }
         let mut query = db.prepare("SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk'),json_extract(payload_json,'$.turnId') FROM events
             WHERE task_id=?1 AND kind='message.delta' AND json_extract(payload_json,'$.turnId')<>?2
-            AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE task_id=?1 AND kind='kernel.compacted'),0)
+            AND seq > ?3
             AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq")?;
-        let mut rows = query.query(rusqlite::params![self.task, self.turn])?;
-        let mut history: Vec<Message> = Vec::new();
+        let mut rows = query.query(rusqlite::params![self.task, self.turn, compacted_seq])?;
         let mut previous = String::new();
         let mut skip = false;
         while let Some(row) = rows.next()? {
@@ -500,6 +696,109 @@ impl Turn<'_> {
         Ok(history)
     }
 
+    fn request_messages(
+        &self,
+        tools: &[ToolSpec],
+        text: &str,
+        dynamic: Option<&str>,
+    ) -> Result<(Vec<Message>, usize, usize)> {
+        let mut messages = context_prefix(self.cwd, tools)?;
+        let prefix_len = messages.len();
+        let history = self.history()?;
+        let history_len = history.len();
+        messages.extend(history);
+        messages.push(Message {
+            role: "user".into(),
+            content: self.core.with_memory(self.task, text)?,
+        });
+        if let Some(dynamic) = dynamic {
+            messages = append_dynamic(messages, dynamic);
+        }
+        Ok((messages, history_len, prefix_len))
+    }
+
+    fn try_summary(
+        &self,
+        messages: &[Message],
+        model: &ModelConfig,
+        control: &model::Control,
+        limits: &BudgetConfig,
+    ) -> Result<String> {
+        let mut summary_messages = messages.to_vec();
+        if let Some(last) = summary_messages
+            .last_mut()
+            .filter(|last| last.role == "user")
+        {
+            if let Some(index) = last.content.find("\n\n[动态上下文]") {
+                last.content.truncate(index);
+            }
+        }
+        summary_messages.push(Message {
+            role: "user".into(),
+            content: SUMMARY_INSTRUCTION.into(),
+        });
+        ensure!(
+            serde_json::to_vec(&summary_messages)?.len() <= REQUEST_HARD_LIMIT,
+            "摘要请求超过 1 MiB"
+        );
+        if let Some(window) = limits.context_tokens {
+            let usable = usable_window(window, limits.reserved_output_tokens);
+            ensure!(
+                estimate_messages(&summary_messages) <= usable,
+                "摘要请求超过可用上下文窗口"
+            );
+        }
+        let reply = control.generate_with_timeout(
+            model,
+            self.cwd,
+            &summary_messages,
+            |_| Ok(()),
+            || Ok(()),
+            Duration::from_secs(30),
+        )?;
+        ensure!(reply.tool.is_none(), "摘要请求返回工具调用");
+        let summary = reply.text.trim();
+        ensure!(!summary.is_empty(), "摘要为空");
+        Ok(summary.to_owned())
+    }
+
+    fn auto_compact(
+        &self,
+        messages: &[Message],
+        prefix_len: usize,
+        model: &ModelConfig,
+        control: &model::Control,
+        limits: &BudgetConfig,
+    ) -> Result<()> {
+        let removed = self.history()?.len();
+        let event = match self.try_summary(messages, model, control, limits) {
+            Ok(summary) => json!({
+                "turnId": self.turn,
+                "mode": "summary",
+                "summary": summary,
+                "removed": removed,
+                "preserved": prefix_len,
+                "historyRetainedOnDisk": true,
+                "reason": "context_watermark"
+            }),
+            Err(error) => json!({
+                "turnId": self.turn,
+                "mode": "truncate",
+                "summary": Value::Null,
+                "removed": removed,
+                "preserved": prefix_len,
+                "historyRetainedOnDisk": true,
+                "reason": "summary_failed",
+                "fallbackReason": error.to_string()
+            }),
+        };
+        ensure!(
+            self.core.active_turn(self.task).as_deref() == Some(self.turn),
+            "轮次已结束"
+        );
+        self.core.event(self.task, "kernel.compacted", event)
+    }
+
     fn run(&self, text: &str, model: Option<&ModelConfig>, control: &model::Control) -> Result<()> {
         let core = self.core;
         let task = self.task;
@@ -508,28 +807,13 @@ impl Turn<'_> {
             core.active_turn(task).as_deref() == Some(turn),
             "轮次已结束"
         );
-        let mut tools = tools();
         let repo = core.repo(&core.task(task)?.repo)?;
-        if repo.trusted.is_some() {
-            let servers = core.trusted(&repo.id)?.mcp_servers;
-            if !servers.is_empty() {
-                tools.push(ToolSpec { name:"mcp_call".into(), description:"调用已启用的 MCP 工具，每次由 Vela 校验授权。".into(), schema:json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]}) });
-            }
-        }
-        let mut messages = context_prefix(self.cwd, &tools)?;
-        let prefix_len = messages.len();
-        let history = self.history()?;
-        let history_len = history.len();
-        messages.extend(history);
-        messages.push(Message {
-            role: "user".into(),
-            content: core.with_memory(task, text)?,
-        });
+        let tools = tools_for(core, &repo)?;
+        let dynamic = dynamic_context(core, task)?;
+        let (mut messages, history_len, prefix_len) =
+            self.request_messages(&tools, text, Some(&dynamic))?;
         let mut budget = TurnBudget {
-            input: messages
-                .iter()
-                .map(|message| estimate_tokens(&message.content))
-                .sum(),
+            input: estimate_messages(&messages),
             ..Default::default()
         };
         let local = command(text);
@@ -538,21 +822,51 @@ impl Turn<'_> {
             self.local_mcp(text, &repo.id)?
         } else if let Some(command) = local {
             let content = if command == "status" {
-                json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input})
+                let series = core.kernel_usage_series(task)?;
+                json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series)})
             } else {
                 core.event(
                     task,
                     "kernel.compacted",
-                    json!({"turnId":turn,"removed":history_len}),
+                    json!({"turnId":turn,"mode":"truncate","summary":Value::Null,"removed":history_len,"preserved":prefix_len,"historyRetainedOnDisk":true,"reason":"manual"}),
                 )?;
                 json!({"preserved":prefix_len,"removedMessages":history_len,"historyRetainedOnDisk":true})
             };
             format!("{command} {content}")
         } else if let Some(model) = model {
+            let limits = budget_config()?;
+            let mut auto_compacted = false;
             let mut bounded_calls = 0;
             loop {
-                let reply =
-                    control.generate(model, self.cwd, &messages, |chunk| self.chunk(chunk))?;
+                let request_bytes = serde_json::to_vec(&messages)?.len();
+                let call_budget = TurnBudget {
+                    input: estimate_messages(&messages),
+                    request_bytes,
+                    context_tokens: limits.context_tokens,
+                    reserved_output_tokens: limits.reserved_output_tokens,
+                    ..Default::default()
+                };
+                if !auto_compacted && call_budget.should_auto_compact() {
+                    self.auto_compact(&messages, prefix_len, model, control, &limits)?;
+                    let (rebuilt, _, _) = self.request_messages(&tools, text, Some(&dynamic))?;
+                    messages = rebuilt;
+                    auto_compacted = true;
+                    continue;
+                }
+                let generated = control.generate_with_timeout(
+                    model,
+                    self.cwd,
+                    &messages,
+                    |chunk| self.chunk(chunk),
+                    || core.flush_agent_chunks(task, turn),
+                    Duration::from_secs(120),
+                );
+                let flushed = core.flush_agent_chunks(task, turn);
+                let reply = match (generated, flushed) {
+                    (Err(error), _) => return Err(error),
+                    (Ok(_), Err(error)) => return Err(error),
+                    (Ok(reply), Ok(())) => reply,
+                };
                 core.record_usage(task, turn, &reply.usage)?;
                 let Some((name, args)) = reply.tool else {
                     return Ok(());
@@ -869,6 +1183,110 @@ pub struct TurnBudget {
     pub output: u64,
     pub cached: u64,
     pub measured: bool,
+    pub cache_creation: Option<u64>,
+    pub context_tokens: Option<u64>,
+    pub reserved_output_tokens: u64,
+    pub request_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BudgetConfig {
+    pub context_tokens: Option<u64>,
+    pub reserved_output_tokens: u64,
+}
+
+pub fn budget_config() -> Result<BudgetConfig> {
+    fn parse(name: &str) -> Result<Option<u64>> {
+        match std::env::var(name) {
+            Ok(raw) => {
+                let value: u64 = raw
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{name} 必须为正整数"))?;
+                ensure!(value > 0, "{name} 必须为正整数");
+                Ok(Some(value))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("{name} 读取失败")),
+        }
+    }
+    let context_tokens = parse(MODEL_CONTEXT_TOKENS_ENV)?;
+    let reserved_override = parse(MODEL_RESERVED_OUTPUT_TOKENS_ENV)?;
+    let reserved_output_tokens = match (context_tokens, reserved_override) {
+        (Some(window), None) => DEFAULT_RESERVED_OUTPUT_TOKENS.min(window / 4),
+        (_, Some(value)) => value,
+        (None, None) => 0,
+    };
+    Ok(BudgetConfig {
+        context_tokens,
+        reserved_output_tokens,
+    })
+}
+
+pub fn usable_window(window: u64, reserved_output_tokens: u64) -> u64 {
+    window
+        .saturating_sub(reserved_output_tokens)
+        .saturating_sub(SAFETY_MARGIN_TOKENS.min(window / 10))
+}
+
+impl TurnBudget {
+    pub fn token_watermark(&self) -> Option<u64> {
+        self.context_tokens.map(|window| {
+            usable_window(window, self.reserved_output_tokens).saturating_mul(AUTO_COMPACT_PERCENT)
+                / 100
+        })
+    }
+
+    pub fn should_auto_compact(&self) -> bool {
+        match self.context_tokens {
+            Some(_) => self
+                .token_watermark()
+                .is_some_and(|watermark| self.input >= watermark),
+            None => self.request_bytes >= BYTE_FALLBACK_WATERMARK,
+        }
+    }
+}
+
+pub(super) fn estimate_messages(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|message| estimate_tokens(&message.content))
+        .sum()
+}
+
+fn dynamic_context(core: &Core, task: &str) -> Result<String> {
+    let current = core.task(task)?;
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Ok(format!(
+        "[动态上下文]\n当前时间戳: {seconds}\n任务状态: {}\n分支: {}\n引擎: {}",
+        current.state, current.branch, current.engine
+    ))
+}
+
+fn usage_summary(series: &[Value]) -> Value {
+    let total_input: u64 = series
+        .iter()
+        .map(|entry| entry["input"].as_u64().unwrap_or_default())
+        .sum();
+    let total_cached: u64 = series
+        .iter()
+        .map(|entry| entry["cached"].as_u64().unwrap_or_default())
+        .sum();
+    let cache_hit_ratio = if total_input == 0 {
+        0.0
+    } else {
+        total_cached as f64 / total_input as f64
+    };
+    json!({
+        "turns": series.len(),
+        "input": total_input,
+        "cached": total_cached,
+        "cacheHitRatio": cache_hit_ratio,
+        "latest": series.last().cloned().unwrap_or(Value::Null)
+    })
 }
 
 pub fn estimate_tokens(text: &str) -> u64 {
