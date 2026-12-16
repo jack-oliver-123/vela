@@ -322,10 +322,10 @@ impl Core {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM session_grants", [])?;
         let interrupted = tx
-            .prepare("SELECT id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
-            .query_map([], |row| row.get::<_, String>(0))?
+            .prepare("SELECT id,engine_id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for task in interrupted {
+        for (task, engine) in interrupted {
             let steering = tx.prepare(
                 "SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
                  WHERE task_id=?1 AND kind='prompt.steer_requested'
@@ -359,12 +359,14 @@ impl Core {
                     |row| row.get(0),
                 )
                 .optional()?;
-            append(
-                &tx,
-                &task,
-                "kernel.interrupt",
-                json!({"turnId":last_turn,"kind":"crash_reopen","reason":"上次任务已中断，未重放写入或命令。"}),
-            )?;
+            if engine == kernel::ENGINE_ID {
+                append(
+                    &tx,
+                    &task,
+                    "kernel.interrupt",
+                    json!({"turnId":last_turn,"kind":"crash_reopen","reason":"上次任务已中断，未重放写入或命令。"}),
+                )?;
+            }
             append(
                 &tx,
                 &task,
@@ -425,6 +427,30 @@ impl Core {
         turn: &str,
         budget: &kernel::TurnBudget,
     ) -> Result<()> {
+        let source = if budget.measured {
+            "model-jsonl"
+        } else {
+            "vela-builtin-estimate"
+        };
+        self.record_usage_with_source(task, turn, budget, source)
+    }
+
+    pub(crate) fn record_compact_usage(
+        &self,
+        task: &str,
+        turn: &str,
+        budget: &kernel::TurnBudget,
+    ) -> Result<()> {
+        self.record_usage_with_source(task, turn, budget, "compact-summary")
+    }
+
+    fn record_usage_with_source(
+        &self,
+        task: &str,
+        turn: &str,
+        budget: &kernel::TurnBudget,
+        source: &str,
+    ) -> Result<()> {
         let active = self.active()?;
         ensure!(
             active.get(task).is_some_and(|entry| entry.turn == turn),
@@ -432,11 +458,6 @@ impl Core {
         );
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let source = if budget.measured {
-            "model-jsonl"
-        } else {
-            "vela-builtin-estimate"
-        };
         let cost = personal::cost(budget)?;
         tx.execute(
             "INSERT INTO usage_ledger(task_id,session_id,engine_id,model_id,fresh_input_tokens,cached_input_tokens,output_tokens,created_at,estimated_cost_usd) VALUES(?1,'session-'||?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1259,6 +1280,10 @@ impl Core {
         let entry_turn = entry.turn.clone();
         let mut db = self.db()?;
         let tx = db.transaction()?;
+        let engine: String =
+            tx.query_row("SELECT engine_id FROM tasks WHERE id=?1", [task], |row| {
+                row.get(0)
+            })?;
         if let Some(chunk) = entry
             .coalescer
             .as_mut()
@@ -1281,12 +1306,14 @@ impl Core {
             )?;
         }
         entry.queued.settle(&tx, task, reason)?;
-        append(
-            &tx,
-            task,
-            "kernel.interrupt",
-            json!({"turnId":entry_turn,"kind":kind,"reason":reason}),
-        )?;
+        if engine == kernel::ENGINE_ID {
+            append(
+                &tx,
+                task,
+                "kernel.interrupt",
+                json!({"turnId":entry_turn,"kind":kind,"reason":reason}),
+            )?;
+        }
         append(
             &tx,
             task,
@@ -3619,6 +3646,111 @@ verify:
         assert_eq!(core.task(&task).unwrap().state, "READY_FOR_REVIEW");
     }
 
+    struct IdleWork;
+
+    impl Work for IdleWork {
+        fn cancel(&mut self) {}
+        fn join(self) {}
+    }
+
+    #[test]
+    fn kernel_interrupt_is_isolated_to_builtin_engine() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().to_owned())?;
+        let repo_id = core.register(repo.path())?;
+        let fixture = workspace::binary("vela.exe")?;
+        let acp_engine = core.add_engine("fixture", &fixture, &["--acp-fixture".into()])?;
+        core.probe_engine(&acp_engine)?;
+        let cases = [
+            ("mock-acp", None),
+            ("fixture", Some(acp_engine.as_str())),
+            (kernel::ENGINE_ID, Some(kernel::ENGINE_ID)),
+        ];
+        let mut tasks = Vec::new();
+        for (label, engine) in cases {
+            let task = core.create_with_engine(&repo_id, label, false, engine)?;
+            tasks.push((label, task.clone()));
+            for (kind, action) in [
+                ("user_stop", "stop"),
+                ("user_cancel", "cancel"),
+                ("model_error", "error"),
+            ] {
+                core.start(&task, Box::new(IdleWork))?;
+                let turn = core.active_turn(&task).context("缺少活动轮次")?;
+                let cursor = core.events(&task, 0)?.last().map_or(0, |event| event.seq);
+                match action {
+                    "stop" => core.stop(&task)?,
+                    "cancel" => core.cancel(&task)?,
+                    _ => core.interrupt_with_kind(&task, Some(&turn), "model_error", "模型异常")?,
+                }
+                let events = core.events(&task, cursor)?;
+                assert!(
+                    events.iter().any(|event| {
+                        event.kind == "message.delta" && event.data["role"] == "system"
+                    }),
+                    "{label} {kind} 缺少旧系统提示"
+                );
+                let interrupts: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.kind == "kernel.interrupt")
+                    .collect();
+                if engine == Some(kernel::ENGINE_ID) {
+                    assert_eq!(interrupts.len(), 1, "{label} {kind}");
+                    assert_eq!(interrupts[0].data["kind"], kind);
+                    assert_eq!(interrupts[0].data["turnId"], turn);
+                    assert_eq!(
+                        interrupts[0].data["reason"],
+                        match action {
+                            "stop" => "已停止",
+                            "cancel" => "已取消",
+                            _ => "模型异常",
+                        }
+                    );
+                } else {
+                    assert!(
+                        interrupts.is_empty(),
+                        "{label} {kind} 不应产生 kernel.interrupt"
+                    );
+                }
+            }
+            core.state(&task, "WORKING", "重启前")?;
+        }
+        let cursors: Vec<_> = tasks
+            .iter()
+            .map(|(_, task)| {
+                core.events(task, 0)
+                    .unwrap()
+                    .last()
+                    .map_or(0, |event| event.seq)
+            })
+            .collect();
+        drop(core);
+        let reopened = Core::open(home.path().to_owned())?;
+        for ((label, task), cursor) in tasks.iter().zip(cursors) {
+            let events = reopened.events(task, cursor)?;
+            assert!(events
+                .iter()
+                .any(|event| { event.kind == "message.delta" && event.data["role"] == "system" }));
+            let interrupts: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == "kernel.interrupt")
+                .collect();
+            if *label == kernel::ENGINE_ID {
+                assert_eq!(interrupts.len(), 1, "{label} crash_reopen");
+                assert_eq!(interrupts[0].data["kind"], "crash_reopen");
+                assert!(interrupts[0].data["turnId"].is_string());
+            } else {
+                assert!(
+                    interrupts.is_empty(),
+                    "{label} crash_reopen 不应产生 kernel.interrupt"
+                );
+            }
+            assert_eq!(reopened.task(task)?.state, "READY_FOR_REVIEW");
+        }
+        Ok(())
+    }
+
     #[test]
     fn builtin_kernel_keeps_a_stable_prefix_and_runs_workspace_tools() {
         let repo = repo();
@@ -4316,10 +4448,7 @@ verify:
                 assert_eq!(ids("prompt.cancelled"), queued[1..]);
                 assert!(!events.iter().any(|event| event.data["queued"] == true));
                 assert_eq!(attempts.load(Ordering::Relaxed), 1);
-                assert!(events.iter().any(|event| {
-                    event.kind == "kernel.interrupt"
-                        && event.data["kind"] == if fail { "user_stop" } else { "crash_reopen" }
-                }));
+                assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
             }
         }
     }
@@ -4378,16 +4507,7 @@ verify:
                     .collect::<Vec<_>>(),
                 ["pending"]
             );
-            let interrupts: Vec<_> = events
-                .iter()
-                .filter(|event| event.kind == "kernel.interrupt")
-                .collect();
-            assert_eq!(interrupts.len(), 1);
-            assert_eq!(interrupts[0].data["kind"], "crash_reopen");
-            assert_eq!(interrupts[0].data["turnId"], "current");
-            assert!(interrupts[0].data["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("上次任务已中断")));
+            assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
             assert!(!events.iter().any(|event| event.data["role"] == "user"));
             assert_eq!(reopened.task(&key).unwrap().state, "READY_FOR_REVIEW");
         }
@@ -4426,11 +4546,7 @@ verify:
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].data["reqId"], "pending");
         assert_eq!(decisions[0].data["decision"], "deny");
-        assert!(events.iter().any(|event| {
-            event.kind == "kernel.interrupt"
-                && event.data["kind"] == "user_cancel"
-                && event.data["reason"] == "已取消"
-        }));
+        assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
         assert_eq!(core.task(&task).unwrap().state, "READY_FOR_REVIEW");
     }
 

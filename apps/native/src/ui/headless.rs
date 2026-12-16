@@ -606,8 +606,8 @@ fn reopened_crashed_task_shows_single_interrupt_reason_and_exits_working(cx: &mu
     fixture
         .db
         .execute_batch(
-            "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','mock',0);
-             UPDATE tasks SET state='WORKING' WHERE id='task';",
+            "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','vela-builtin',0);
+             UPDATE tasks SET state='WORKING',engine_id='vela-builtin' WHERE id='task';",
         )
         .unwrap();
     fixture.event(

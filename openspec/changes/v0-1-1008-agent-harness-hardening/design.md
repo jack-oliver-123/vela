@@ -32,13 +32,15 @@
 - `site:github.com "0xPlaygrounds/rig" OR "openai/codex" OR "block/goose" license stars rust agent`
 - `site:github.com "tiktoken-rs" OR "bpe-openai" OR "signalbreak-labs/ogham" rust token counter compaction license`
 
-| 候选项目 | GitHub 链接 | 许可证 | 评估结论与不采用原因 |
-| :--- | :--- | :--- | :--- |
-| **`0xPlaygrounds/rig`**（~9.5k★） | https://github.com/0xPlaygrounds/rig | MIT | **不直接引入**。强依赖 `tokio` 异步运行时与自有 Agent loop，替换 `KernelWork` 会破坏 Vela 同步线程 + SQLite `events.seq` 单事件源、权限分表与 `model.rs` JSONL 测试替身边界。 |
-| **`openai/codex`**（`codex-rs`） | https://github.com/openai/codex | Apache-2.0 | **吸收设计、不引 crate**。内部 workspace crate 未稳定发布到 crates.io 且强耦合 OpenAI Responses API；但其两项关键工程实践直接吸收进本设计：（1）以 **usable window（总窗口减输出预留与安全余量）** 计算压缩触发阈值，避免摘要请求自身撞上限；（2）严格将 `cached_input_tokens` 视为 `input_tokens` 子集防双算。 |
-| **`block/goose`** | https://github.com/block/goose | Apache-2.0 | **不直接引入**。应用级 workspace，强耦合自有会话存储与协议，无法零侵入接入 Vela 的 `Core` 与 SQLite `events.seq`。 |
-| **`signalbreak-labs/ogham`** | https://github.com/signalbreak-labs/ogham | Apache-2.0 | **吸收降级链思路、不引 crate**。自带 JSON/日志/diff 专用压缩器与独立 CCR 缓存后端，体量过重且社区较新；本版仅吸收其 `summarize → drop` 优雅降级链模式，落在本仓既有 `kernel.compacted` 游标机制上。 |
-| **`zurawiki/tiktoken-rs`** | https://github.com/zurawiki/tiktoken-rs | MIT | **暂不引入**。虽为纯计算库，但会向便携包引入数 MB BPE 词表资产，且仅精确匹配 OpenAI 系（对 Claude/Gemini 仍是估算）。本版优先依赖模型返回的真实 `input_tokens`，无实测值时以既有 `chars/4` 估算 + `768 KiB` 请求体字节兜底，保持零新增依赖。 |
+| 候选项目 | GitHub 链接 | 许可证 | 定位与活跃度 | 评估结论与不采用原因 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`0xPlaygrounds/rig`**（~9.5k★） | https://github.com/0xPlaygrounds/rig | MIT | 定位为 Rust LLM 应用与 Agent 编排框架；社区活跃、持续维护，但迭代节奏与 API 变动较快。 | **不直接引入**。强依赖 `tokio` 异步运行时与自有 Agent loop，替换 `KernelWork` 会破坏 Vela 同步线程 + SQLite `events.seq` 单事件源、权限分表与 `model.rs` JSONL 测试替身边界。 |
+| **`openai/codex`**（`codex-rs`） | https://github.com/openai/codex | Apache-2.0 | 定位为 OpenAI Codex CLI 与 Rust Agent 实现；官方持续高频维护，但仓库结构面向 Codex 产品自身。 | **吸收设计、不引 crate**。内部 workspace crate 未稳定发布到 crates.io 且强耦合 OpenAI Responses API；但其两项关键工程实践直接吸收进本设计：（1）以 **usable window（总窗口减输出预留与安全余量）** 计算压缩触发阈值，避免摘要请求自身撞上限；（2）严格将 `cached_input_tokens` 视为 `input_tokens` 子集防双算。 |
+| **`block/goose`** | https://github.com/block/goose | Apache-2.0 | 定位为 Block 开源 AI Agent 应用；活跃维护、发布节奏稳定，但属于完整应用级 workspace。 | **不直接引入**。应用级 workspace，强耦合自有会话存储与协议，无法零侵入接入 Vela 的 `Core` 与 SQLite `events.seq`。 |
+| **`signalbreak-labs/ogham`** | https://github.com/signalbreak-labs/ogham | Apache-2.0 | 定位为较新的社区压缩器项目；体量较小、维护历史较短，生态与长期活跃度仍在形成期。 | **吸收降级链思路、不引 crate**。自带 JSON/日志/diff 专用压缩器与独立 CCR 缓存后端，体量过重且社区较新；本版仅吸收其 `summarize → drop` 优雅降级链模式，落在本仓既有 `kernel.compacted` 游标机制上。 |
+| **`zurawiki/tiktoken-rs`** | https://github.com/zurawiki/tiktoken-rs | MIT | 定位为 Rust 侧 tiktoken 分词封装；长期维护、使用面较广，但内置 BPE 词表资产体积较大。 | **暂不引入**。虽为纯计算库，但会向便携包引入数 MB BPE 词表资产，且仅精确匹配 OpenAI 系（对 Claude/Gemini 仍是估算）。本版优先依赖模型返回的真实 `input_tokens`，无实测值时以既有 `chars/4` 估算 + `768 KiB` 请求体字节兜底，保持零新增依赖。 |
+
+**固定 SHA 说明**：本次复用检索的全部候选均未引入任何第三方 crate 或源码（零新增依赖），因此不存在需要写入 `Cargo.toml` / `Cargo.lock` 的依赖 SHA，固定提交 SHA 不适用。若后续版本决定引入上述任一项目，必须先按 `AGENTS.md §3.6` 固定到具体提交 SHA，并重新核验许可证、维护活跃度、Windows x64 支持及是否破坏 Vela 的同步线程、`events.seq` 与权限分表红线。
 
 ## Decisions
 

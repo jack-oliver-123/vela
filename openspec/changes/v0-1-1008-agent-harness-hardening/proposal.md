@@ -25,8 +25,11 @@
 - **受影响代码**：
   - `crates/vela-core/src/kernel.rs`（chunk 合批缓冲、`append_dynamic` 接入、主动 `/compact` 两级摘要、`TurnBudget` 双水位线、`/status` 统计输出、确定性测试）
   - `crates/vela-core/src/kernel/model.rs`（`cache_read_input_tokens` 兼容、防双算校验、摘要调用支持）
+  - `crates/vela-core/src/kernel/tests.rs`（chunk 合批与重连、前缀确定性、动态上下文隔离、主动压缩与工具上下文保留、中断隔离、usage 曲线回归测试）
   - `crates/vela-core/src/lib.rs`（`kernel.interrupt` 落库与重启恢复发射、按 `task_id` 查询连续 turn usage 曲线）
+  - `crates/vela-core/src/jobs.rs`（`Work::batch_chunks` 能力声明，仅自研内核启用 chunk 合批）
   - `apps/native/src/ui.rs`（`Transcript::apply` 渲染 `kernel.interrupt` 与 `kernel.compacted`，沿用既有系统文本样式）
+  - `apps/native/src/ui/headless.rs`（`kernel.interrupt` / `kernel.compacted` 无头投影与去重回归测试）
 - **数据库与依赖**：零 SQLite schema 变更；零新增第三方 Rust crate 依赖。
 - **兼容性**：不改动右侧 ACP 适配器链路、不改动 `operator_policies` / `session_grants` 权限分表，不改动历史事件格式兼容性。
 

@@ -551,12 +551,27 @@ pub fn run_model_fixture() -> Result<()> {
                 "降级截断后不应注入交接摘要"
             );
         }
+        base if base.starts_with("工具压缩") => {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"read_file","arguments":{"path":"big.txt"}})
+            );
+        }
         _ => {
             if last.role == "tool" {
-                ensure!(
-                    serde_json::from_str::<Value>(&last.content)?["path"] == "fixture.txt",
-                    "工具回传错误"
-                );
+                let value: Value = serde_json::from_str(&last.content)?;
+                if value.get("path").is_some() {
+                    ensure!(value["path"] == "fixture.txt", "工具回传错误");
+                }
+                if messages
+                    .iter()
+                    .any(|message| message.role == "user" && message.content.contains("工具压缩"))
+                {
+                    ensure!(
+                        last.content.contains("保留工具结果"),
+                        "当前 turn 工具结果丢失"
+                    );
+                }
             }
             if base == "追问" {
                 ensure!(messages.iter().any(|message| message.role == "assistant" && message.content == "中文回复"), "缺少历史回复");
@@ -756,6 +771,8 @@ impl Turn<'_> {
             || Ok(()),
             Duration::from_secs(30),
         )?;
+        self.core
+            .record_compact_usage(self.task, self.turn, &reply.usage)?;
         ensure!(reply.tool.is_none(), "摘要请求返回工具调用");
         let summary = reply.text.trim();
         ensure!(!summary.is_empty(), "摘要为空");
@@ -847,8 +864,14 @@ impl Turn<'_> {
                     ..Default::default()
                 };
                 if !auto_compacted && call_budget.should_auto_compact() {
+                    let current_tail = messages
+                        .get(prefix_len + history_len + 1..)
+                        .map(<[Message]>::to_vec)
+                        .unwrap_or_default();
                     self.auto_compact(&messages, prefix_len, model, control, &limits)?;
-                    let (rebuilt, _, _) = self.request_messages(&tools, text, Some(&dynamic))?;
+                    let (mut rebuilt, _, _) =
+                        self.request_messages(&tools, text, Some(&dynamic))?;
+                    rebuilt.extend(current_tail);
                     messages = rebuilt;
                     auto_compacted = true;
                     continue;

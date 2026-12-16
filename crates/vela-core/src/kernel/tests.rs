@@ -516,6 +516,22 @@ fn auto_compact_summary_carries_decisions_into_next_request() -> Result<()> {
         .unwrap()
         .contains("保留蓝色按钮"));
     assert_eq!(compacted.data["reason"], "context_watermark");
+    let usage: Vec<_> = core
+        .events(&task, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "kernel.usage" && event.data["source"] == "compact-summary")
+        .collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].data["input"], 20);
+    assert_eq!(usage[0].data["cached"], 15);
+    assert_eq!(usage[0].data["output"], 8);
+    let ledger: (i64, i64, i64, i64) = core.db()?.query_row(
+        "SELECT COUNT(*),MAX(fresh_input_tokens),MAX(cached_input_tokens),MAX(output_tokens)
+         FROM usage_ledger WHERE task_id=? AND model_id='compact-summary'",
+        [&task],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(ledger, (1, 5, 15, 8));
     Ok(())
 }
 
@@ -550,6 +566,80 @@ fn auto_compact_falls_back_to_truncate_when_summary_fails() -> Result<()> {
     assert_eq!(compacted.data["mode"], "truncate");
     assert!(compacted.data["summary"].is_null());
     assert_eq!(compacted.data["reason"], "summary_failed");
+    Ok(())
+}
+
+#[test]
+fn auto_compact_truncate_preserves_current_turn_tool_result() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let content = format!("保留工具结果 {}", "x".repeat(20_000));
+    fs::write(repo.path().join("big.txt"), &content)?;
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "工具压缩")?;
+    let prompt = "工具压缩 摘要失败";
+    let tools = tools_for(&core, &core.repo(&repo_id)?)?;
+    let prefix = context_prefix(repo.path(), &tools)?;
+    let dynamic = dynamic_context(&core, &task)?;
+    let first = estimate_messages(&prefix) + estimate_tokens(&format!("{prompt}\n\n{dynamic}"));
+    let assistant = json!({
+        "text": "",
+        "name": "read_file",
+        "arguments": {"path": "big.txt"}
+    })
+    .to_string();
+    let tool_result = json!({"text": content}).to_string();
+    let after_tool = first + estimate_tokens(&assistant) + estimate_tokens(&tool_result);
+    let summary_tokens = after_tool + estimate_tokens(SUMMARY_INSTRUCTION);
+    let mut window = 1000;
+    loop {
+        let usable = usable_window(window, DEFAULT_RESERVED_OUTPUT_TOKENS.min(window / 4));
+        let watermark = usable.saturating_mul(AUTO_COMPACT_PERCENT) / 100;
+        if watermark > first && watermark <= after_tool && summary_tokens <= usable {
+            break;
+        }
+        window += 100;
+        assert!(window < 1_000_000, "无法构造工具后压缩窗口");
+    }
+    let _env = {
+        let mut env = EnvGuard(Vec::new());
+        env.set(MODEL_CONTEXT_TOKENS_ENV, Some(&window.to_string()));
+        env.set(MODEL_RESERVED_OUTPUT_TOKENS_ENV, None);
+        env
+    };
+    core.prompt(&task, prompt)?;
+    wait_task(&core, &task);
+
+    let events = core.events(&task, 0)?;
+    let tool_calls = events
+        .iter()
+        .filter(|event| event.kind == "tool.call" && event.data["name"] == "read_file")
+        .count();
+    assert_eq!(
+        tool_calls,
+        1,
+        "{:?}",
+        events
+            .iter()
+            .map(|event| (&event.kind, &event.data))
+            .collect::<Vec<_>>()
+    );
+    let compacted = events
+        .iter()
+        .find(|event| event.kind == "kernel.compacted")
+        .context("缺少工具后压缩事件")?;
+    assert_eq!(compacted.data["mode"], "truncate");
+    assert!(compacted.data["summary"].is_null());
+    assert_eq!(compacted.data["reason"], "summary_failed");
+    assert!(events.iter().any(|event| {
+        event.kind == "message.delta"
+            && event.data["role"] == "agent"
+            && event.data["chunk"]
+                .as_str()
+                .is_some_and(|chunk| chunk.contains("中文回复"))
+    }));
     Ok(())
 }
 
