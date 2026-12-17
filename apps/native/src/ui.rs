@@ -357,6 +357,7 @@ pub struct VelaApp {
     environments: HashMap<String, Environment>,
     distros: Vec<String>,
     connecting: bool,
+    missing_core: Option<String>,
     templates: Vec<vela_core::McpTemplate>,
     desktop: Option<Desktop>,
     show_commands: bool,
@@ -440,6 +441,7 @@ impl VelaApp {
             environments: HashMap::new(),
             distros: Vec::new(),
             connecting: false,
+            missing_core: None,
             templates: vec![],
             desktop,
             show_commands: false,
@@ -590,14 +592,18 @@ impl VelaApp {
         .detach();
     }
 
-    fn switch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch(&mut self, name: String, install: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.connecting || (self.environment == name && !self.core.disconnected()) {
             return;
         }
         self.connecting = true;
+        self.missing_core = None;
         let saved = self.environments.get(&name).map(|env| env.core.clone());
         let target = name.clone();
         let connect = cx.background_executor().spawn(async move {
+            if install {
+                bridge::install_core(&target)?;
+            }
             let core = match saved {
                 Some(core) if core.revision().is_ok() => core,
                 _ => Arc::new(bridge::connect(&target)?),
@@ -616,6 +622,9 @@ impl VelaApp {
                 let core = match result {
                     Ok(core) => core,
                     Err(error) => {
+                        if error.is::<bridge::MissingCore>() {
+                            this.missing_core = Some(name.clone());
+                        }
                         this.error =
                             format!("切换失败，仍在 {}：{error:#}", this.environment_name());
                         cx.notify();
@@ -3524,7 +3533,7 @@ impl VelaApp {
                             .flex_wrap()
                             .child(Button::new("local").small().label("Windows 本地").on_click(
                                 cx.listener(|this, _, window, cx| {
-                                    this.switch(String::new(), window, cx)
+                                    this.switch(String::new(), false, window, cx)
                                 }),
                             ))
                             .child(
@@ -3543,7 +3552,7 @@ impl VelaApp {
                                         .small()
                                         .label(format!("WSL · {name}"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.switch(name.clone(), window, cx)
+                                            this.switch(name.clone(), false, window, cx)
                                         }))
                                 },
                             )),
@@ -3731,7 +3740,17 @@ impl Render for VelaApp {
                                     .as_ref()
                                     .map_or(&self.error, |retry| &retry.error)
                                     .clone(),
-                            )),
+                            ))
+                            .when_some(self.missing_core.clone(), |bar, name| {
+                                bar.child(
+                                    Button::new("install-wsl-core")
+                                        .small()
+                                        .label(format!("安装核心并连接 {name}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch(name.clone(), true, window, cx)
+                                        })),
+                                )
+                            }),
                     )
                 },
             )

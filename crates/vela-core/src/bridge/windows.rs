@@ -6,53 +6,49 @@ use std::{
     sync::mpsc,
 };
 
-fn wsl() -> Result<Command> {
-    let mut command = crate::workspace::job(&env::current_dir()?, "run")?;
-    command.arg(
-        PathBuf::from(env::var_os("SystemRoot").context("缺少 SystemRoot")?)
-            .join("System32/wsl.exe"),
-    );
-    Ok(command)
-}
-
 pub fn distributions() -> Result<Vec<String>> {
-    let output = wsl()?.args(["--list", "--quiet"]).output()?;
-    ensure!(output.status.success(), "WSL 未安装或无法枚举发行版");
-    let names = if output.stdout.contains(&0) {
-        let wide = output
-            .stdout
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect::<Vec<_>>();
-        String::from_utf16(&wide)?
-    } else {
-        String::from_utf8(output.stdout)?
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let lxss = match user.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
+        Ok(key) => key,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("WSL 未安装或无法枚举发行版")
+        }
+        Err(error) => return Err(error).context("无法读取 WSL 发行版列表"),
     };
-    Ok(names
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
-        .map(String::from)
-        .collect())
+    let mut names = Vec::new();
+    for key in lxss.enum_keys() {
+        let key = key?;
+        if uuid::Uuid::parse_str(&key).is_err() {
+            continue;
+        }
+        let name: String = lxss.open_subkey(key)?.get_value("DistributionName")?;
+        if !name.is_empty() && !name.starts_with("docker-desktop") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
-fn launch(distro: &str, action: &str) -> Result<Command> {
+fn wsl(distro: &str) -> Result<Command> {
     ensure!(
         !distro.is_empty() && !distro.starts_with('-'),
         "无效 WSL 发行版"
     );
-    let mut command = wsl()?;
-    command.args([
-        "--distribution",
-        distro,
-        "--cd",
-        "~",
-        "--exec",
-        "/usr/bin/env",
-    ]);
+    let mut command = crate::workspace::job(&env::current_dir()?, "run")?;
+    command.env("WSL_UTF8", "1").arg(
+        PathBuf::from(env::var_os("SystemRoot").context("缺少 SystemRoot")?)
+            .join("System32/wsl.exe"),
+    );
+    command.args(["--distribution", distro]);
+    Ok(command)
+}
+
+fn launch(distro: &str, action: &str) -> Result<Command> {
+    let mut command = wsl(distro)?;
+    command.args(["--cd", "~", "--exec", "/usr/bin/env"]);
     if let Ok(home) = env::var("VELA_WSL_HOME") {
         ensure!(home.starts_with('/'), "需要 WSL 数据目录绝对路径");
         command.arg(format!("VELA_HOME={home}"));
@@ -66,13 +62,79 @@ fn launch(distro: &str, action: &str) -> Result<Command> {
     Ok(command)
 }
 
-pub fn doctor(distro: &str) -> Result<Value> {
-    let output = launch(distro, "doctor")?.output()?;
+fn doctor_failure(stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    if stdout.contains("Wsl/E_ACCESSDENIED") || stderr.contains("Wsl/E_ACCESSDENIED") {
+        return "Windows 拒绝启动 WSL（Wsl/E_ACCESSDENIED），请检查 Vela 和 vela-native.exe 是否以低完整性级别运行".into();
+    }
+    let detail = format!("{stderr}\n{stdout}");
+    format!(
+        "无法运行核心，请检查 ~/.local/bin/vela-wsl、Git 和目录权限。{}",
+        detail.trim()
+    )
+}
+
+#[derive(Debug)]
+pub struct MissingCore;
+
+impl std::fmt::Display for MissingCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未找到 ~/.local/bin/vela-wsl，可从当前 Vela 安装包安装")
+    }
+}
+
+fn missing_core(code: Option<i32>, stderr: &[u8], custom: bool) -> bool {
+    !custom
+        && code == Some(127)
+        && String::from_utf8_lossy(stderr).contains("./.local/bin/vela-wsl")
+}
+
+const INSTALL: &str = r#"set -eu
+dir="$HOME/.local/bin"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.vela-wsl.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+install -m755 ./vela-wsl "$tmp"
+ln -T "$tmp" "$dir/vela-wsl"
+"#;
+
+pub fn install_core(distro: &str) -> Result<()> {
+    ensure!(
+        env::var_os("VELA_WSL_CORE").is_none(),
+        "已指定自定义 WSL 核心"
+    );
+    let source = env::current_exe()?.with_file_name("vela-wsl");
+    ensure!(
+        source.is_file(),
+        "请使用包含 Linux 核心 vela-wsl 的完整发布包"
+    );
+    let output = wsl(distro)?
+        .arg("--cd")
+        .arg(source.parent().context("找不到安装目录")?)
+        .args(["--exec", "/bin/sh", "-c", INSTALL])
+        .output()?;
     ensure!(
         output.status.success(),
-        "{distro}：无法运行核心，请检查 ~/.local/bin/vela-wsl、Git 和目录权限：{}",
+        "安装失败，未覆盖已有核心：{}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(())
+}
+
+pub fn doctor(distro: &str) -> Result<Value> {
+    let output = launch(distro, "doctor")?.output()?;
+    if !output.status.success() {
+        if missing_core(
+            output.status.code(),
+            &output.stderr,
+            env::var_os("VELA_WSL_CORE").is_some(),
+        ) {
+            return Err(anyhow::Error::msg(MissingCore));
+        }
+        let reason = doctor_failure(&output.stdout, &output.stderr);
+        bail!("{distro}：{reason}");
+    }
     let info: Value = serde_json::from_slice(&output.stdout)?;
     ensure!(
         info["version"] == VERSION
@@ -171,11 +233,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn doctor_reports_wsl_denial_even_when_only_stdout_contains_the_code() {
+        let error = doctor_failure(b"Error code: Wsl/E_ACCESSDENIED\r\n", b"");
+        assert!(error.contains("Wsl/E_ACCESSDENIED"));
+        assert!(error.contains("低完整性"));
+        assert!(doctor_failure(b"", b"git not found").contains("git not found"));
+    }
+
+    #[test]
+    fn missing_core_requires_default_path_and_command_not_found() {
+        let missing = b"/usr/bin/env: './.local/bin/vela-wsl': No such file or directory";
+        assert!(missing_core(Some(127), missing, false));
+        assert!(!missing_core(Some(126), missing, false));
+        assert!(!missing_core(Some(127), missing, true));
+        assert!(!missing_core(Some(127), b"Wsl/E_ACCESSDENIED", false));
+    }
+
+    #[test]
     #[ignore = "requires a WSL2 installation with isolated VELA_WSL_HOME"]
     fn live_wsl() -> Result<()> {
         env::var("VELA_WSL_HOME")?;
         let distro = env::var("VELA_WSL_DISTRO")?;
-        assert!(distributions()?.contains(&distro));
+        let names = distributions()?;
+        assert!(names.contains(&distro));
+        assert!(names.iter().all(|name| !name.starts_with("docker-desktop")));
         let mut remote = connect(&distro)?;
         assert!(!remote.disconnected());
         let root = env::var("VELA_WSL_TEST_REPO")?;
