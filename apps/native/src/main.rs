@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod desktop;
+mod theme;
 mod ui;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
+
+use crate::theme::{radius, rgb, CANVAS, HAIRLINE, INK, SECONDARY, SIDEBAR, TITLEBAR};
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--model-fixture") {
@@ -100,16 +103,16 @@ fn main() {
                 theme.mono_font_family = "Cascadia Code".into();
                 theme.font_size = px(14.);
                 theme.mono_font_size = px(12.5);
-                theme.radius = px(8.);
-                theme.radius_lg = px(12.);
-                theme.background = rgb(0xFFFFFF).into();
-                theme.foreground = rgb(0x1F1E1C).into();
-                theme.border = rgb(0xE8E6E1).into();
-                theme.input = rgb(0xE8E6E1).into();
-                theme.muted = rgb(0xF7F7F6).into();
-                theme.muted_foreground = rgb(0x6B6862).into();
-                theme.title_bar = rgb(0xFAFAF9).into();
-                theme.title_bar_border = rgb(0xE8E6E1).into();
+                theme.radius = px(radius::CONTROL);
+                theme.radius_lg = px(radius::CARD);
+                theme.background = rgb(CANVAS).into();
+                theme.foreground = rgb(INK).into();
+                theme.border = rgb(HAIRLINE).into();
+                theme.input = rgb(HAIRLINE).into();
+                theme.muted = rgb(SIDEBAR).into();
+                theme.muted_foreground = rgb(SECONDARY).into();
+                theme.title_bar = rgb(TITLEBAR).into();
+                theme.title_bar_border = rgb(HAIRLINE).into();
             });
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {

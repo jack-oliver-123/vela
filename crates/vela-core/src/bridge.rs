@@ -268,7 +268,7 @@ pub fn serve() -> Result<()> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{connect, distributions, doctor};
+pub use windows::{connect, distributions, doctor, install_core, MissingCore};
 
 #[cfg(test)]
 mod tests {
