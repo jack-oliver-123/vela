@@ -3330,97 +3330,52 @@ verify:
     }
 
     #[test]
-    #[ignore = "requires a signed-in Claude ACP installation and makes live model requests"]
-    fn live_claude_managed_write_restore_and_commit() {
+    fn acp_fixture_smoke_deny_allow_diff_and_commit() {
         let home = tempfile::tempdir().unwrap();
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
-        let profile = core.probe_engine("claude-acp").unwrap();
+        let fixture = workspace::binary("vela.exe").unwrap();
+        let engine = core
+            .add_engine("fixture", &fixture, &["--acp-fixture".into()])
+            .unwrap();
+        let profile = core.probe_engine(&engine).unwrap();
         assert_eq!(profile.status, "verified", "{}", profile.reason);
         let repo_id = core.register(repo.path()).unwrap();
         core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
             .unwrap();
         let key = core
-            .create_with_engine(&repo_id, "Claude 验收", true, Some("claude-acp"))
+            .create_with_engine(&repo_id, "ACP smoke", true, Some(&engine))
             .unwrap();
         let task = core.task(&key).unwrap();
-        let file = task.path.join("vela-acceptance.txt");
-        for restored in [false, true] {
-            let filename = if restored {
-                "vela-denied.txt"
-            } else {
-                "vela-acceptance.txt"
-            };
-            let mut cursor = core
+        let file = task.path.join("vela-acp-probe.txt");
+        for allow in [false, true] {
+            let cursor = core
                 .events(&key, 0)
                 .unwrap()
                 .last()
                 .map_or(0, |event| event.seq);
-            core.prompt(&key, &format!("Use Write once to create {filename} containing only VELA_OK. No other tools. If denied, do not retry. Finish with a short reply.")).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(120);
-            let mut decided = false;
-            let mut streamed = false;
-            let mut session = false;
-            let mut recovered = None;
-            loop {
-                let finished = core.active_turn(&key).is_none();
-                for event in core.events(&key, cursor).unwrap() {
-                    cursor = event.seq;
-                    if event.kind == "permission.request" {
-                        assert_eq!(event.data["target"], format!("acp:edit:{filename}"));
-                        assert!(!task.path.join(filename).exists() && !decided);
-                        core.decide(
-                            event.data["reqId"].as_str().unwrap(),
-                            if restored { "deny" } else { "allow_once" },
-                        )
-                        .unwrap();
-                        decided = true;
-                    } else if event.kind == "acp.recovered" {
-                        assert!(restored);
-                        recovered = Some(event.data["sessionId"].clone());
-                    } else if event.kind == "acp.session" {
-                        assert_eq!(event.data["restored"], restored && recovered.is_none());
-                        if let Some(rebuilt) = &recovered {
-                            assert_eq!(rebuilt, &event.data["sessionId"]);
-                        }
-                        session = true;
-                    } else if event.kind == "message.delta" && event.data["role"] == "agent" {
-                        streamed = true;
-                    } else if event.kind == "message.delta" && event.data["role"] == "system" {
-                        panic!("{}", event.data["chunk"]);
-                    }
-                }
-                if finished {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    core.stop(&key).unwrap();
-                    panic!("Claude 验收超时");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            assert!(
-                session && decided && streamed,
-                "session={session} decided={decided} streamed={streamed}"
-            );
-            if restored {
-                assert!(!task.path.join(filename).exists());
-                break;
-            }
-            assert_eq!(fs::read_to_string(&file).unwrap().trim(), "VELA_OK");
-            let preview = core.preview_commit(&key).unwrap();
-            assert!(preview.diff.contains("+VELA_OK"));
-            assert_eq!(
-                git(&task.path, &["status", "--porcelain"]).unwrap(),
-                "?? vela-acceptance.txt"
-            );
-            let oid = core
-                .commit(&preview, "Vela ACP isolated acceptance")
-                .unwrap();
-            assert_eq!(git(&task.path, &["rev-parse", "HEAD"]).unwrap(), oid);
-            assert_ne!(git(repo.path(), &["rev-parse", "HEAD"]).unwrap(), oid);
-            println!("Claude ACP: stream, allow_once, worktree diff and local commit passed");
+            core.prompt(&key, "Write vela-acp-probe.txt").unwrap();
+            let request = wait_event_after(&core, &key, cursor, "permission.request");
+            assert_eq!(request.data["target"], "acp:edit:vela-acp-probe.txt");
+            assert!(!file.exists());
+            core.decide(
+                request.data["reqId"].as_str().unwrap(),
+                if allow { "allow_once" } else { "deny" },
+            )
+            .unwrap();
+            wait(&core, &key);
+            assert_eq!(file.exists(), allow);
         }
+        assert_eq!(fs::read_to_string(&file).unwrap().trim(), "probe");
+        let preview = core.preview_commit(&key).unwrap();
+        assert!(preview.diff.contains("+probe"));
+        assert_eq!(
+            git(&task.path, &["status", "--porcelain"]).unwrap(),
+            "?? vela-acp-probe.txt"
+        );
+        let oid = core.commit(&preview, "ACP fixture smoke").unwrap();
+        assert_eq!(git(&task.path, &["rev-parse", "HEAD"]).unwrap(), oid);
+        assert_ne!(git(repo.path(), &["rev-parse", "HEAD"]).unwrap(), oid);
         core.archive(&key).unwrap();
     }
 
