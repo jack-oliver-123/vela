@@ -18,6 +18,8 @@
 
 所有颜色统一映射为 CSS 变量并在 Tailwind / `shadcn-vue` 中通过语义 Token 引用，禁止在业务组件里散写硬编码色值。
 
+> 原生主线（`apps/native`，GPUI）的令牌实现在 `apps/native/src/theme.rs`，语义与本章一一对应；业务代码只允许经 `rgb(TOKEN)` 取色。
+
 ### 2.1 表面与层级（Surfaces & Borders）
 
 | 语义 Token | Hex 值 | 用途 | 

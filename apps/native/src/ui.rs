@@ -19,50 +19,10 @@ use std::{
 use vela_core::bridge::{self, Endpoint};
 use vela_core::{Approval, Core, Engine, Event, EvidenceEntry, McpServer, Repository, Task};
 
-const INK: u32 = 0x1F1E1C;
-const SECONDARY: u32 = 0x6B6862;
-const MUTED: u32 = 0x9C9890;
-const HAIRLINE: u32 = 0xE8E6E1;
-const SIDEBAR: u32 = 0xF7F7F6;
-const SUBTLE: u32 = 0xF2F1EE;
-const APPROVAL_BG: u32 = 0xFDF8F0;
-const APPROVAL_BORDER: u32 = 0xF2D9B1;
-const AMBER: u32 = 0xD97706;
-const BLUE: u32 = 0x4F46E5;
-const GREEN: u32 = 0x059669;
-const CYAN: u32 = 0x0891B2;
-const RED: u32 = 0xE11D48;
-
-thread_local! {
-    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn rgb(color: u32) -> Rgba {
-    gpui_kit::rgb(if DARK.get() {
-        match color {
-            INK => 0xF2F1EE,
-            SECONDARY => 0xC8C5BE,
-            MUTED => 0xB3AFA6,
-            HAIRLINE => 0x44413C,
-            SIDEBAR | 0xFAFAF9 => 0x252422,
-            SUBTLE | 0xECEAE6 => 0x34322F,
-            0xFFFFFF => 0x1B1A19,
-            APPROVAL_BG | 0xFFF4DD => 0x423521,
-            APPROVAL_BORDER => 0x806031,
-            AMBER => 0xF5B765,
-            BLUE => 0xABA5FF,
-            CYAN => 0x71D6E4,
-            GREEN | 0x166534 => 0x72D6AB,
-            0xECFDF5 | 0xF0FDF4 => 0x193B2D,
-            RED | 0x9F1239 | 0xA61B3B => 0xFF98A9,
-            0xF5C2CC => 0x80434F,
-            0xFFF1F2 | 0xFFF7F8 => 0x40252A,
-            _ => color,
-        }
-    } else {
-        color
-    })
-}
+use crate::theme::{
+    font, motion, rgb, space, AMBER, APPROVAL_BG, APPROVAL_BORDER, BLUE, CANVAS, CYAN, DARK, GREEN,
+    HAIRLINE, INK, MUTED, RED, SECONDARY, SIDEBAR, SLEEPING, SUBTLE, TITLEBAR,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -283,7 +243,7 @@ fn markdown_view(text: &str) -> TextView {
             div()
                 .rounded(px(6.))
                 .bg(rgb(SUBTLE))
-                .p(px(8.))
+                .p(px(space::S8))
                 .child(
                     div()
                         .text_size(px(10.))
@@ -526,13 +486,13 @@ impl VelaApp {
             cx,
         );
         Theme::update(cx, |theme| {
-            theme.background = rgb(0xFFFFFF).into();
+            theme.background = rgb(CANVAS).into();
             theme.foreground = rgb(INK).into();
             theme.border = rgb(HAIRLINE).into();
             theme.input = rgb(HAIRLINE).into();
             theme.muted = rgb(SIDEBAR).into();
             theme.muted_foreground = rgb(SECONDARY).into();
-            theme.title_bar = rgb(0xFAFAF9).into();
+            theme.title_bar = rgb(TITLEBAR).into();
         });
         cx.notify();
     }
@@ -1071,7 +1031,7 @@ impl VelaApp {
     }
 
     fn prompt_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = h_flex().gap(px(6.));
+        let actions = h_flex().gap(px(space::S6));
         if let Some(task) = self.task() {
             if task.slot.is_none() {
                 return actions.child(sleep_button(&task, cx));
@@ -1362,11 +1322,11 @@ impl VelaApp {
             .h(px(44.))
             .w_full()
             .items_center()
-            .gap(px(8.))
-            .pl(px(10.))
+            .gap(px(space::S8))
+            .pl(px(space::S10))
             .border_b(px(1.))
             .border_color(rgb(HAIRLINE))
-            .bg(rgb(0xFAFAF9))
+            .bg(rgb(TITLEBAR))
             .child(
                 div()
                     .size(px(28.))
@@ -1375,7 +1335,7 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(rgb(CANVAS))
                     .text_size(px(15.))
                     .child("V"),
             )
@@ -1414,8 +1374,8 @@ impl VelaApp {
                     .bg(rgb(SUBTLE))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(9.))
+                    .gap(px(space::S6))
+                    .px(px(space::S9))
                     .child(
                         Icon::new(IconName::Search)
                             .with_size(px(13.))
@@ -1423,7 +1383,7 @@ impl VelaApp {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .text_color(rgb(MUTED))
                             .child("命令 · Ctrl+K"),
                     ),
@@ -1466,8 +1426,8 @@ impl VelaApp {
             .id("sidebar-list")
             .flex_1()
             .overflow_y_scroll()
-            .px(px(8.))
-            .gap(px(2.));
+            .px(px(space::S8))
+            .gap(px(space::S2));
         for repo in &self.repos {
             let tasks = self
                 .tasks
@@ -1478,8 +1438,8 @@ impl VelaApp {
                 h_flex()
                     .h(px(34.))
                     .items_center()
-                    .gap(px(7.))
-                    .px(px(7.))
+                    .gap(px(space::S7))
+                    .px(px(space::S7))
                     .text_size(px(12.5))
                     .text_color(rgb(INK))
                     .child(
@@ -1497,22 +1457,20 @@ impl VelaApp {
                         .id(format!("task-{id}"))
                         .h(px(32.))
                         .rounded(px(7.))
-                        .px(px(9.))
+                        .px(px(space::S9))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(space::S6))
                         .when(active, |this| this.bg(rgb(0xECEAE6)))
                         .hover(|style| style.bg(rgb(SUBTLE)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_task(&id, Screen::Vela, window, cx)
                         }))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(status_color(&task.state)),
-                        )
+                        .child(status_dot(
+                            &task.state,
+                            ElementId::Name(format!("sidebar-task-dot:{}", task.id).into()),
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -1539,15 +1497,15 @@ impl VelaApp {
             .bg(rgb(SIDEBAR))
             .child(
                 v_flex()
-                    .px(px(12.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .gap(px(10.))
+                    .px(px(space::S12))
+                    .pt(px(space::S14))
+                    .pb(px(space::S10))
+                    .gap(px(space::S10))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(6.))
-                            .text_size(px(13.))
+                            .gap(px(space::S6))
+                            .text_size(px(font::LABEL))
                             .text_color(rgb(INK))
                             .id("sidebar-environment")
                             .cursor_pointer()
@@ -1564,10 +1522,10 @@ impl VelaApp {
                     )
                     .child(
                         h_flex()
-                            .p(px(3.))
+                            .p(px(space::S3))
                             .rounded(px(9.))
                             .bg(rgb(0xECEAE6))
-                            .gap(px(2.))
+                            .gap(px(space::S2))
                             .child(segment("Vela", vela_active, Screen::Vela, cx))
                             .child(segment("Agents", agents_active, Screen::Agents, cx)),
                     ),
@@ -1576,11 +1534,11 @@ impl VelaApp {
             .child(
                 h_flex()
                     .h(px(34.))
-                    .px(px(14.))
+                    .px(px(space::S14))
                     .border_t(px(1.))
                     .border_color(rgb(HAIRLINE))
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(space::S7))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                     .child(
                         div()
@@ -1601,7 +1559,7 @@ impl VelaApp {
             .flex_1()
             .items_center()
             .justify_center()
-            .px(px(24.))
+            .px(px(space::S24))
             .child(
                 div()
                     .size(px(58.))
@@ -1610,13 +1568,13 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(rgb(CANVAS))
                     .text_size(px(30.))
                     .child("∞"),
             )
             .child(
                 div()
-                    .mt(px(26.))
+                    .mt(px(space::S26))
                     .text_size(px(32.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(INK))
@@ -1624,22 +1582,22 @@ impl VelaApp {
             )
             .child(
                 div()
-                    .mt(px(10.))
+                    .mt(px(space::S10))
                     .text_size(px(13.5))
                     .text_color(rgb(SECONDARY))
                     .child("一个想法、一段报错或一份文档——剩下交给 Vela。"),
             )
             .child(
                 div()
-                    .mt(px(26.))
+                    .mt(px(space::S26))
                     .w_full()
                     .max_w(px(640.))
                     .rounded(px(12.))
                     .border(px(1.))
                     .border_color(rgb(HAIRLINE))
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(CANVAS))
                     .child(
-                        div().px(px(14.)).pt(px(12.)).child(
+                        div().px(px(space::S14)).pt(px(space::S12)).child(
                             Textarea::new(&self.draft.prompt)
                                 .appearance(false)
                                 .bordered(false)
@@ -1648,10 +1606,10 @@ impl VelaApp {
                     )
                     .child(
                         h_flex()
-                            .px(px(12.))
-                            .pb(px(10.))
+                            .px(px(space::S12))
+                            .pb(px(space::S10))
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(space::S8))
                             .child(
                                 Icon::new(IconName::Paperclip)
                                     .with_size(px(14.))
@@ -1678,17 +1636,17 @@ impl VelaApp {
             .when_some(trust, |this, hash| {
                 this.child(
                     h_flex()
-                        .mt(px(12.))
+                        .mt(px(space::S12))
                         .w_full()
                         .max_w(px(640.))
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(space::S8))
                         .rounded(px(9.))
                         .bg(rgb(APPROVAL_BG))
                         .border(px(1.))
                         .border_color(rgb(APPROVAL_BORDER))
-                        .px(px(12.))
-                        .py(px(8.))
+                        .px(px(space::S12))
+                        .py(px(space::S8))
                         .child(
                             div()
                                 .flex_1()
@@ -1715,8 +1673,8 @@ impl VelaApp {
             .when(self.repos.is_empty(), |this| {
                 this.child(
                     h_flex()
-                        .mt(px(14.))
-                        .gap(px(8.))
+                        .mt(px(space::S14))
+                        .gap(px(space::S8))
                         .w_full()
                         .max_w(px(640.))
                         .child(div().flex_1().child(Input::new(&self.path).h(px(32.))))
@@ -1740,12 +1698,12 @@ impl VelaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(28.))
-            .py(px(22.));
+            .px(px(space::S28))
+            .py(px(space::S22));
         if self.rows().is_empty() {
             body = body.child(
                 div()
-                    .py(px(90.))
+                    .py(px(space::S90))
                     .text_center()
                     .text_size(px(12.5))
                     .text_color(rgb(MUTED))
@@ -1756,22 +1714,22 @@ impl VelaApp {
             body = body.child(match &row.kind {
                 RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
                     .justify_end()
-                    .my(px(8.))
+                    .my(px(space::S8))
                     .child(
                         div()
                             .max_w(px(620.))
                             .rounded(px(12.))
                             .bg(rgb(SUBTLE))
-                            .px(px(14.))
-                            .py(px(10.))
-                            .text_size(px(14.))
+                            .px(px(space::S14))
+                            .py(px(space::S10))
+                            .text_size(px(font::BODY))
                             .line_height(px(23.))
                             .child(text.clone()),
                     )
                     .into_any_element(),
                 RowKind::Agent(text) => h_flex()
-                    .gap(px(10.))
-                    .my(px(10.))
+                    .gap(px(space::S10))
+                    .my(px(space::S10))
                     .items_start()
                     .child(
                         div()
@@ -1789,20 +1747,20 @@ impl VelaApp {
                         div()
                             .flex_1()
                             .max_w(px(700.))
-                            .text_size(px(14.))
+                            .text_size(px(font::BODY))
                             .line_height(px(23.))
                             .child(text.clone()),
                     )
                     .into_any_element(),
                 RowKind::System(text) => div()
-                    .my(px(8.))
+                    .my(px(space::S8))
                     .rounded(px(8.))
                     .border(px(1.))
                     .border_color(rgb(0xF5C2CC))
                     .bg(rgb(0xFFF7F8))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .text_size(px(12.))
+                    .px(px(space::S10))
+                    .py(px(space::S7))
+                    .text_size(px(font::META))
                     .text_color(rgb(0xA61B3B))
                     .child(verify_text(text.clone()))
                     .into_any_element(),
@@ -1811,9 +1769,9 @@ impl VelaApp {
                     label,
                     status,
                 } => h_flex()
-                    .gap(px(6.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .gap(px(space::S6))
+                    .py(px(space::S3))
+                    .text_size(px(font::META))
                     .text_color(rgb(MUTED))
                     .child(Icon::new(IconName::ChevronRight).with_size(px(11.)))
                     .child(Icon::new(IconName::Wrench).with_size(px(11.)))
@@ -1827,11 +1785,11 @@ impl VelaApp {
                     log,
                     ..
                 } => div()
-                    .my(px(6.))
+                    .my(px(space::S6))
                     .child(
                         h_flex()
-                            .gap(px(6.))
-                            .text_size(px(12.))
+                            .gap(px(space::S6))
+                            .text_size(px(font::META))
                             .text_color(verify_status(status).0)
                             .child(verify_status(status).1)
                             .child(name.clone())
@@ -1840,10 +1798,10 @@ impl VelaApp {
                     .when(!log.is_empty() && status != "passed", |this| {
                         this.child(
                             div()
-                                .mt(px(4.))
+                                .mt(px(space::S4))
                                 .rounded(px(6.))
-                                .bg(rgb(0xFAFAF9))
-                                .p(px(8.))
+                                .bg(rgb(TITLEBAR))
+                                .p(px(space::S8))
                                 .text_size(px(11.))
                                 .text_color(rgb(SECONDARY))
                                 .child(log.clone()),
@@ -1865,50 +1823,54 @@ impl VelaApp {
             .when_some(pending, |this, approval| {
                 this.child(
                     div()
-                        .px(px(28.))
-                        .pb(px(6.))
+                        .px(px(space::S28))
+                        .pb(px(space::S6))
                         .child(approval_card(&approval, cx)),
                 )
             })
             .child(
-                div().px(px(28.)).pb(px(18.)).pt(px(8.)).child(
-                    div()
-                        .w_full()
-                        .max_w(px(760.))
-                        .mx_auto()
-                        .rounded(px(12.))
-                        .border(px(1.))
-                        .border_color(rgb(HAIRLINE))
-                        .bg(rgb(0xFFFFFF))
-                        .child(
-                            div().px(px(12.)).pt(px(10.)).child(
-                                Textarea::new(&self.draft.prompt)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .h(px(54.)),
+                div()
+                    .px(px(space::S28))
+                    .pb(px(space::S18))
+                    .pt(px(space::S8))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .rounded(px(12.))
+                            .border(px(1.))
+                            .border_color(rgb(HAIRLINE))
+                            .bg(rgb(CANVAS))
+                            .child(
+                                div().px(px(space::S12)).pt(px(space::S10)).child(
+                                    Textarea::new(&self.draft.prompt)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .h(px(54.)),
+                                ),
+                            )
+                            .child(
+                                h_flex()
+                                    .px(px(space::S10))
+                                    .pb(px(space::S8))
+                                    .items_center()
+                                    .gap(px(space::S8))
+                                    .child(
+                                        Icon::new(IconName::Paperclip)
+                                            .with_size(px(14.))
+                                            .text_color(rgb(SECONDARY)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(MUTED))
+                                            .child("工作区读写"),
+                                    )
+                                    .child(div().ml_auto())
+                                    .child(self.prompt_actions(cx)),
                             ),
-                        )
-                        .child(
-                            h_flex()
-                                .px(px(10.))
-                                .pb(px(8.))
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    Icon::new(IconName::Paperclip)
-                                        .with_size(px(14.))
-                                        .text_color(rgb(SECONDARY)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(MUTED))
-                                        .child("工作区读写"),
-                                )
-                                .child(div().ml_auto())
-                                .child(self.prompt_actions(cx)),
-                        ),
-                ),
+                    ),
             )
     }
 
@@ -1935,9 +1897,9 @@ impl VelaApp {
             .id("agents-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .px(px(28.))
-            .py(px(22.))
-            .gap(px(16.));
+            .px(px(space::S28))
+            .py(px(space::S22))
+            .gap(px(space::S16));
         for approval in &self.projection.approvals {
             if let Some(task) = self.tasks.iter().find(|task| task.id == approval.task) {
                 body = body.child(
@@ -1946,10 +1908,10 @@ impl VelaApp {
                         .border(px(1.))
                         .border_color(rgb(APPROVAL_BORDER))
                         .bg(rgb(APPROVAL_BG))
-                        .p(px(16.))
+                        .p(px(space::S16))
                         .child(
                             h_flex()
-                                .gap(px(7.))
+                                .gap(px(space::S7))
                                 .items_center()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1959,7 +1921,7 @@ impl VelaApp {
                         )
                         .child(
                             div()
-                                .mt(px(8.))
+                                .mt(px(space::S8))
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!(
@@ -1978,20 +1940,20 @@ impl VelaApp {
                         )
                         .child(
                             div()
-                                .mt(px(8.))
+                                .mt(px(space::S8))
                                 .rounded(px(7.))
-                                .bg(rgb(0xFFFFFF))
+                                .bg(rgb(CANVAS))
                                 .border(px(1.))
                                 .border_color(rgb(APPROVAL_BORDER))
-                                .px(px(9.))
-                                .py(px(6.))
+                                .px(px(space::S9))
+                                .py(px(space::S6))
                                 .text_size(px(11.5))
                                 .child(format!("$ {}", approval.target)),
                         )
                         .child(
                             h_flex()
-                                .mt(px(10.))
-                                .gap(px(7.))
+                                .mt(px(space::S10))
+                                .gap(px(space::S7))
                                 .justify_end()
                                 .child(
                                     Button::new(format!("deny-{}", approval.request))
@@ -2033,17 +1995,22 @@ impl VelaApp {
             let id = task.id.clone();
             body = body.child(
                 h_flex()
-                    .gap(px(10.))
-                    .p(px(12.))
+                    .gap(px(space::S10))
+                    .p(px(space::S12))
                     .rounded(px(12.))
                     .bg(rgb(APPROVAL_BG))
                     .child(
                         div()
                             .text_color(rgb(AMBER))
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .child("NEEDS YOU"),
                     )
-                    .child(div().flex_1().text_size(px(13.)).child(task.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(font::LABEL))
+                            .child(task.title.clone()),
+                    )
                     .child(
                         Button::new(format!("verify-failed-{id}"))
                             .outline()
@@ -2058,7 +2025,7 @@ impl VelaApp {
         }
         body = body.child(
             h_flex()
-                .gap(px(16.))
+                .gap(px(space::S16))
                 .items_start()
                 .child(column("WORKING", working, cx))
                 .child(column("READY FOR REVIEW", review, cx)),
@@ -2076,35 +2043,35 @@ impl VelaApp {
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
-            .px(px(24.))
-            .py(px(18.))
+            .px(px(space::S24))
+            .py(px(space::S18))
             .border_r(px(1.))
             .border_color(rgb(HAIRLINE));
         for row in self.rows() {
             transcript = transcript.child(match &row.kind {
                 RowKind::User(text) | RowKind::Pending { label: text, .. } => h_flex()
                     .justify_end()
-                    .my(px(7.))
+                    .my(px(space::S7))
                     .child(
                         div()
                             .max_w(px(440.))
                             .rounded(px(11.))
                             .bg(rgb(SUBTLE))
-                            .px(px(12.))
-                            .py(px(9.))
-                            .text_size(px(13.))
+                            .px(px(space::S12))
+                            .py(px(space::S9))
+                            .text_size(px(font::LABEL))
                             .line_height(px(21.))
                             .child(text.clone()),
                     )
                     .into_any_element(),
                 RowKind::Agent(text) => div()
-                    .my(px(8.))
-                    .text_size(px(13.))
+                    .my(px(space::S8))
+                    .text_size(px(font::LABEL))
                     .line_height(px(21.))
                     .child(text.clone())
                     .into_any_element(),
                 RowKind::System(text) => div()
-                    .my(px(6.))
+                    .my(px(space::S6))
                     .text_size(px(11.5))
                     .text_color(rgb(RED))
                     .child(verify_text(text.clone()))
@@ -2114,8 +2081,8 @@ impl VelaApp {
                     label,
                     status,
                 } => h_flex()
-                    .gap(px(5.))
-                    .py(px(2.))
+                    .gap(px(space::S5))
+                    .py(px(space::S2))
                     .text_size(px(11.5))
                     .text_color(rgb(MUTED))
                     .child("▸")
@@ -2128,8 +2095,8 @@ impl VelaApp {
                     duration,
                     ..
                 } => h_flex()
-                    .gap(px(5.))
-                    .py(px(2.))
+                    .gap(px(space::S5))
+                    .py(px(space::S2))
                     .text_size(px(11.5))
                     .text_color(verify_status(status).0)
                     .child(verify_status(status).1)
@@ -2148,13 +2115,13 @@ impl VelaApp {
         }
         transcript = transcript.child(
             div()
-                .mt(px(12.))
+                .mt(px(space::S12))
                 .rounded(px(11.))
                 .border(px(1.))
                 .border_color(rgb(HAIRLINE))
-                .bg(rgb(0xFFFFFF))
+                .bg(rgb(CANVAS))
                 .child(
-                    div().px(px(10.)).pt(px(8.)).child(
+                    div().px(px(space::S10)).pt(px(space::S8)).child(
                         Textarea::new(&self.draft.prompt)
                             .appearance(false)
                             .bordered(false)
@@ -2163,8 +2130,8 @@ impl VelaApp {
                 )
                 .child(
                     h_flex()
-                        .px(px(8.))
-                        .pb(px(7.))
+                        .px(px(space::S8))
+                        .pb(px(space::S7))
                         .justify_end()
                         .child(self.prompt_actions(cx)),
                 ),
@@ -2173,8 +2140,8 @@ impl VelaApp {
         panel = panel.child(
             h_flex()
                 .h(px(42.))
-                .px(px(16.))
-                .gap(px(18.))
+                .px(px(space::S16))
+                .gap(px(space::S18))
                 .border_b(px(1.))
                 .border_color(rgb(HAIRLINE))
                 .items_center()
@@ -2202,8 +2169,8 @@ impl VelaApp {
                     div()
                         .rounded(px(7.))
                         .bg(rgb(0xECFDF5))
-                        .px(px(7.))
-                        .py(px(3.))
+                        .px(px(space::S7))
+                        .py(px(space::S3))
                         .text_size(px(10.5))
                         .text_color(rgb(GREEN))
                         .child(
@@ -2247,8 +2214,8 @@ impl VelaApp {
             .when(self.task().is_some_and(|task| task.managed), |panel| {
                 panel.child(
                     h_flex()
-                        .p(px(8.))
-                        .gap(px(6.))
+                        .p(px(space::S8))
+                        .gap(px(space::S6))
                         .items_center()
                         .when_some(self.draft.commit_preview.as_ref(), |row, (preview, _)| {
                             let key = preview.task.clone();
@@ -2357,12 +2324,12 @@ impl VelaApp {
                                         } else if line.kind == '-' {
                                             rgb(0xFFF1F2)
                                         } else {
-                                            rgb(0xFFFFFF)
+                                            rgb(CANVAS)
                                         })
                                         .child(
                                             div()
                                                 .w(px(44.))
-                                                .pr(px(8.))
+                                                .pr(px(space::S8))
                                                 .text_right()
                                                 .text_color(rgb(MUTED))
                                                 .child(
@@ -2374,7 +2341,7 @@ impl VelaApp {
                                         .child(
                                             div()
                                                 .w(px(44.))
-                                                .pr(px(8.))
+                                                .pr(px(space::S8))
                                                 .text_right()
                                                 .text_color(rgb(MUTED))
                                                 .child(
@@ -2418,11 +2385,11 @@ impl VelaApp {
                 v_flex()
                     .border_t(px(1.))
                     .border_color(rgb(HAIRLINE))
-                    .p(px(12.))
-                    .gap(px(7.))
+                    .p(px(space::S12))
+                    .gap(px(space::S7))
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(space::S8))
                             .items_center()
                             .child(
                                 div().text_size(px(11.)).text_color(rgb(MUTED)).child(
@@ -2443,7 +2410,7 @@ impl VelaApp {
                     .child(
                         h_flex()
                             .justify_end()
-                            .gap(px(8.))
+                            .gap(px(space::S8))
                             .child(
                                 Button::new("add-comment")
                                     .outline()
@@ -2476,9 +2443,9 @@ impl VelaApp {
             .id("shell-log")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(16.))
-            .gap(px(8.))
-            .text_size(px(12.))
+            .p(px(space::S16))
+            .gap(px(space::S8))
+            .text_size(px(font::META))
             .text_color(rgb(SECONDARY))
             .child("验收命令输出 · 只读");
         for row in self.rows() {
@@ -2495,14 +2462,18 @@ impl VelaApp {
 
     fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.task().is_some_and(|task| task.terminal_open);
-        let mut panel =
-            v_flex().flex_1().min_h_0().p(px(16.)).gap(px(8.)).child(
+        let mut panel = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p(px(space::S16))
+            .gap(px(space::S8))
+            .child(
                 h_flex()
-                    .gap(px(8.))
+                    .gap(px(space::S8))
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .text_color(rgb(SECONDARY))
                             .child("任务终端 · Job Object 托管"),
                     )
@@ -2569,10 +2540,10 @@ impl VelaApp {
                         .min_h_0()
                         .overflow_y_scroll()
                         .rounded(px(8.))
-                        .bg(rgb(0xFAFAF9))
+                        .bg(rgb(TITLEBAR))
                         .border(px(1.))
                         .border_color(rgb(HAIRLINE))
-                        .p(px(10.))
+                        .p(px(space::S10))
                         .font_family("Cascadia Code")
                         .text_size(px(11.5))
                         .line_height(px(17.))
@@ -2581,7 +2552,7 @@ impl VelaApp {
                 )
                 .child(
                     h_flex()
-                        .gap(px(8.))
+                        .gap(px(space::S8))
                         .child(
                             div()
                                 .flex_1()
@@ -2604,7 +2575,7 @@ impl VelaApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.))
+                    .text_size(px(font::META))
                     .text_color(rgb(MUTED))
                     .child("任务目录 · 随任务停止释放"),
             );
@@ -2719,11 +2690,11 @@ impl VelaApp {
             .id("verify-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(20.))
-            .gap(px(14.));
+            .p(px(space::S20))
+            .gap(px(space::S14));
         panel = panel.child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(space::S8))
                 .child(
                     Button::new("verify-fast")
                         .primary()
@@ -2765,7 +2736,7 @@ impl VelaApp {
         panel = panel.child(
             h_flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::S6))
                 .child(
                     Button::new("run-picker")
                         .small()
@@ -2803,9 +2774,9 @@ impl VelaApp {
         if current.is_empty() {
             panel = panel.child(
                 div()
-                    .py(px(40.))
+                    .py(px(space::S40))
                     .text_center()
-                    .text_size(px(12.))
+                    .text_size(px(font::META))
                     .text_color(rgb(MUTED))
                     .child("尚未运行验收"),
             );
@@ -2825,14 +2796,14 @@ impl VelaApp {
             panel = panel.child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space::S8))
                     .rounded(px(9.))
                     .bg(rgb(tint))
-                    .px(px(12.))
-                    .py(px(10.))
+                    .px(px(space::S12))
+                    .py(px(space::S10))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color)
                             .child(verify_text(summary)),
@@ -2889,7 +2860,7 @@ impl VelaApp {
                         .max_h(px(280.))
                         .flex_none()
                         .overflow_y_scroll()
-                        .text_size(px(12.))
+                        .text_size(px(font::META))
                         .child(verify_text(text.clone())),
                 ),
                 Preview::Markdown(text) => panel.child({
@@ -2900,7 +2871,7 @@ impl VelaApp {
                         .h(px(height))
                         .flex_none()
                         .overflow_y_scroll()
-                        .p(px(8.))
+                        .p(px(space::S8))
                         .test_support()
                         .child(markdown_view(text))
                 }),
@@ -2941,27 +2912,27 @@ impl VelaApp {
             let index_error = self.evidence_errors.get(&key).cloned();
             panel = panel.child(
                 v_flex()
-                    .py(px(10.))
+                    .py(px(space::S10))
                     .border_b_1()
                     .border_color(rgb(HAIRLINE))
-                    .gap(px(6.))
+                    .gap(px(space::S6))
                     .child(
                         h_flex()
                             .items_start()
-                            .gap(px(8.))
+                            .gap(px(space::S8))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(font::META))
                                     .text_color(status_color)
                                     .child(verify_status(&step.status).1),
                             )
                             .child(
                                 v_flex()
                                     .flex_1()
-                                    .gap(px(2.))
+                                    .gap(px(space::S2))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(font::LABEL))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(INK))
                                             .child(verify_text(step.name.clone())),
@@ -3008,10 +2979,10 @@ impl VelaApp {
                         let mut card = card.child(
                             h_flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(space::S6))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(font::META))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(INK))
                                         .child(verify_text(format!(
@@ -3047,7 +3018,7 @@ impl VelaApp {
                                 .test_support()
                                 .track_focus(&focus)
                                 .flex_wrap()
-                                .gap(px(8.))
+                                .gap(px(space::S8))
                                 .max_h(px(360.))
                                 .overflow_y_scroll()
                                 .tab_stop(true)
@@ -3119,11 +3090,11 @@ impl VelaApp {
                                     div()
                                         .w(px(176.))
                                         .flex_grow(1.)
-                                        .gap(px(4.))
+                                        .gap(px(space::S4))
                                         .rounded(px(8.))
                                         .border(px(1.))
                                         .border_color(rgb(HAIRLINE))
-                                        .p(px(6.))
+                                        .p(px(space::S6))
                                         .child(picture)
                                         .child(
                                             Button::new(format!(
@@ -3218,8 +3189,8 @@ impl VelaApp {
                                 .max_h(px(160.))
                                 .overflow_y_scroll()
                                 .rounded(px(6.))
-                                .bg(rgb(0xFAFAF9))
-                                .p(px(8.))
+                                .bg(rgb(TITLEBAR))
+                                .p(px(space::S8))
                                 .font_family("Cascadia Code")
                                 .text_size(px(10.5))
                                 .text_color(rgb(SECONDARY))
@@ -3232,7 +3203,7 @@ impl VelaApp {
     }
 
     fn engine_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut picker = v_flex().gap(px(6.)).child(
+        let mut picker = v_flex().gap(px(space::S6)).child(
             div()
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
@@ -3244,7 +3215,7 @@ impl VelaApp {
             let probe_id = id.clone();
             picker = picker.child(
                 h_flex()
-                    .gap(px(6.))
+                    .gap(px(space::S6))
                     .items_center()
                     .child(
                         Button::new(format!("engine-{id}"))
@@ -3275,7 +3246,7 @@ impl VelaApp {
         picker
             .child(
                 h_flex()
-                    .gap(px(6.))
+                    .gap(px(space::S6))
                     .child(
                         div()
                             .flex_1()
@@ -3289,7 +3260,7 @@ impl VelaApp {
             )
             .child(
                 h_flex()
-                    .gap(px(6.))
+                    .gap(px(space::S6))
                     .child(
                         div()
                             .flex_1()
@@ -3308,7 +3279,7 @@ impl VelaApp {
     }
 
     fn mcp_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut picker = v_flex().gap(px(6.)).child(
+        let mut picker = v_flex().gap(px(space::S6)).child(
             div()
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
@@ -3322,7 +3293,7 @@ impl VelaApp {
                 format!("{} 未就绪", template.name)
             };
             picker = picker.child(
-                h_flex().gap(px(6.)).items_center().child(
+                h_flex().gap(px(space::S6)).items_center().child(
                     Button::new(format!("mcp-template-{preset}"))
                         .outline()
                         .small()
@@ -3338,7 +3309,7 @@ impl VelaApp {
             let probe_id = id.clone();
             picker = picker.child(
                 h_flex()
-                    .gap(px(6.))
+                    .gap(px(space::S6))
                     .items_center()
                     .child(
                         v_flex().child(
@@ -3368,13 +3339,13 @@ impl VelaApp {
             (
                 "个人工作台",
                 v_flex()
-                    .gap(px(10.))
+                    .gap(px(space::S10))
                     .child(
                         div()
                             .id("today-lines")
                             .max_h(px(360.))
                             .overflow_y_scroll()
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .child(today.clone()),
                     )
                     .child(
@@ -3397,10 +3368,10 @@ impl VelaApp {
             (
                 title,
                 v_flex()
-                    .gap(px(10.))
+                    .gap(px(space::S10))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(font::META))
                             .text_color(rgb(SECONDARY))
                             .child("随消息发送索引 · 关闭不撤回已发送内容"),
                     )
@@ -3425,7 +3396,7 @@ impl VelaApp {
                     .child(Textarea::new(&editor.input).h(px(210.)))
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(space::S8))
                             .child(Button::new("memory-back").small().label("取消").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.memory = None;
@@ -3463,10 +3434,10 @@ impl VelaApp {
             (
                 "工作区命令",
                 v_flex()
-                    .gap(px(8.))
+                    .gap(px(space::S8))
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .gap(px(space::S6))
                             .flex_wrap()
                             .child(
                                 Button::new("today")
@@ -3488,7 +3459,7 @@ impl VelaApp {
                     .when(self.task().is_some(), |panel| {
                         panel.child(
                             h_flex()
-                                .gap(px(6.))
+                                .gap(px(space::S6))
                                 .flex_wrap()
                                 .children(
                                     [(false, "个人记忆"), (true, "项目记忆")].into_iter().map(
@@ -3529,7 +3500,7 @@ impl VelaApp {
                     })
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .gap(px(space::S6))
                             .flex_wrap()
                             .child(Button::new("local").small().label("Windows 本地").on_click(
                                 cx.listener(|this, _, window, cx| {
@@ -3604,7 +3575,7 @@ impl VelaApp {
                 (
                     "新建任务",
                     v_flex()
-                        .gap(px(12.))
+                        .gap(px(space::S12))
                         .child(Input::new(&self.title).h(px(34.)))
                         .child(self.engine_picker(cx))
                         .child(self.mcp_picker(cx))
@@ -3617,7 +3588,7 @@ impl VelaApp {
                         .child(
                             h_flex()
                                 .justify_end()
-                                .gap(px(8.))
+                                .gap(px(space::S8))
                                 .child(
                                     Button::new("cancel-task")
                                         .outline()
@@ -3644,12 +3615,12 @@ impl VelaApp {
                 (
                     "添加 Git 仓库",
                     v_flex()
-                        .gap(px(12.))
+                        .gap(px(space::S12))
                         .child(Input::new(&self.path).h(px(34.)))
                         .child(
                             h_flex()
                                 .justify_end()
-                                .gap(px(8.))
+                                .gap(px(space::S8))
                                 .child(
                                     Button::new("cancel-repo")
                                         .outline()
@@ -3685,11 +3656,11 @@ impl VelaApp {
                     v_flex()
                         .w(px(420.))
                         .rounded(px(12.))
-                        .bg(rgb(0xFFFFFF))
+                        .bg(rgb(CANVAS))
                         .border(px(1.))
                         .border_color(rgb(HAIRLINE))
-                        .p(px(18.))
-                        .gap(px(12.))
+                        .p(px(space::S18))
+                        .gap(px(space::S12))
                         .child(
                             div()
                                 .text_size(px(15.))
@@ -3718,7 +3689,7 @@ impl Render for VelaApp {
         };
         v_flex()
             .size_full()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(CANVAS))
             .text_color(rgb(INK))
             .font_family("Microsoft YaHei UI")
             .child(self.header(cx))
@@ -3727,8 +3698,8 @@ impl Render for VelaApp {
                 |this| {
                     this.child(
                         div()
-                            .px(px(14.))
-                            .py(px(6.))
+                            .px(px(space::S14))
+                            .py(px(space::S6))
                             .bg(rgb(0xFFF7F8))
                             .border_b(px(1.))
                             .border_color(rgb(0xF5C2CC))
@@ -3799,10 +3770,10 @@ fn segment(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(px(font::META))
         .cursor_pointer()
         .when(active, |this| {
-            this.bg(rgb(0xFFFFFF))
+            this.bg(rgb(CANVAS))
                 .text_color(rgb(INK))
                 .font_weight(FontWeight::MEDIUM)
         })
@@ -3857,7 +3828,7 @@ fn approval_keys(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
-        .px(px(6.))
+        .px(px(space::S6))
         .rounded(px(5.))
         .text_size(px(11.))
         .text_color(rgb(SECONDARY))
@@ -3885,18 +3856,18 @@ fn approval_keys(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
 
 fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoElement {
     v_flex()
-        .my(px(8.))
+        .my(px(space::S8))
         .rounded(px(12.))
         .border(px(1.))
         .border_color(rgb(APPROVAL_BORDER))
         .bg(rgb(APPROVAL_BG))
-        .p(px(14.))
-        .gap(px(7.))
+        .p(px(space::S14))
+        .gap(px(space::S7))
         .child(
             h_flex()
-                .gap(px(6.))
+                .gap(px(space::S6))
                 .items_center()
-                .text_size(px(12.))
+                .text_size(px(font::META))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("需要你的批准")
                 .child(approval_keys(approval, cx)),
@@ -3910,16 +3881,16 @@ fn approval_card(approval: &Approval, cx: &mut Context<VelaApp>) -> impl IntoEle
         .child(
             div()
                 .rounded(px(6.))
-                .bg(rgb(0xFFFFFF))
-                .px(px(8.))
-                .py(px(5.))
+                .bg(rgb(CANVAS))
+                .px(px(space::S8))
+                .py(px(space::S5))
                 .text_size(px(11.))
                 .child(approval.target.clone()),
         )
         .child(
             h_flex()
                 .justify_end()
-                .gap(px(7.))
+                .gap(px(space::S7))
                 .child(
                     Button::new(format!("approval-deny-{}", approval.request))
                         .outline()
@@ -3974,8 +3945,8 @@ fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> i
         .rounded(px(11.))
         .border(px(1.))
         .border_color(rgb(HAIRLINE))
-        .p(px(10.))
-        .gap(px(8.))
+        .p(px(space::S10))
+        .gap(px(space::S8))
         .child(
             div()
                 .text_size(px(11.))
@@ -3990,22 +3961,20 @@ fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> i
                 .rounded(px(9.))
                 .border(px(1.))
                 .border_color(rgb(HAIRLINE))
-                .bg(rgb(0xFFFFFF))
-                .p(px(12.))
-                .gap(px(7.))
+                .bg(rgb(CANVAS))
+                .p(px(space::S12))
+                .gap(px(space::S7))
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap(px(space::S6))
                         .items_center()
+                        .child(status_dot(
+                            &task.state,
+                            ElementId::Name(format!("task-branch-dot:{}", task.id).into()),
+                        ))
                         .child(
                             div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(status_color(&task.state)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
+                                .text_size(px(font::LABEL))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(task.branch.clone()),
                         ),
@@ -4018,13 +3987,13 @@ fn column(title: &'static str, tasks: Vec<Task>, cx: &mut Context<VelaApp>) -> i
                 )
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap(px(space::S6))
                         .child(
                             div()
                                 .rounded(px(5.))
                                 .bg(rgb(SUBTLE))
-                                .px(px(6.))
-                                .py(px(2.))
+                                .px(px(space::S6))
+                                .py(px(space::S2))
                                 .text_size(px(10.))
                                 .text_color(rgb(SECONDARY))
                                 .child(task.engine.clone()),
@@ -4077,8 +4046,8 @@ fn evidence_chip(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .rounded(px(5.))
         .bg(rgb(SUBTLE))
-        .px(px(6.))
-        .py(px(3.))
+        .px(px(space::S6))
+        .py(px(space::S3))
         .text_size(px(10.5))
         .text_color(rgb(SECONDARY))
         .child(verify_text(label))
@@ -4135,8 +4104,26 @@ fn status_color(state: &str) -> Rgba {
         "NEEDS_YOU" => AMBER,
         "VERIFYING" => CYAN,
         "READY_FOR_REVIEW" => GREEN,
-        _ => 0x8C8881,
+        _ => SLEEPING,
     })
+}
+
+/// 任务状态点。仅 `WORKING` 按 DESIGN.md §5 允许缓慢低幅呼吸，其余静态。
+fn status_dot(state: &str, id: ElementId) -> AnyElement {
+    let dot = || div().size(px(6.)).rounded_full().bg(status_color(state));
+    if state == "WORKING" {
+        dot()
+            .with_animation(
+                id,
+                Animation::new(motion::BREATHE)
+                    .with_easing(pulsating_between(0.45, 1.0))
+                    .repeat_synced(),
+                |el, alpha| el.opacity(alpha),
+            )
+            .into_any_element()
+    } else {
+        dot().into_any_element()
+    }
 }
 
 fn relative_time(ms: i64) -> String {
