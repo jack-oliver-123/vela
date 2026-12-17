@@ -134,3 +134,27 @@ jobs:
           wsl.exe --import VelaSmoke "$env:RUNNER_TEMP\VelaSmoke" ubuntu.tar --version 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p vela-core --lib live_wsl -- --ignored --nocapture
+
+  checks:
+    if: always()
+    needs: [docs-links, native-linux, native-windows, wsl-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DOCS_LINKS: ${{ needs.docs-links.result }}
+      NATIVE_LINUX: ${{ needs.native-linux.result }}
+      NATIVE_WINDOWS: ${{ needs.native-windows.result }}
+      WSL_SMOKE: ${{ needs.wsl-smoke.result }}
+    steps:
+      - name: Verify required jobs
+        run: |
+          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS"; do
+            if [ "$result" != "success" ]; then
+              echo "Required job failed: $result"
+              exit 1
+            fi
+          done
+          if [ "$WSL_SMOKE" != "success" ] && [ "$WSL_SMOKE" != "skipped" ]; then
+            echo "Optional job failed: $WSL_SMOKE"
+            exit 1
+          fi
