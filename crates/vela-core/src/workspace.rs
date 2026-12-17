@@ -271,6 +271,17 @@ pub(crate) fn binary(name: &str) -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(name))
 }
 
+#[cfg(test)]
+pub(crate) fn desktop() -> Result<PathBuf> {
+    for name in ["vela-desktop.exe", "vela.exe", "Vela.exe"] {
+        let path = binary(name)?;
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!("missing desktop executable; build vela-desktop first")
+}
+
 #[cfg(windows)]
 pub fn helper() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("VELA_NATIVE_HELPER") {

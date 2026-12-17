@@ -3334,7 +3334,7 @@ verify:
         let home = tempfile::tempdir().unwrap();
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let engine = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -3419,7 +3419,7 @@ verify:
         let repo = repo();
         let repo_id = core.register(repo.path()).unwrap();
         let task = core.create(&repo_id, "诊断", false).unwrap();
-        let binary = workspace::binary("vela.exe").unwrap();
+        let binary = workspace::desktop().unwrap();
         let id = core
             .add_engine_with_env(
                 "检查",
@@ -3614,7 +3614,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned())?;
         let repo_id = core.register(repo.path())?;
-        let fixture = workspace::binary("vela.exe")?;
+        let fixture = workspace::desktop()?;
         let acp_engine = core.add_engine("fixture", &fixture, &["--acp-fixture".into()])?;
         core.probe_engine(&acp_engine)?;
         let cases = [
@@ -3864,7 +3864,7 @@ verify:
     fn acp_probe_verifies_permission_coverage_and_rejects_non_adapters() {
         let home = tempfile::tempdir().unwrap();
         let core = Core::open(home.path().to_owned()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let fixture = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -3903,7 +3903,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let mut args = vec!["--acp-fixture".into(), "--fail-load".into()];
         if !supports_system {
             args.push("--no-system".into());
@@ -3944,7 +3944,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let engine = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -4002,7 +4002,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let engine = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -4097,7 +4097,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let engine = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -4148,7 +4148,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let engine = core
             .add_engine("fixture", &fixture, &["--acp-fixture".into()])
             .unwrap();
@@ -4200,7 +4200,7 @@ verify:
             .iter()
             .any(|template| template.preset == "playwright"));
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let mcp = core
             .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
             .unwrap();
@@ -4237,7 +4237,7 @@ verify:
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
-        let fixture = workspace::binary("vela.exe").unwrap();
+        let fixture = workspace::desktop().unwrap();
         let server = core
             .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
             .unwrap();
