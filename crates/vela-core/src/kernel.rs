@@ -238,7 +238,7 @@ fn review_uses_a_tool_free_model_outside_the_task() -> Result<()> {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("AGENTS.md"), "fixture-review")?;
     let config = ModelConfig {
-        command: crate::workspace::binary("vela.exe")?,
+        command: crate::workspace::desktop()?,
         args: vec!["--model-fixture".into(), "中文 参数".into()],
     };
     assert_eq!(review_with(root.path(), "+interface", &config)?, "中文回复");
@@ -406,7 +406,7 @@ impl KernelWork {
             control: Arc::default(),
             next: None,
             model: Some(ModelConfig {
-                command: crate::workspace::binary("vela.exe")?,
+                command: crate::workspace::desktop()?,
                 args: vec!["--model-fixture".into(), "中文 参数".into()],
             }),
         })

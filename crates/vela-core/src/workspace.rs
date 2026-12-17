@@ -271,7 +271,6 @@ pub(crate) fn binary(name: &str) -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(name))
 }
 
-#[cfg(test)]
 pub(crate) fn desktop() -> Result<PathBuf> {
     for name in ["vela-desktop.exe", "vela.exe", "Vela.exe"] {
         let path = binary(name)?;
