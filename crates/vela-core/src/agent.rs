@@ -26,7 +26,7 @@ impl Mock {
         let exe = std::env::var_os("VELA_MOCK_AGENT_EXE")
             .map(std::path::PathBuf::from)
             .unwrap_or(if cfg!(test) {
-                crate::workspace::binary("vela.exe")?
+                crate::workspace::desktop()?
             } else {
                 std::env::current_exe()?
             });

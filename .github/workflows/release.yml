@@ -53,14 +53,28 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt, clippy
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install and build web UI
+        run: |
+          pnpm --dir apps/web install --frozen-lockfile
+          pnpm --dir apps/web build
       - name: Format
         run: cargo +nightly fmt --all -- --check
       - name: Clippy
         run: cargo +nightly clippy --release --workspace --all-targets -- -D warnings
       - name: Build native release
-        run: cargo +nightly build --release --locked -p vela -p vela-native && cargo +nightly build --release --locked -p vela-core --bin vela-mcp
+        run: cargo +nightly build --release --locked -p vela-desktop -p vela-native && cargo +nightly build --release --locked -p vela-core --bin vela-mcp
       - name: Test desktop, core and Job helper against release binaries
-        run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
+        run: cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
       - uses: actions/download-artifact@v4
         with:
           name: vela-wsl
@@ -78,6 +92,7 @@ jobs:
           test -f "$folder/vela-mcp.exe"
           test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
+          VELA_HOME="$RUNNER_TEMP/vela-release-doctor" "$folder/Vela.exe" --doctor-json > /dev/null || exit 1
           case "$GITHUB_REF_NAME" in
             v*-native-preview.*) cargo +nightly run --locked -p xtask -- smoke-native-preview "$folder" ;;
             *) "$folder/vela-native.exe" doctor ;;

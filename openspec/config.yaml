@@ -12,8 +12,9 @@ schema: spec-driven
 context: |
   Vela 是 Windows 优先的 local-first ADE（Agent Development Environment）。
   - v0.1.1001–1002 是历史 Web 基线（`packages/velad` + `apps/web`），已冻结，不再演进。
-  - v0.1.1003 起主线为全栈 Rust 原生桌面：`apps/native`（GPUI Kit）+ `crates/vela-core`（进程内核心）。
-    原生运行链不引入 Tauri、Vue、WebView2 或 Node。
+  - v0.1.1003–1008 为 GPUI 原生桌面阶段；当前主线迁移为 Tauri 2 + React 桌面：
+    `apps/desktop`（Tauri 2 外壳）+ `apps/web`（React + TypeScript + Tailwind CSS + shadcn/ui + Motion）+ `crates/vela-core`（进程内核心）。
+    桌面运行使用 Windows 系统 WebView2；Node/pnpm 只用于构建前端，不作为桌面运行依赖。
   - 文档语言为中文；路径与命令保持原文。
 
   `AGENTS.md §3` 的工程红线在写任何 artifact 时都必须遵守：
@@ -27,7 +28,7 @@ context: |
   8. Policy Evaluator 返回 `Ask` 或 `Deny` 时必须透传命中规则名与原因，严禁静默拦截。
   9. 未信任仓库默认冻结 `.vela.yaml` 可执行段、`.vela/hooks/` 与第三方 `SKILL.md`。
   10. 自研内核的 `System Prompt → 固定排序工具 Schema → 仓库 AGENTS.md` 必须 Append-Only 稳定；动态上下文只追加在最新 `user` 消息尾部。
-  11. 界面改动遵守 `DESIGN.md`：单侧栏、无边框内联折叠、仅基于既有组件源码定制，禁止霓虹渐变与双重侧边栏。
+  11. 界面改动遵守 `DESIGN.md`：单侧栏、无边框内联折叠、使用 `apps/web` 的 shadcn/ui 风格组件与主题令牌，禁止霓虹渐变与双重侧边栏。
   12. 复用优先：新增能力前必须先在 GitHub 检索现成实现，有成熟方案就集成，确实没有才自研；自研理由（检索关键词 / 候选项目 / 不采用原因）必须写进 `design.md`。
 
   验收口径：每项结论必须区分「自动化通过」「本机实测通过」「未验证」，不以构建通过或 Mock 结果替代真实 ACP、性能与恢复验收。

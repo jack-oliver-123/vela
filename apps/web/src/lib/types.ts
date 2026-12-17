@@ -1,0 +1,134 @@
+export interface Repository {
+  id: string;
+  name: string;
+  root: string;
+  trusted: string | null;
+}
+
+export interface Task {
+  id: string;
+  repo: string;
+  title: string;
+  state: string;
+  path: string;
+  branch: string;
+  base: string;
+  slot: number | null;
+  ports: Record<string, number>;
+  managed: boolean;
+  engine: string;
+  updated: number;
+  accepting_prompts: boolean;
+  terminal_open: boolean;
+}
+
+export interface Engine {
+  id: string;
+  name: string;
+  command: string | null;
+  args: string[];
+  status: string;
+  protocol: number | null;
+  version: string | null;
+  digest: string;
+  reason: string;
+}
+
+export interface McpServer {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  preset: string;
+  status: string;
+  protocol: string | null;
+  digest: string;
+  reason: string;
+}
+
+export interface McpTemplate {
+  preset: string;
+  name: string;
+  command: string | null;
+  args: string[];
+  note: string;
+}
+
+export interface Event {
+  seq: number;
+  task: string;
+  kind: string;
+  data: Record<string, unknown>;
+}
+
+export interface Approval {
+  task: string;
+  request: string;
+  target: string;
+  rule: string;
+  reason: string;
+  session: boolean;
+}
+
+export interface CommitPreview {
+  task: string;
+  diff: string;
+  head?: string;
+  tree?: string;
+}
+
+export interface EvidenceEntry {
+  run: string;
+  step: number;
+  name: string;
+  kind: string;
+  size: number;
+}
+
+export interface Policy {
+  id: string;
+  scope: string;
+  pattern: string;
+  decision: string;
+  reason: string;
+}
+
+export interface EnvironmentInfo {
+  home: string;
+  environment: string;
+  distros: string[];
+  disconnected: boolean;
+  mcpError: string | null;
+  version: string;
+}
+
+export type TranscriptRow =
+  | { kind: 'user'; text: string }
+  | { kind: 'pending'; id: string; label: string }
+  | { kind: 'agent'; text: string }
+  | { kind: 'system'; text: string }
+  | { kind: 'tool'; call: string; label: string; status: string }
+  | {
+      kind: 'verify';
+      key: string;
+      run: string;
+      tier: string;
+      step: number;
+      name: string;
+      status: string;
+      duration: number;
+      log: string;
+      files: string[];
+      exit: number | null;
+      hook: boolean;
+      optional: boolean;
+    };
+
+export interface TranscriptState {
+  cursor: number;
+  diffSeq: number;
+  approval: Approval | null;
+  rows: TranscriptRow[];
+  pendingInterruptReason: string | null;
+  pendingManualCompactTurn: string | null;
+}

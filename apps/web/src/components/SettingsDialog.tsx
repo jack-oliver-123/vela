@@ -1,0 +1,462 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../lib/api';
+import type {
+  Engine,
+  EnvironmentInfo,
+  McpServer,
+  McpTemplate,
+  Policy,
+  Task,
+} from '../lib/types';
+import { Badge } from './ui/badge';
+import { Button } from './ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
+import { Input, Textarea } from './ui/input';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+
+interface SettingsDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  env: EnvironmentInfo | null;
+  engines: Engine[];
+  mcps: McpServer[];
+  templates: McpTemplate[];
+  selectedTask: Task | null;
+  onChanged: () => void;
+  onError: (message: string) => void;
+}
+
+const statusVariant = (status: string) =>
+  status === 'verified' ? ('success' as const) : status === 'failed' ? ('danger' as const) : ('outline' as const);
+
+export function SettingsDialog({
+  open,
+  onOpenChange,
+  env,
+  engines,
+  mcps,
+  templates,
+  selectedTask,
+  onChanged,
+  onError,
+}: SettingsDialogProps) {
+  const [policies, setPolicies] = useState<Policy[]>([]);
+  const [engineName, setEngineName] = useState('');
+  const [engineCommand, setEngineCommand] = useState('');
+  const [engineArgs, setEngineArgs] = useState('');
+  const [policyPattern, setPolicyPattern] = useState('');
+  const [policyDecision, setPolicyDecision] = useState('Ask');
+  const [policyReason, setPolicyReason] = useState('');
+  const [memoryProject, setMemoryProject] = useState(false);
+  const [memoryEnabled, setMemoryEnabled] = useState(false);
+  const [memoryText, setMemoryText] = useState('');
+  const [memoryExpected, setMemoryExpected] = useState('');
+  const [doctor, setDoctor] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const loadPolicies = useCallback(async () => {
+    try {
+      setPolicies(await api.policies());
+    } catch (error) {
+      onError(String(error));
+    }
+  }, [onError]);
+
+  const loadMemory = useCallback(async () => {
+    if (!selectedTask) return;
+    try {
+      const [enabled, text] = await Promise.all([
+        api.memoryEnabled(selectedTask.id),
+        api.memory(selectedTask.id, memoryProject),
+      ]);
+      setMemoryEnabled(enabled);
+      setMemoryText(text);
+      setMemoryExpected(text);
+    } catch (error) {
+      onError(String(error));
+    }
+  }, [selectedTask, memoryProject, onError]);
+
+  useEffect(() => {
+    if (!open) return;
+    loadPolicies();
+  }, [open, loadPolicies]);
+
+  useEffect(() => {
+    if (open) loadMemory();
+  }, [open, loadMemory]);
+
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await action();
+      onChanged();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-rows-[auto_1fr]">
+        <DialogHeader>
+          <DialogTitle>设置</DialogTitle>
+          <DialogDescription>引擎、MCP、审批策略、记忆与环境。</DialogDescription>
+        </DialogHeader>
+        <Tabs defaultValue="engines" className="flex min-h-0 flex-col">
+          <TabsList className="self-start">
+            <TabsTrigger value="engines">引擎</TabsTrigger>
+            <TabsTrigger value="mcp">MCP</TabsTrigger>
+            <TabsTrigger value="policies">审批策略</TabsTrigger>
+            <TabsTrigger value="memory">记忆</TabsTrigger>
+            <TabsTrigger value="environment">环境</TabsTrigger>
+            <TabsTrigger value="about">关于</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="engines" className="scrollbar-thin overflow-auto">
+            <div className="space-y-2">
+              {engines.map((engine) => (
+                <div key={engine.id} className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">{engine.name}</span>
+                    <Badge variant={statusVariant(engine.status)}>{engine.status}</Badge>
+                    {engine.protocol !== null && <Badge variant="outline">ACP {engine.protocol}</Badge>}
+                    <div className="ml-auto flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => run(async () => void (await api.probeEngine(engine.id)))}
+                      >
+                        探测
+                      </Button>
+                      {engine.id !== 'vela-builtin' && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-danger"
+                          disabled={busy}
+                          onClick={() => run(() => api.removeEngine(engine.id))}
+                        >
+                          移除
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {engine.command && (
+                    <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                      {engine.command} {engine.args.join(' ')}
+                    </div>
+                  )}
+                  {engine.reason && <div className="mt-1 text-muted-foreground">{engine.reason}</div>}
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 rounded-[var(--radius-md)] border border-border bg-subtle p-3">
+              <div className="mb-2 text-xs font-medium">添加外部 ACP 引擎</div>
+              <div className="grid grid-cols-3 gap-2">
+                <Input placeholder="名称" value={engineName} onChange={(e) => setEngineName(e.target.value)} />
+                <Input
+                  placeholder="C:\\Tools\\adapter.exe"
+                  value={engineCommand}
+                  onChange={(e) => setEngineCommand(e.target.value)}
+                />
+                <Input placeholder="参数，空格分隔" value={engineArgs} onChange={(e) => setEngineArgs(e.target.value)} />
+              </div>
+              <Button
+                size="sm"
+                className="mt-2"
+                disabled={busy || !engineName.trim() || !engineCommand.trim()}
+                onClick={() =>
+                  run(async () => {
+                    const args = engineArgs.trim() ? engineArgs.trim().split(/\s+/) : [];
+                    const id = await api.addEngine(engineName.trim(), engineCommand.trim(), args);
+                    await api.probeEngine(id);
+                    setEngineName('');
+                    setEngineCommand('');
+                    setEngineArgs('');
+                  })
+                }
+              >
+                添加并探测
+              </Button>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="mcp" className="scrollbar-thin overflow-auto">
+            <div className="space-y-2">
+              {mcps.map((server) => (
+                <div key={server.id} className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">{server.name}</span>
+                    <Badge variant={statusVariant(server.status)}>{server.status}</Badge>
+                    {server.protocol && <Badge variant="outline">MCP {server.protocol}</Badge>}
+                    <div className="ml-auto flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => run(async () => void (await api.probeMcp(server.id)))}
+                      >
+                        探测
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-danger"
+                        disabled={busy}
+                        onClick={() => run(() => api.removeMcp(server.id))}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  </div>
+                  {server.reason && <div className="mt-1 text-muted-foreground">{server.reason}</div>}
+                </div>
+              ))}
+              {mcps.length === 0 && (
+                <div className="py-4 text-center text-xs text-muted-foreground">还没有 MCP 服务器。</div>
+              )}
+            </div>
+            <div className="mt-4 rounded-[var(--radius-md)] border border-border bg-subtle p-3">
+              <div className="mb-2 text-xs font-medium">从模板添加</div>
+              <div className="space-y-1.5">
+                {templates.map((template) => (
+                  <div key={template.preset} className="flex items-center gap-2 text-xs">
+                    <span className="font-medium">{template.name}</span>
+                    <span className="truncate text-muted-foreground">{template.note}</span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="ml-auto"
+                      disabled={busy}
+                      onClick={() =>
+                        run(async () => {
+                          const id = await api.addMcpTemplate(template.preset);
+                          await api.probeMcp(id);
+                        })
+                      }
+                    >
+                      添加并探测
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="policies" className="scrollbar-thin overflow-auto">
+            <div className="space-y-2">
+              {policies.map((policy) => (
+                <div key={policy.id} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-border bg-card p-2.5 text-xs">
+                  <Badge
+                    variant={
+                      policy.decision === 'Deny'
+                        ? 'danger'
+                        : policy.decision === 'Allow'
+                          ? 'success'
+                          : 'warning'
+                    }
+                  >
+                    {policy.decision}
+                  </Badge>
+                  <span className="font-mono">{policy.pattern}</span>
+                  <span className="truncate text-muted-foreground">{policy.reason}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ml-auto text-danger"
+                    disabled={busy}
+                    onClick={() => run(() => api.removePolicy(policy.id))}
+                  >
+                    移除
+                  </Button>
+                </div>
+              ))}
+              {policies.length === 0 && (
+                <div className="py-4 text-center text-xs text-muted-foreground">还没有全局策略。</div>
+              )}
+            </div>
+            <div className="mt-4 grid grid-cols-[1fr_110px_1fr_auto] gap-2 rounded-[var(--radius-md)] border border-border bg-subtle p-3">
+              <Input
+                placeholder="动作模式，如 mcp:prompt_send:*"
+                value={policyPattern}
+                onChange={(e) => setPolicyPattern(e.target.value)}
+              />
+              <select
+                value={policyDecision}
+                onChange={(e) => setPolicyDecision(e.target.value)}
+                className="h-9 rounded-[var(--radius-sm)] border border-border bg-card px-2 text-xs outline-none"
+              >
+                <option>Allow</option>
+                <option>Ask</option>
+                <option>Deny</option>
+              </select>
+              <Input placeholder="原因" value={policyReason} onChange={(e) => setPolicyReason(e.target.value)} />
+              <Button
+                size="sm"
+                disabled={busy || !policyPattern.trim() || !policyReason.trim()}
+                onClick={() =>
+                  run(async () => {
+                    await api.setPolicy(policyPattern.trim(), policyDecision, policyReason.trim());
+                    setPolicyPattern('');
+                    setPolicyReason('');
+                    await loadPolicies();
+                  })
+                }
+              >
+                添加
+              </Button>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="memory" className="scrollbar-thin overflow-auto">
+            {selectedTask ? (
+              <div className="space-y-3">
+                <div className="flex items-center gap-3 text-xs">
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={memoryEnabled}
+                      onChange={(event) => {
+                        const enabled = event.target.checked;
+                        setMemoryEnabled(enabled);
+                        run(() => api.setMemory(selectedTask.id, enabled));
+                      }}
+                    />
+                    为此会话启用记忆注入
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={memoryProject}
+                      onChange={(event) => setMemoryProject(event.target.checked)}
+                    />
+                    编辑项目记忆
+                  </label>
+                </div>
+                <Textarea
+                  value={memoryText}
+                  onChange={(event) => setMemoryText(event.target.value)}
+                  className="min-h-[220px] font-mono text-xs"
+                  placeholder="记忆内容"
+                />
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      await api.saveMemory(
+                        selectedTask.id,
+                        memoryProject,
+                        memoryExpected,
+                        memoryText,
+                      );
+                      setMemoryExpected(memoryText);
+                    })
+                  }
+                >
+                  保存记忆
+                </Button>
+              </div>
+            ) : (
+              <div className="py-8 text-center text-xs text-muted-foreground">
+                先选中一个会话，再编辑记忆。
+              </div>
+            )}
+          </TabsContent>
+
+          <TabsContent value="environment" className="scrollbar-thin overflow-auto">
+            <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-medium">当前环境</span>
+                <Badge variant="outline">
+                  {env?.environment ? `WSL · ${env.environment}` : 'Windows 本地'}
+                </Badge>
+                {env?.environment && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="ml-auto"
+                    disabled={busy}
+                    onClick={() => run(() => api.useLocal())}
+                  >
+                    切回本地
+                  </Button>
+                )}
+              </div>
+              {env?.mcpError && (
+                <div className="mt-2 text-danger">MCP 写入通道不可用：{env.mcpError}</div>
+              )}
+            </div>
+            <div className="mt-3 space-y-2">
+              <div className="text-xs font-medium text-muted-foreground">WSL 发行版</div>
+              {(env?.distros ?? []).map((distro) => (
+                <div key={distro} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-border bg-card p-2.5 text-xs">
+                  <span>{distro}</span>
+                  <div className="ml-auto flex gap-1">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => run(() => api.connectWsl(distro, false))}
+                    >
+                      连接
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => run(() => api.connectWsl(distro, true))}
+                    >
+                      安装核心并连接
+                    </Button>
+                  </div>
+                </div>
+              ))}
+              {(!env || env.distros.length === 0) && (
+                <div className="text-xs text-muted-foreground">未发现可用的 WSL 发行版。</div>
+              )}
+            </div>
+          </TabsContent>
+
+          <TabsContent value="about" className="scrollbar-thin overflow-auto">
+            <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
+              <div>版本：{env?.version ?? '0.1.1008'}</div>
+              <div className="mt-1 break-all font-mono text-muted-foreground">
+                数据目录：{env?.home}
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="mt-3"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => {
+                    const report = await api.doctor();
+                    setDoctor(JSON.stringify(report, null, 2));
+                  })
+                }
+              >
+                运行环境体检
+              </Button>
+              {doctor && (
+                <pre className="scrollbar-thin mt-3 max-h-64 overflow-auto rounded bg-subtle p-2 font-mono text-[11px]">
+                  {doctor}
+                </pre>
+              )}
+            </div>
+          </TabsContent>
+        </Tabs>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,6 +1,6 @@
 # Vela
 
-面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 11 原生 Rust 桌面端。
+面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 11 桌面端（Tauri 2 + React 界面 + Rust 核心）。
 
 ## 核心文档
 
@@ -10,16 +10,18 @@
 - 活跃避坑错题本：`LESSONS.md`
 - 原生架构与依赖拓扑：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-## 原生桌面
+## 桌面端
 
-Vela 由 `apps/native`（GPUI Kit）、`crates/vela-core`（SQLite、Git Worktree、事件流、审批、内置内核与 ACP/MCP）和 `crates/vela-native`（Windows Job Object、凭据管理器与终端 helper）组成。发布包运行**不需要 Node.js、浏览器、Tauri 或 WebView2**。
+Vela 由 `apps/desktop`（Tauri 2 外壳）、`apps/web`（React + TypeScript + Tailwind CSS + shadcn/ui + Motion）、`crates/vela-core`（SQLite、Git Worktree、事件流、审批、内置内核与 ACP/MCP）和 `crates/vela-native`（Windows Job Object、凭据管理器与终端 helper）组成。桌面运行使用 Windows 系统 WebView2，**不需要 Node.js 运行时**；Node/pnpm 仅用于构建前端。
 
-源码构建需要 Rust nightly MSVC（GPUI 宏需要 nightly）、Visual Studio C++ Build Tools 与 Windows SDK：
+源码构建需要 Rust MSVC（workspace 同时含 GPUI 参考实现，统一使用 nightly）、Node.js + pnpm、Visual Studio C++ Build Tools 与 Windows SDK：
 
 ```powershell
-cargo +nightly build --release --locked -p vela -p vela-native
+pnpm --dir apps/web install
+pnpm --dir apps/web build
+cargo +nightly build --release --locked -p vela-desktop -p vela-native
 cargo +nightly build --release --locked -p vela-core --bin vela-mcp
-.\target\release\vela.exe
+.\target\release\vela-desktop.exe
 ```
 
 数据写入 `%USERPROFILE%\.vela\native.db` 与 `.vela\wt`，可用 `VELA_HOME` 隔离。
@@ -29,8 +31,11 @@ cargo +nightly build --release --locked -p vela-core --bin vela-mcp
 ```powershell
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --workspace --all-targets -- -D warnings
+pnpm --dir apps/web typecheck
+pnpm --dir apps/web test
+pnpm --dir apps/web build
 cargo +nightly build --release --locked -p vela-native
-cargo +nightly test --release --workspace --locked -- --test-threads=1
+cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
 cargo run --locked -p xtask -- check-docs-links
 ```
 

@@ -1,0 +1,16 @@
+[package]
+name = "vela-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "custom-protocol"] }
+tauri-plugin-single-instance = "2"
+vela-core = { path = "../../crates/vela-core" }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

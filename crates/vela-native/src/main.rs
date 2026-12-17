@@ -361,7 +361,7 @@ fn doctor() -> i32 {
 type CheckResult = std::result::Result<String, Box<dyn std::error::Error>>;
 
 fn wsl_check() -> CheckResult {
-    let output = Command::new(std::env::current_exe()?.with_file_name("vela.exe"))
+    let output = Command::new(desktop_executable()?)
         .arg("--wsl-doctor")
         .output()?;
     if !output.status.success() {
@@ -379,10 +379,10 @@ fn wsl_check() -> CheckResult {
 }
 
 fn profile_checks() -> (CheckResult, CheckResult) {
-    let Ok(exe) = std::env::current_exe().map(|path| path.with_file_name("vela.exe")) else {
+    let Ok(exe) = desktop_executable() else {
         return (
-            Err(check_err("找不到 vela.exe")),
-            Err(check_err("找不到 vela.exe")),
+            Err(check_err("找不到桌面程序")),
+            Err(check_err("找不到桌面程序")),
         );
     };
     let Ok(output) = Command::new(exe).arg("--doctor-json").output() else {
@@ -410,6 +410,20 @@ fn profile_checks() -> (CheckResult, CheckResult) {
         }
     };
     (describe("acp"), describe("mcp"))
+}
+
+fn desktop_executable() -> Result<std::path::PathBuf> {
+    let current = std::env::current_exe()?;
+    let directory = current
+        .parent()
+        .ok_or("desktop executable directory unavailable")?;
+    for name in ["Vela.exe", "vela.exe", "vela-desktop.exe"] {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("desktop executable not found next to vela-native.exe".into())
 }
 
 fn mcp_runtimes() -> CheckResult {

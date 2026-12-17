@@ -266,7 +266,7 @@ fn fixture_task(core: &Core, repo_id: &str, title: &str) -> Result<String> {
 
 fn fixture_model_env() -> EnvGuard {
     let mut env = EnvGuard(Vec::new());
-    let command = crate::workspace::binary("vela.exe")
+    let command = crate::workspace::desktop()
         .unwrap()
         .to_string_lossy()
         .into_owned();

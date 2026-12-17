@@ -493,7 +493,7 @@ fn build_portable(args: Vec<String>) -> Result<()> {
             "--release",
             "--locked",
             "-p",
-            "vela",
+            "vela-desktop",
             "-p",
             "vela-native",
         ],
@@ -526,7 +526,14 @@ fn build_portable(args: Vec<String>) -> Result<()> {
         fs::remove_dir_all(&stage)?;
     }
     fs::create_dir_all(&stage)?;
-    fs::copy(target_dir.join("release/vela.exe"), stage.join("Vela.exe"))?;
+    fs::copy(
+        target_dir.join("release/vela-desktop.exe"),
+        stage.join("Vela.exe"),
+    )?;
+    let webview_loader = target_dir.join("release/WebView2Loader.dll");
+    if webview_loader.is_file() {
+        fs::copy(&webview_loader, stage.join("WebView2Loader.dll"))?;
+    }
     fs::copy(&helper, stage.join("vela-native.exe"))?;
     fs::copy(
         target_dir.join("release/vela-mcp.exe"),
@@ -538,7 +545,7 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     fs::write(
         stage.join("README.txt"),
         format!(
-            "Vela {label} — native Windows x64{}\n\nNo Node.js, browser, Tauri or WebView2 runtime is required.\n\n  Vela.exe                 Native GPUI workspace\n  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP{}\n  vela-mcp.exe             Read-only stdio MCP server for external agents\n{}\nData: %USERPROFILE%\\.vela\\native.db and .vela\\wt\nOverride the profile with VELA_HOME.\n\nClosing the window hides Vela when the tray is available. Use Quit in the\ntray menu to exit. Managed tasks use a Windows Job Object. On restart,\ninterrupted writes and commands are never replayed automatically.\n\nMock is a simulator. The built-in kernel runs local tools unless a trusted\nJSONL model is configured. External ACP and MCP programs require verification.\n",
+            "Vela {label} — Windows x64{}\n\nUses the Windows WebView2 runtime; no Node.js runtime is bundled.\n\n  Vela.exe                 Tauri 2 + React workspace\n  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP{}\n  vela-mcp.exe             Read-only stdio MCP server for external agents\n{}\nData: %USERPROFILE%\\.vela\\native.db and .vela\\wt\nOverride the profile with VELA_HOME.\n\nClosing the window hides Vela when the tray is available. Use Quit in the\ntray menu to exit. Managed tasks use a Windows Job Object. On restart,\ninterrupted writes and commands are never replayed automatically.\n\nMock is a simulator. The built-in kernel runs local tools unless a trusted\nJSONL model is configured. External ACP and MCP programs require verification.\n",
             if win_only { " (Windows only)" } else { "" },
             if win_only {
                 ""
