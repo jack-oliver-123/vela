@@ -1,49 +1,48 @@
 # Vela
 
-面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 端优先（原生 Rust 桌面）。
+面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 11 原生 Rust 桌面端。
 
 ## 核心文档
+
 - 版本路线与拆版范围：`ROADMAP.md`
 - 工程宪法（供 AI Coding Agent 与协作者）：`AGENTS.md`
 - 纸感极简视觉规范：`DESIGN.md`
 - 活跃避坑错题本：`LESSONS.md`
-- 完整需求、架构与详细设计：`docs/`
+- 原生架构与依赖拓扑：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-## 0.1.1003 全栈 Rust 原生桌面
+## 原生桌面
 
-Windows 11 x64。发布包运行**不需要 Node.js、浏览器、Tauri 或 WebView2**。源码构建需要 Rust nightly MSVC（GPUI 宏需要 nightly）、Visual Studio C++ Build Tools 与 Windows SDK；`gpui-fast` 使用 Direct3D。
+Vela 由 `apps/native`（GPUI Kit）、`crates/vela-core`（SQLite、Git Worktree、事件流、审批、内置内核与 ACP/MCP）和 `crates/vela-native`（Windows Job Object、凭据管理器与终端 helper）组成。发布包运行**不需要 Node.js、浏览器、Tauri 或 WebView2**。
+
+源码构建需要 Rust nightly MSVC（GPUI 宏需要 nightly）、Visual Studio C++ Build Tools 与 Windows SDK：
 
 ```powershell
-pnpm install --frozen-lockfile
-pnpm build:native
+cargo +nightly build --release --locked -p vela -p vela-native
+cargo +nightly build --release --locked -p vela-core --bin vela-mcp
 .\target\release\vela.exe
 ```
 
-生成便携包：
+数据写入 `%USERPROFILE%\.vela\native.db` 与 `.vela\wt`，可用 `VELA_HOME` 隔离。
+
+## 验证与发布
 
 ```powershell
-pnpm build:portable --label 0.1.1003-native-preview.1
-.\release\vela-0.1.1003-native-preview.1-win-x64\Vela.exe
+cargo +nightly fmt --all -- --check
+cargo +nightly clippy --workspace --all-targets -- -D warnings
+cargo +nightly build --release --locked -p vela-native
+cargo +nightly test --release --workspace --locked -- --test-threads=1
+cargo run --locked -p xtask -- check-docs-links
 ```
 
-原生版由 `apps/native`（GPUI Kit）和 `crates/vela-core`（SQLite、Git Worktree、Job Object、审批与事件）组成。界面按 [五张 UI 定稿](docs/design/mockups/README.md) 实现首页、对话、Agents 总览、专注 Diff 和 Verify。数据写入 `%USERPROFILE%\.vela\native.db` 与 `.vela\wt`，可用 `VELA_HOME` 隔离。
-
-当前内置 Agent 明确标记为模拟器；尚未通过审批覆盖自检的外部适配器会被拒绝启动。托盘、Toast、全局热键和外部 ACP 适配器仍待接入。旧 Tauri/Web 预览保留在 `build:portable:legacy`，不要与原生版同时写入同一数据目录。
-
-原生版路线与验收：[1003 路线](docs/roadmap/v0.1.1003.md) · [原生候选包记录](docs/release/v0.1.1003-native-preview.1.md) · [PRD](docs/archive/legacy/prd/vela-v0.1.1003-prd.md) · [设计](docs/archive/legacy/design/vela-v0.1.1003-detailed-design.md) · [计划](docs/archive/legacy/plan/vela-v0.1.1003-implementation-plan.md)。
-
-在 Web 注册本机 Git 仓库，核对并信任配置后再建任务。仓库级示例见 [.vela.yaml](.vela.yaml)，本机覆盖写入 `.vela.local.yaml`；`DB_SCHEMA` 等隔离变量由每个任务的配置展开，Vela 不自动建删数据库。默认 Agent 为内置 Mock；使用 `ACP 自检` 查看外部适配器能否协商及确认写入审批覆盖。
-
-### 使用实际 Claude ACP
-
-受限适配器只接受固定版本和已知摘要，校验失败时 Web 仍会启动但禁止建任务。先在仓库外安装固定依赖（使用锁文件里的离线缓存或正常 npm 源）：
+生成 Windows 便携包：
 
 ```powershell
-npm install --prefix C:\Tools\vela-claude '@agentclientprotocol/claude-agent-acp@0.117.0'
-$env:VELA_CLAUDE_ACP_DIR = 'C:\Tools\vela-claude'
-.\release\vela-0.1.1003-preview.1-win-x64\vela.cmd
+cargo +nightly run --locked -p xtask -- build-portable --label 0.1.1008-native-preview.3
+.\release\vela-0.1.1008-native-preview.3-win-x64\Vela.exe
 ```
 
-以上旧版说明仅适用于保留的 preview.1 兼容入口。原生版当前不启动未验证的外部适配器。
+完整双端包需要先在 WSL2 构建 Linux 核心 `vela-wsl` 并放到 `target/wsl/vela-wsl`；只构建 Windows 包可追加 `--win-only`。发布流程见 [Release workflow](.github/workflows/release.yml)。
 
-见 [1002 Web 需求](docs/archive/legacy/prd/vela-v0.1.1002-prd.md)、[1003 原生桌面路线与验收门槛](docs/roadmap/v0.1.1003.md)。本机候选包不等同于正式发布。
+## 外部 Agent
+
+内置 `vela-builtin` 使用本地工具和归一化事件流；外部 ACP/MCP Agent 属于可选扩展，可能自行依赖 Node、Python 或其他运行时，但 Vela 自身不打包这些运行时。外部适配器必须通过探针与审批覆盖检查后才能创建任务。

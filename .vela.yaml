@@ -1,28 +1,17 @@
 version: 1
 
 worktree:
-  sharedDirectories:
-    - node_modules
-    - apps/web/node_modules
   copyFiles:
     - .env.local
 
-isolation:
-  ports:
-    VELAD_PORT: { base: 47810 }
-    WEB_PORT: { base: 15173 }
-  env:
-    VITE_VELAD_URL: "http://127.0.0.1:${VELAD_PORT}"
-    DB_SCHEMA: "vela_${VELA_TASK_ID}"
-
 verify:
   fast:
-    - name: "Monorepo 类型检查"
-      when: ["apps/**", "packages/**"]
-      run: "pnpm -r typecheck"
-      timeoutSec: 120
-  full:
-    - name: "Monorepo 全量测试与构建"
-      when: ["apps/**", "packages/**"]
-      run: "pnpm -r test && pnpm -r build"
+    - name: "Rust 工作区检查"
+      when: ["Cargo.toml", "Cargo.lock", "apps/**", "crates/**", "tools/**"]
+      run: "cargo +nightly check --workspace --all-targets --locked"
       timeoutSec: 300
+  full:
+    - name: "Rust 全量测试与构建"
+      when: ["Cargo.toml", "Cargo.lock", "apps/**", "crates/**", "tools/**"]
+      run: "cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --workspace --locked -- --test-threads=1"
+      timeoutSec: 900

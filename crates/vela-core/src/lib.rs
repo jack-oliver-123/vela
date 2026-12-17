@@ -299,7 +299,7 @@ impl Core {
             .open(home.join("native.lock"))?;
         lock.try_lock().context("Vela 已在运行，请从托盘恢复")?;
         let db = Connection::open(home.join("native.db"))?;
-        db.execute_batch(include_str!("../../../packages/velad/sql/001_init.sql"))?;
+        db.execute_batch(include_str!("../sql/001_init.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='env_json')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'", [])?;
         }

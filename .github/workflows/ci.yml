@@ -10,58 +10,19 @@ on:
 permissions:
   contents: read
 
-env:
-  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  checks:
-    # Ubuntu is enough: the worktree-win tests only use the git CLI and Node fs
-    # in temp directories; no Windows-only API is exercised.
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Enable corepack
-        run: corepack enable
-      # setup-node resolves the pnpm store by running `pnpm store path`, so it
-      # can only enable the cache after corepack has created the pnpm shim.
-      - name: Enable pnpm cache
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - name: Verify toolchain
-        run: node -v && pnpm -v
-      - name: Install
-        run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        run: pnpm -r typecheck
-      - name: Lint
-        run: pnpm -r lint
-      - name: Test
-        # Only packages with real test suites; vela-agent still echoes.
-        run: pnpm --filter @vela/protocol --filter @vela/worktree-win --filter @vela/velad --filter @vela/cli test
-      - name: Build
-        run: pnpm -r build
-
   docs-links:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
       - name: Check relative Markdown links
-        run: node scripts/check-docs-links.mjs
+        run: cargo run --locked -p xtask -- check-docs-links
 
   native-linux:
     runs-on: ubuntu-24.04
@@ -106,11 +67,11 @@ jobs:
       - name: Format
         run: cargo +nightly fmt --all -- --check
       - name: Clippy
-        run: cargo +nightly clippy --release -p vela -p vela-core -p vela-native --all-targets -- -D warnings
+        run: cargo +nightly clippy --release --workspace --all-targets -- -D warnings
       - name: Build native release
         run: cargo +nightly build --release --locked -p vela -p vela-native && cargo +nightly build --release --locked -p vela-core --bin vela-mcp
       - name: Check native preview diagnostics with an empty profile
-        run: node scripts/smoke-native-preview.mjs target/release
+        run: cargo +nightly run --locked -p xtask -- smoke-native-preview target/release
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
       - name: Smoke test the optional browser MCP server

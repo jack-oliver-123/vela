@@ -5,19 +5,20 @@
 
 ## 1. 项目定位与技术栈锁定
 
-- **产品**：Vela — 面向个人全栈开发者的 Local-first ADE（Windows 优先：Web + Windows 11 Tauri 2 桌面端）。
-- **核心架构**：`velad`（本地无头守护进程，仅监听 `127.0.0.1`）+ **双引擎统一 ACP 协议**（自研 Vela Agent 内核 + 外部 ACP Agents）。
-- **锁定技术栈**：TypeScript Monorepo（`pnpm` workspaces）、Vue 3 + **`shadcn-vue`**（Reka UI + Tailwind CSS）+ Lucide Icons + TanStack Virtual + Shiki / Monaco Diff、Fastify、SQLite（WAL）、`@agentclientprotocol/sdk`、Tauri 2。
+- **产品**：Vela — 面向个人全栈开发者的 Local-first ADE（Windows 11 原生 Rust 桌面端）。
+- **核心架构**：`apps/native`（GPUI Kit）+ `crates/vela-core`（进程内核心与归一化事件）+ `crates/vela-native`（Windows Job Object / 凭据 / 终端 helper）+ 外部 ACP Agents。
+- **锁定技术栈**：Rust Cargo workspace、GPUI Kit、SQLite（WAL）、Windows Job Object、ACP/MCP。
 - **V0.1 明确不做**：移动端/远程 Relay、自研代码编辑器、自研多语言 LSP 引擎（统一借力 Serena MCP）、向量数据库个人记忆（坚持 Markdown-first）。
 
-## 2. 常用命令（以仓库 `package.json` 为准）
+## 2. 常用命令（以仓库 `Cargo.toml` 为准）
 
-- 安装依赖：`pnpm install`
-- 类型检查：`pnpm -r typecheck`
-- 代码规范：`pnpm -r lint`
-- 单元测试：`pnpm -r test`
-- 全量构建：`pnpm -r build`
-- 环境体检：`pnpm vela doctor`
+- 格式检查：`cargo +nightly fmt --all -- --check`
+- 静态检查：`cargo +nightly clippy --workspace --all-targets -- -D warnings`
+- 单元测试：`cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --workspace --locked -- --test-threads=1`
+- 原生构建：`cargo +nightly build --release --locked -p vela -p vela-native`
+- 便携包：`cargo +nightly run --locked -p xtask -- build-portable`
+- 文档断链：`cargo run --locked -p xtask -- check-docs-links`
+- 环境体检：`.\target\release\vela-native.exe doctor`
 
 ## 3. 不可逾越的工程红线
 
@@ -26,7 +27,7 @@
    - 受管 Worktree 必须落盘在短路径 `%USERPROFILE%\.vela\wt\<short-id>`，并绑定进程树回收（Windows Job Object）防 `EBUSY`。
    - `sharedDirectories` 优先用 Directory Junction；**严禁**将编译产物目录（如 `target/`、`build/`）设为共享。
 2. **协议与状态真相源**：
-   - 前端与核心状态机只能消费 `velad` 归一化后的内部事件流（`events.seq`），**严禁**在前端组件中直接耦合 ACP v1/v2 原始报文。
+   - 界面与核心状态机只能消费 `crates/vela-core` 归一化后的内部事件流（`events.seq`），**严禁**在界面直接耦合 ACP v1/v2 原始报文。
    - Diff 与 Checkpoint 严格以真实 Git Worktree 为真相源，不强依赖 ACP Client 侧文件回调。
 3. **安全与审批铁律**：
    - `operator_policies`（全局 L3 `Deny`）与 `session_grants`（会话临时放行）必须物理分表；审批响应绝不可修改全局策略。
@@ -35,7 +36,7 @@
 4. **自研内核缓存铁律**：
    - `System Prompt → 固定排序工具 Schema → 仓库 AGENTS.md` 必须保持 Append-Only 稳定前缀；动态时间与任务状态一律追加在最新 `user` 消息尾部。
 5. **UI 与视觉红线**：
-   - 前端改动必须遵守 `DESIGN.md`：单侧栏可收起、无边框内联工具折叠、仅基于 `shadcn-vue` 源码定制；**严禁**引入 Aceternity UI 炫技动效、紫色霓虹渐变或双重侧边栏。
+   - 原生界面改动必须遵守 `DESIGN.md`：单侧栏可收起、无边框内联工具折叠、使用 GPUI Kit 既有原语；**严禁**引入炫技动效、紫色霓虹渐变或双重侧边栏。
 6. **复用优先（禁止重复造轮子）**：
    - 新增任何能力前，**必须先在 GitHub 检索现成实现**（含上游项目、fork、现有依赖与同类竞品）；有成熟可用方案就集成，确实没有才自研。
    - 引用外部项目前必须核验：许可证、最近提交与维护活跃度、Windows x64 支持、能否固定到具体提交 SHA，以及是否破坏本节其它红线。
@@ -46,7 +47,7 @@
 
 - 能力基线与验收场景（需求唯一真相源）：`openspec/specs/`；进行中的变更：`openspec/changes/`
 - 分版本演进路线、缺口排期与规划真相源：`ROADMAP.md` + `docs/roadmap/`
-- Monorepo 包边界与依赖拓扑：`docs/ARCHITECTURE.md`
+- Cargo 工作区边界与依赖拓扑：`docs/ARCHITECTURE.md`
 - 历史三件套（PRD / 详细设计 / 实施计划，v0.1.1001–1005，已冻结）：`docs/archive/legacy/`
 - 视觉 Token、排版与组件禁忌：`DESIGN.md`（凡改前端/样式必读）
 - 活跃避坑清单：`LESSONS.md`（每次开工前必速览）
@@ -56,6 +57,6 @@
 
 1. **先读错题再动工**：开启非琐碎任务前先扫一遍 `LESSONS.md`；涉及 3 步以上或多文件改动先给简明计划再写代码。
 2. **最小改动半径**：优先修改已有文件与复用现有抽象，不顺手重构无关代码。
-3. **验证先于“完成”**：未运行对应 `typecheck` / `test` / `build` 前，禁止宣称完成；状态汇报仅用客观二值结果（“已通过”或“未通过 + 报错”），禁止“大约 95% 完成”类模糊表述。
+3. **验证先于“完成”**：未运行对应 `check` / `test` / `build` 前，禁止宣称完成；状态汇报仅用客观二值结果（“已通过”或“未通过 + 报错”），禁止“大约 95% 完成”类模糊表述。
 4. **错误必须响亮**：禁止吞掉异常返回空值掩盖故障；无法验证时直说未验证并给出验证步骤。
 5. **自我改进闭环（Self-Improvement Loop）**：只要被用户指出错误或返工，**在继续任务前**先按规则更新 `LESSONS.md`（存在同类则累加 `[xN]`，达到 `[x3]` 时提醒用户晋升为 Lint/单测或本文件规则）。

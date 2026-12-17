@@ -1,6 +1,6 @@
 fn main() {
     tauri_winres::WindowsResource::new()
-        .set_icon("../web/public/favicon.ico")
+        .set_icon("favicon.ico")
         .set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>

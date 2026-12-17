@@ -1,6 +1,6 @@
 [workspace]
-members = ["apps/desktop", "apps/native", "crates/vela-core", "packages/worktree-win/native"]
-default-members = ["apps/native", "crates/vela-core", "packages/worktree-win/native"]
+members = ["apps/native", "crates/vela-core", "crates/vela-native", "tools/xtask"]
+default-members = ["apps/native", "crates/vela-core", "crates/vela-native"]
 resolver = "2"
 
 [workspace.package]

@@ -3,7 +3,7 @@
 由 1003 原生预览版演进的 GPUI Kit 桌面。运行不依赖 Node.js、WebView2、Tauri 或浏览器。
 
 ```powershell
-pnpm build:native
+cargo +nightly build --release --locked -p vela -p vela-native
 .\target\release\vela.exe
 ```
 

@@ -9,29 +9,22 @@ on:
 permissions:
   contents: write
 
-env:
-  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-
 jobs:
   preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Verify the tag matches the package version
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the tag matches the Cargo workspace version
         run: |
           set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          version="$(cargo run --quiet --locked -p xtask -- version)"
           label="${GITHUB_REF_NAME#v}"
           case "$label" in
             "$version"|"$version"-*) ;;
-            *) echo "Tag $GITHUB_REF_NAME does not match package.json version $version" >&2; exit 1 ;;
+            *) echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2; exit 1 ;;
           esac
-          if [ "$cargo_version" != "$version" ]; then
-            echo "Cargo.toml version $cargo_version does not match package.json version $version" >&2
-            exit 1
-          fi
 
   linux-core:
     needs: preflight
@@ -56,29 +49,16 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Enable corepack
-        run: corepack enable
-      - name: Enable pnpm cache
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - name: Set up Rust nightly
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt, clippy
-      - name: Install
-        run: pnpm install --frozen-lockfile
       - name: Format
         run: cargo +nightly fmt --all -- --check
       - name: Clippy
-        run: cargo +nightly clippy --release --locked -p vela -p vela-core -p vela-native --all-targets -- -D warnings
+        run: cargo +nightly clippy --release --workspace --all-targets -- -D warnings
       - name: Build native release
-        run: pnpm build:native
+        run: cargo +nightly build --release --locked -p vela -p vela-native && cargo +nightly build --release --locked -p vela-core --bin vela-mcp
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela -p vela-core -p vela-native -- --test-threads=1
       - uses: actions/download-artifact@v4
@@ -87,7 +67,7 @@ jobs:
           path: target/wsl
       - name: Build portable folder and zip
         shell: bash
-        run: node scripts/build-native-portable.mjs --label "${GITHUB_REF_NAME#v}"
+        run: cargo +nightly run --locked -p xtask -- build-portable --label "${GITHUB_REF_NAME#v}"
       - name: Smoke test the packaged build
         shell: bash
         run: |
@@ -99,7 +79,7 @@ jobs:
           test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
           case "$GITHUB_REF_NAME" in
-            v*-native-preview.*) node scripts/smoke-native-preview.mjs "$folder" ;;
+            v*-native-preview.*) cargo +nightly run --locked -p xtask -- smoke-native-preview "$folder" ;;
             *) "$folder/vela-native.exe" doctor ;;
           esac
       - name: Publish release

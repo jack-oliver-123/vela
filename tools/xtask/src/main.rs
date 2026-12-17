@@ -1,0 +1,655 @@
+use anyhow::{bail, Context, Result};
+use regex::{Captures, Regex, RegexBuilder};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{self, Command};
+use std::sync::LazyLock;
+
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static MARKDOWN_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap());
+static INLINE_CODE_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
+static INVALID_SLUG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M}\s_-]").unwrap());
+static HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#{1,6}\s+(.+?)\s*#*\s*$").unwrap());
+static HTML_ANCHOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<a\s+[^>]*(?:id|name)=["']([^"']+)["']"#).unwrap());
+static INLINE_CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+[^`]*`+").unwrap());
+static MARKDOWN_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"!?\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"#,
+    )
+    .unwrap()
+});
+static LINK_DEFINITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*\[[^\]]+\]:\s*(<[^>]+>|\S+)"#).unwrap());
+static EXTERNAL_SCHEME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9+.-]*:").unwrap());
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error:#}");
+        process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| "help".into());
+    match command.as_str() {
+        "version" => println!("{}", workspace_version()?),
+        "check-docs-links" => check_docs_links()?,
+        "smoke-native-preview" => {
+            let folder = args
+                .next()
+                .context("usage: xtask smoke-native-preview <folder>")?;
+            smoke_native_preview(Path::new(&folder))?;
+        }
+        "build-portable" => build_portable(args.collect())?,
+        "help" | "-h" | "--help" => print_help(),
+        other => bail!("unknown xtask command: {other}"),
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!("cargo run --locked -p xtask -- <command>");
+    println!("  version");
+    println!("  check-docs-links");
+    println!("  smoke-native-preview <folder>");
+    println!("  build-portable [--label <label>] [--win-only]");
+}
+
+fn workspace_root() -> Result<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .context("resolve workspace root")?;
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_string_lossy().strip_prefix(r"\\?\") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(path)
+}
+
+fn workspace_version() -> Result<String> {
+    let text = fs::read_to_string(workspace_root()?.join("Cargo.toml"))?;
+    let mut in_workspace_package = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_workspace_package = trimmed == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_package {
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("version = \"") {
+            return Ok(value
+                .strip_suffix('"')
+                .context("workspace version is missing its closing quote")?
+                .to_owned());
+        }
+    }
+    bail!("Cargo.toml has no [workspace.package] version")
+}
+
+fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(root)
+        .output()
+        .context("run cargo metadata")?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(PathBuf::from(
+        metadata["target_directory"]
+            .as_str()
+            .context("cargo metadata omitted target_directory")?,
+    ))
+}
+
+fn slugify(text: &str) -> String {
+    let text = HTML_TAG.replace_all(text, "");
+    let text = MARKDOWN_LABEL.replace_all(&text, "$1");
+    let text = INLINE_CODE_TEXT.replace_all(&text, "$1");
+    let text = text.replace(['*', '_', '~'], "");
+    let lower = text.trim().to_lowercase();
+    let filtered = INVALID_SLUG.replace_all(&lower, "");
+    filtered.replace(' ', "-")
+}
+
+fn anchors(file: &Path) -> Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    let mut counts = HashMap::new();
+    let mut fence: Option<char> = None;
+    for line in fs::read_to_string(file)?.lines() {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|ch| *ch == '`' || *ch == '~');
+        if let Some(ch) = marker {
+            if trimmed.chars().take_while(|item| *item == ch).count() >= 3 {
+                if fence.is_none() {
+                    fence = Some(ch);
+                } else if fence == Some(ch) {
+                    fence = None;
+                }
+                continue;
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if let Some(captures) = HEADING.captures(line) {
+            let base = slugify(&captures[1]);
+            let count = *counts.get(&base).unwrap_or(&0);
+            counts.insert(base.clone(), count + 1);
+            found.insert(if count == 0 {
+                base
+            } else {
+                format!("{base}-{count}")
+            });
+        }
+        for captures in HTML_ANCHOR.captures_iter(line) {
+            found.insert(captures[1].to_owned());
+        }
+    }
+    Ok(found)
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn percent_decode(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                bail!("malformed URL encoding");
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3])?;
+            decoded.push(u8::from_str_radix(hex, 16).context("malformed URL encoding")?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(String::from_utf8(decoded)?)
+}
+
+fn check_docs_links() -> Result<()> {
+    let root = workspace_root()?;
+    let output = Command::new("git")
+        .args(["ls-files", "-z", "--", "*.md"])
+        .current_dir(&root)
+        .output()
+        .context("list Markdown files with git")?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let files: Vec<String> = String::from_utf8(output.stdout)?
+        .split('\0')
+        .filter(|file| {
+            !file.is_empty()
+                && root.join(file).is_file()
+                && !file.split('/').any(|part| {
+                    matches!(part, "node_modules" | "dist" | "build" | "target" | ".git")
+                })
+        })
+        .map(str::to_owned)
+        .collect();
+
+    let mut errors = Vec::new();
+    let mut anchor_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut link_count = 0usize;
+
+    for file in &files {
+        let file_path = root.join(file);
+        let mut fence: Option<char> = None;
+        for (index, raw_line) in fs::read_to_string(&file_path)?.lines().enumerate() {
+            let trimmed = raw_line.trim_start();
+            let marker = trimmed.chars().next().filter(|ch| *ch == '`' || *ch == '~');
+            if let Some(ch) = marker {
+                if trimmed.chars().take_while(|item| *item == ch).count() >= 3 {
+                    if fence.is_none() {
+                        fence = Some(ch);
+                    } else if fence == Some(ch) {
+                        fence = None;
+                    }
+                    continue;
+                }
+            }
+            if fence.is_some() {
+                continue;
+            }
+            let line = INLINE_CODE_SPAN.replace_all(raw_line, |captures: &Captures<'_>| {
+                " ".repeat(captures[0].chars().count())
+            });
+            for captures in MARKDOWN_LINK.captures_iter(&line) {
+                check_link(
+                    &root,
+                    file,
+                    index + 1,
+                    &captures[1],
+                    &mut anchor_cache,
+                    &mut link_count,
+                    &mut errors,
+                )?;
+            }
+            if let Some(captures) = LINK_DEFINITION.captures(&line) {
+                check_link(
+                    &root,
+                    file,
+                    index + 1,
+                    &captures[1],
+                    &mut anchor_cache,
+                    &mut link_count,
+                    &mut errors,
+                )?;
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        for error in &errors {
+            eprintln!("{error}");
+        }
+        bail!(
+            "{} broken link(s) in {} Markdown files",
+            errors.len(),
+            files.len()
+        );
+    }
+    println!(
+        "OK: {} relative links checked in {} Markdown files",
+        link_count,
+        files.len()
+    );
+    Ok(())
+}
+
+fn check_link(
+    root: &Path,
+    file: &str,
+    line_number: usize,
+    raw_target: &str,
+    anchor_cache: &mut HashMap<PathBuf, HashSet<String>>,
+    link_count: &mut usize,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let target = raw_target.trim_start_matches('<').trim_end_matches('>');
+    if target.is_empty() || target.starts_with("//") || EXTERNAL_SCHEME.is_match(target) {
+        return Ok(());
+    }
+    *link_count += 1;
+    let (path_part, anchor) = target.split_once('#').unwrap_or((target, ""));
+    let path_part = match percent_decode(path_part) {
+        Ok(value) => value,
+        Err(_) => {
+            errors.push(format!(
+                "{file}:{line_number}: malformed URL encoding -> {target}"
+            ));
+            return Ok(());
+        }
+    };
+    let anchor = match percent_decode(anchor) {
+        Ok(value) => value,
+        Err(_) => {
+            errors.push(format!(
+                "{file}:{line_number}: malformed URL encoding -> {target}"
+            ));
+            return Ok(());
+        }
+    };
+    let current = root.join(file);
+    let absolute = if path_part.is_empty() {
+        current.clone()
+    } else if let Some(stripped) = path_part.strip_prefix('/') {
+        root.join(stripped)
+    } else {
+        current
+            .parent()
+            .context("Markdown file has no parent directory")?
+            .join(&path_part)
+    };
+    let normalized = normalize(&absolute);
+    if !normalized.starts_with(root) {
+        errors.push(format!(
+            "{file}:{line_number}: link escapes repository -> {target}"
+        ));
+        return Ok(());
+    }
+    if !normalized.exists() {
+        errors.push(format!("{file}:{line_number}: missing target -> {target}"));
+        return Ok(());
+    }
+    if !anchor.is_empty()
+        && normalized
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+    {
+        let known = if let Some(cached) = anchor_cache.get(&normalized) {
+            cached.clone()
+        } else {
+            let computed = anchors(&normalized)?;
+            anchor_cache.insert(normalized.clone(), computed.clone());
+            computed
+        };
+        if !known.contains(&anchor) {
+            errors.push(format!(
+                "{file}:{line_number}: missing anchor #{anchor} -> {target}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn smoke_native_preview(folder: &Path) -> Result<()> {
+    let folder = folder
+        .canonicalize()
+        .context("resolve native preview folder")?;
+    let temp = tempfile::Builder::new()
+        .prefix("vela-preview-")
+        .tempdir()
+        .context("create isolated preview profile")?;
+    let home = temp.path().join("profile");
+    let mut command = Command::new(folder.join("vela-native.exe"));
+    command.arg("doctor").env("VELA_HOME", &home);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().context("run vela-native.exe doctor")?;
+    if output.status.code() != Some(1) {
+        bail!(
+            "an empty profile must report unconfigured ACP and MCP, got {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    if home.exists() {
+        bail!("doctor must not initialize the user profile");
+    }
+
+    let wsl_configured =
+        std::env::var_os("VELA_WSL_CORE").is_some() || std::env::var_os("VELA_WSL_HOME").is_some();
+    let wsl_pattern = if wsl_configured {
+        r#"^WSL2: OK \(.+"wsl2":true.*\)$"#
+    } else {
+        r#"^WSL2: (OK \(.+"wsl2":true.*\)|FAILED \(.+\))$"#
+    };
+    let checks = [
+        r"^Windows 11: OK \(\d+\)$".to_owned(),
+        r"^Credential Manager: OK \(read/write/delete\)$".to_owned(),
+        r"^Job Object: OK \(kill-on-close\)$".to_owned(),
+        wsl_pattern.to_owned(),
+        r"^ACP profiles: FAILED \(unconfigured \[\]\)$".to_owned(),
+        r"^MCP profiles: FAILED \(unconfigured \[\]\)$".to_owned(),
+        r"^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$".to_owned(),
+        r"^Claude login: (OK \(logged_in\)|FAILED \((Claude ACP CLI 未配置|未确认登录，请检查该 ACP 使用的账号)\))$".to_owned(),
+        r"^Codex login: FAILED \((ACP CLI 未配置|Codex ACP 独立目录尚未初始化)\)$".to_owned(),
+    ];
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != checks.len() {
+        bail!("unexpected doctor output:\n{stdout}");
+    }
+    for (index, (line, pattern)) in lines.iter().zip(checks).enumerate() {
+        let regex = Regex::new(&pattern)?;
+        if !regex.is_match(line) {
+            bail!("unexpected doctor line {}: {line}", index + 1);
+        }
+    }
+    println!(
+        "Native preview: Windows, credential store, Job Object and read-only empty profile checks passed."
+    );
+    Ok(())
+}
+
+fn build_portable(args: Vec<String>) -> Result<()> {
+    let root = workspace_root()?;
+    let version = workspace_version()?;
+    let mut label = format!("{version}-preview.1");
+    let mut win_only = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--label" => {
+                index += 1;
+                label = args.get(index).context("--label requires a value")?.clone();
+            }
+            "--win-only" => win_only = true,
+            other => bail!("unknown build-portable argument: {other}"),
+        }
+        index += 1;
+    }
+    let label_re = RegexBuilder::new(r"^\d+\.\d+\.\d+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$")
+        .case_insensitive(true)
+        .build()?;
+    if !label_re.is_match(&label) {
+        bail!("invalid version label: {label}");
+    }
+    if !cfg!(target_os = "windows") || !cfg!(target_arch = "x86_64") {
+        bail!("build the native package on Windows x64");
+    }
+
+    let target_dir = cargo_target_dir(&root)?;
+    let wsl_candidates = [
+        root.join("target/wsl/vela-wsl"),
+        target_dir.join("wsl/vela-wsl"),
+    ];
+    let wsl = wsl_candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned();
+    if !win_only {
+        let wsl_path = wsl.as_ref().context(
+            "Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl, or pass --win-only",
+        )?;
+        let bytes = fs::read(wsl_path)?;
+        if bytes.get(..4) != Some(&[0x7f, b'E', b'L', b'F']) {
+            bail!("{} is not a Linux ELF executable", wsl_path.display());
+        }
+    }
+    if !label.starts_with(&format!("{version}-")) && label != version {
+        bail!("Version label does not match Cargo.toml version {version}");
+    }
+
+    run_cargo(
+        &root,
+        &[
+            "+nightly",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "vela",
+            "-p",
+            "vela-native",
+        ],
+    )?;
+    run_cargo(
+        &root,
+        &[
+            "+nightly",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "vela-core",
+            "--bin",
+            "vela-mcp",
+        ],
+    )?;
+    let helper = target_dir.join("release/vela-native.exe");
+    if !helper.is_file() {
+        bail!("cargo build completed without producing vela-native.exe");
+    }
+
+    let release_dir = root.join("release");
+    let name = format!("vela-{label}-win-x64");
+    let stage = release_dir.join(&name);
+    if stage.exists() {
+        if !stage.starts_with(&release_dir) {
+            bail!("refusing to clean stage outside release directory");
+        }
+        fs::remove_dir_all(&stage)?;
+    }
+    fs::create_dir_all(&stage)?;
+    fs::copy(target_dir.join("release/vela.exe"), stage.join("Vela.exe"))?;
+    fs::copy(&helper, stage.join("vela-native.exe"))?;
+    fs::copy(
+        target_dir.join("release/vela-mcp.exe"),
+        stage.join("vela-mcp.exe"),
+    )?;
+    if !win_only {
+        fs::copy(wsl.context("missing WSL core")?, stage.join("vela-wsl"))?;
+    }
+    fs::write(
+        stage.join("README.txt"),
+        format!(
+            "Vela {label} — native Windows x64{}\n\nNo Node.js, browser, Tauri or WebView2 runtime is required.\n\n  Vela.exe                 Native GPUI workspace\n  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP{}\n  vela-mcp.exe             Read-only stdio MCP server for external agents\n{}\nData: %USERPROFILE%\\.vela\\native.db and .vela\\wt\nOverride the profile with VELA_HOME.\n\nClosing the window hides Vela when the tray is available. Use Quit in the\ntray menu to exit. Managed tasks use a Windows Job Object. On restart,\ninterrupted writes and commands are never replayed automatically.\n\nMock is a simulator. The built-in kernel runs local tools unless a trusted\nJSONL model is configured. External ACP and MCP programs require verification.\n",
+            if win_only { " (Windows only)" } else { "" },
+            if win_only {
+                ""
+            } else {
+                "\n  vela-wsl                 Optional Linux x64 core for WSL2 (Ubuntu 24.04)"
+            },
+            if win_only {
+                String::new()
+            } else {
+                "From the unpacked directory in PowerShell, install the optional Linux core:\n  wsl -d Ubuntu --exec bash -c 'install -Dm755 ./vela-wsl \"$HOME/.local/bin/vela-wsl\"'\n  .\\vela-native.exe doctor\nUse Ctrl+K to select a distribution. Use Linux repository paths under /home,\nnot /mnt/c or UNC shares. Linux data is stored in ~/.vela inside that distribution.\n"
+                    .to_owned()
+            }
+        ),
+    )?;
+
+    let mut files = Vec::new();
+    collect_files(&stage, &stage, &mut files)?;
+    files.sort();
+    let mut lines = Vec::new();
+    for file in &files {
+        lines.push(format!(
+            "{}  {}",
+            sha256(&stage.join(file))?,
+            file.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    fs::write(stage.join("SHA256SUMS.txt"), lines.join("\r\n") + "\r\n")?;
+
+    let zip = release_dir.join(format!("{name}.zip"));
+    if zip.exists() {
+        fs::remove_file(&zip)?;
+    }
+    let source = stage.join("*").to_string_lossy().replace('\'', "''");
+    let destination = zip.to_string_lossy().replace('\'', "''");
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$ErrorActionPreference='Stop'; Compress-Archive -Path '{source}' -DestinationPath '{destination}' -CompressionLevel Optimal -Force"
+            ),
+        ])
+        .status()
+        .context("run PowerShell Compress-Archive")?;
+    if !status.success() {
+        bail!("PowerShell Compress-Archive failed");
+    }
+    fs::write(
+        zip.with_extension("zip.sha256"),
+        format!("{}  {name}.zip\n", sha256(&zip)?),
+    )?;
+    println!("folder: {}", stage.display());
+    println!(
+        "zip: {} ({:.1} MB)",
+        zip.display(),
+        fs::metadata(&zip)?.len() as f64 / 1024.0 / 1024.0
+    );
+    Ok(())
+}
+
+fn run_cargo(root: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("cargo")
+        .args(args)
+        .current_dir(root)
+        .status()
+        .context("run cargo")?;
+    if !status.success() {
+        bail!("cargo {} failed", args.join(" "));
+    }
+    Ok(())
+}
+
+fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, files)?;
+        } else {
+            files.push(
+                path.strip_prefix(root)
+                    .context("stage file escaped stage directory")?
+                    .to_path_buf(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(fs::read(path)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_matches_markdown_heading_rules() {
+        assert_eq!(slugify("Hello, **World**"), "hello-world");
+        assert_eq!(slugify("`Code` 标题"), "code-标题");
+    }
+
+    #[test]
+    fn normalize_removes_parent_components() {
+        assert_eq!(
+            normalize(Path::new("C:/Code/vela/docs/../README.md")),
+            PathBuf::from("C:/Code/vela/README.md")
+        );
+    }
+}
