@@ -5,17 +5,18 @@
 
 ## 1. 项目定位与技术栈锁定
 
-- **产品**：Vela — 面向个人全栈开发者的 Local-first ADE（Windows 11 原生 Rust 桌面端）。
-- **核心架构**：`apps/native`（GPUI Kit）+ `crates/vela-core`（进程内核心与归一化事件）+ `crates/vela-native`（Windows Job Object / 凭据 / 终端 helper）+ 外部 ACP Agents。
-- **锁定技术栈**：Rust Cargo workspace、GPUI Kit、SQLite（WAL）、Windows Job Object、ACP/MCP。
+- **产品**：Vela — 面向个人全栈开发者的 Local-first ADE（Windows 11 桌面端）。
+- **核心架构**：`apps/desktop`（Tauri 2 桌面壳）+ `apps/web`（React + TypeScript 界面）+ `crates/vela-core`（进程内核心与归一化事件）+ `crates/vela-native`（Windows Job Object / 凭据 / 终端 helper）+ 外部 ACP Agents。
+- **锁定技术栈**：Rust Cargo workspace、Tauri 2、React + TypeScript + Tailwind CSS + shadcn/ui + Motion、SQLite（WAL）、Windows Job Object、ACP/MCP。Node/pnpm 仅用于构建前端，不是桌面运行依赖。
 - **V0.1 明确不做**：移动端/远程 Relay、自研代码编辑器、自研多语言 LSP 引擎（统一借力 Serena MCP）、向量数据库个人记忆（坚持 Markdown-first）。
 
 ## 2. 常用命令（以仓库 `Cargo.toml` 为准）
 
 - 格式检查：`cargo +nightly fmt --all -- --check`
 - 静态检查：`cargo +nightly clippy --workspace --all-targets -- -D warnings`
-- 单元测试：`cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --workspace --locked -- --test-threads=1`
-- 原生构建：`cargo +nightly build --release --locked -p vela -p vela-native`
+- 前端检查：`pnpm --dir apps/web typecheck && pnpm --dir apps/web test && pnpm --dir apps/web build`
+- 单元测试：`cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1`
+- 桌面构建：`pnpm --dir apps/web build && cargo +nightly build --release --locked -p vela-desktop -p vela-native`
 - 便携包：`cargo +nightly run --locked -p xtask -- build-portable`
 - 文档断链：`cargo run --locked -p xtask -- check-docs-links`
 - 环境体检：`.\target\release\vela-native.exe doctor`
@@ -37,7 +38,7 @@
    - `System Prompt → 固定排序工具 Schema → 仓库 AGENTS.md` 必须保持 Append-Only 稳定前缀；动态时间与任务状态一律追加在最新 `user` 消息尾部。
 5. **UI、交互与产品规范（详见 `DESIGN.md`）**：
    - **正向设计原则（Apple HIG）**：以**宗旨、自主权、责任、熟悉度、灵活性、简约、精雕细琢、愉悦**为权衡准绳——不挡路、可回退、透明护安全、兼顾多输入与上下文、只留必要内容、不把愉悦等同于装饰。
-   - **视觉**：单侧栏可收起、无边框内联工具折叠、使用 GPUI Kit 既有原语；用留白、对齐与清晰视觉层级承载信息密度，颜色/阴影/渐变必须有功能理由；**严禁**炫技动效、紫色霓虹渐变、双重侧边栏、过度卡片化/容器套容器、塞满页面、无意义装饰小字或功能界面 Slogan。
+   - **视觉**：单侧栏可收起、无边框内联工具折叠、使用 `apps/web` 的 shadcn/ui 风格组件与主题令牌；用留白、对齐与清晰视觉层级承载信息密度，颜色/阴影/渐变必须有功能理由；**严禁**炫技动效、紫色霓虹渐变、双重侧边栏、过度卡片化/容器套容器、塞满页面、无意义装饰小字或功能界面 Slogan。
    - **交互**：复杂度留在底层、界面保持简单，高频路径直达、二级功能按需展开；操作后立即反馈，动画进出保持空间连续性且可打断；日常保持克制，关键时刻可有仪式感。
    - **文案**：说人话、一句话只表达一个意思，直给结果、后台处理尽量无感；能删 30% 就继续删，**严禁**无意义解释性文案、PRD/工程师/咨询报告腔，不向用户解释内部架构与技术实现。
    - **哲学**：功能可用只是基本要求，全产品遵循统一设计语言；Demo 尽可能使用真实交互，Onboarding 等一次性关键体验同样反复打磨；AI 负责实现，产品判断和审美决策由人主导。
@@ -45,7 +46,7 @@
    - 新增任何能力前，**必须先在 GitHub 检索现成实现**（含上游项目、fork、现有依赖与同类竞品）；有成熟可用方案就集成，确实没有才自研。
    - 引用外部项目前必须核验：许可证、最近提交与维护活跃度、Windows x64 支持、能否固定到具体提交 SHA，以及是否破坏本节其它红线。
    - 自研决定必须写入 OpenSpec 的 `design.md`：列出检索关键词、候选项目与不采用的具体原因。**禁止只写结论不写依据**。
-   - 不得以「可控性」「自己写更快」为由跳过检索；也不得为复用而引入破坏红线的依赖（如需要 Node 运行时、WebView 或常驻外进程）。
+   - 不得以「可控性」「自己写更快」为由跳过检索；也不得为复用而引入破坏红线的依赖（如需要 Node 运行时、Electron 或常驻外进程）。Tauri 2 使用 Windows 系统 WebView2 作为界面运行时，不视为违反本红线。
 
 ## 4. 按需查阅文档（Progressive Disclosure）
 

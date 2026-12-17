@@ -1,0 +1,792 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, WindowEvent,
+};
+use vela_core::{
+    bridge::Endpoint, workspace::CommitPreview, Core, Engine, Event, EvidenceEntry, McpServer,
+    McpTemplate, Repository, Task,
+};
+
+struct AppState {
+    home: PathBuf,
+    local: Arc<Core>,
+    endpoint: Mutex<Arc<Endpoint>>,
+    environment: Mutex<String>,
+    #[cfg(windows)]
+    mcp_pipe: Mutex<Option<vela_core::mcp_pipe::Server>>,
+    mcp_error: Mutex<Option<String>>,
+}
+
+impl AppState {
+    fn new(home: PathBuf) -> Result<Self> {
+        let local = Core::open(home.clone())?;
+        let endpoint = Arc::new(Endpoint::Local(local.clone()));
+        #[cfg(windows)]
+        let (mcp_pipe, mcp_error) =
+            match vela_core::mcp_pipe::Server::start(&home, endpoint.clone()) {
+                Ok(server) => (Some(server), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+        #[cfg(not(windows))]
+        let mcp_error = Some("当前平台不支持 Windows Named Pipe 写入通道".into());
+        Ok(Self {
+            home,
+            local,
+            endpoint: Mutex::new(endpoint),
+            environment: Mutex::new(String::new()),
+            #[cfg(windows)]
+            mcp_pipe: Mutex::new(mcp_pipe),
+            mcp_error: Mutex::new(mcp_error),
+        })
+    }
+
+    fn endpoint(&self) -> Arc<Endpoint> {
+        self.endpoint
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn swap(&self, name: String, endpoint: Arc<Endpoint>) {
+        if let Ok(mut current) = self.endpoint.lock() {
+            *current = endpoint.clone();
+        }
+        if let Ok(mut environment) = self.environment.lock() {
+            *environment = name;
+        }
+        #[cfg(windows)]
+        if let Ok(pipe) = self.mcp_pipe.lock() {
+            if let Some(server) = pipe.as_ref() {
+                server.switch(endpoint);
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvironmentInfo {
+    home: String,
+    environment: String,
+    distros: Vec<String>,
+    disconnected: bool,
+    mcp_error: Option<String>,
+    version: String,
+}
+
+async fn run<T, F>(app: &AppHandle, f: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<Endpoint>) -> Result<T> + Send + 'static,
+{
+    let endpoint = app.state::<AppState>().endpoint();
+    tauri::async_runtime::spawn_blocking(move || f(endpoint))
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+fn vela_environment(app: AppHandle) -> EnvironmentInfo {
+    let state = app.state::<AppState>();
+    let endpoint = state.endpoint();
+    #[cfg(windows)]
+    let distros = vela_core::bridge::distributions().unwrap_or_default();
+    #[cfg(not(windows))]
+    let distros = Vec::new();
+    EnvironmentInfo {
+        home: state.home.to_string_lossy().to_string(),
+        environment: state
+            .environment
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default(),
+        distros,
+        disconnected: endpoint.disconnected(),
+        mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
+        version: vela_core::VERSION.into(),
+    }
+}
+
+#[tauri::command]
+async fn vela_repositories(app: AppHandle) -> std::result::Result<Vec<Repository>, String> {
+    run(&app, |endpoint| endpoint.repositories()).await
+}
+
+#[tauri::command]
+async fn vela_tasks(app: AppHandle) -> std::result::Result<Vec<Task>, String> {
+    run(&app, |endpoint| endpoint.tasks()).await
+}
+
+#[tauri::command]
+async fn vela_engines(app: AppHandle) -> std::result::Result<Vec<Engine>, String> {
+    run(&app, |endpoint| endpoint.engines()).await
+}
+
+#[tauri::command]
+async fn vela_mcp_servers(app: AppHandle) -> std::result::Result<Vec<McpServer>, String> {
+    run(&app, |endpoint| endpoint.mcp_servers()).await
+}
+
+#[tauri::command]
+async fn vela_mcp_templates(app: AppHandle) -> std::result::Result<Vec<McpTemplate>, String> {
+    run(&app, |endpoint| endpoint.mcp_templates()).await
+}
+
+#[tauri::command]
+async fn vela_revision(app: AppHandle) -> std::result::Result<u64, String> {
+    run(&app, |endpoint| endpoint.revision()).await
+}
+
+#[tauri::command]
+async fn vela_register(app: AppHandle, path: String) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.register(Path::new(&path))).await
+}
+
+#[tauri::command]
+async fn vela_preview(
+    app: AppHandle,
+    repo: String,
+) -> std::result::Result<(String, String), String> {
+    run(&app, move |endpoint| endpoint.preview(&repo)).await
+}
+
+#[tauri::command]
+async fn vela_trust(app: AppHandle, repo: String, hash: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.trust(&repo, &hash)).await
+}
+
+#[tauri::command]
+async fn vela_create_task(
+    app: AppHandle,
+    repo: String,
+    title: String,
+    managed: bool,
+    engine: Option<String>,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| {
+        match engine.as_deref().filter(|value| !value.is_empty()) {
+            Some(engine) => endpoint.create_with_engine(&repo, &title, managed, Some(engine)),
+            None => endpoint.create(&repo, &title, managed),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_prompt(
+    app: AppHandle,
+    task: String,
+    text: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.prompt(&task, &text)).await
+}
+
+#[tauri::command]
+async fn vela_steer(app: AppHandle, task: String, text: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.steer(&task, &text)).await
+}
+
+#[tauri::command]
+async fn vela_queue(app: AppHandle, task: String, text: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.queue(&task, &text)).await
+}
+
+#[tauri::command]
+async fn vela_stop(app: AppHandle, task: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.stop(&task)).await
+}
+
+#[tauri::command]
+async fn vela_sleep(app: AppHandle, task: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.sleep(&task)).await
+}
+
+#[tauri::command]
+async fn vela_wake(app: AppHandle, task: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.wake(&task)).await
+}
+
+#[tauri::command]
+async fn vela_archive(app: AppHandle, task: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.archive(&task)).await
+}
+
+#[tauri::command]
+async fn vela_decide(
+    app: AppHandle,
+    request: String,
+    choice: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.decide(&request, &choice)).await
+}
+
+#[tauri::command]
+async fn vela_events(
+    app: AppHandle,
+    task: String,
+    cursor: i64,
+) -> std::result::Result<Vec<Event>, String> {
+    run(&app, move |endpoint| endpoint.events(&task, cursor)).await
+}
+
+#[tauri::command]
+async fn vela_diff(app: AppHandle, task: String) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.diff(&task)).await
+}
+
+#[tauri::command]
+async fn vela_preview_commit(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<CommitPreview, String> {
+    run(&app, move |endpoint| endpoint.preview_commit(&task)).await
+}
+
+#[tauri::command]
+async fn vela_commit(
+    app: AppHandle,
+    preview: CommitPreview,
+    message: String,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.commit(&preview, &message)).await
+}
+
+#[tauri::command]
+async fn vela_checkpoint(
+    app: AppHandle,
+    task: String,
+    restore: bool,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.checkpoint(&task, restore)).await
+}
+
+#[tauri::command]
+async fn vela_verify(
+    app: AppHandle,
+    task: String,
+    tier: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.verify(task, tier)).await
+}
+
+#[tauri::command]
+async fn vela_evidence_index(
+    app: AppHandle,
+    task: String,
+    run_id: String,
+    step: u64,
+) -> std::result::Result<Vec<EvidenceEntry>, String> {
+    run(&app, move |endpoint| {
+        endpoint.evidence_index(&task, &run_id, step)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_evidence(
+    app: AppHandle,
+    task: String,
+    run_id: String,
+    step: u64,
+    name: String,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| {
+        endpoint.evidence(&task, &run_id, step, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_repair(
+    app: AppHandle,
+    task: String,
+    run_id: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.repair(&task, &run_id)).await
+}
+
+#[tauri::command]
+async fn vela_review_action(
+    app: AppHandle,
+    task: String,
+    action: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.review_action(&task, &action)).await
+}
+
+#[tauri::command]
+async fn vela_today(app: AppHandle) -> std::result::Result<String, String> {
+    run(&app, |endpoint| endpoint.today()).await
+}
+
+#[tauri::command]
+async fn vela_memory(
+    app: AppHandle,
+    task: String,
+    project: bool,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.memory(&task, project)).await
+}
+
+#[tauri::command]
+async fn vela_memory_enabled(app: AppHandle, task: String) -> std::result::Result<bool, String> {
+    run(&app, move |endpoint| endpoint.memory_enabled(&task)).await
+}
+
+#[tauri::command]
+async fn vela_set_memory(
+    app: AppHandle,
+    task: String,
+    enabled: bool,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.set_memory(&task, enabled)).await
+}
+
+#[tauri::command]
+async fn vela_save_memory(
+    app: AppHandle,
+    task: String,
+    project: bool,
+    expected: String,
+    content: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.save_memory(&task, project, &expected, &content)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_add_engine(
+    app: AppHandle,
+    name: String,
+    command: String,
+    args: Vec<String>,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| {
+        endpoint.add_engine(&name, Path::new(&command), &args)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_probe_engine(app: AppHandle, id: String) -> std::result::Result<Engine, String> {
+    run(&app, move |endpoint| endpoint.probe_engine(&id)).await
+}
+
+#[tauri::command]
+async fn vela_remove_engine(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.remove_engine(&id)).await
+}
+
+#[tauri::command]
+async fn vela_add_mcp_template(
+    app: AppHandle,
+    preset: String,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.add_mcp_template(&preset)).await
+}
+
+#[tauri::command]
+async fn vela_probe_mcp(app: AppHandle, id: String) -> std::result::Result<McpServer, String> {
+    run(&app, move |endpoint| endpoint.probe_mcp(&id)).await
+}
+
+#[tauri::command]
+async fn vela_remove_mcp(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.remove_mcp(&id)).await
+}
+
+#[tauri::command]
+async fn vela_policies(app: AppHandle) -> std::result::Result<Vec<serde_json::Value>, String> {
+    run(&app, |endpoint| endpoint.policies()).await
+}
+
+#[tauri::command]
+async fn vela_set_policy(
+    app: AppHandle,
+    pattern: String,
+    decision: String,
+    reason: String,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| {
+        endpoint.set_policy(&pattern, &decision, &reason)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_remove_policy(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| endpoint.remove_policy(&id)).await
+}
+
+#[tauri::command]
+async fn vela_doctor(app: AppHandle) -> std::result::Result<serde_json::Value, String> {
+    let home = app.state::<AppState>().home.clone();
+    tauri::async_runtime::spawn_blocking(move || Core::doctor_report(home))
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_connect_wsl(
+    app: AppHandle,
+    distro: String,
+    install: bool,
+) -> std::result::Result<(), String> {
+    #[cfg(windows)]
+    {
+        let target = distro.clone();
+        let endpoint = tauri::async_runtime::spawn_blocking(move || -> Result<Arc<Endpoint>> {
+            if install {
+                vela_core::bridge::install_core(&target)?;
+            }
+            let endpoint = Arc::new(vela_core::bridge::connect(&target)?);
+            endpoint.tasks()?;
+            endpoint.repositories()?;
+            Ok(endpoint)
+        })
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+        app.state::<AppState>().swap(distro, endpoint);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, distro, install);
+        Err("当前平台不支持 WSL".into())
+    }
+}
+
+#[tauri::command]
+fn vela_use_local(app: AppHandle) -> std::result::Result<(), String> {
+    let state = app.state::<AppState>();
+    let endpoint = Arc::new(Endpoint::Local(state.local.clone()));
+    state.swap(String::new(), endpoint);
+    Ok(())
+}
+
+fn terminal_core(app: &AppHandle) -> std::result::Result<Arc<Core>, String> {
+    #[cfg(windows)]
+    {
+        let endpoint = app.state::<AppState>().endpoint();
+        endpoint
+            .windows()
+            .cloned()
+            .map_err(|error| format!("{error:#}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("当前平台不支持 Windows 终端".into())
+    }
+}
+
+async fn terminal_call<T, F>(app: &AppHandle, f: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<Core>) -> Result<T> + Send + 'static,
+{
+    let core = terminal_core(app)?;
+    tauri::async_runtime::spawn_blocking(move || f(core))
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_terminal_open(
+    app: AppHandle,
+    task: String,
+    rows: u16,
+    cols: u16,
+) -> std::result::Result<u32, String> {
+    terminal_call(&app, move |core| core.terminal_open(&task, rows, cols)).await
+}
+
+#[tauri::command]
+async fn vela_terminal_write(
+    app: AppHandle,
+    task: String,
+    data: String,
+) -> std::result::Result<(), String> {
+    terminal_call(&app, move |core| {
+        core.terminal_write(&task, data.as_bytes())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_terminal_snapshot(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<String, String> {
+    terminal_call(&app, move |core| core.terminal_snapshot(&task)).await
+}
+
+#[tauri::command]
+async fn vela_terminal_close(
+    app: AppHandle,
+    task: String,
+    reason: String,
+) -> std::result::Result<bool, String> {
+    terminal_call(&app, move |core| core.terminal_close(&task, &reason)).await
+}
+
+fn restore(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> Result<()> {
+    let show = MenuItem::with_id(app, "show", "打开 Vela", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 Vela", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .context("缺少 Vela 图标")?;
+    TrayIconBuilder::new()
+        .icon(icon)
+        .tooltip("Vela")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => restore(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                restore(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn setup_window(app: &tauri::App) -> Result<()> {
+    let window = app.get_webview_window("main").context("缺少主窗口")?;
+    let hide = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = hide.hide();
+        }
+    });
+    Ok(())
+}
+
+fn setup_watcher(handle: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last: Option<u64> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let revision = handle.state::<AppState>().endpoint().revision().ok();
+            if let Some(revision) = revision {
+                if last != Some(revision) {
+                    last = Some(revision);
+                    let _ = handle.emit("vela://changed", revision);
+                }
+            }
+        }
+    });
+}
+
+fn cli() -> Option<i32> {
+    if std::env::args().nth(1).as_deref() == Some("--model-fixture") {
+        return Some(if vela_core::kernel::run_model_fixture().is_err() {
+            1
+        } else {
+            0
+        });
+    }
+    if std::env::args().any(|arg| arg == "--mock-agent") {
+        if let Err(error) = vela_core::run_mock_agent() {
+            eprintln!("{error}");
+            return Some(1);
+        }
+        return Some(0);
+    }
+    if std::env::args().any(|arg| arg == "--acp-fixture") {
+        if let Err(error) = vela_core::run_fixture() {
+            eprintln!("{error}");
+            return Some(1);
+        }
+        return Some(0);
+    }
+    if std::env::args().any(|arg| arg == "--mcp-fixture") {
+        if let Err(error) = vela_core::run_mcp_fixture() {
+            eprintln!("{error}");
+            return Some(1);
+        }
+        return Some(0);
+    }
+    if std::env::args().any(|arg| arg == "--doctor-json") {
+        match vela_core::home().and_then(Core::doctor_report) {
+            Ok(report) => {
+                println!("{report}");
+                return Some(0);
+            }
+            Err(error) => {
+                eprintln!("{error:#}");
+                return Some(1);
+            }
+        }
+    }
+    if std::env::args().nth(1).as_deref() == Some("--wsl-doctor") {
+        #[cfg(windows)]
+        {
+            let result = vela_core::bridge::distributions().and_then(|distros| {
+                anyhow::ensure!(!distros.is_empty(), "未发现用户发行版");
+                for distro in distros {
+                    let status = vela_core::bridge::doctor(&distro)?;
+                    println!("{distro}: {status}");
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("{error:#}");
+                return Some(1);
+            }
+            return Some(0);
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("当前平台不支持 WSL");
+            return Some(1);
+        }
+    }
+    if let Some(index) = std::env::args().position(|arg| arg == "--probe-engine") {
+        let Some(id) = std::env::args().nth(index + 1) else {
+            eprintln!("--probe-engine requires an id");
+            return Some(1);
+        };
+        match vela_core::home().and_then(Core::open) {
+            Ok(core) => match core.probe_engine(&id) {
+                Ok(engine) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"id":engine.id,"status":engine.status,"protocol":engine.protocol,"reason":engine.reason})
+                    );
+                    return Some(if engine.status == "verified" { 0 } else { 1 });
+                }
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    return Some(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("{error:#}");
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+fn main() {
+    if let Some(code) = cli() {
+        std::process::exit(code);
+    }
+    let home = match vela_core::home() {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("Vela 无法启动：{error:#}");
+            std::process::exit(1);
+        }
+    };
+    let result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            restore(app);
+        }))
+        .invoke_handler(tauri::generate_handler![
+            vela_environment,
+            vela_repositories,
+            vela_tasks,
+            vela_engines,
+            vela_mcp_servers,
+            vela_mcp_templates,
+            vela_revision,
+            vela_register,
+            vela_preview,
+            vela_trust,
+            vela_create_task,
+            vela_prompt,
+            vela_steer,
+            vela_queue,
+            vela_stop,
+            vela_sleep,
+            vela_wake,
+            vela_archive,
+            vela_decide,
+            vela_events,
+            vela_diff,
+            vela_preview_commit,
+            vela_commit,
+            vela_checkpoint,
+            vela_verify,
+            vela_evidence_index,
+            vela_evidence,
+            vela_repair,
+            vela_review_action,
+            vela_today,
+            vela_memory,
+            vela_memory_enabled,
+            vela_set_memory,
+            vela_save_memory,
+            vela_add_engine,
+            vela_probe_engine,
+            vela_remove_engine,
+            vela_add_mcp_template,
+            vela_probe_mcp,
+            vela_remove_mcp,
+            vela_policies,
+            vela_set_policy,
+            vela_remove_policy,
+            vela_doctor,
+            vela_connect_wsl,
+            vela_use_local,
+            vela_terminal_open,
+            vela_terminal_write,
+            vela_terminal_snapshot,
+            vela_terminal_close
+        ])
+        .setup(move |app| {
+            let state =
+                AppState::new(home).map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            app.manage(state);
+            setup_window(app)?;
+            setup_tray(app)?;
+            setup_watcher(app.handle().clone());
+            Ok(())
+        })
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        eprintln!("Vela 无法启动：{error:#}");
+        std::process::exit(1);
+    }
+}

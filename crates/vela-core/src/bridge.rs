@@ -152,9 +152,14 @@ operations! {
     create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
     create_with_engine(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool, engine: Option<&str> => Option<String>; as_deref) -> String;
     add_engine(name: &str => String; borrow, command: &Path => PathBuf; borrow, args: &[String] => Vec<String>; borrow) -> String;
+    remove_engine(id: &str => String; borrow) -> ();
     probe_engine(id: &str => String; borrow) -> Engine;
     add_mcp_template(preset: &str => String; borrow) -> String;
+    remove_mcp(id: &str => String; borrow) -> ();
     probe_mcp(id: &str => String; borrow) -> McpServer;
+    policies() -> Vec<Value>;
+    set_policy(pattern: &str => String; borrow, decision: &str => String; borrow, reason: &str => String; borrow) -> String;
+    remove_policy(id: &str => String; borrow) -> ();
     prompt(task: &str => String; borrow, text: &str => String; borrow) -> ();
     prompt_from_mcp(task: &str => String; borrow, text: &str => String; borrow) -> crate::PromptDispatchResult;
     steer(task: &str => String; borrow, text: &str => String; borrow) -> ();

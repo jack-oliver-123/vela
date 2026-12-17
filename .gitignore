@@ -1,6 +1,9 @@
 /release/
 build/
 target/
+node_modules/
+dist/
+apps/desktop/gen/
 .vela.local.yaml
 *.db
 *.db-wal

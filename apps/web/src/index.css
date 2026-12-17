@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: #faf9f6;
+  --color-foreground: #1f1e1b;
+  --color-card: #ffffff;
+  --color-card-foreground: #1f1e1b;
+  --color-muted: #f2f0eb;
+  --color-muted-foreground: #6f6b62;
+  --color-subtle: #f7f5f0;
+  --color-border: #e7e3da;
+  --color-border-strong: #d8d3c8;
+  --color-primary: #24231f;
+  --color-primary-foreground: #faf9f6;
+  --color-secondary: #ffffff;
+  --color-secondary-foreground: #1f1e1b;
+  --color-accent: #f4e7ce;
+  --color-accent-foreground: #5d4414;
+  --color-amber: #c98a1b;
+  --color-amber-soft: #fbf3e2;
+  --color-amber-border: #eed9ae;
+  --color-success: #2f7a55;
+  --color-success-soft: #eaf5ee;
+  --color-danger: #b23b32;
+  --color-danger-soft: #fbeeed;
+  --color-danger-border: #f0c9c5;
+  --color-info: #36618e;
+  --color-info-soft: #edf3f9;
+  --font-sans: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", Consolas, "Courier New", monospace;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  button,
+  input,
+  textarea {
+    font: inherit;
+  }
+
+  ::selection {
+    background: #f1d7a4;
+  }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: #d8d3c8 transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: #d8d3c8;
+    border-radius: 999px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .drag-region {
+    -webkit-app-region: drag;
+  }
+}
+
+@keyframes vela-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes vela-zoom-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+[data-radix-dialog-overlay] {
+  animation: vela-fade-in 140ms ease-out;
+}
+
+[data-radix-dialog-content] {
+  animation: vela-zoom-in 160ms ease-out;
+}

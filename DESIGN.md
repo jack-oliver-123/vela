@@ -1,10 +1,10 @@
 # DESIGN.md — Vela Design System
 
-> **适用对象**：Vela 原生界面研发与 AI Coding Agent（Rust + GPUI Kit + Windows 11）。
+> **适用对象**：Vela 桌面界面研发与 AI Coding Agent（Tauri 2 + React + TypeScript + Tailwind CSS + shadcn/ui + Motion + Windows 11）。
 >
-> **参考基准**：[Apple Human Interface Guidelines — 设计原则](https://developer.apple.com/cn/design/human-interface-guidelines/design-principles)（macOS）、WWDC18 *Designing Fluid Interfaces*、WWDC23 *Animate with Springs*、WWDC25 *macOS Tahoe / Liquid Glass* 光学与几何体系，并按 Windows 11 + GPUI 桌面生产力语境落地。
+> **参考基准**：[Apple Human Interface Guidelines — 设计原则](https://developer.apple.com/cn/design/human-interface-guidelines/design-principles)（macOS）、WWDC18 *Designing Fluid Interfaces*、WWDC23 *Animate with Springs*、WWDC25 *macOS Tahoe / Liquid Glass* 光学与几何体系，并按 Windows 11 + WebView2 桌面生产力语境落地。
 >
-> **使用方式**：凡涉及页面、组件、样式、动效、文案或空态/报错态开发，必须以 Apple HIG 八大设计原则为正向准则，并严格遵循本文件的落地下限、设计令牌与禁令清单。代码令牌统一收敛于 [`apps/native/src/theme.rs`](apps/native/src/theme.rs)。
+> **使用方式**：凡涉及页面、组件、样式、动效、文案或空态/报错态开发，必须以 Apple HIG 八大设计原则为正向准则，并严格遵循本文件的落地下限、设计令牌与禁令清单。代码令牌统一收敛于 [`apps/web/src/index.css`](apps/web/src/index.css) 的 CSS 变量与 Tailwind 主题。
 
 ## 1. 设计原则与产品准则（正向引导 × 禁令）
 
@@ -82,7 +82,7 @@
 
 * **空间寻路与原生礼仪（Wayfinding & Focus Awareness）**：每个界面清晰回答 *我在哪、能去哪、这里有什么、怎么返回*（44px 一体顶栏面包屑 + 左边缘单侧栏，标签直白如 `Vela`、`Agents`、`Diff`、`Verify`）；当窗口失去系统焦点时，侧栏高亮、强调色与焦点环自动褪色收敛。
 
-* **平台语境**：Windows 11 原生 GPUI 桌面端，在 100% / 125% / 150% / 200% DPI 缩放下保持 `1px` 细线、内高光、文字与图标锐利。
+* **平台语境**：Windows 11 桌面端（Tauri 2 + WebView2 + React），在 100% / 125% / 150% / 200% DPI 缩放下保持 `1px` 细线、内高光、文字与图标锐利。
 
 * **唯一高饱和区**：中性背景与文本严格控制在暖纸白 / 暖炭黑光谱内，**仅任务状态语义色、Diff 变更标记、焦点光晕与待审批卡片允许出现彩色**。
 
@@ -90,7 +90,7 @@
 
 ## 2. 色彩、材质与光学层次（Light Mode First，含 Dark Mode）
 
-所有颜色由 `apps/native/src/theme.rs` 的浅色语义常量定义，并经 `rgb(TOKEN)` 自动映射到深色模式（`DARK`）；业务代码严禁散写裸色号。
+所有颜色由 `apps/web/src/index.css` 的 Tailwind `@theme` 语义变量定义；业务代码优先使用 `bg-background`、`text-foreground`、`border-border` 等主题类，避免散写裸色号。
 
 ### 2.1 内容层与功能层（Content vs. Floating Materials）
 
@@ -174,13 +174,13 @@
     2. **`elevation::floating()`**（`0 4px 16px` + 内高光）：悬浮输入框、Diff 批注胶囊、Popover——**不叠加 `scrim()`**，保持工作流连续（*separate to keep flow*）。
     3. **`elevation::modal()` + `scrim()`**（`0 12px 32px -4px` + `0 2px 8px` + 内高光）：模态弹层与命令面板——压暗背景聚焦当前决策（*dim to focus*）。
 
-## 5. Apple 流体动效体系与核心组件约定（GPUI Kit）
+## 5. Apple 流体动效体系与核心组件约定（React + Motion）
 
 ### 5.1 物理弹簧动效体系（WWDC18 + WWDC23 *Animate with Springs*）
 
 放弃僵硬的固定时长线性/单一 `ease-out` 思维；桌面交互默认以 **Apple 物理弹簧双参数模型（`duration` 感知收敛时长 + `bounce` 弹性系数）** 建模，并针对桌面生产力保持克制精准：
 
-| 预设档位（`theme::motion`） | 参数基准 | 物理特征 | 适用场景 |
+| 预设档位（Motion transition） | 参数基准 | 物理特征 | 适用场景 |
 | ----- | ----- | ----- | ----- |
 | **`smooth`**（默认主力） | `duration: 0.30–0.40s`<br>`bounce: 0.0`（临界阻尼） | 零过冲、丝滑减速落位 | 侧栏收展、面板/视图切换、工具折叠手风琴展开、弹窗与命令面板进出 |
 | **`snappy`**（轻触感交互） | `duration: 0.22–0.30s`<br>`bounce: 0.12–0.15` | 极轻微、几乎不可察觉的物理回弹 | 分段控件滑块切换、开关、悬浮审查胶囊弹出、箭头旋转与按下回弹 |
@@ -195,9 +195,9 @@
 
 * **严格禁区**：弹簧动效只用于真实交互反馈与空间过渡；**严禁**高弹跳（`bounce > 0.2`）卡通回弹、无交互触发的自嗨装饰动画、视差滚动与营销页炫技特效。
 
-### 5.2 核心组件 macOS 级工艺约定（GPUI Kit）
+### 5.2 核心组件 macOS 级工艺约定（React + shadcn/ui）
 
-* **基础库原则**：全部复用 GPUI Kit 既有原语与 `apps/native/src/theme.rs` 令牌；图标保持 `stroke-width: 1.5` 与光学居中对齐。
+* **基础库原则**：全部复用 `apps/web/src/components/ui` 的 shadcn/ui 风格组件与 `apps/web/src/index.css` 令牌；图标使用 `lucide-react` 并保持 `stroke-width: 1.5` 与光学居中对齐。
 
 * **统一 44px 无边框顶栏（Wayfinding）**：左起侧栏折叠按钮 + 语义面包屑（如 `Agents / <repo> / <branch>`，可一键回退），右侧收拢上下文动作、命令入口（`kbd_chip`）与原生窗口控制键；内容滚到下方时呈现柔化滚动边缘过渡。
 
@@ -215,12 +215,12 @@
 
 ### Do（必须做到）
 
-* 全部颜色、字号、圆角、间距、阴影、内高光与弹簧参数统一从 `apps/native/src/theme.rs` 取用，优先复用 GPUI Kit 既有原语。
+* 全部颜色、字号、圆角、间距、阴影、内高光与弹簧参数统一从 `apps/web/src/index.css` 的 CSS 变量与 Tailwind 主题取用，优先复用 `apps/web/src/components/ui` 既有组件。
 * 嵌套容器严格遵守同心圆角公式 `R_inner = max(R_outer - padding, 0)`；所有可点击控件同时配置 `.hover(...)` 与 `.active(...)`（pointer-down 即时反馈）。
 * 交互过渡使用可打断的 `smooth` / `snappy` 弹簧模型，并为系统「减弱动态」提供纯不透明度 cross-fade 降级。
 * 界面文案只保留当前决策所需信息（标题、已选项、异常标记），删除冗余解释性段落；四类反馈（状态 / 完成 / 警告 / 错误）以平实中文与对应语义色清晰区分。
-* 长对话流必用 `uniform_list`，大文件 Diff（`> 2000` 行）默认折叠保护 60fps；无待审批任务时直接隐藏 `NEEDS YOU` 区块。
-* 界面改动须运行 `gpui_kit::test` 无头用例回归，并在真实 Windows DPI 下逐屏核对光学对齐、材质层次、动效手感与文案密度。
+* 长对话流使用虚拟列表或分页投影，大文件 Diff（`> 2000` 行）默认折叠保护 60fps；无待审批任务时直接隐藏 `NEEDS YOU` 区块。
+* 界面改动须运行 `pnpm --dir apps/web typecheck`、`pnpm --dir apps/web test` 与 `pnpm --dir apps/web build`，并在真实 Windows DPI 下逐屏核对光学对齐、材质层次、动效手感与文案密度。
 
 ### Don't（严禁出现）
 
