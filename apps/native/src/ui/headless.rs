@@ -751,3 +751,347 @@ fn headless_projects_interrupt_and_compacted_events_without_duplicates(cx: &mut 
         });
     });
 }
+
+#[gpui_kit::test]
+fn chat_keeps_780px_centered_lane_and_collapsible_sidebar(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.event(
+        "message.delta",
+        json!({"role":"user","chunk":"检查阅读宽度与侧边栏收起","turnId":"t-lane"}),
+    );
+    fixture.event(
+        "message.delta",
+        json!({"role":"agent","chunk":"对话阅读区严格居中并限制在 780px。","turnId":"t-lane"}),
+    );
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Vela, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let sidebar = window.find("sidebar-root").bounds();
+        assert_eq!(sidebar.size.width, px(220.));
+        let lane = window.find("chat-lane").bounds();
+        assert!(lane.size.width <= px(780.5), "阅读泳道超宽：{lane:?}");
+        let canvas_left = sidebar.right();
+        let canvas_right = window.bounds().size.width;
+        let left_margin = lane.left() - canvas_left;
+        let right_margin = canvas_right - lane.right();
+        assert!(
+            (left_margin - right_margin).abs() <= px(2.),
+            "对话泳道未居中：left={left_margin:?}, right={right_margin:?}"
+        );
+
+        window.click("toggle-sidebar-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-root").is_none());
+
+        window.click("toggle-sidebar-btn", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-root").visible());
+
+        window.click("sidebar-home", cx);
+        window.render_frame(cx);
+        assert!(window.find("send").visible());
+        app.read_with(cx, |app, _| {
+            assert!(app.selected_task.is_none());
+            assert!(app.screen == Screen::Vela);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn focus_pins_composer_at_bottom_and_navigates_back_to_agents(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    for index in 0..35 {
+        fixture.event(
+            "message.delta",
+            json!({
+                "role": if index % 2 == 0 { "user" } else { "agent" },
+                "chunk": format!("第 {index} 条长对话记录，用于验证 Focus 左栏底部输入框不会随消息滚出视口。"),
+                "turnId": format!("turn-{index}")
+            }),
+        );
+    }
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Focus, 1);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let composer = window.find("focus-composer").bounds();
+        let win = window.bounds().size;
+        assert!(
+            composer.right() <= px(441.),
+            "Focus 输入区应留在左侧栏内：{composer:?}"
+        );
+        assert!(
+            composer.bottom() <= win.height + px(1.) && composer.top() > win.height / 2.,
+            "Focus 输入区应固定在左栏底部：{composer:?}, window={win:?}"
+        );
+        assert!(
+            !texts(window).iter().any(|item| item.text() == ":0"),
+            "未分配端口时不应显示 :0 占位徽章"
+        );
+
+        window.click("back-agents", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-root").visible());
+        app.read_with(cx, |app, _| {
+            assert!(app.screen == Screen::Agents);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn overlay_command_palette_opens_centered_and_dismisses(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let (_, mut visual) = fixture.open_screen(cx, Screen::Agents, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("overlay-card").is_none());
+        window.click("commands", cx);
+        window.render_frame(cx);
+        let card = window.find("overlay-card").bounds();
+        let win = window.bounds().size;
+        let center_dx = ((card.left() + card.right()) / 2. - win.width / 2.).abs();
+        assert!(center_dx <= px(2.), "弹层未水平居中：{card:?}");
+
+        window.click("overlay-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("overlay-card").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn tool_disclosure_row_expands_and_collapses_on_click(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.event(
+        "tool.call",
+        json!({"callId":"call-read-1","summaryLabel":"读取 DESIGN.md"}),
+    );
+    fixture.event(
+        "tool.result",
+        json!({"callId":"call-read-1","status":"completed","durationMs":38}),
+    );
+
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Vela, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("tool-row-call-read-1").visible());
+        assert!(window.try_find("tool-detail-panel-call-read-1").is_none());
+        app.read_with(cx, |app, _| {
+            assert!(!app.is_tool_expanded("call-read-1"));
+        });
+
+        window.click("tool-row-call-read-1", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("tool-detail-panel-call-read-1").visible(),
+            "点击工具折叠行后应在首帧立即可见详情"
+        );
+        app.read_with(cx, |app, _| {
+            assert!(app.is_tool_expanded("call-read-1"));
+        });
+
+        window.click("tool-row-call-read-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tool-detail-panel-call-read-1").is_none());
+        app.read_with(cx, |app, _| {
+            assert!(!app.is_tool_expanded("call-read-1"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn segmented_control_and_focus_tabs_switch_smoothly(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Vela, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("segment-Vela").visible());
+        assert!(window.find("segment-Agents").visible());
+
+        window.click("segment-Agents", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-root").visible());
+        app.read_with(cx, |app, _| {
+            assert!(app.screen == Screen::Agents);
+            assert!(app.screen_anim_gen > 0);
+        });
+
+        window.click("segment-Vela", cx);
+        window.render_frame(cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.screen == Screen::Vela);
+        });
+    });
+
+    app.update(cx, |app, cx| {
+        app.screen = Screen::Focus;
+        app.right_tab = 0;
+        cx.notify();
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("tab-Diff").visible());
+        assert!(window.find("tab-Verify").visible());
+        assert!(window.find("tab-Shell").visible());
+
+        window.click("tab-Verify", cx);
+        window.render_frame(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.right_tab, 1);
+            assert!(app.tab_anim_gen > 0);
+        });
+
+        window.click("tab-Shell", cx);
+        window.render_frame(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.right_tab, 2);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn overlay_dismisses_via_immediate_escape_and_scrim_click(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Agents, 0);
+    visual.update(|window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+
+        // 打开命令面板后无需点击内部元素，直接按 Esc 即可立即关闭
+        window.click("commands", cx);
+        window.render_frame(cx);
+        assert!(window.find("overlay-card").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("overlay-card").is_none(),
+            "打开命令面板后直接按 Esc 应立即关闭弹层"
+        );
+        app.read_with(cx, |app, _| assert!(!app.show_commands));
+
+        // 再次打开后点击背景遮罩边缘（避开居中卡片）应立即关闭
+        window.click("commands", cx);
+        window.render_frame(cx);
+        assert!(window.find("overlay-card").visible());
+        window.click_at("overlay-backdrop", point(px(16.), px(16.)), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("overlay-card").is_none(),
+            "点击遮罩背景应关闭弹层"
+        );
+        app.read_with(cx, |app, _| assert!(!app.show_commands));
+
+        // 新建任务弹层同样支持直接按 Esc 关闭
+        window.click("new", cx);
+        window.render_frame(cx);
+        assert!(window.find("overlay-card").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("overlay-card").is_none());
+        app.read_with(cx, |app, _| assert!(!app.show_new_task));
+    });
+}
+
+#[gpui_kit::test]
+fn diff_review_pill_appears_and_dispatches_staged_comments(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let (app, mut visual) = fixture.open_screen(cx, Screen::Focus, 1);
+    app.update(cx, |app, cx| {
+        app.right_tab = 0;
+        app.diff_seq = 0;
+        cx.notify();
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("send-comments").is_none(),
+            "无暂存批注时不应浮出 Diff 审查胶囊"
+        );
+    });
+
+    app.update(cx, |app, cx| {
+        app.draft.comments.push(super::Comment {
+            path: "src/lib.rs".into(),
+            line: 42,
+            text: "这里改用语义令牌".into(),
+        });
+        cx.notify();
+    });
+
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let pill = window.find("send-comments");
+        assert!(pill.visible(), "暂存批注后应浮出底部 Diff 审查胶囊");
+        let bounds = pill.bounds();
+        let right_pane_left = px(440.);
+        let right_pane_center = (right_pane_left + window.bounds().size.width) / 2.;
+        let pill_center = (bounds.left() + bounds.right()) / 2.;
+        assert!(
+            bounds.left() > right_pane_left,
+            "Diff 审查胶囊应浮于右侧面板内：{bounds:?}"
+        );
+        assert!(
+            (pill_center - right_pane_center).abs() <= px(2.),
+            "Diff 审查胶囊应在右侧面板水平居中：pill={pill_center:?}, pane={right_pane_center:?}"
+        );
+
+        // 点击胶囊应触发 send_comments -> core.prompt（无需外部进程即可验证交互链路）
+        window.click("send-comments", cx);
+        window.render_frame(cx);
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.error.contains("引擎不存在：mock"),
+                "点击审查胶囊应触发 send_comments，实际 error={:?}",
+                app.error
+            );
+        });
+    });
+
+    // 清空暂存批注后，审查胶囊应立即收起
+    app.update(cx, |app, cx| {
+        app.draft.comments.clear();
+        cx.notify();
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("send-comments").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn window_activation_and_reduce_motion_sync_theme_tokens(cx: &mut TestAppContext) {
+    use crate::theme::{
+        accent_muted, chrome_fg, focus_halo, is_window_active, motion, rgb, selection_bg,
+        ACTIVE_SURFACE, AMBER, INK, REDUCE_MOTION, SECONDARY,
+    };
+
+    let fixture = Fixture::new(cx);
+    let (_, mut visual) = fixture.open_screen(cx, Screen::Agents, 0);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        // 未激活窗口时自动褪色：焦点环隐去、强调色降饱和、顶栏前景色退让
+        assert!(!window.is_window_active());
+        assert!(!is_window_active());
+        assert!(focus_halo().is_empty());
+        assert_eq!(chrome_fg(INK), rgb(SECONDARY));
+        assert_ne!(accent_muted(AMBER), rgb(AMBER));
+        assert_ne!(selection_bg(), rgb(ACTIVE_SURFACE));
+
+        window.activate_window();
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.is_window_active());
+        assert!(is_window_active());
+        assert!(!focus_halo().is_empty());
+        assert_eq!(chrome_fg(INK), rgb(INK));
+        assert_eq!(accent_muted(AMBER), rgb(AMBER));
+        assert_eq!(selection_bg(), rgb(ACTIVE_SURFACE));
+
+        // 减弱动态降级：弹簧动画收敛为 150ms 无过冲淡化
+        REDUCE_MOTION.set(true);
+        assert_eq!(motion::smooth_anim().duration, motion::REDUCE_FADE);
+        assert_eq!(motion::snappy_anim().duration, motion::REDUCE_FADE);
+        assert!(motion::snappy(0.5) <= 1.0);
+        REDUCE_MOTION.set(false);
+    });
+}
