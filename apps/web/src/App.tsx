@@ -43,8 +43,22 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
   const [todayText, setTodayText] = useState('');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(true);
+  const [dark, setDark] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+  }, [dark]);
+
+  useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 1099px)');
+    const collapse = () => {
+      if (narrow.matches) setSidebarCollapsed(true);
+    };
+    narrow.addEventListener('change', collapse);
+    return () => narrow.removeEventListener('change', collapse);
+  }, []);
+
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const transcriptRef = useRef(transcript);
@@ -183,10 +197,12 @@ export default function App() {
     [refreshAll],
   );
 
-  const register = (path: string) =>
+  const register = (path: string, onRegistered: () => void) =>
     run(async () => {
       const id = await api.register(path);
+      if (id !== selectedRepoRef.current) setPreview(null);
       setSelectedRepoId(id);
+      onRegistered();
     });
 
   const trust = () => {
@@ -208,7 +224,7 @@ export default function App() {
         setSelectedTaskId(id);
         await api.prompt(id, text);
       },
-      () => setReviewOpen(true),
+      () => setReviewOpen(false),
     );
   };
 
@@ -218,81 +234,102 @@ export default function App() {
       setTodayOpen(true);
     });
 
+  const openProject = (id: string | null) => {
+    if (id !== selectedRepoId) {
+      setPreview(null);
+      setSelectedRepoId(id);
+    }
+    setSelectedTaskId(null);
+  };
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-background text-foreground">
       <Sidebar
         env={env}
         repos={repos}
         tasks={tasks}
-        selectedTaskId={selectedTaskId}
+        selectedRepoId={selectedRepoId}
+        dark={dark}
+        onTheme={() => setDark((value) => !value)}
         collapsed={sidebarCollapsed}
-        onToggle={() => setSidebarCollapsed((value) => !value)}
-        onSelectTask={(id) => setSelectedTaskId(id)}
+        onToggle={() => {
+          if (sidebarCollapsed && window.innerWidth < 1100) setReviewOpen(false);
+          setSidebarCollapsed((value) => !value);
+        }}
+        onHome={openProject}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
 
-      {selectedTask ? (
-        <>
-          <ChatView
-            task={selectedTask}
-            transcript={transcript}
-            busy={busy}
-            reviewOpen={reviewOpen}
-            onSend={(text, mode) =>
-              run(() =>
-                mode === 'prompt'
-                  ? api.prompt(selectedTask.id, text)
-                  : mode === 'steer'
-                    ? api.steer(selectedTask.id, text)
-                    : api.queue(selectedTask.id, text),
-              )
-            }
-            onStop={() => run(() => api.stop(selectedTask.id))}
-            onSleep={() => run(() => api.sleep(selectedTask.id))}
-            onWake={() => run(() => api.wake(selectedTask.id))}
-            onArchive={() =>
-              run(
-                () => api.archive(selectedTask.id),
-                () => setSelectedTaskId(null),
-              )
-            }
-            onDecide={(request, choice) =>
-              run(() => api.decide(request, choice))
-            }
-            onToggleReview={() => setReviewOpen((value) => !value)}
-          />
-          {reviewOpen && (
-            <ReviewView
+      <main className="workspace">
+        {selectedTask ? (
+          <>
+            <ChatView
+              onBack={() => openProject(selectedTask.repo)}
               task={selectedTask}
               transcript={transcript}
-              onChanged={() => {
-                refreshAll();
+              busy={busy}
+              reviewOpen={reviewOpen}
+              onSend={(text, mode) =>
+                run(() =>
+                  mode === 'prompt'
+                    ? api.prompt(selectedTask.id, text)
+                    : mode === 'steer'
+                      ? api.steer(selectedTask.id, text)
+                      : api.queue(selectedTask.id, text),
+                )
+              }
+              onStop={() => run(() => api.stop(selectedTask.id))}
+              onSleep={() => run(() => api.sleep(selectedTask.id))}
+              onWake={() => run(() => api.wake(selectedTask.id))}
+              onArchive={() =>
+                run(
+                  () => api.archive(selectedTask.id),
+                  () => setSelectedTaskId(null),
+                )
+              }
+              onDecide={(request, choice) =>
+                run(() => api.decide(request, choice))
+              }
+              onToggleReview={() => {
+                if (!reviewOpen && window.innerWidth < 1100) setSidebarCollapsed(true);
+                setReviewOpen((value) => !value);
               }}
-              onError={setError}
             />
-          )}
-        </>
-      ) : selectedTaskId ? (
-        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          正在载入会话…
-        </div>
-      ) : (
-        <HomeView
-          repos={repos}
-          engines={engines}
-          selectedRepoId={selectedRepoId}
-          selectedEngineId={selectedEngineId}
-          preview={preview}
-          busy={busy}
-          error={error}
-          onSelectRepo={setSelectedRepoId}
-          onSelectEngine={setSelectedEngineId}
-          onRegister={register}
-          onTrust={trust}
-          onCreate={createTask}
-        />
-      )}
+            {reviewOpen && (
+              <ReviewView
+                task={selectedTask}
+                transcript={transcript}
+                onChanged={() => {
+                  refreshAll();
+                }}
+                onError={setError}
+              />
+            )}
+          </>
+        ) : selectedTaskId ? (
+          <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+            正在载入会话…
+          </div>
+        ) : (
+          <HomeView
+            key={selectedRepoId}
+            repos={repos}
+            engines={engines}
+            selectedRepoId={selectedRepoId}
+            selectedEngineId={selectedEngineId}
+            preview={preview}
+            busy={busy}
+            tasks={tasks.filter((task) => task.repo === selectedRepoId)}
+            onOpen={setSelectedTaskId}
+            environment={env?.environment ? 'WSL · ' + env.environment : 'Windows 本地'}
+            onSelectEngine={setSelectedEngineId}
+            onRegister={register}
+            onTrust={trust}
+            onCreate={createTask}
+          />
+        )}
+      </main>
 
       <SettingsDialog
         open={settingsOpen}
@@ -320,14 +357,15 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {error && selectedTask && (
+      {error && (
         <div className="pointer-events-none fixed bottom-4 right-4 z-40 max-w-[420px]">
           <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
-            <span className="break-words">{error}</span>
+            <span role="alert" className="break-words">{error}</span>
             <Button
               size="icon"
               variant="ghost"
-              className="h-5 w-5 shrink-0 text-danger"
+              aria-label="关闭错误提示"
+              className="size-6 shrink-0 text-danger"
               onClick={() => setError('')}
             >
               <X size={12} />

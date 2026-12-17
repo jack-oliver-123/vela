@@ -4,23 +4,23 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import { cn } from '../../lib/utils';
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] text-sm font-medium transition-[background-color,color,border-color,transform] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#b88a3d]/35 disabled:pointer-events-none disabled:opacity-45 active:scale-[0.98]',
+  'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] text-sm font-medium transition-[background-color,color,border-color,scale] duration-150 ease-press select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/35 disabled:pointer-events-none disabled:opacity-45',
   {
     variants: {
       variant: {
-        default: 'bg-primary text-primary-foreground hover:bg-[#34322d]',
+        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
         secondary:
           'border border-border bg-card text-foreground hover:bg-subtle hover:border-border-strong',
         ghost: 'text-muted-foreground hover:bg-muted hover:text-foreground',
-        outline: 'border border-border-strong bg-transparent text-foreground hover:bg-subtle',
-        destructive: 'bg-danger text-white hover:bg-[#9c3028]',
-        soft: 'bg-muted text-foreground hover:bg-[#eae6dd]',
+        outline: 'border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted',
+        destructive: 'bg-danger text-card hover:bg-danger/90',
+        soft: 'bg-muted text-foreground hover:bg-active',
       },
       size: {
         default: 'h-9 px-3.5',
-        sm: 'h-7 px-2.5 text-xs',
+        sm: 'h-8 px-2.5 text-xs',
         lg: 'h-10 px-4',
-        icon: 'h-8 w-8 p-0',
+        icon: 'size-8 shrink-0 p-0',
       },
     },
     defaultVariants: {

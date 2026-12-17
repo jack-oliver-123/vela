@@ -106,13 +106,13 @@ export function SettingsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-rows-[auto_1fr]">
+      <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]">
         <DialogHeader>
           <DialogTitle>设置</DialogTitle>
-          <DialogDescription>引擎、MCP、审批策略、记忆与环境。</DialogDescription>
+          <DialogDescription className="sr-only">引擎、MCP、审批策略、记忆与环境。</DialogDescription>
         </DialogHeader>
         <Tabs defaultValue="engines" className="flex min-h-0 flex-col">
-          <TabsList className="self-start">
+          <TabsList className="mb-1 self-start">
             <TabsTrigger value="engines">引擎</TabsTrigger>
             <TabsTrigger value="mcp">MCP</TabsTrigger>
             <TabsTrigger value="policies">审批策略</TabsTrigger>
@@ -122,9 +122,9 @@ export function SettingsDialog({
           </TabsList>
 
           <TabsContent value="engines" className="scrollbar-thin overflow-auto">
-            <div className="space-y-2">
+            <div className="flex flex-col divide-y divide-border">
               {engines.map((engine) => (
-                <div key={engine.id} className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
+                <div key={engine.id} className="py-4 pr-2 text-sm">
                   <div className="flex items-center gap-2">
                     <span className="font-medium">{engine.name}</span>
                     <Badge variant={statusVariant(engine.status)}>{engine.status}</Badge>

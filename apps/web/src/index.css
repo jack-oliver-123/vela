@@ -1,22 +1,22 @@
 @import "tailwindcss";
 
 @theme {
-  --color-background: #faf9f6;
+  --color-background: #f7f7f5;
   --color-foreground: #1f1e1b;
   --color-card: #ffffff;
   --color-card-foreground: #1f1e1b;
-  --color-muted: #f2f0eb;
+  --color-muted: #f2f1ee;
   --color-muted-foreground: #6f6b62;
-  --color-subtle: #f7f5f0;
-  --color-border: #e7e3da;
-  --color-border-strong: #d8d3c8;
+  --color-subtle: #f7f7f5;
+  --color-border: #e8e7e3;
+  --color-border-strong: #d9d8d3;
   --color-primary: #24231f;
   --color-primary-foreground: #faf9f6;
   --color-secondary: #ffffff;
   --color-secondary-foreground: #1f1e1b;
   --color-accent: #f4e7ce;
   --color-accent-foreground: #5d4414;
-  --color-amber: #c98a1b;
+  --color-amber: #915509;
   --color-amber-soft: #fbf3e2;
   --color-amber-border: #eed9ae;
   --color-success: #2f7a55;
@@ -26,12 +26,48 @@
   --color-danger-border: #f0c9c5;
   --color-info: #36618e;
   --color-info-soft: #edf3f9;
-  --font-sans: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", Consolas, "Courier New", monospace;
-  --radius-sm: 6px;
+  --radius-sm: 8px;
+  --color-active: #eceae6;
+  --color-focus: #b88a3d;
+  --shadow-panel: 0 8px 28px -10px rgb(40 35 25 / 12%), 0 2px 5px rgb(40 35 25 / 4%);
+  --ease-press: cubic-bezier(0.23, 1, 0.32, 1);
   --radius-md: 10px;
   --radius-lg: 14px;
   --radius-xl: 18px;
+}
+
+.dark {
+  color-scheme: dark;
+  --color-background: #131312;
+  --color-card: #1a1918;
+  --color-foreground: #f2f1ee;
+  --color-card-foreground: #f2f1ee;
+  --color-muted: #2f2d2a;
+  --color-subtle: #22211f;
+  --color-active: #3a3733;
+  --color-muted-foreground: #afaca5;
+  --color-border: #373531;
+  --color-border-strong: #524e48;
+  --color-primary: #f2f1ee;
+  --color-primary-foreground: #1a1918;
+  --color-secondary: #22211f;
+  --color-secondary-foreground: #f2f1ee;
+  --color-amber: #f5b765;
+  --color-amber-soft: #3d311e;
+  --color-amber-border: #7a5c2e;
+  --color-focus: #f5b765;
+  --color-accent: #3d311e;
+  --color-accent-foreground: #f6cc93;
+  --color-success: #72d6ab;
+  --color-success-soft: #19352c;
+  --color-danger: #ff98a9;
+  --color-danger-soft: #402329;
+  --color-danger-border: #6b373e;
+  --color-info: #71d6e4;
+  --color-info-soft: #1b353b;
+  --shadow-panel: 0 8px 28px -10px rgb(0 0 0 / 35%), inset 0 1px rgb(255 255 255 / 5%);
 }
 
 @layer base {
@@ -58,14 +94,15 @@
   }
 
   ::selection {
-    background: #f1d7a4;
+    background: var(--color-accent);
+    color: var(--color-accent-foreground);
   }
 }
 
 @layer utilities {
   .scrollbar-thin {
     scrollbar-width: thin;
-    scrollbar-color: #d8d3c8 transparent;
+    scrollbar-color: var(--color-border-strong) transparent;
   }
 
   .scrollbar-thin::-webkit-scrollbar {
@@ -74,7 +111,7 @@
   }
 
   .scrollbar-thin::-webkit-scrollbar-thumb {
-    background: #d8d3c8;
+    background: var(--color-border-strong);
     border-radius: 999px;
   }
 
@@ -87,30 +124,89 @@
   }
 }
 
-@keyframes vela-fade-in {
-  from {
-    opacity: 0;
+@layer base {
+  .lucide { stroke-width: 1.5; flex-shrink: 0; }
+  button:enabled, select { cursor: pointer; }
+  button {
+    transition: background-color 120ms ease, scale 140ms var(--ease-press);
   }
-  to {
-    opacity: 1;
+  :is(button, summary, select):focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
   }
-}
-
-@keyframes vela-zoom-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+  @media (prefers-reduced-motion: no-preference) {
+    button:active:not(:focus-visible):enabled { scale: .97; }
+    .task-line:active:not(:focus-visible):enabled { scale: .995; }
   }
 }
 
-[data-radix-dialog-overlay] {
-  animation: vela-fade-in 140ms ease-out;
+@layer components {
+  .workspace {
+    @apply my-2 mr-2 flex min-w-0 flex-1 overflow-hidden rounded-lg border border-border bg-card;
+    container-type: inline-size;
+  }
+  .project-body, .project-dock {
+    @apply mx-auto w-full max-w-[840px] px-8;
+  }
+  .project-body { padding-block: clamp(24px, 7vh, 80px) 24px; }
+  .project-setup { @apply flex min-h-full max-w-[660px] flex-col justify-center pb-[14vh]; }
+  .project-dock { @apply pt-3 pb-7; }
+  .project-icon {
+    @apply grid size-14 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground;
+  }
+  .task-line {
+    @apply grid w-full items-center gap-4 border-b border-border px-2 py-4 text-left hover:bg-subtle;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 26%) 60px 72px auto;
+  }
+  @container (max-width: 660px) {
+    .project-body, .project-dock { @apply px-5; }
+    .task-line {
+      @apply gap-2;
+      grid-template-columns: auto minmax(0, 1fr) 60px 72px auto;
+    }
+    .task-line .task-branch { display: none; }
+  }
+  @media (max-height: 660px) {
+    .project-body { padding-top: 16px; }
+    .project-dock { @apply pb-4; }
+  }
+  .composer {
+    @apply rounded-xl border border-border-strong bg-subtle shadow-panel;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .composer:focus-within {
+    @apply border-focus/70 ring-2 ring-focus/10;
+  }
+  .composer textarea {
+    field-sizing: content;
+    max-height: 28vh;
+    overflow-y: auto;
+  }
+  .picker {
+    @apply relative flex items-center rounded-sm text-xs text-muted-foreground hover:bg-muted hover:text-foreground;
+  }
+  .picker option { @apply bg-card text-foreground; }
+  .picker select {
+    @apply h-8 max-w-44 appearance-none truncate rounded-sm bg-transparent pr-6 pl-7;
+  }
+  .picker svg {
+    @apply pointer-events-none absolute left-2 size-3.5;
+  }
+  .picker svg:last-child {
+    @apply right-1.5 left-auto size-3;
+  }
 }
 
-[data-radix-dialog-content] {
-  animation: vela-zoom-in 160ms ease-out;
+[data-radix-dialog-content], [data-radix-dialog-overlay] {
+  transition: opacity 150ms ease, scale 200ms var(--ease-press);
+  @starting-style { opacity: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-radix-dialog-content] {
+    @starting-style { scale: .98; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin { animation: none; }
+  summary svg { transition: none; }
 }

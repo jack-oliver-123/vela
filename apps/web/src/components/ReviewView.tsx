@@ -1,3 +1,4 @@
+import { motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -29,7 +30,7 @@ function DiffView({ diff }: { diff: string }) {
   const lines = useMemo(() => parseDiff(diff), [diff]);
   const visible = lines.length > 2000 && !expanded ? lines.slice(0, 400) : lines;
   return (
-    <div className="scrollbar-thin min-h-0 flex-1 overflow-auto rounded-[var(--radius-md)] border border-border bg-card">
+    <div className="scrollbar-thin min-h-24 flex-1 overflow-auto rounded-[var(--radius-md)] border border-border bg-card">
       {diff.trim() === '' ? (
         <div className="p-6 text-center text-xs text-muted-foreground">当前没有未提交改动。</div>
       ) : (
@@ -39,16 +40,16 @@ function DiffView({ diff }: { diff: string }) {
               key={index}
               className={cn(
                 'flex whitespace-pre',
-                line.kind === '+' && 'bg-[#edf7f0] text-[#24613f]',
-                line.kind === '-' && 'bg-[#fbeeed] text-[#8f2f28]',
+                line.kind === '+' && 'bg-success-soft text-success',
+                line.kind === '-' && 'bg-danger-soft text-danger',
                 line.kind === '@' && 'bg-info-soft text-info',
                 line.kind === 'file' && 'border-t border-border bg-subtle py-0.5 text-muted-foreground first:border-t-0',
               )}
             >
-              <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
+              <span className="min-w-8 shrink-0 select-none pr-2 text-right text-muted-foreground">
                 {line.old ?? ''}
               </span>
-              <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
+              <span className="min-w-8 shrink-0 select-none pr-2 text-right text-muted-foreground">
                 {line.new ?? ''}
               </span>
               <span className="pr-4">{line.text}</span>
@@ -152,16 +153,21 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
   };
 
   return (
-    <aside className="flex w-[440px] shrink-0 flex-col border-l border-border bg-background">
+    <motion.aside
+      initial={{ opacity: 0, x: 12 }}
+      animate={{ opacity: 1, x: 0 }}
+      transition={{ type: 'spring', duration: 0.32, bounce: 0 }}
+      className="flex w-[clamp(340px,34vw,520px)] shrink-0 flex-col border-l border-border bg-background"
+    >
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
-        <div className="flex h-12 shrink-0 items-center border-b border-border px-3">
+        <div className="flex h-11 shrink-0 items-center px-3">
           <TabsList>
             <TabsTrigger value="review">审查</TabsTrigger>
             <TabsTrigger value="verify">验收</TabsTrigger>
             <TabsTrigger value="terminal">终端</TabsTrigger>
           </TabsList>
         </div>
-        <TabsContent value="review" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-3">
+        <TabsContent value="review" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-3">
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-muted-foreground">工作树改动</span>
               <Button variant="ghost" size="icon" className="ml-auto" onClick={loadDiff} title="刷新 Diff">
@@ -366,7 +372,7 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
             </div>
             {terminalOpen && (
               <>
-                <pre className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
+                <pre className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-border bg-primary p-2.5 font-mono text-[11px] leading-relaxed text-primary-foreground">
                   {terminalText || '终端已打开，输入命令后回车。'}
                 </pre>
                 <Input
@@ -389,6 +395,6 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
             )}
         </TabsContent>
       </Tabs>
-    </aside>
+    </motion.aside>
   );
 }

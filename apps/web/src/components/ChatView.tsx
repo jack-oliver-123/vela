@@ -1,7 +1,11 @@
+import { motion } from 'motion/react';
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  ArrowLeft,
+  UserRound,
+  Bot,
   CheckCircle2,
   ChevronRight,
   CircleStop,
@@ -20,6 +24,7 @@ import { Button } from './ui/button';
 import { Textarea } from './ui/input';
 
 interface ChatViewProps {
+  onBack: () => void;
   task: Task;
   transcript: TranscriptState;
   busy: boolean;
@@ -95,7 +100,8 @@ function ApprovalCard({
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
-    if (event.key === 'Enter') {
+    if (event.repeat || event.nativeEvent.isComposing) return;
+    if (event.key === 'Enter' && event.target === event.currentTarget) {
       event.preventDefault();
       onDecide(approval.request, 'allow_once');
     } else if (event.key === 'Escape') {
@@ -107,12 +113,12 @@ function ApprovalCard({
     <div
       tabIndex={0}
       onKeyDown={handleKey}
-      className="my-2 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5 outline-none focus:ring-2 focus:ring-[#c98a1b]/25"
+      className="my-2 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5 outline-none focus-visible:ring-2 focus-visible:ring-amber/50"
     >
       <div className="flex items-center gap-2 text-xs font-medium text-accent-foreground">
         <AlertTriangle size={14} strokeWidth={1.8} />
         需要你的批准
-        <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+        <span className="ml-auto min-w-0 break-all font-mono text-[11px] text-muted-foreground">
           {approval.rule}
         </span>
       </div>
@@ -139,7 +145,7 @@ function ApprovalCard({
         >
           拒绝
         </Button>
-        <span className="ml-auto text-[10px] text-muted-foreground">Enter 允许 · Esc 拒绝</span>
+        <span className="ml-auto text-[11px] text-muted-foreground">聚焦卡片后 Enter 允许 · Esc 拒绝</span>
       </div>
     </div>
   );
@@ -148,19 +154,21 @@ function ApprovalCard({
 function RowView({ row }: { row: TranscriptRow }) {
   switch (row.kind) {
     case 'user':
+    case 'agent': {
+      const user = row.kind === 'user';
+      const Icon = user ? UserRound : Bot;
       return (
-        <div className="flex justify-end">
-          <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-[var(--radius-md)] bg-[#efebe2] px-3.5 py-2.5 text-[13px] leading-relaxed text-foreground">
-            {row.text}
+        <div className="flex items-start gap-3">
+          <span className={cn('grid size-8 shrink-0 place-items-center rounded-md', user ? 'bg-muted text-muted-foreground' : 'bg-accent text-accent-foreground')}>
+            <Icon size={17} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="mb-1.5 text-[13px] font-semibold">{user ? '你' : 'Agent'}</div>
+            <div className="whitespace-pre-wrap break-words text-sm leading-[1.75]">{row.text}</div>
           </div>
         </div>
       );
-    case 'agent':
-      return (
-        <div className="max-w-[90%] whitespace-pre-wrap break-words text-[13px] leading-[1.75] text-foreground">
-          {row.text}
-        </div>
-      );
+    }
     case 'system':
       return (
         <div className="border-l-2 border-border pl-3 text-xs leading-relaxed text-muted-foreground">
@@ -197,6 +205,7 @@ function RowView({ row }: { row: TranscriptRow }) {
 }
 
 export function ChatView({
+  onBack,
   task,
   transcript,
   busy,
@@ -232,31 +241,21 @@ export function ChatView({
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-background px-4">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h1 className="truncate text-[14px] font-semibold tracking-tight">{task.title}</h1>
-            <Badge variant={meta.variant}>{meta.label}</Badge>
-          </div>
-          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <GitBranch size={11} strokeWidth={1.5} />
-              {task.branch || 'local'}
-            </span>
-            <span className="truncate">{shortPath(task.path, 56)}</span>
-          </div>
-        </div>
-        <div className="flex items-center gap-1">
+      <header className="flex h-11 shrink-0 items-center gap-1 px-3">
+        <Button variant="ghost" size="icon" title="返回工作台" aria-label="返回工作台" onClick={onBack}>
+          <ArrowLeft size={17} />
+        </Button>
+        <h1 className="mr-1 truncate text-sm font-semibold" title={task.title}>{task.title}</h1>
+        <Badge variant={meta.variant}>{meta.label}</Badge>
+        <div className="ml-auto flex items-center gap-1">
           {task.slot === null ? (
-            <Button variant="ghost" size="sm" onClick={onWake} title="唤醒任务">
+            <Button variant="ghost" size="icon" onClick={onWake} title="唤醒任务">
               <Sun size={14} strokeWidth={1.5} />
-              唤醒
             </Button>
           ) : (
             !running && (
-              <Button variant="ghost" size="sm" onClick={onSleep} title="休眠任务">
+              <Button variant="ghost" size="icon" onClick={onSleep} title="休眠任务">
                 <Moon size={14} strokeWidth={1.5} />
-                休眠
               </Button>
             )
           )}
@@ -274,6 +273,7 @@ export function ChatView({
             variant={reviewOpen ? 'soft' : 'ghost'}
             size="sm"
             onClick={onToggleReview}
+            aria-expanded={reviewOpen}
             title="审查面板"
           >
             <PanelRight size={14} strokeWidth={1.5} />
@@ -290,7 +290,12 @@ export function ChatView({
         }}
         className="scrollbar-thin min-h-0 flex-1 overflow-y-auto"
       >
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3.5 px-5 py-5">
+        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-6 px-5 py-6">
+          <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground" title={task.path}>
+            <GitBranch size={14} />
+            <span className="max-w-[48%] shrink-0 truncate">{task.branch || 'local'}</span>
+            <span className="truncate">{shortPath(task.path, 56)}</span>
+          </div>
           {transcript.rows.length === 0 && (
             <div className="py-16 text-center text-sm text-muted-foreground">
               发一条消息开始这个会话。
@@ -305,22 +310,23 @@ export function ChatView({
         </div>
       </div>
 
-      <div className="shrink-0 border-t border-border bg-background px-4 py-3">
-        <div className="mx-auto w-full max-w-[820px]">
-          <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2 shadow-[0_2px_10px_rgba(40,35,25,0.04)] focus-within:border-[#c9a25f]">
+      <div className="shrink-0 px-5 pt-2 pb-5">
+        <motion.div layout="position" className="mx-auto w-full max-w-[740px]">
+          <div className="composer p-2">
             <Textarea
+              aria-label="会话消息"
               value={text}
               onChange={(event) => setText(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   submit(running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt');
                 }
               }}
-              placeholder={running ? '插话或排队，Enter 发送，Shift+Enter 换行' : '输入消息，Enter 发送'}
+              placeholder={running ? '补充任务要求…' : '继续对话…'}
               className="min-h-[64px] border-0 bg-transparent px-2 py-1.5 focus:ring-0"
             />
-            <div className="flex items-center gap-1.5 px-1 pb-0.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5 px-1 pb-0.5 pt-1">
               {running ? (
                 <>
                   {task.accepting_prompts && (
@@ -353,8 +359,8 @@ export function ChatView({
                 </>
               ) : (
                 <>
-                  <span className="text-[11px] text-muted-foreground">
-                    {task.engine === 'vela-builtin' ? 'Vela 自研内核' : task.engine}
+                  <span className="truncate text-xs text-muted-foreground">
+                    {task.engine === 'vela-builtin' ? 'Vela' : task.engine}
                   </span>
                   <Button
                     size="sm"
@@ -369,7 +375,7 @@ export function ChatView({
               )}
             </div>
           </div>
-        </div>
+        </motion.div>
       </div>
     </section>
   );
