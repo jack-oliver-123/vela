@@ -38,6 +38,7 @@ function verifyStatus(status: string) {
   switch (status) {
     case 'running': return '进行中';
     case 'failed': return '失败';
+    case 'timeout': return '超时';
     case 'passed': return '通过';
     case 'skipped': return '已跳过';
     case 'cancelled': return '已取消';
@@ -102,7 +103,7 @@ function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
           <div className="flex items-center gap-1.5">
             {row.status === 'running' ? (
               <RefreshCw aria-hidden size={12} className="animate-spin text-info" />
-            ) : row.status === 'failed' ? (
+            ) : row.status === 'failed' || row.status === 'timeout' ? (
               <XCircle aria-hidden size={12} className="text-danger" />
             ) : row.status === 'passed' ? (
               <CheckCircle2 aria-hidden size={12} className="text-success" />

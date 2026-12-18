@@ -14,7 +14,6 @@ import { VerifyHistory } from './VerifyHistory';
 import { DeliverySummary } from './DeliverySummary';
 import { InlineReviewDrafts, type InlineReviewStart } from './InlineReviewDrafts';
 import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewRow } from '../lib/inlineReview';
-import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { TaskTerminal } from './TaskTerminal';
