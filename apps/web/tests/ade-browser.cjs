@@ -572,6 +572,11 @@ async function main() {
     {
       await page.getByRole('button',{name:'新建会话',exact:true}).click();
       const basis = page.getByRole('combobox',{name:'基准分支'});
+      const scopeNote = page.getByText('基准分支只决定隔离工作树从哪里开始，不改变交付目标。',{exact:true});
+      await scopeNote.waitFor();
+      const scopeId = await scopeNote.getAttribute('id');
+      assert(scopeId);
+      assert.equal(await basis.getAttribute('aria-describedby'), scopeId);
       await basis.selectOption('refs/heads/release');
       await page.getByRole('textbox',{name:'任务描述',exact:true}).fill('从发布分支开始');
       await page.getByRole('button',{name:'开始会话',exact:true}).click();
@@ -580,7 +585,8 @@ async function main() {
       const [, basePayload] = calls.filter(([cmd]) => cmd === 'vela_create_task').at(-1);
       assert.equal(basePayload.baseRef, 'refs/heads/release');
       assert.equal(basePayload.managed, true);
-      console.log('PASS explicit local Git base reaches managed-task IPC unchanged');
+      assert(!calls.some(([cmd]) => cmd === 'vela_review_action'));
+      console.log('PASS Git base explains worktree scope and reaches managed-task IPC unchanged');
     }
     const reviewSession = sidebar.getByRole('button',{name:/^等待审查/});
     await reviewSession.click();
