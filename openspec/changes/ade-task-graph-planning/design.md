@@ -26,3 +26,9 @@
 ### 已取得的旧基线证据
 
 [Tauri 桌面迁移 PR #25 的 Windows CI 日志](https://github.com/jack-oliver-123/vela/actions/runs/50014872087/job/154173376445) 中，`five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits` 与 `terminals_are_interactive_isolated_and_reaped_with_their_task` 实际执行并通过。它证明旧基线的 Windows 核心用例，并不证明当前集成、更长的重复并发验证或 Mission Control 前台交互。
+
+## 离线调度恢复演练
+
+校验后的团队依赖草稿可显式调用 `vela_preview_scheduler_recovery`。该命令复用现有 Rust 调度模型、依赖校验及 SQLite，不引入另一个图或执行系统。模型固定演练并发上限 2，在原始计划顺序中为第一个就绪步骤建立一次模拟保留；事务提交到新建的临时数据库后关闭并以只读方式重开。只有演练状态和模拟可安排的步骤会返给 UI，不返回令牌或路径。界面明确标记模拟；修改草稿、关闭面板或切换项目会失效旧演练响应。
+
+演练不接收数据库路径、历史日志、对账回执、执行器或环境标识。它不打开应用数据库，不创建任务、Agent 或 Git 工作树，不接受任何会话审批。临时数据库随此调用清除；这里证明的是 SQLite 重开后的模拟待对账状态及依赖阻塞，不是应用崩溃后的真实外部任务恢复。生产派发门槛不变。

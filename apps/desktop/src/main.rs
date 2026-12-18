@@ -105,6 +105,19 @@ fn vela_preview_task_graph(
     vela_core::task_graph::preview_task_graph(&nodes).map_err(|error| error.to_string())
 }
 
+// Deliberately no AppHandle or AppState: this command cannot reach a workspace or production DB.
+#[tauri::command]
+async fn vela_preview_scheduler_recovery(
+    nodes: Vec<vela_core::task_graph::TaskGraphNode>,
+) -> std::result::Result<vela_core::scheduler_rehearsal::SchedulerRecoveryPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vela_core::scheduler_rehearsal::preview_scheduler_recovery(nodes)
+    })
+    .await
+    .map_err(|_| "无法完成离线演练".to_string())?
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let state = app.state::<AppState>();
@@ -755,6 +768,7 @@ fn main() {
         }))
         .invoke_handler(tauri::generate_handler![
             vela_preview_task_graph,
+            vela_preview_scheduler_recovery,
             vela_environment,
             vela_repositories,
             vela_tasks,

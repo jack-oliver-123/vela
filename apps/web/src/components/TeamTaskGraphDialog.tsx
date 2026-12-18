@@ -15,6 +15,11 @@ import {
   type TaskGraphPreview,
 } from '../lib/taskGraphPlan';
 import { Button } from './ui/button';
+import {
+  SchedulerRecoveryRehearsal,
+  validateSchedulerRehearsal,
+  type RehearsalState,
+} from './SchedulerRecoveryRehearsal';
 import { TaskGraphTransfer } from './TaskGraphTransfer';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog';
 import { Input, Textarea } from './ui/input';
@@ -43,6 +48,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
   const [nodes, setNodes] = useState<TaskGraphNode[]>(initial.nodes);
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<PreviewState>({status:'idle'});
+  const [rehearsal, setRehearsal] = useState<RehearsalState>({status:'idle'});
   const [storageError, setStorageError] = useState(initial.error);
   const [notice, setNotice] = useState('');
   const [manualCopy, setManualCopy] = useState(false);
@@ -58,6 +64,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
   function change(updater: (current: TaskGraphNode[]) => TaskGraphNode[]) {
     generation.current++;
     setNodes(updater);
+    setRehearsal({status:'idle'});
     setPreview({status:'idle'});
     setManualCopy(false);
     setNotice('');
@@ -69,6 +76,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
   function openChanged(value: boolean) {
     if (!value) {
       generation.current++;
+      setRehearsal({status:'idle'});
       setPreview((current) => current.status === 'pending' ? {status:'idle'} : current);
     }
     setOpen(value);
@@ -91,6 +99,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
     const current = ++generation.current;
     const snapshot = normalizeTaskGraph(nodes);
     setPreview({status:'pending'});
+    setRehearsal({status:'idle'});
     setNotice('');
     setManualCopy(false);
     try {
@@ -101,6 +110,22 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
       if (current !== generation.current) return;
       const reason = (error instanceof Error ? error.message : String(error)).trim().slice(0, 500);
       setPreview({status:'failed', message: reason || '暂时无法校验。'});
+    }
+  }
+
+  async function rehearseRecovery() {
+    if (preview.status !== 'verified' || rehearsal.status === 'pending') return;
+    const current = ++generation.current;
+    const snapshot = preview.input;
+    setRehearsal({status:'pending'});
+    try {
+      const returned = await invoke<unknown>('vela_preview_scheduler_recovery', {nodes:snapshot});
+      if (current !== generation.current) return;
+      setRehearsal({status:'done', preview:validateSchedulerRehearsal(returned, snapshot)});
+    } catch (error) {
+      if (current !== generation.current) return;
+      const message = (error instanceof Error ? error.message : String(error)).trim().slice(0, 500);
+      setRehearsal({status:'error', message:message || '暂时无法演练。'});
     }
   }
 
@@ -221,6 +246,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
               </ol>
             </section>
           )}
+          {result && <SchedulerRecoveryRehearsal nodes={input} state={rehearsal} onRun={rehearseRecovery} />}
           {manualCopy && exportText && <Textarea aria-label="已校验的计划文本" readOnly value={exportText} />}
           <TaskGraphTransfer nodes={nodes} onApply={(next) => change(() => next)} />
         </div>

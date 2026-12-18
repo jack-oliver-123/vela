@@ -52,7 +52,8 @@ pub enum Apply {
     Duplicate,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     AwaitingDependencies,
     Ready,
