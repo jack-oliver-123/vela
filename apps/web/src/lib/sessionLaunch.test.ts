@@ -1,0 +1,38 @@
+import { describe, expect, it, vi } from 'vitest';
+import { canLaunchSession, launchSession, previewForRepository } from './sessionLaunch';
+
+describe('会话启动', () => {
+  it('切换项目后不沿用上一个项目的配置预览或信任哈希', () => {
+    const preview = { repoId: 'a', hash: 'same-content-hash', config: 'verify: []' };
+    expect(previewForRepository(preview, 'a')).toBe(preview);
+    expect(previewForRepository(preview, 'b')).toBeNull();
+    expect(previewForRepository(preview, null)).toBeNull();
+  });
+
+  it('仅允许空闲状态下用已信任仓库和已验证 Agent 启动非空任务', () => {
+    expect(canLaunchSession(' 修复回归 ', true, 'verified', false)).toBe(true);
+    expect(canLaunchSession('   ', true, 'verified', false)).toBe(false);
+    expect(canLaunchSession('修复回归', false, 'verified', false)).toBe(false);
+    expect(canLaunchSession('修复回归', true, 'failed', false)).toBe(false);
+    expect(canLaunchSession('修复回归', true, undefined, false)).toBe(false);
+    expect(canLaunchSession('修复回归', true, 'verified', true)).toBe(false);
+  });
+
+  it('创建失败时不发送消息，调用者保留原草稿', async () => {
+    const send = vi.fn();
+    await expect(launchSession(() => Promise.reject(new Error('创建失败')), send))
+      .rejects.toThrow('创建失败');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('首条消息失败时保留既有会话 ID，重试不创建新会话', async () => {
+    const cause = new Error('发送失败');
+    const create = vi.fn(async () => 'task-1');
+    const send = vi.fn().mockRejectedValueOnce(cause).mockResolvedValueOnce(undefined);
+    const result = await launchSession(create, send);
+    expect(result).toEqual({ id: 'task-1', failure: { cause } });
+    await send(result.id);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls).toEqual([['task-1'], ['task-1']]);
+  });
+});

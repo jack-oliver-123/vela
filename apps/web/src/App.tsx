@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
+import { launchSession, previewForRepository } from './lib/sessionLaunch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
 import type {
   Engine,
@@ -26,6 +27,8 @@ import {
   DialogTitle,
 } from './components/ui/dialog';
 
+const emptyTaskTranscript = emptyTranscript();
+
 export default function App() {
   const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
@@ -36,8 +39,12 @@ export default function App() {
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptState>(emptyTranscript());
-  const [preview, setPreview] = useState<{ hash: string; config: string } | null>(null);
+  const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
+    taskId: string;
+    state: TranscriptState;
+  } | null>(null);
+  const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
+  const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -47,12 +54,11 @@ export default function App() {
   const [reviewOpen, setReviewOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const transcriptRef = useRef(transcript);
-  const lastTaskRef = useRef<string | null>(null);
+  const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
   const selectedRepoRef = useRef<string | null>(null);
 
-  transcriptRef.current = transcript;
+  transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
 
   const refreshAll = useCallback(async () => {
@@ -125,7 +131,7 @@ export default function App() {
     api
       .preview(repoId)
       .then(([hash, config]) => {
-        if (!cancelled) setPreview({ hash, config });
+        if (!cancelled) setPreview({ repoId, hash, config });
       })
       .catch((cause) => {
         if (!cancelled) {
@@ -139,22 +145,22 @@ export default function App() {
   }, [selectedRepoId]);
 
   useEffect(() => {
-    if (!selectedTaskId) {
-      lastTaskRef.current = null;
-      setTranscript(emptyTranscript());
+    const taskId = selectedTaskId;
+    if (!taskId) {
+      setTranscriptSnapshot(null);
       return;
     }
-    const reset = lastTaskRef.current !== selectedTaskId;
-    lastTaskRef.current = selectedTaskId;
-    const base = reset ? emptyTranscript() : transcriptRef.current;
+    const previous = transcriptRef.current;
+    const cursor = previous?.taskId === taskId ? previous.state.cursor : 0;
     let cancelled = false;
     api
-      .events(selectedTaskId, base.cursor)
+      .events(taskId, cursor)
       .then((events) => {
         if (cancelled) return;
-        setTranscript((current) =>
-          applyEvents(reset ? emptyTranscript() : current, selectedTaskId, events),
-        );
+        setTranscriptSnapshot((current) => ({
+          taskId,
+          state: applyEvents(current?.taskId === taskId ? current.state : emptyTranscript(), taskId, events),
+        }));
       })
       .catch((cause) => {
         if (!cancelled) setError(String(cause));
@@ -164,6 +170,9 @@ export default function App() {
     };
   }, [selectedTaskId, refreshTick]);
 
+  const transcript = transcriptSnapshot?.taskId === selectedTaskId
+    ? transcriptSnapshot.state
+    : emptyTaskTranscript;
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
 
   const run = useCallback(
@@ -174,8 +183,10 @@ export default function App() {
         after?.();
         await refreshAll();
         setError('');
+        return true;
       } catch (cause) {
         setError(String(cause));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -189,28 +200,47 @@ export default function App() {
       setSelectedRepoId(id);
     });
 
+  const selectedPreview = previewForRepository(preview, selectedRepoId);
   const trust = () => {
-    if (!selectedRepoId || !preview) return;
-    run(() => api.trust(selectedRepoId, preview.hash));
+    if (!selectedRepoId || !selectedPreview) return;
+    run(() => api.trust(selectedRepoId, selectedPreview.hash));
   };
 
-  const createTask = (text: string, managed: boolean) => {
-    if (!selectedRepoId) return;
-    const title = text.slice(0, 36);
-    run(
-      async () => {
-        const id = await api.createTask(
-          selectedRepoId,
-          title,
-          managed,
-          selectedEngineId,
-        );
-        setSelectedTaskId(id);
-        await api.prompt(id, text);
-      },
-      () => setReviewOpen(true),
-    );
+  const createTask = async (text: string, managed: boolean) => {
+    if (!selectedRepoId) return false;
+    let created = false;
+    await run(async () => {
+      const outcome = await launchSession(
+        () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId),
+        (id) => api.prompt(id, text),
+      );
+      created = true;
+      const failure = outcome.failure;
+      if (failure) {
+        setInitialPromptFailures((previous) => ({
+          ...previous,
+          [outcome.id]: { text, error: String(failure.cause) },
+        }));
+      }
+      setSelectedTaskId(outcome.id);
+      setReviewOpen(true);
+    });
+    return created;
   };
+
+  const initialPromptFailure = selectedTaskId ? initialPromptFailures[selectedTaskId] : undefined;
+  const retryInitialPrompt = (id: string, text: string) =>
+    run(async () => {
+      try {
+        await api.prompt(id, text);
+        setInitialPromptFailures(({ [id]: _removed, ...rest }) => rest);
+      } catch (cause) {
+        setInitialPromptFailures((previous) => ({
+          ...previous,
+          [id]: { text, error: String(cause) },
+        }));
+      }
+    });
 
   const openToday = () =>
     run(async () => {
@@ -234,36 +264,46 @@ export default function App() {
 
       {selectedTask ? (
         <>
-          <ChatView
-            task={selectedTask}
-            transcript={transcript}
-            busy={busy}
-            reviewOpen={reviewOpen}
-            onSend={(text, mode) =>
-              run(() =>
-                mode === 'prompt'
-                  ? api.prompt(selectedTask.id, text)
-                  : mode === 'steer'
-                    ? api.steer(selectedTask.id, text)
-                    : api.queue(selectedTask.id, text),
-              )
-            }
-            onStop={() => run(() => api.stop(selectedTask.id))}
-            onSleep={() => run(() => api.sleep(selectedTask.id))}
-            onWake={() => run(() => api.wake(selectedTask.id))}
-            onArchive={() =>
-              run(
-                () => api.archive(selectedTask.id),
-                () => setSelectedTaskId(null),
-              )
-            }
-            onDecide={(request, choice) =>
-              run(() => api.decide(request, choice))
-            }
-            onToggleReview={() => setReviewOpen((value) => !value)}
-          />
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {initialPromptFailure && (
+              <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
+                <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
+                <Button size="sm" disabled={busy} onClick={() => retryInitialPrompt(selectedTask.id, initialPromptFailure.text)}>重试发送</Button>
+              </div>
+            )}
+            <ChatView
+              key={selectedTask.id}
+              task={selectedTask}
+              transcript={transcript}
+              busy={busy}
+              reviewOpen={reviewOpen}
+              onSend={(text, mode) =>
+                run(() =>
+                  mode === 'prompt'
+                    ? api.prompt(selectedTask.id, text)
+                    : mode === 'steer'
+                      ? api.steer(selectedTask.id, text)
+                      : api.queue(selectedTask.id, text),
+                )
+              }
+              onStop={() => run(() => api.stop(selectedTask.id))}
+              onSleep={() => run(() => api.sleep(selectedTask.id))}
+              onWake={() => run(() => api.wake(selectedTask.id))}
+              onArchive={() =>
+                run(
+                  () => api.archive(selectedTask.id),
+                  () => setSelectedTaskId(null),
+                )
+              }
+              onDecide={(request, choice) =>
+                run(() => api.decide(request, choice))
+              }
+              onToggleReview={() => setReviewOpen((value) => !value)}
+            />
+          </div>
           {reviewOpen && (
             <ReviewView
+              key={selectedTask.id}
               task={selectedTask}
               transcript={transcript}
               onChanged={() => {
@@ -283,7 +323,7 @@ export default function App() {
           engines={engines}
           selectedRepoId={selectedRepoId}
           selectedEngineId={selectedEngineId}
-          preview={preview}
+          preview={selectedPreview}
           busy={busy}
           error={error}
           onSelectRepo={setSelectedRepoId}
