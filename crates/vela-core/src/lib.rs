@@ -2030,11 +2030,39 @@ impl Core {
 
     fn create_with_engine_locked(
         &self,
+        guard: &MutexGuard<'_, ()>,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        self.create_at_branch_locked(guard, repo, title, managed, requested, None)
+    }
+
+    pub fn local_branch_refs(&self, repo: &str) -> Result<Vec<String>> {
+        workspace::local_branch_refs(&self.repo(repo)?.root)
+    }
+
+    pub fn create_at_branch(
+        &self,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+        base_ref: &str,
+    ) -> Result<String> {
+        let guard = self.workspace_lock()?;
+        self.create_at_branch_locked(&guard, repo, title, managed, requested, Some(base_ref))
+    }
+
+    fn create_at_branch_locked(
+        &self,
         _guard: &MutexGuard<'_, ()>,
         repo: &str,
         title: &str,
         managed: bool,
         requested: Option<&str>,
+        base_ref: Option<&str>,
     ) -> Result<String> {
         ensure!(!title.trim().is_empty(), "任务标题不能为空");
         let engine = match requested {
@@ -2064,9 +2092,9 @@ impl Core {
         } else {
             Config::default()
         };
+        let base = workspace::worktree_base(&root, managed, base_ref)?;
         let (slot, ports) = self.allocate(&config)?;
         let key = id()[..8].to_owned();
-        let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let (path, branch, mode, exec) = if managed {
             let target = workspace::safe_path(&self.home, &format!("wt/{key}"))?;
             ensure!(

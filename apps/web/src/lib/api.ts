@@ -23,8 +23,11 @@ export const api = {
   register: (path: string) => invoke<string>('vela_register', { path }),
   preview: (repo: string) => invoke<[string, string]>('vela_preview', { repo }),
   trust: (repo: string, hash: string) => invoke<void>('vela_trust', { repo, hash }),
-  createTask: (repo: string, title: string, managed: boolean, engine?: string) =>
-    invoke<string>('vela_create_task', { repo, title, managed, engine: engine ?? null }),
+  localBranchRefs: (repo: string) => invoke<string[]>('vela_local_branch_refs', { repo }),
+  createTask: (repo: string, title: string, managed: boolean, engine?: string, baseRef?: string) =>
+    invoke<string>('vela_create_task', {
+      repo, title, managed, engine: engine ?? null, ...(baseRef === undefined ? {} : { baseRef }),
+    }),
   prompt: (task: string, text: string) => invoke<void>('vela_prompt', { task, text }),
   steer: (task: string, text: string) => invoke<void>('vela_steer', { task, text }),
   queue: (task: string, text: string) => invoke<void>('vela_queue', { task, text }),

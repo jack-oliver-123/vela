@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, FolderGit2, Plus, ShieldCheck } from 'lucide-react';
+import { api } from '../lib/api';
 import { canLaunchSession } from '../lib/sessionLaunch';
 import type { Engine, Repository } from '../lib/types';
 import { Button } from './ui/button';
@@ -17,7 +18,7 @@ interface HomeViewProps {
   onSelectEngine: (id: string) => void;
   onRegister: (path: string) => Promise<boolean>;
   onTrust: () => void;
-  onCreate: (text: string, managed: boolean) => Promise<boolean>;
+  onCreate: (text: string, managed: boolean, baseRef?: string) => Promise<boolean>;
 }
 
 export function HomeView({
@@ -37,12 +38,32 @@ export function HomeView({
   const [path, setPath] = useState('');
   const [draft, setDraft] = useState('');
   const [managed, setManaged] = useState(true);
+  const [branchList, setBranchList] = useState<{ repo: string; refs: string[]; error: boolean } | null>(null);
+  const [branch, setBranch] = useState('');
   const submitting = useRef(false);
   const registering = useRef(false);
   const [addingRepo, setAddingRepo] = useState(false);
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
   const trusted =
     !!selectedRepo && !!preview && selectedRepo.trusted === preview.hash;
+
+  useEffect(() => {
+    if (!managed || !trusted || !selectedRepoId) return;
+    const repo = selectedRepoId;
+    let active = true;
+    api.localBranchRefs(repo).then(
+      (refs) => {
+        if (active) setBranchList({ repo, refs, error: false });
+      },
+      () => {
+        if (active) setBranchList({ repo, refs: [], error: true });
+      },
+    );
+    return () => { active = false; };
+  }, [managed, trusted, selectedRepoId]);
+
+  const localBranches = branchList?.repo === selectedRepoId ? branchList : null;
+  const baseRef = managed && localBranches?.refs.includes(branch) ? branch : undefined;
 
   const selectedEngine = engines.find((engine) => engine.id === selectedEngineId);
   const canSubmit = canLaunchSession(draft, trusted, selectedEngine?.status, busy);
@@ -51,7 +72,7 @@ export function HomeView({
     if (!canSubmit || submitting.current) return;
     submitting.current = true;
     try {
-      if (await onCreate(draft.trim(), managed)) setDraft('');
+      if (await onCreate(draft.trim(), managed, baseRef)) setDraft('');
     } finally {
       submitting.current = false;
     }
@@ -162,7 +183,11 @@ export function HomeView({
                   aria-label="项目"
                   disabled={busy}
                   value={selectedRepoId ?? ''}
-                  onChange={(event) => onSelectRepo(event.target.value)}
+                  onChange={(event) => {
+                    setBranch('');
+                    setBranchList(null);
+                    onSelectRepo(event.target.value);
+                  }}
                   className="h-8 max-w-[180px] rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus:border-[#c9a25f]"
                 >
                   {repos.map((repo) => (
@@ -188,12 +213,32 @@ export function HomeView({
                   aria-label="工作位置"
                   disabled={busy}
                   value={managed ? 'worktree' : 'project'}
-                  onChange={(event) => setManaged(event.target.value === 'worktree')}
+                  onChange={(event) => {
+                    setManaged(event.target.value === 'worktree');
+                    setBranch('');
+                    setBranchList(null);
+                  }}
                   className="h-8 rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <option value="worktree">隔离工作树</option>
                   <option value="project">项目目录</option>
                 </select>
+                {managed && trusted && (
+                  <select
+                    aria-label="基准分支"
+                    disabled={busy || !localBranches}
+                    value={baseRef ?? ''}
+                    onChange={(event) => setBranch(event.target.value)}
+                    className="h-8 max-w-[210px] rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="">当前检出（默认）</option>
+                    {localBranches?.refs.map((reference) => (
+                      <option key={reference} value={reference}>
+                        {reference.slice('refs/heads/'.length)}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <Button variant="ghost" size="sm" onClick={() => setAddingRepo(true)} disabled={busy}>
                   <Plus size={14} /> 添加仓库
                 </Button>
@@ -212,7 +257,9 @@ export function HomeView({
             <div className="mt-3 text-center text-[11px] text-muted-foreground/80">
               {selectedEngine && selectedEngine.status !== 'verified'
                 ? selectedEngine.reason || '请在设置中验证 Agent。'
-                : managed ? '在独立工作树中运行，不切换项目原有分支。' : '使用项目现有目录；修改会出现在当前检出中。'}
+                : managed
+                  ? (localBranches?.error ? '无法读取本地分支；仍可从当前检出开始。' : '在独立工作树中运行，不切换项目原有分支。')
+                  : '使用项目现有目录；修改会出现在当前检出中。'}
             </div>
           </>
         )}

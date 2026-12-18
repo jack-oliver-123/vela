@@ -430,6 +430,52 @@ pub fn git(path: &Path, args: &[&str]) -> Result<String> {
     git_env(path, args, None)
 }
 
+fn local_branches(path: &Path) -> Result<Vec<(String, String)>> {
+    let refs = git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+            "refs/heads/",
+        ],
+    )?;
+    Ok(refs
+        .lines()
+        .filter_map(|entry| {
+            let mut fields = entry.split('\t');
+            let (name, oid, symref) = (fields.next()?, fields.next()?, fields.next()?);
+            if !symref.is_empty() || !name.starts_with("refs/heads/") {
+                return None;
+            }
+            Some((name.to_owned(), oid.to_owned()))
+        })
+        .collect())
+}
+
+pub(crate) fn local_branch_refs(path: &Path) -> Result<Vec<String>> {
+    Ok(local_branches(path)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+pub(crate) fn worktree_base(path: &Path, managed: bool, branch: Option<&str>) -> Result<String> {
+    let revision = if let Some(reference) = branch {
+        ensure!(managed, "只有隔离工作树可以选择基准分支");
+        let (_, oid) = local_branches(path)?
+            .into_iter()
+            .find(|(name, _)| name == reference)
+            .context("基准分支不存在或不是本地分支，请重新选择")?;
+        format!("{oid}^{{commit}}")
+    } else {
+        "HEAD^{commit}".into()
+    };
+    git(
+        path,
+        &["rev-parse", "--verify", "--end-of-options", &revision],
+    )
+}
+
 fn index_directory(path: &Path) -> Result<tempfile::TempDir> {
     let dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
     Ok(tempfile::Builder::new()

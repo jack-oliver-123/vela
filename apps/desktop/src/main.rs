@@ -167,15 +167,28 @@ async fn vela_trust(app: AppHandle, repo: String, hash: String) -> std::result::
 }
 
 #[tauri::command]
+async fn vela_local_branch_refs(
+    app: AppHandle,
+    repo: String,
+) -> std::result::Result<Vec<String>, String> {
+    run(&app, move |endpoint| endpoint.local_branch_refs(&repo)).await
+}
+
+#[tauri::command]
 async fn vela_create_task(
     app: AppHandle,
     repo: String,
     title: String,
     managed: bool,
     engine: Option<String>,
+    base_ref: Option<String>,
 ) -> std::result::Result<String, String> {
     run(&app, move |endpoint| {
-        match engine.as_deref().filter(|value| !value.is_empty()) {
+        let engine = engine.as_deref().filter(|value| !value.is_empty());
+        if let Some(base_ref) = base_ref.as_deref() {
+            return endpoint.create_at_branch(&repo, &title, managed, engine, base_ref);
+        }
+        match engine {
             Some(engine) => endpoint.create_with_engine(&repo, &title, managed, Some(engine)),
             None => endpoint.create(&repo, &title, managed),
         }
@@ -734,6 +747,7 @@ fn main() {
             vela_register,
             vela_preview,
             vela_trust,
+            vela_local_branch_refs,
             vela_create_task,
             vela_prompt,
             vela_steer,

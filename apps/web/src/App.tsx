@@ -217,12 +217,12 @@ export default function App() {
     run(() => api.trust(selectedRepoId, selectedPreview.hash));
   };
 
-  const createTask = async (text: string, managed: boolean) => {
+  const createTask = async (text: string, managed: boolean, baseRef?: string) => {
     if (!selectedRepoId) return false;
     let created = false;
     await run(async () => {
       const outcome = await launchSession(
-        () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId),
+        () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId, baseRef),
         (id) => api.prompt(id, text),
       );
       created = true;
