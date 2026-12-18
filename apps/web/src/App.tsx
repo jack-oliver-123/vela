@@ -422,6 +422,7 @@ export default function App() {
               key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
+              portSource={inboxStatus === 'ready' && env ? (env.environment ? 'remote' : 'local') : 'unavailable'}
               onChanged={() => {
                 refreshAll();
               }}
