@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { ArrowUp, FolderGit2, ShieldCheck } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { ArrowUp, FolderGit2, Plus, ShieldCheck } from 'lucide-react';
+import { canLaunchSession } from '../lib/sessionLaunch';
 import type { Engine, Repository } from '../lib/types';
 import { Button } from './ui/button';
 import { Input, Textarea } from './ui/input';
@@ -14,9 +15,9 @@ interface HomeViewProps {
   error: string;
   onSelectRepo: (id: string) => void;
   onSelectEngine: (id: string) => void;
-  onRegister: (path: string) => void;
+  onRegister: (path: string) => Promise<boolean>;
   onTrust: () => void;
-  onCreate: (text: string, managed: boolean) => void;
+  onCreate: (text: string, managed: boolean) => Promise<boolean>;
 }
 
 export function HomeView({
@@ -36,15 +37,37 @@ export function HomeView({
   const [path, setPath] = useState('');
   const [draft, setDraft] = useState('');
   const [managed, setManaged] = useState(true);
+  const submitting = useRef(false);
+  const registering = useRef(false);
+  const [addingRepo, setAddingRepo] = useState(false);
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
   const trusted =
     !!selectedRepo && !!preview && selectedRepo.trusted === preview.hash;
 
-  const submit = () => {
-    const text = draft.trim();
-    if (!text || !selectedRepo || !trusted || busy) return;
-    setDraft('');
-    onCreate(text, managed);
+  const selectedEngine = engines.find((engine) => engine.id === selectedEngineId);
+  const canSubmit = canLaunchSession(draft, trusted, selectedEngine?.status, busy);
+
+  const submit = async () => {
+    if (!canSubmit || submitting.current) return;
+    submitting.current = true;
+    try {
+      if (await onCreate(draft.trim(), managed)) setDraft('');
+    } finally {
+      submitting.current = false;
+    }
+  };
+
+  const register = async () => {
+    if (busy || registering.current || !path.trim()) return;
+    registering.current = true;
+    try {
+      if (await onRegister(path.trim())) {
+        setPath('');
+        setAddingRepo(false);
+      }
+    } finally {
+      registering.current = false;
+    }
   };
 
   return (
@@ -57,9 +80,6 @@ export function HomeView({
           <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-foreground">
             今天推进什么？
           </h1>
-          <p className="mt-1.5 text-[13px] text-muted-foreground">
-            一个想法、一段报错或一份文档，剩下的交给 Vela。
-          </p>
         </div>
 
         {error && (
@@ -68,30 +88,36 @@ export function HomeView({
           </div>
         )}
 
-        {repos.length === 0 ? (
+        {(repos.length === 0 || addingRepo) && (
           <div className="rounded-[var(--radius-lg)] border border-border bg-card p-4 shadow-[0_8px_28px_-16px_rgba(40,35,25,0.25)]">
             <div className="flex items-center gap-2 text-sm font-medium">
               <FolderGit2 size={16} strokeWidth={1.6} />
-              接入第一个本地 Git 仓库
+              添加本地 Git 仓库
             </div>
             <div className="mt-3 flex gap-2">
               <Input
+                aria-label="Git 仓库路径"
                 value={path}
+                readOnly={busy}
                 onChange={(event) => setPath(event.target.value)}
                 placeholder="C:\\Code\\project"
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && path.trim()) onRegister(path.trim());
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) void register();
                 }}
               />
               <Button
-                onClick={() => path.trim() && onRegister(path.trim())}
+                onClick={register}
                 disabled={!path.trim() || busy}
               >
                 接入
               </Button>
+              {repos.length > 0 && (
+                <Button variant="ghost" onClick={() => setAddingRepo(false)}>取消</Button>
+              )}
             </div>
           </div>
-        ) : (
+        )}
+        {repos.length > 0 && !addingRepo && (
           <>
             {selectedRepo && preview && !trusted && (
               <div className="mb-4 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5">
@@ -119,18 +145,22 @@ export function HomeView({
             <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2.5 shadow-[0_10px_34px_-18px_rgba(40,35,25,0.3)]">
               <Textarea
                 value={draft}
+                readOnly={busy}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault();
                     submit();
                   }
                 }}
-                placeholder="随便问 — @ 引用文件，/ 使用命令"
+                aria-label="任务描述"
+                placeholder="描述你想完成的任务"
                 className="min-h-[112px] border-0 bg-transparent px-2.5 py-2 text-[14px] focus:ring-0"
               />
               <div className="flex flex-wrap items-center gap-2 px-1 pb-1 pt-1">
                 <select
+                  aria-label="项目"
+                  disabled={busy}
                   value={selectedRepoId ?? ''}
                   onChange={(event) => onSelectRepo(event.target.value)}
                   className="h-8 max-w-[180px] rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus:border-[#c9a25f]"
@@ -142,30 +172,37 @@ export function HomeView({
                   ))}
                 </select>
                 <select
+                  aria-label="Agent"
+                  disabled={busy}
                   value={selectedEngineId}
                   onChange={(event) => onSelectEngine(event.target.value)}
                   className="h-8 max-w-[180px] rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus:border-[#c9a25f]"
                 >
                   {engines.map((engine) => (
                     <option key={engine.id} value={engine.id}>
-                      {engine.name}
+                      {engine.name}{engine.status !== 'verified' ? '（待验证）' : ''}
                     </option>
                   ))}
                 </select>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    checked={managed}
-                    onChange={(event) => setManaged(event.target.checked)}
-                    className="accent-[#24231f]"
-                  />
-                  隔离工作树
-                </label>
+                <select
+                  aria-label="工作位置"
+                  disabled={busy}
+                  value={managed ? 'worktree' : 'project'}
+                  onChange={(event) => setManaged(event.target.value === 'worktree')}
+                  className="h-8 rounded-[var(--radius-sm)] border border-border bg-subtle px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value="worktree">隔离工作树</option>
+                  <option value="project">项目目录</option>
+                </select>
+                <Button variant="ghost" size="sm" onClick={() => setAddingRepo(true)} disabled={busy}>
+                  <Plus size={14} /> 添加仓库
+                </Button>
                 <Button
                   size="icon"
                   className="ml-auto rounded-full"
                   onClick={submit}
-                  disabled={!draft.trim() || !selectedRepo || !trusted || busy}
+                  disabled={!canSubmit}
+                  aria-label="开始会话"
                   title="开始会话"
                 >
                   <ArrowUp size={16} strokeWidth={1.8} />
@@ -173,7 +210,9 @@ export function HomeView({
               </div>
             </div>
             <div className="mt-3 text-center text-[11px] text-muted-foreground/80">
-              受管任务使用独立 Git 工作树，所有写入仍需你的批准。
+              {selectedEngine && selectedEngine.status !== 'verified'
+                ? selectedEngine.reason || '请在设置中验证 Agent。'
+                : managed ? '在独立工作树中运行，不切换项目原有分支。' : '使用项目现有目录；修改会出现在当前检出中。'}
             </div>
           </>
         )}
