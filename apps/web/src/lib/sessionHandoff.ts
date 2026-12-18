@@ -25,6 +25,7 @@ interface SessionDraft {
   revision: number;
   text: string;
   beforeHandoff?: string;
+  beforeReview?: string;
 }
 
 const emptyDraft: SessionDraft = { revision: 0, text: '' };
@@ -46,8 +47,13 @@ export class SessionDraftStore {
     return key ? this.entries.get(key) ?? emptyDraft : emptyDraft;
   }
 
-  private replace(key: string, text: string, beforeHandoff?: string) {
-    this.entries.set(key, {text, revision:++this.version, beforeHandoff});
+  private replace(key: string, text: string, undo?: { kind: 'handoff' | 'review'; previous: string }) {
+    this.entries.set(key, {
+      text,
+      revision: ++this.version,
+      beforeHandoff: undo?.kind === 'handoff' ? undo.previous : undefined,
+      beforeReview: undo?.kind === 'review' ? undo.previous : undefined,
+    });
     for (const listener of this.listeners) listener();
   }
 
@@ -60,11 +66,26 @@ export class SessionDraftStore {
   }
 
   placeHandoff(key: string, expected: number, input: string, append: boolean): boolean {
+    return this.placeAppendix('handoff', key, expected, input, append);
+  }
+
+  placeReview(key: string, expected: number, input: string, append: boolean): boolean {
+    return this.placeAppendix('review', key, expected, input, append);
+  }
+
+  private placeAppendix(kind: 'handoff' | 'review', key: string, expected: number, input: string, append: boolean): boolean {
     const previous = this.read(key);
     const text = handoffContent(input);
     if (previous.revision !== expected || !text || (previous.text !== '' && !append)) return false;
     const placed = previous.text === '' ? text : `${previous.text}\n\n${text}`;
-    this.replace(key, placed, previous.text);
+    this.replace(key, placed, {kind, previous: previous.text});
+    return true;
+  }
+
+  undoReview(key: string): boolean {
+    const entry = this.read(key);
+    if (entry.beforeReview === undefined) return false;
+    this.replace(key, entry.beforeReview);
     return true;
   }
 

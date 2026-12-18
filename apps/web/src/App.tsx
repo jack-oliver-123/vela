@@ -201,6 +201,14 @@ export default function App() {
   const composer = sessionDrafts.read(composeKey);
   const draftAvailable = composeKey !== null;
   const handoffAvailable = draftAvailable && inboxStatus === 'ready';
+  const inlineReviewScope = composeKey && selectedTask ? JSON.stringify([composeKey, selectedTask.path]) : null;
+  const reviewPlacement = composeKey && handoffAvailable && !busy
+    ? {
+      revision: composer.revision,
+      hasText: composer.text !== '',
+      apply: (revision: number, text: string, append: boolean) => sessionDrafts.placeReview(composeKey, revision, text, append),
+    }
+    : undefined;
   const targets = handoffAvailable && selectedTask ? sameProjectHandoffTargets(selectedTask, tasks) : [];
 
   const readHandoffTarget = (id: string) => {
@@ -383,8 +391,10 @@ export default function App() {
               text={composer.text}
               draftAvailable={draftAvailable}
               undoHandoffAvailable={composer.beforeHandoff !== undefined}
+              undoReviewAvailable={composer.beforeReview !== undefined}
               onChangeText={(text) => { if (composeKey && draftAvailable) sessionDrafts.set(composeKey, text); }}
               onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
+              onUndoReview={() => { if (composeKey && draftAvailable) sessionDrafts.undoReview(composeKey); }}
               handoffAvailable={handoffAvailable}
               handoffTargets={targets}
               readHandoffTarget={readHandoffTarget}
@@ -423,6 +433,8 @@ export default function App() {
               key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
+              inlineScope={inlineReviewScope}
+              reviewPlacement={reviewPlacement}
               portSource={inboxStatus === 'ready' && env ? (env.environment ? 'remote' : 'local') : 'unavailable'}
               onChanged={() => {
                 refreshAll();

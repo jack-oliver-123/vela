@@ -29,8 +29,10 @@ interface ChatViewProps {
   text: string;
   draftAvailable: boolean;
   undoHandoffAvailable: boolean;
+  undoReviewAvailable: boolean;
   onChangeText: (text: string) => void;
   onUndoHandoff: () => void;
+  onUndoReview: () => void;
   handoffAvailable: boolean;
   handoffTargets: Task[];
   readHandoffTarget: (id: string) => { revision: number; hasText: boolean } | null;
@@ -223,8 +225,10 @@ export function ChatView({
   text,
   draftAvailable,
   undoHandoffAvailable,
+  undoReviewAvailable,
   onChangeText,
   onUndoHandoff,
+  onUndoReview,
   handoffAvailable,
   handoffTargets,
   readHandoffTarget,
@@ -336,6 +340,12 @@ export function ChatView({
 
       <div className="shrink-0 border-t border-border bg-background px-4 py-3">
         <div className="mx-auto w-full max-w-[820px]">
+          {undoReviewAvailable && (
+            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span role="status">已加入审查反馈，尚未发送。</span>
+              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoReview}>撤销审查附加</Button>
+            </div>
+          )}
           {undoHandoffAvailable && (
             <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
               <span role="status">已加入交接草稿，尚未发送。</span>

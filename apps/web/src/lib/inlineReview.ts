@@ -1,3 +1,5 @@
+import { handoffContent } from './sessionHandoff';
+
 export interface ReviewAnchor {
   path: string;
   side: 'old' | 'new';
@@ -129,6 +131,17 @@ export function exportReviewFeedback(drafts: readonly ReviewDraft[]): string {
     .map(({ anchor, comment }) =>
       `${reviewAnchorLabel(anchor)}\n${comment.split('\n').map((line) => `  ${line}`).join('\n')}`,
     ).join('\n\n');
+}
+
+export interface ReviewDraftPlacement {
+  revision: number;
+  hasText: boolean;
+  apply: (expected: number, text: string, append: boolean) => boolean;
+}
+
+export function formatReviewPlacement(drafts: readonly ReviewDraft[]): string | null {
+  const body = exportReviewFeedback(drafts);
+  return body ? handoffContent(`行审查反馈\n\n${body}`) : null;
 }
 
 // Drafts live only in this window and are isolated by the owning worktree.

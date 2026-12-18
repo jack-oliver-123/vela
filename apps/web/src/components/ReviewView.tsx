@@ -13,7 +13,7 @@ import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/
 import { VerifyHistory } from './VerifyHistory';
 import { DeliverySummary } from './DeliverySummary';
 import { InlineReviewDrafts, type InlineReviewStart } from './InlineReviewDrafts';
-import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewRow } from '../lib/inlineReview';
+import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewDraftPlacement, type ReviewRow } from '../lib/inlineReview';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { TaskTerminal } from './TaskTerminal';
@@ -24,16 +24,19 @@ interface ReviewViewProps {
   task: Task;
   transcript: TranscriptState;
   portSource: 'local' | 'remote' | 'unavailable';
+  inlineScope: string | null;
+  reviewPlacement?: ReviewDraftPlacement;
   navigation?: { tab: 'review' | 'verify'; nonce: number };
   onChanged: () => void;
   onError: (message: string) => void;
 }
 
-function DiffView({ diff, inlineScope, ready, revision }: {
+function DiffView({ diff, inlineScope, ready, revision, reviewPlacement }: {
   diff: string;
   inlineScope?: string;
   ready: boolean;
   revision: number;
+  reviewPlacement?: ReviewDraftPlacement;
 }) {
   const [draftDialog, setDraftDialog] = useState<InlineReviewStart | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -153,14 +156,14 @@ function DiffView({ diff, inlineScope, ready, revision }: {
       {inlineScope && draftDialog && (
         <InlineReviewDrafts
           start={draftDialog} scope={inlineScope} diff={diff} revision={revision} ready={ready} drafts={drafts}
-          returnFocus={returnFocus.current} onClose={() => setDraftDialog(null)}
+          reviewPlacement={reviewPlacement} returnFocus={returnFocus.current} onClose={() => setDraftDialog(null)}
         />
       )}
     </div>
   );
 }
 
-export function ReviewView({ task, transcript, portSource, navigation, onChanged, onError }: ReviewViewProps) {
+export function ReviewView({ task, transcript, portSource, inlineScope, reviewPlacement, navigation, onChanged, onError }: ReviewViewProps) {
   const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
   const [verifyRunId, setVerifyRunId] = useState('');
   const requestedTab = navigation?.tab;
@@ -172,7 +175,6 @@ export function ReviewView({ task, transcript, portSource, navigation, onChanged
   const [diffReady, setDiffReady] = useState(false);
   const [diffRevision, setDiffRevision] = useState(0);
   const acceptedWorkspaceDiff = useRef<string | null>(null);
-  const inlineScope = JSON.stringify([task.id, task.repo, task.path]);
   const [commitMessage, setCommitMessage] = useState('');
   const [preview, setPreview] = useState<CommitPreview | null>(null);
   const [busy, setBusy] = useState(false);
@@ -187,7 +189,7 @@ export function ReviewView({ task, transcript, portSource, navigation, onChanged
     try {
       const nextDiff = await api.diff(task.id);
       if (isCurrent()) {
-        inlineDraftStore.observe(inlineScope, nextDiff);
+        if (inlineScope) inlineDraftStore.observe(inlineScope, nextDiff);
         if (acceptedWorkspaceDiff.current !== nextDiff) {
           acceptedWorkspaceDiff.current = nextDiff;
           setDiffRevision((revision) => revision + 1);
@@ -330,7 +332,8 @@ export function ReviewView({ task, transcript, portSource, navigation, onChanged
             <DiffView
               key={`${task.id}:${preview ? "preview" : "working"}`}
               diff={preview?.diff ?? diff}
-              inlineScope={preview ? undefined : inlineScope}
+              inlineScope={preview ? undefined : (inlineScope ?? undefined)}
+              reviewPlacement={reviewPlacement}
               ready={diffReady}
               revision={diffRevision}
             />

@@ -63,3 +63,23 @@ test('empty target accepts exact preview; later edits cannot be undone or erased
   store.clearIfUnchanged('target', store.read('target').revision);
   expect(store.read('target').text).toBe('');
 });
+
+test('review placement stays local, needs explicit append and cannot undo a later edit', () => {
+  const store = new SessionDraftStore();
+  store.set('current', '原文  ');
+  const first = store.read('current').revision;
+  expect(store.placeReview('current', first, '行审查反馈', false)).toBe(false);
+  store.set('current', '手改原文  ');
+  expect(store.placeReview('current', first, '过期预览', true)).toBe(false);
+  const second = store.read('current').revision;
+  expect(store.placeReview('current', second, '行审查反馈', true)).toBe(true);
+  expect(store.read('current').text).toBe('手改原文  \n\n行审查反馈');
+  expect(store.read('other').text).toBe('');
+  expect(store.undoHandoff('current')).toBe(false);
+  expect(store.undoReview('current')).toBe(true);
+  expect(store.read('current').text).toBe('手改原文  ');
+  expect(store.placeReview('current', store.read('current').revision, '行审查反馈', true)).toBe(true);
+  store.set('current', '新的手稿');
+  expect(store.undoReview('current')).toBe(false);
+  expect(store.read('current').text).toBe('新的手稿');
+});

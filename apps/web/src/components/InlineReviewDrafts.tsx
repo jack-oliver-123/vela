@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
   exportReviewFeedback,
+  formatReviewPlacement,
   inlineDraftStore,
   MAX_REVIEW_COMMENT_LENGTH,
   reviewAnchorLabel,
   type ReviewAnchor,
   type ReviewDraft,
+  type ReviewDraftPlacement,
 } from '../lib/inlineReview';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -13,13 +15,14 @@ import { Textarea } from './ui/input';
 
 export type InlineReviewStart = { anchor: ReviewAnchor; revision: number } | true;
 
-export function InlineReviewDrafts({ start, scope, diff, revision, ready, drafts, returnFocus, onClose }: {
+export function InlineReviewDrafts({ start, scope, diff, revision, ready, drafts, reviewPlacement, returnFocus, onClose }: {
   start: InlineReviewStart;
   scope: string;
   diff: string;
   revision: number;
   ready: boolean;
   drafts: readonly ReviewDraft[];
+  reviewPlacement?: ReviewDraftPlacement;
   returnFocus: HTMLElement | null;
   onClose: () => void;
 }) {
@@ -32,19 +35,22 @@ export function InlineReviewDrafts({ start, scope, diff, revision, ready, drafts
           if (returnFocus?.isConnected) returnFocus.focus();
         }}
       >
-        <InlineReviewContents start={start} scope={scope} diff={diff} revision={revision} ready={ready} drafts={drafts} />
+        <InlineReviewContents start={start} scope={scope} diff={diff} revision={revision} ready={ready} drafts={drafts}
+          reviewPlacement={reviewPlacement} onClose={onClose} />
       </DialogContent>
     </Dialog>
   );
 }
 
-function InlineReviewContents({ start, scope, diff, revision, ready, drafts }: {
+function InlineReviewContents({ start, scope, diff, revision, ready, drafts, reviewPlacement, onClose }: {
   start: InlineReviewStart;
   scope: string;
   diff: string;
   revision: number;
   ready: boolean;
   drafts: readonly ReviewDraft[];
+  reviewPlacement?: ReviewDraftPlacement;
+  onClose: () => void;
 }) {
   const [selected, setSelected] = useState<Exclude<InlineReviewStart, true> | ReviewDraft | null>(
     start === true ? null : start,
@@ -54,6 +60,38 @@ function InlineReviewContents({ start, scope, diff, revision, ready, drafts }: {
   const [showManualCopy, setShowManualCopy] = useState(false);
   const fresh = draftCanSave(selected);
   const exportText = ready ? exportReviewFeedback(drafts) : '';
+  const [preview, setPreview] = useState<{
+    draftList: readonly ReviewDraft[];
+    diffRevision: number;
+    messageRevision: number;
+    text: string;
+  } | null>(null);
+  const [append, setAppend] = useState(false);
+  const currentPreview = preview && ready && !selected && reviewPlacement
+    && preview.diffRevision === revision && preview.draftList === drafts
+    && preview.messageRevision === reviewPlacement.revision ? preview : null;
+  const proposedText = ready ? formatReviewPlacement(drafts) : null;
+
+  function previewPlacement() {
+    if (!proposedText || !reviewPlacement || selected) return;
+    setAppend(false);
+    setFeedback('');
+    setPreview({draftList: drafts, diffRevision: revision, messageRevision: reviewPlacement.revision, text: proposedText});
+  }
+
+  function place() {
+    if (!currentPreview || !reviewPlacement || (reviewPlacement.hasText && !append)) return;
+    // Check the live review store as well as the projected props; the draft store
+    // separately compare-and-swaps the current composer revision.
+    if (inlineDraftStore.read(scope) !== currentPreview.draftList
+      || !reviewPlacement.apply(currentPreview.messageRevision, currentPreview.text, append)) {
+      setPreview(null);
+      setFeedback('审查草稿或消息已变化，请重新预览。');
+      return;
+    }
+    onClose();
+  }
+
 
   function draftCanSave(draft: typeof selected) {
     return draft && ('id' in draft || (ready && draft.revision === revision));
@@ -136,7 +174,26 @@ function InlineReviewContents({ start, scope, diff, revision, ready, drafts }: {
       </div>
       {drafts.length > 0 && (
         <div className="space-y-2 border-t border-border pt-2">
-          <Button size="sm" variant="secondary" disabled={!exportText} onClick={copy}>复制审查反馈</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" disabled={!exportText} onClick={copy}>复制审查反馈</Button>
+            <Button size="sm" variant="ghost" disabled={!reviewPlacement || !proposedText || !!selected}
+              onClick={previewPlacement}>预览到消息草稿</Button>
+          </div>
+          {exportText && !proposedText && <p className="text-xs text-muted-foreground">反馈太长或含无效字符，可先复制需要的部分。</p>}
+          {preview && !currentPreview && <p role="status" className="text-xs text-muted-foreground">审查草稿或消息已变化，请重新预览。</p>}
+          {currentPreview && (
+            <div className="space-y-2">
+              <Textarea aria-label="审查消息预览" value={currentPreview.text} readOnly rows={4} />
+              <p className="text-xs text-muted-foreground">只放入当前会话，不会发送。</p>
+              {reviewPlacement?.hasText && (
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={append} onChange={(event) => setAppend(event.currentTarget.checked)} />
+                  追加到现有消息草稿
+                </label>
+              )}
+              <Button size="sm" disabled={!!reviewPlacement?.hasText && !append} onClick={place}>放入当前消息草稿</Button>
+            </div>
+          )}
           {!ready && <span className="ml-2 text-xs text-muted-foreground">当前 Diff 尚未确认。</span>}
           {showManualCopy && exportText && <Textarea aria-label="审查反馈" value={exportText} readOnly />}
         </div>
