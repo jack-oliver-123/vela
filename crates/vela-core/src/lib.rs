@@ -3,7 +3,7 @@ mod agent;
 mod archive;
 pub mod bridge;
 mod delivery;
-pub use delivery::{IntegrationPreflight, PreflightWorkingTree};
+pub use delivery::{IntegrationPreflight, PreflightWorkingTree, PreflightWorkingTreeReason};
 mod evidence;
 mod jobs;
 pub mod kernel;

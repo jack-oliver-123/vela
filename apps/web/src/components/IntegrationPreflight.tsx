@@ -32,6 +32,10 @@ export function IntegrationPreflight({ task, available }: { task: string; availa
   const current = available ? result : null;
   const tree = current?.workingTree === 'clean' ? '干净'
     : current?.workingTree === 'dirty' ? '有未提交改动' : '未确认';
+  const treeNote = current?.workingTreeReason === 'filter_configuration'
+    ? '检测到 Git 过滤器配置（可能来自全局设置）。为避免执行过滤命令，未读取工作树状态。'
+    : current?.workingTreeReason === 'submodule'
+      ? '工作树含子模块。预检未读取子模块状态。' : null;
   const commits = current?.independentCommits === true ? '有'
     : current?.independentCommits === false ? '没有' : '未确认';
 
@@ -51,6 +55,7 @@ export function IntegrationPreflight({ task, available }: { task: string; availa
             <dt>独立提交</dt><dd>{commits}</dd>
             <dt>验证配置</dt><dd>{current.verificationConfigured ? '已配置 build / test' : '缺少有效的 build / test'}</dd>
           </dl>
+          {treeNote && <p className="text-muted-foreground">{treeNote}</p>}
           <p role="status" className="font-medium">
             {current.ready ? '条件齐备，未执行集成。' : '条件未齐备，未执行集成。'}
           </p>

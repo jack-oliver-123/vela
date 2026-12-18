@@ -18,12 +18,21 @@ pub enum PreflightWorkingTree {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightWorkingTreeReason {
+    FilterConfiguration,
+    Submodule,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntegrationPreflight {
     pub task: String,
     pub worktree_branch: String,
     pub target_branch: Option<String>,
     pub working_tree: PreflightWorkingTree,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_tree_reason: Option<PreflightWorkingTreeReason>,
     pub independent_commits: Option<bool>,
     pub verification_configured: bool,
     pub ready: bool,
@@ -41,7 +50,9 @@ fn integration_steps(config: &workspace::Config) -> Result<&[workspace::Step]> {
     Ok(steps)
 }
 
-fn preflight_working_tree(task: &Task) -> Result<PreflightWorkingTree> {
+fn preflight_working_tree(
+    task: &Task,
+) -> Result<(PreflightWorkingTree, Option<PreflightWorkingTreeReason>)> {
     let local = |args: &[&str]| workspace::git_local_readonly(&task.path, args);
     // Git may consult clean/process filters when refreshing a file status,
     // or run subprocesses for Git links. Do not run status in those cases.
@@ -50,11 +61,20 @@ fn preflight_working_tree(task: &Task) -> Result<PreflightWorkingTree> {
     if config_names
         .split_terminator('\0')
         .any(|name| name.starts_with("filter."))
-        || entries
-            .split_terminator('\0')
-            .any(|entry| entry.starts_with("160000 "))
     {
-        return Ok(PreflightWorkingTree::Unknown);
+        return Ok((
+            PreflightWorkingTree::Unknown,
+            Some(PreflightWorkingTreeReason::FilterConfiguration),
+        ));
+    }
+    if entries
+        .split_terminator('\0')
+        .any(|entry| entry.starts_with("160000 "))
+    {
+        return Ok((
+            PreflightWorkingTree::Unknown,
+            Some(PreflightWorkingTreeReason::Submodule),
+        ));
     }
     let status = local(&[
         "status",
@@ -62,11 +82,12 @@ fn preflight_working_tree(task: &Task) -> Result<PreflightWorkingTree> {
         "--untracked-files=normal",
         "--ignore-submodules=all",
     ])?;
-    Ok(if status.is_empty() {
+    let working_tree = if status.is_empty() {
         PreflightWorkingTree::Clean
     } else {
         PreflightWorkingTree::Dirty
-    })
+    };
+    Ok((working_tree, None))
 }
 
 impl Core {
@@ -86,7 +107,7 @@ impl Core {
             let head = source(&["rev-parse", "HEAD"])?;
             let verification_configured = integration_steps(&config)
                 .is_ok_and(|steps| steps.iter().all(|step| !step.run.trim().is_empty()));
-            let working_tree = preflight_working_tree(&task)?;
+            let (working_tree, working_tree_reason) = preflight_working_tree(&task)?;
 
             let independent_commits = if let Some(branch) = &target_branch {
                 let target = local_target(&["rev-parse", "HEAD"])?;
@@ -114,6 +135,7 @@ impl Core {
                 worktree_branch: task.branch,
                 target_branch,
                 working_tree,
+                working_tree_reason,
                 independent_commits,
                 verification_configured,
                 ready,

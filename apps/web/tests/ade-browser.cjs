@@ -1636,7 +1636,7 @@ async function main() {
         task:'t4',worktreeBranch:'vela/task-t4',targetBranch:'main',workingTree:'clean',
         independentCommits:true,verificationConfigured:true,ready:true,
       };
-      const unknownResult = {...readyResult,targetBranch:null,workingTree:'unknown',
+      const unknownResult = {...readyResult,targetBranch:null,workingTree:'unknown',workingTreeReason:'filter_configuration',
         independentCommits:null,verificationConfigured:false,ready:false};
       await reviewSession.click();
       await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
@@ -1663,6 +1663,7 @@ async function main() {
       await notReadyText.waitFor();
       assert.equal(await readyText.count(),0);
       assert.equal(await reviewPanel.getByText('未确认',{exact:true}).count(),3);
+      await reviewPanel.getByText('检测到 Git 过滤器配置（可能来自全局设置）。为避免执行过滤命令，未读取工作树状态。',{exact:true}).waitFor();
       await reviewPanel.getByText('缺少有效的 build / test',{exact:true}).waitFor();
       await reviewPanel.getByText('这不是执行授权。',{exact:true}).waitFor();
 

@@ -26,3 +26,13 @@ it('never interprets an unknown or inconsistent snapshot as ready', () => {
   expect(readIntegrationPreflight({...ready, independentCommits:false}, 'a')).toBeNull();
   expect(readIntegrationPreflight({...ready, targetBranch:null}, 'a')).toBeNull();
 });
+
+it('permits only a typed reason for an unknown tree and rejects raw diagnostics', () => {
+  const unknown = {...ready, ready: false, workingTree: 'unknown'} as const;
+  for (const workingTreeReason of ['filter_configuration', 'submodule'] as const) {
+    const result = {...unknown, workingTreeReason};
+    expect(readIntegrationPreflight(result, 'a')).toEqual(result);
+    expect(readIntegrationPreflight({...ready, workingTreeReason}, 'a')).toBeNull();
+  }
+  expect(readIntegrationPreflight({...unknown, workingTreeReason: 'arbitrary config'}, 'a')).toBeNull();
+});

@@ -3,6 +3,7 @@ export interface IntegrationPreflight {
   worktreeBranch: string;
   targetBranch: string | null;
   workingTree: 'clean' | 'dirty' | 'unknown';
+  workingTreeReason?: 'filter_configuration' | 'submodule';
   independentCommits: boolean | null;
   verificationConfigured: boolean;
   ready: boolean;
@@ -20,6 +21,8 @@ export function readIntegrationPreflight(input: unknown, task: string): Integrat
     || typeof value.verificationConfigured !== 'boolean' || typeof value.ready !== 'boolean') return null;
   if (value.targetBranch === value.worktreeBranch
     || (value.targetBranch === null && value.independentCommits !== null)) return null;
+  if (value.workingTreeReason !== undefined && (value.workingTree !== 'unknown'
+    || (value.workingTreeReason !== 'filter_configuration' && value.workingTreeReason !== 'submodule'))) return null;
   const expectedReady = value.targetBranch !== null
     && value.workingTree === 'clean' && value.independentCommits === true && value.verificationConfigured;
   if (value.ready !== expectedReady) return null;
@@ -28,6 +31,7 @@ export function readIntegrationPreflight(input: unknown, task: string): Integrat
     worktreeBranch: value.worktreeBranch,
     targetBranch: value.targetBranch,
     workingTree: value.workingTree,
+    ...(value.workingTreeReason === undefined ? {} : { workingTreeReason: value.workingTreeReason }),
     independentCommits: value.independentCommits,
     verificationConfigured: value.verificationConfigured,
     ready: value.ready,

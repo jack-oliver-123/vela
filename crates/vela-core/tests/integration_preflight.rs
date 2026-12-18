@@ -137,14 +137,33 @@ fn missing_or_untrusted_config_and_git_filters_never_report_ready_or_reveal_valu
             &format!("touch {}", marker.display()),
         ],
     )?;
+    let changed_path = "odd\n160000 file.txt";
+    fs::write(task.path.join(changed_path), "ordinary file\n")?;
+    git(&task.path, &["add", "--", changed_path])?;
+    let unused = serde_json::to_value(core.integration_preflight(&id)?)?;
+    assert_eq!(unused["workingTreeReason"], "filter_configuration");
+    assert!(!marker.exists());
+
     fs::write(task.path.join(".gitattributes"), "* filter=fixture\n")?;
+    fs::write(task.path.join(changed_path), "modified tracked file\n")?;
+    let head = git(&task.path, &["rev-parse", "HEAD"])?;
+    let index = std::path::PathBuf::from(git(&task.path, &["rev-parse", "--absolute-git-dir"])?)
+        .join("index");
+    let index_bytes = fs::read(&index)?;
+    let revision = core.revision();
     let filtered = core.integration_preflight(&id)?;
     assert!(matches!(
         filtered.working_tree,
         PreflightWorkingTree::Unknown
     ));
     assert!(!filtered.ready);
+    let report = serde_json::to_value(filtered)?;
+    assert_eq!(report["workingTreeReason"], "filter_configuration");
+    assert!(!report.to_string().contains("filter-must-not-run"));
     assert!(!marker.exists());
+    assert_eq!(fs::read(&index)?, index_bytes);
+    assert_eq!(git(&task.path, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(core.revision(), revision);
 
     fs::write(
         repo.path().join(".vela.yaml"),
@@ -153,5 +172,26 @@ fn missing_or_untrusted_config_and_git_filters_never_report_ready_or_reveal_valu
     let error = core.integration_preflight(&id).unwrap_err().to_string();
     assert_eq!(error, "无法确认任务可预检，请检查工作树状态和仓库信任。");
     assert!(!error.contains("TEST_CONFIGURATION_SENTINEL"));
+    Ok(())
+}
+
+#[test]
+fn gitlink_blocks_status_without_reading_submodule() -> Result<()> {
+    let (_home, _repo, core, id) = fixture(VALID)?;
+    let task = core.task(&id)?;
+    let head = git(&task.path, &["rev-parse", "HEAD"])?;
+    git(
+        &task.path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},module"),
+        ],
+    )?;
+    let result = serde_json::to_value(core.integration_preflight(&id)?)?;
+    assert_eq!(result["workingTree"], "unknown");
+    assert_eq!(result["workingTreeReason"], "submodule");
+    assert_eq!(result["ready"], false);
     Ok(())
 }
