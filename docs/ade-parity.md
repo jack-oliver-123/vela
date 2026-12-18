@@ -1,0 +1,55 @@
+# Vela ADE 能力对照与验收账本
+
+核对日期：2026-12-18。代码基线：`fd735ff`（Tauri 2 + React，`feature/ade-wave2` 本地集成快照，不是远端 `main` 或已发布包）。参考的两张图是 ADE 项目名录，不提供逐项功能证据；下表只记录能用官方文档或官方源码说明核对的能力。未覆盖名录里的每个项目，亦不将截图中的星数、活跃度或协议版本当作测试结果。
+
+**状态读法：** **无头已验** = 该项有 [生产 React 实际交互 + Tauri IPC 替身](../apps/web/tests/README.md) 或明确注明的真实 Git 测试。**源码核对/部分** = 入口、核心或测试存在，未证明整条路径通过。**未做** = 在基线中未见该产品能力；**排除** = 本阶段工程约束明确不做。以上都不等于 Windows WebView2、真实外部 Agent、WSL2、系统托盘或 GitHub 实服通过。竞品功能以其官方描述为参照，未在本轮安装逐项实测。
+
+## A. 任务与编排
+
+| 功能面 | 同类参照 | Vela 基线与剩余验收 |
+| --- | --- | --- |
+| A1 项目、Agent、工作位置一起选择 | [T3 Code：线程与工作树](https://t3.codes/docs/thread-sidebar) | **无头已验**：启动选择透传，首轮失败在原任务重试、不会重复创建。仍需真实 Windows worktree 启动成功与失败两条路径。 |
+| A2 创建前的任务计划、人工确认再执行 | [Warp：本地 Agent](https://docs.warp.dev/agents/) · [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | **未做完整流程**。可以输入任务描述，不能把提示词、审批卡或工具事件当成可审阅的任务计划；尚无独立计划草稿、确认版本及从计划拆出多个任务的工作流。 |
+| A3 项目分组、会话收藏和多项目切换 | [Orca：工作树](https://orca.dev/docs/model/worktrees) · [Zed：并行线程](https://zed.dev/docs/ai/agent-panel) | **无头已验**：项目分组、紧急项、收藏刷新后恢复；收藏按当前数据环境隔离。未做跨环境同步或多仓库共享任务上下文。 |
+| A4 搜索与键盘跳转 | [Orca：Quick Open/Jump Palette](https://orca.dev/docs/model/quick-open) · [T3 Code：键位](https://t3.codes/docs/keybindings) | **无头已验一部分**：侧栏按会话、仓库和分支搜索，Enter 打开；基线无全局应用内跳转面板、最近会话切换或自定义键位。 |
+| A5 跨会话待办和审批入口 | [VS Code：Agents Inbox](https://code.visualstudio.com/docs/agents/run/sessions/organize-sessions) | **无头已验**：面向真实待处理状态的路由、验收失败/审查跳转、断连不假报空；键盘拒绝确实发 `deny`。收件箱本身不会替用户批准。尚无搁置/延后、桌面通知和活动订阅。 |
+| A6 并行工作区及作业隔离 | [Orca：工作树](https://orca.dev/docs/model/worktrees) · [Paseo：Git Worktrees](https://paseo.sh/docs/worktrees) | **源码核对/部分**：内核有受管工作树、端口槽位、审批与事件隔离；有五任务测试。前端无头验证会话快切，不能代替真实多任务端口回收或 Windows Job Object。 |
+| A7 多 Agent 选择、配置、协议握手 | [Zed：External Agents](https://zed.dev/docs/ai/external-agents) · [Emdash Classic：多 Agent](https://github.com/generalaction/emdash) | **无头已验一部分**：逐项参数精确保留 Windows 路径、空参数、引号，重试探测不重复注册；[核心](../crates/vela-core/src/lib.rs) 有模拟 ACP 拒绝/允许/Diff/提交用例。未用真实登录账户跑连接、非 ASCII 流式消息及恢复。 |
+| A8 主子 Agent、团队协作与依赖 | [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | **未做完整流程**。同一软件能开多个独立会话，不等于产品内主代理可定义依赖、调度副代理或收割任务结果。沿用 [1013](roadmap/v0.1.1013.md)、[1014](roadmap/v0.1.1014.md)、[1015](roadmap/v0.1.1015.md) 的路线，不因当前开发过程有子代理而勾选。 |
+| A9 消息队列、引导与停止 | [T3 Code：消息与上下文](https://t3.codes/docs/composer) | **源码核对/部分**：[UI](../apps/web/src/components/ChatView.tsx) 与 [内核队列](../crates/vela-core/src/queue.rs) 有 prompt/steer/queue/stop。待验收真实 ACP 在中断、排队与恢复时不丢、不重放。 |
+| A10 任务休眠、唤醒、程序重启恢复 | [Orca：Agents & Sessions](https://orca.dev/docs/model/agents-sessions) · [Zed：Agent Panel](https://zed.dev/docs/ai/agent-panel) | **源码核对/部分**：[核心](../crates/vela-core/src/lib.rs) 有休眠释放槽位、唤醒重查工作树/信任、启动恢复用例；UI 快切的游标安全不是退出重启恢复。Windows 前台强退、外部 Agent 重新加载仍未验。 |
+| A11 独立终端与终端会话生命周期 | [Warp：Terminal/Agent 模式](https://docs.warp.dev/agents/local-agents/interacting-with-agents/terminal-and-agent-modes/) · [Orca：标签与分屏](https://orca.dev/docs/model/tabs-panes-splits) | **源码核对/部分**：[UI](../apps/web/src/components/ReviewView.tsx) 上可打开、送入命令、读快照及关闭；[核心](../crates/vela-core/src/terminal.rs) 有后端。基线不等于完整 VT 终端：缺逐键交互验收；快照不能证明颜色、备用屏及完整滚屏。未实测 PowerShell/ConPTY、Job 回收。 |
+| A12 MCP 服务、工具权限与记忆 | [Zed：Agent Settings](https://zed.dev/docs/ai/agent-settings) · [Paseo：MCP](https://paseo.sh/docs/mcp) | **源码核对/部分**：[设置](../apps/web/src/components/SettingsDialog.tsx) 可管理 MCP、操作策略和文本记忆；内核将全局策略与会话授权分开。每个外部工具的 live 路径、敏感数据边界和异常恢复需单测；不把 MCP 等同于自研 LSP。 |
+
+## B. 审查、验收与交付
+
+| 功能面 | 同类参照 | Vela 基线与剩余验收 |
+| --- | --- | --- |
+| B1 Git Diff 浏览、查找与跳文件 | [Emdash：Diff View](https://emdash.com/docs/diff-view) · [Warp：Code Review](https://docs.warp.dev/code/code-review/) | **无头已验**：按路径查找、中文文件名真实 Git 测试、快速切换和乱序刷新不误显示。尚非能够按行评论/联系具体改动分块的审查器。 |
+| B2 针对行/文件反馈给 Agent | [Vibe Kanban：审查代码](https://github.com/BloopAI/vibe-kanban/blob/main/docs/reviewing-code.mdx) | **未做完整流程**。[核心](../crates/vela-core/src/delivery.rs) 支持授权后整段审查；当前没有可引用 Git 路径及行锚、批量提交本地评论再交给 Agent 的桌面流程。 |
+| B3 检查点、回滚及真实提交 | [Zed：Agent Panel](https://zed.dev/docs/ai/agent-panel) | **源码核对/部分**：[核心 Git 工作区](../crates/vela-core/src/workspace.rs) 有预览和提交状态校验，UI 有检查点/恢复入口；真正 Windows 下的并发修改、过期预览拒绝与回滚后产物一致性未在当前界面验。 |
+| B4 本地验收、强制/可选步骤、证据 | [Vibe Kanban：任务执行](https://github.com/BloopAI/vibe-kanban/blob/main/docs/core-features/monitoring-task-execution.mdx) | **无头已验一部分**：收件箱能跳失败验收，转录测试覆盖归一化步骤；[核心](../crates/vela-core/src/jobs.rs) 执行真实命令和产物。Tauri 当前面板是列表/文本，不以历史 GPUI 预览的画廊和轮次选择认领等效；旧轮证据、真实附件渲染、Windows 隔离命令仍待验。 |
+| B5 本地交付摘要和复制 | [Emdash：任务](https://emdash.com/docs/tasks) | **无头已验**：通过真实 Vela 前端复制摘要；不复制原始 Diff 和绝对路径，不冒充远端 CI。资产、审批与发布记录并无自动附带。 |
+| B6 有授权地开草稿 PR/MR | [Vibe Kanban：工作区交付](https://github.com/BloopAI/vibe-kanban/blob/main/docs/getting-started.mdx) | **源码核对/部分**：[核心](../crates/vela-core/src/delivery.rs) 已有权限请求、推送与 `gh`/`glab` 草稿流程。当前阶段不执行远端写入，不把源码存在视作托管服务、权限或回滚已验。 |
+| B7 当前 PR HEAD 的远端 CI | [Emdash：CI/CD Checks](https://emdash.com/docs/ci-checks) | **基线缺口**。本地验收摘要不查询远端；下一步为手动、只读的 GitHub 公共 PR 查询，按 PR 当前 HEAD 关联检查，区分无检查、未查询、失败/限流和不完整结果。私有仓库、GitLab、持续订阅另计。 |
+| B8 集成分支与本地发布门槛 | [Vibe Kanban：工作区交付](https://github.com/BloopAI/vibe-kanban/blob/main/docs/getting-started.mdx) | **源码核对/部分**：[核心](../crates/vela-core/src/delivery.rs) 有经审批的临时 rebase/build/test；[ADE 工作流](../.github/workflows/ci.yml) 有无头门槛且本地已跑，不能把本地配置写成远端 workflow 已运行。目标分支保护、冲突和失败回收须独立验证。 |
+| B9 每工作区应用预览与设计反馈 | [Orca：Per-worktree browser](https://orca.dev/docs/browser/overview) | **未做同等产品面**。现有 MCP 不等于原生每任务浏览器、元素点选或浏览器视图状态隔离。由 [1020](roadmap/v0.1.1020.md) 跟踪视觉反馈，不为验收占用用户桌面。 |
+
+## C. 平台能力与范围边界
+
+| 功能面 | 同类参照 | Vela 基线与剩余验收 |
+| --- | --- | --- |
+| C1 系统托盘、恢复快捷键、WSL2 | [Orca：运行形态](https://orca.dev/docs/ways-to-run) | **源码核对/部分**：[桌面壳](../apps/desktop/src/main.rs) 与 [WSL 桥](../crates/vela-core/src/bridge/windows.rs) 有实现。真实托盘/全局快捷键、断开 WSL 后重连、唤醒/多显示器缩放都不由 Chromium 证明；仅在隔离 Windows 环境验。 |
+| C2 多窗、终端/编辑/Diff 分屏 | [Orca：标签与分屏](https://orca.dev/docs/model/tabs-panes-splits) | **未做完整流程**。现有聊天与单个审查面板不等于通用窗格管理。短期优先单侧栏快速跳转而非另造窗口系统。 |
+| C3 手机远程或 Relay、SSH 对端工作区 | [Paseo：Connectivity](https://paseo.sh/docs/connectivity) · [Emdash：Remote Projects](https://emdash.com/docs/remote-development/remote-projects) | 手机/远程 Relay **排除**；本地 WSL 桥既不是公网 Relay，也不证明 SSH 远端工作区已支持。SSH 多宿主也不承诺进当前交付。 |
+| C4 自研编辑器、多语言 LSP | [Zed：Agent Panel](https://zed.dev/docs/ai/agent-panel) · [Warp：Code](https://docs.warp.dev/code/overview/) | 自研 IDE/LSP **排除**；Diff 浏览、外部编辑器及经 Serena MCP 的能力分别核验，不能当同一件事。 |
+| C5 数据持久与会话使用情况 | [Orca：Agents & Sessions](https://orca.dev/docs/model/agents-sessions) | **源码核对/部分**：本地事件和 Markdown 记忆，对话恢复、费用与历史指标需端到端验证；向量数据库个人记忆 **排除**。见 [工程约束](../AGENTS.md)。 |
+
+## 下一轮排程
+
+1. **P0：交付闭环。** 并行接入明确发起的只读 PR/CI、独立终端按键/错误状态、全局应用内快捷跳转。每条独立 `feature/` worktree；在本地集成树跑生产前端 IPC fixture。远端读权限、Windows ConPTY 和系统级键位单独记账。
+2. **P0：补测试证据。** 核对真实 Git 任务从启动、人工拒绝/批准、Diff、验收至提交的完整结果；Windows 壳/WSL/托盘只用受控隔离环境，无 CUA。没有设备、授权或二进制证据就保留未验。
+3. **P1：补任务计划、按行审查反馈与历史验收证据。** 先写明确的进出状态和故障用例：计划确认后才开工、评论绑定文件与行、切换旧轮不串产物。不要把显示文本伪装成完整闭环。
+4. **P2：依照现有路线深化 SubAgent、Teams、Worktree 依赖与可视工作流。** 独立会话是基础，不提前改现有业务范围。移动/Relay、自研编辑器/LSP、向量记忆先不做。
+
+维护规则：新增/更新一行时写清 **问题场景、直接证据、未验边界**；以集成提交和实际执行的脚本为准，不能只凭源码入口、绿色构建或产品 README 升级验收结论。真实外部测试记录环境或版本、用例名和结果；不要写账户信息。
