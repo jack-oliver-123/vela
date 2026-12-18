@@ -95,6 +95,14 @@ function ApprovalCard({
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
+    // Let focused buttons keep their native keyboard action (including Deny).
+    if (
+      event.target !== event.currentTarget ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.repeat ||
+      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
+    ) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       onDecide(approval.request, 'allow_once');
@@ -139,7 +147,7 @@ function ApprovalCard({
         >
           拒绝
         </Button>
-        <span className="ml-auto text-[10px] text-muted-foreground">Enter 允许 · Esc 拒绝</span>
+        <span className="ml-auto text-[10px] text-muted-foreground">卡片聚焦时：Enter 允许 · Esc 拒绝</span>
       </div>
     </div>
   );

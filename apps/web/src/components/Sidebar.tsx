@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import {
   Clock3,
   GitBranch,
@@ -5,12 +6,15 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Search,
   Settings,
 } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../lib/types';
+import { taskNavigation } from '../lib/taskNavigation';
 import { cn, relativeTime } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
+import { Input } from './ui/input';
 
 interface SidebarProps {
   env: EnvironmentInfo | null;
@@ -60,8 +64,9 @@ function TaskGroup({
               key={task.id}
               type="button"
               onClick={() => onSelectTask(task.id)}
+              aria-current={selectedTaskId === task.id ? true : undefined}
               className={cn(
-                'group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-2 text-left transition-colors',
+                'group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary',
                 selectedTaskId === task.id
                   ? 'bg-[#efebe2] text-foreground'
                   : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
@@ -116,6 +121,10 @@ export function Sidebar({
   onOpenSettings,
   onOpenToday,
 }: SidebarProps) {
+  const [query, setQuery] = useState('');
+  const [filterRepoId, setFilterRepoId] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+
   if (collapsed) {
     return (
       <aside className="flex w-14 shrink-0 flex-col items-center border-r border-border bg-subtle py-3">
@@ -145,11 +154,9 @@ export function Sidebar({
     );
   }
 
-  const running = tasks.filter((task) => task.state === 'WORKING' || task.state === 'VERIFYING');
-  const needsYou = tasks.filter((task) => task.state === 'NEEDS_YOU');
-  const recent = tasks.filter(
-    (task) => !['WORKING', 'VERIFYING', 'NEEDS_YOU'].includes(task.state),
-  );
+  const repoId = repos.some((repo) => repo.id === filterRepoId) ? filterRepoId : '';
+  const { running, needsYou, recent, count, first } = taskNavigation(tasks, repos, query, repoId);
+  const filtered = Boolean(query.trim() || repoId);
 
   return (
     <aside className="flex w-[272px] shrink-0 flex-col border-r border-border bg-subtle">
@@ -188,6 +195,48 @@ export function Sidebar({
         </Button>
       </div>
 
+      {tasks.length > 0 && (
+        <div className="space-y-1.5 px-3 pb-3">
+          <div className="relative">
+            <Search
+              size={14}
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              ref={searchRef}
+              type="search"
+              aria-label="搜索会话"
+              className="h-8 pl-8 text-[13px]"
+              placeholder="搜索会话、仓库或分支"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' && query.trim() && first) {
+                  event.preventDefault();
+                  onSelectTask(first.id);
+                } else if (event.key === 'Escape' && query) {
+                  event.preventDefault();
+                  setQuery('');
+                }
+              }}
+            />
+          </div>
+          {repos.length > 1 && (
+            <select
+              aria-label="按仓库筛选会话"
+              className="h-8 w-full rounded-[var(--radius-sm)] border border-border bg-card px-2.5 text-[13px] text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+              value={repoId}
+              onChange={(event) => setFilterRepoId(event.currentTarget.value)}
+            >
+              <option value="">全部仓库</option>
+              {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         <TaskGroup
           title="运行中"
@@ -210,6 +259,23 @@ export function Sidebar({
           selectedTaskId={selectedTaskId}
           onSelectTask={onSelectTask}
         />
+        {filtered && tasks.length > 0 && count === 0 && (
+          <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+            <p role="status">没有匹配的会话</p>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-1"
+              onClick={() => {
+                setQuery('');
+                setFilterRepoId('');
+                searchRef.current?.focus();
+              }}
+            >
+              清除筛选
+            </Button>
+          </div>
+        )}
         {tasks.length === 0 && (
           <div className="px-2 py-8 text-center text-xs leading-relaxed text-muted-foreground">
             还没有会话。
