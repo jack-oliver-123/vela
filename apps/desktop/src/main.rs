@@ -764,6 +764,8 @@ fn cli() -> Option<i32> {
     None
 }
 
+mod startup_error;
+
 fn main() {
     if let Some(code) = cli() {
         std::process::exit(code);
@@ -771,7 +773,7 @@ fn main() {
     let home = match vela_core::home() {
         Ok(home) => home,
         Err(error) => {
-            eprintln!("Vela 无法启动：{error:#}");
+            startup_error::report(&format!("{error:#}"));
             std::process::exit(1);
         }
     };
@@ -848,7 +850,7 @@ fn main() {
         })
         .run(tauri::generate_context!());
     if let Err(error) = result {
-        eprintln!("Vela 无法启动：{error:#}");
+        startup_error::report(&format!("{error:#}"));
         std::process::exit(1);
     }
 }
