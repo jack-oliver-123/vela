@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
@@ -6,6 +6,7 @@ import { launchSession, previewForRepository } from './lib/sessionLaunch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
+import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, sessionDraftScope, SessionDraftStore, type HandoffPlacement } from './lib/sessionHandoff';
 import type {
   Engine,
   EnvironmentInfo,
@@ -37,6 +38,8 @@ export default function App() {
   const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [sessionDrafts] = useState(() => new SessionDraftStore());
+  useSyncExternalStore(sessionDrafts.subscribe, sessionDrafts.snapshot);
   const [engines, setEngines] = useState<Engine[]>([]);
   const [mcps, setMcps] = useState<McpServer[]>([]);
   const [templates, setTemplates] = useState<McpTemplate[]>([]);
@@ -44,7 +47,7 @@ export default function App() {
   const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
-    taskId: string;
+    taskKey: string;
     state: TranscriptState;
   } | null>(null);
   const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
@@ -67,6 +70,9 @@ export default function App() {
   const revisionRef = useRef<number | null>(null);
   const snapshotRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
+
+  const draftScope = sessionDraftScope(env);
+  const transcriptTaskKey = draftScope && selectedTaskId ? JSON.stringify([draftScope, selectedTaskId]) : null;
 
   transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
@@ -161,20 +167,21 @@ export default function App() {
 
   useEffect(() => {
     const taskId = selectedTaskId;
-    if (!taskId) {
+    const taskKey = transcriptTaskKey;
+    if (!taskId || !taskKey) {
       setTranscriptSnapshot(null);
       return;
     }
     const previous = transcriptRef.current;
-    const cursor = previous?.taskId === taskId ? previous.state.cursor : 0;
+    const cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
     let cancelled = false;
     api
       .events(taskId, cursor)
       .then((events) => {
         if (cancelled) return;
         setTranscriptSnapshot((current) => ({
-          taskId,
-          state: applyEvents(current?.taskId === taskId ? current.state : emptyTranscript(), taskId, events),
+          taskKey,
+          state: applyEvents(current?.taskKey === taskKey ? current.state : emptyTranscript(), taskId, events),
         }));
       })
       .catch((cause) => {
@@ -183,12 +190,33 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, refreshTick]);
+  }, [selectedTaskId, transcriptTaskKey, refreshTick]);
 
-  const transcript = transcriptSnapshot?.taskId === selectedTaskId
+  const transcript = transcriptSnapshot?.taskKey === transcriptTaskKey
     ? transcriptSnapshot.state
     : emptyTaskTranscript;
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+  const composeKey = draftScope && selectedTask ? sessionDraftKey(draftScope, selectedTask) : null;
+  const composer = sessionDrafts.read(composeKey);
+  const draftAvailable = composeKey !== null;
+  const handoffAvailable = draftAvailable && inboxStatus === 'ready';
+  const targets = handoffAvailable && selectedTask ? sameProjectHandoffTargets(selectedTask, tasks) : [];
+
+  const readHandoffTarget = (id: string) => {
+    const task = targets.find((candidate) => candidate.id === id);
+    if (!draftScope || !task) return null;
+    const draft = sessionDrafts.read(sessionDraftKey(draftScope, task));
+    return { revision: draft.revision, hasText: draft.text !== '' };
+  };
+
+  const applyHandoff = ({targetId, text, revision, append}: HandoffPlacement) => {
+    const target = targets.find((candidate) => candidate.id === targetId);
+    if (!draftScope || !target || busy) return false;
+    if (!sessionDrafts.placeHandoff(sessionDraftKey(draftScope, target), revision, text, append)) return false;
+    setReviewNavigation(null);
+    setSelectedTaskId(targetId);
+    return true;
+  };
 
   const run = useCallback(
     async (action: () => Promise<void>, after?: () => void) => {
@@ -346,20 +374,33 @@ export default function App() {
               </div>
             )}
             <ChatView
-              key={selectedTask.id}
+              key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
               busy={busy}
               reviewOpen={reviewOpen}
-              onSend={(text, mode) =>
-                run(() =>
-                  mode === 'prompt'
+              text={composer.text}
+              draftAvailable={draftAvailable}
+              undoHandoffAvailable={composer.beforeHandoff !== undefined}
+              onChangeText={(text) => { if (composeKey && draftAvailable) sessionDrafts.set(composeKey, text); }}
+              onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
+              handoffAvailable={handoffAvailable}
+              handoffTargets={targets}
+              readHandoffTarget={readHandoffTarget}
+              onApplyHandoff={applyHandoff}
+              onSend={(text, mode) => {
+                if (!composeKey || !draftAvailable || busy) return;
+                const current = sessionDrafts.read(composeKey);
+                if (current.text.trim() !== text) return;
+                void run(
+                  () => mode === 'prompt'
                     ? api.prompt(selectedTask.id, text)
                     : mode === 'steer'
                       ? api.steer(selectedTask.id, text)
                       : api.queue(selectedTask.id, text),
-                )
-              }
+                  () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
+                );
+              }}
               onStop={() => run(() => api.stop(selectedTask.id))}
               onSleep={() => run(() => api.sleep(selectedTask.id))}
               onWake={() => run(() => api.wake(selectedTask.id))}
@@ -378,7 +419,7 @@ export default function App() {
           {reviewOpen && (
             <ReviewView
               {...reviewInboxProps}
-              key={selectedTask.id}
+              key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
               onChanged={() => {

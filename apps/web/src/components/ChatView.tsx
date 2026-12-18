@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -18,12 +18,23 @@ import { cn, shortPath } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
+import { SessionHandoffDialog } from './SessionHandoffDialog';
+import type { HandoffPlacement } from '../lib/sessionHandoff';
 
 interface ChatViewProps {
   task: Task;
   transcript: TranscriptState;
   busy: boolean;
   reviewOpen: boolean;
+  text: string;
+  draftAvailable: boolean;
+  undoHandoffAvailable: boolean;
+  onChangeText: (text: string) => void;
+  onUndoHandoff: () => void;
+  handoffAvailable: boolean;
+  handoffTargets: Task[];
+  readHandoffTarget: (id: string) => { revision: number; hasText: boolean } | null;
+  onApplyHandoff: (placement: HandoffPlacement) => boolean;
   onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
   onStop: () => void;
   onSleep: () => void;
@@ -209,6 +220,15 @@ export function ChatView({
   transcript,
   busy,
   reviewOpen,
+  text,
+  draftAvailable,
+  undoHandoffAvailable,
+  onChangeText,
+  onUndoHandoff,
+  handoffAvailable,
+  handoffTargets,
+  readHandoffTarget,
+  onApplyHandoff,
   onSend,
   onStop,
   onSleep,
@@ -217,7 +237,6 @@ export function ChatView({
   onDecide,
   onToggleReview,
 }: ChatViewProps) {
-  const [text, setText] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
@@ -232,8 +251,7 @@ export function ChatView({
 
   const submit = (mode: 'prompt' | 'steer' | 'queue') => {
     const value = text.trim();
-    if (!value || busy) return;
-    setText('');
+    if (!value || busy || !draftAvailable) return;
     stickRef.current = true;
     onSend(value, mode);
   };
@@ -255,6 +273,8 @@ export function ChatView({
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <SessionHandoffDialog source={task} targets={handoffTargets} disabled={busy || !handoffAvailable}
+            readTarget={readHandoffTarget} onApply={onApplyHandoff} />
           {task.slot === null ? (
             <Button variant="ghost" size="sm" onClick={onWake} title="唤醒任务">
               <Sun size={14} strokeWidth={1.5} />
@@ -315,12 +335,20 @@ export function ChatView({
 
       <div className="shrink-0 border-t border-border bg-background px-4 py-3">
         <div className="mx-auto w-full max-w-[820px]">
+          {undoHandoffAvailable && (
+            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span role="status">已加入交接草稿，尚未发送。</span>
+              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoHandoff}>撤销交接</Button>
+            </div>
+          )}
           <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2 shadow-[0_2px_10px_rgba(40,35,25,0.04)] focus-within:border-[#c9a25f]">
             <Textarea
               value={text}
-              onChange={(event) => setText(event.target.value)}
+              aria-label="消息草稿"
+              readOnly={busy || !draftAvailable}
+              onChange={(event) => onChangeText(event.currentTarget.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                   event.preventDefault();
                   submit(running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt');
                 }
@@ -335,7 +363,7 @@ export function ChatView({
                     <Button
                       size="sm"
                       onClick={() => submit('steer')}
-                      disabled={!text.trim() || busy}
+                      disabled={!text.trim() || busy || !draftAvailable}
                     >
                       <Send size={13} strokeWidth={1.6} />
                       插话
@@ -345,7 +373,7 @@ export function ChatView({
                     size="sm"
                     variant={task.accepting_prompts ? 'secondary' : 'default'}
                     onClick={() => submit('queue')}
-                    disabled={!text.trim() || busy}
+                    disabled={!text.trim() || busy || !draftAvailable}
                   >
                     排队
                   </Button>
@@ -368,7 +396,7 @@ export function ChatView({
                     size="sm"
                     className="ml-auto"
                     onClick={() => submit('prompt')}
-                    disabled={!text.trim() || busy}
+                    disabled={!text.trim() || busy || !draftAvailable}
                   >
                     <Send size={13} strokeWidth={1.6} />
                     发送
