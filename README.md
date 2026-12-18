@@ -14,7 +14,7 @@
 
 Vela 由 `apps/desktop`（Tauri 2 外壳）、`apps/web`（React + TypeScript + Tailwind CSS + shadcn/ui + Motion）、`crates/vela-core`（SQLite、Git Worktree、事件流、审批、内置内核与 ACP/MCP）和 `crates/vela-native`（Windows Job Object、凭据管理器与终端 helper）组成。桌面运行使用 Windows 系统 WebView2，**不需要 Node.js 运行时**；Node/pnpm 仅用于构建前端。
 
-源码构建需要 Rust MSVC（workspace 同时含 GPUI 参考实现，统一使用 nightly）、Node.js + pnpm、Visual Studio C++ Build Tools 与 Windows SDK：
+源码构建需要 Rust MSVC（统一使用 nightly）、Node.js + pnpm、Visual Studio C++ Build Tools 与 Windows SDK：
 
 ```powershell
 pnpm --dir apps/web install

@@ -8,8 +8,7 @@
 vela/
 ├── apps/
 │   ├── desktop/                # Tauri 2 桌面壳，package/bin 名为 vela-desktop
-│   ├── web/                    # React + TypeScript + Tailwind CSS + shadcn/ui + Motion
-│   └── native/                 # GPUI 参考实现，暂不进入默认构建
+│   └── web/                    # React + TypeScript + Tailwind CSS + shadcn/ui + Motion
 ├── crates/
 │   ├── vela-core/              # SQLite、事件流、Worktree、审批、内置内核、ACP/MCP、WSL 桥接
 │   └── vela-native/            # Windows Job Object、凭据管理器、ConPTY 终端与 doctor helper

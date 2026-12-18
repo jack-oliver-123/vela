@@ -1,8 +1,28 @@
+import { LayoutGroup, motion } from 'motion/react';
 import * as React from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import { cn } from '../../lib/utils';
 
-export const Tabs = TabsPrimitive.Root;
+const ActiveTab = React.createContext<string | undefined>(undefined);
+
+export function Tabs({ value, defaultValue, onValueChange, ...props }: React.ComponentProps<typeof TabsPrimitive.Root>) {
+  const [selected, setSelected] = React.useState(defaultValue);
+  const group = React.useId();
+  return (
+    <LayoutGroup id={group}>
+      <ActiveTab.Provider value={value ?? selected}>
+        <TabsPrimitive.Root
+          {...props}
+          value={value ?? selected}
+          onValueChange={(next) => {
+            if (value === undefined) setSelected(next);
+            onValueChange?.(next);
+          }}
+        />
+      </ActiveTab.Provider>
+    </LayoutGroup>
+  );
+}
 
 export function TabsList({
   className,
@@ -11,7 +31,7 @@ export function TabsList({
   return (
     <TabsPrimitive.List
       className={cn(
-        'inline-flex h-8 items-center gap-1 rounded-[var(--radius-sm)] bg-muted p-0.5 text-muted-foreground',
+        'inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto rounded-[10px] bg-muted p-[3px] text-muted-foreground',
         className,
       )}
       {...props}
@@ -21,16 +41,27 @@ export function TabsList({
 
 export function TabsTrigger({
   className,
+  children,
   ...props
 }: React.ComponentProps<typeof TabsPrimitive.Trigger>) {
+  const active = React.useContext(ActiveTab) === props.value;
   return (
     <TabsPrimitive.Trigger
       className={cn(
-        'inline-flex h-7 items-center justify-center rounded-[5px] px-2.5 text-xs font-medium transition-colors focus-visible:outline-none data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-[0_1px_2px_rgba(0,0,0,0.06)]',
+        'relative isolate inline-flex h-7 shrink-0 items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors data-[state=active]:text-foreground hover:text-foreground',
         className,
       )}
       {...props}
-    />
+    >
+      {active && (
+        <motion.span
+          layoutId="segment"
+          transition={{ type: 'spring', duration: 0.26, bounce: 0.12 }}
+          className="absolute inset-0 -z-10 rounded-[7px] bg-card shadow-segment"
+        />
+      )}
+      {children}
+    </TabsPrimitive.Trigger>
   );
 }
 

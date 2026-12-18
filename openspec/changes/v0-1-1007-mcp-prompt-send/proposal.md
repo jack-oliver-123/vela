@@ -32,7 +32,7 @@
 - `crates/vela-core/Cargo.toml`: 为已有 `tokio` 依赖启用 `net` feature，并按需引入 Windows ACL 所需的 `windows-sys` 绑定（零新增第三方 IPC 框架）。
 - `crates/vela-core/src/bin/vela-mcp.rs` 与 `crates/vela-core/src/mcp_server.rs`: 增加 `--allow-write` 参数、`prompt_send` 工具定义与分发、Named Pipe 客户端、审计状态与 `SKILL.md` 生成内容。
 - `crates/vela-core/src/lib.rs` 与 `crates/vela-core/src/bridge.rs`: 新增受策略约束的 MCP 派发入口、空闲任务待审挂起与批准/拒绝/超时状态收口，以及 `Endpoint` 转发支持。
-- `apps/native/src/ui.rs`: 启动/关闭 `Endpoint` 绑定的本机 Named Pipe 服务端（桌面审批卡本身复用既有 `permission.request` + `Core::decide`，零 UI 组件改动）。
+- `apps/desktop/src/main.rs`: 启动/关闭 `Endpoint` 绑定的本机 Named Pipe 服务端（桌面审批卡本身复用既有 `permission.request` + `Core::decide`，零 UI 组件改动）。
 
 ## 未覆盖 / 未核验
 

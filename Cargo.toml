@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "apps/desktop",
-    "apps/native",
     "crates/vela-core",
     "crates/vela-native",
     "tools/xtask",

@@ -14,7 +14,7 @@ export function DialogOverlay({
   return (
     <DialogPrimitive.Overlay
       data-radix-dialog-overlay
-      className={cn('fixed inset-0 z-50 bg-black/25 backdrop-blur-[1px]', className)}
+      className={cn('fixed inset-0 z-50 bg-[rgb(31_30_28/26%)] dark:bg-black/45', className)}
       {...props}
     />
   );
@@ -31,13 +31,13 @@ export function DialogContent({
       <DialogPrimitive.Content
         data-radix-dialog-content
         className={cn(
-          'fixed left-1/2 top-1/2 z-50 grid w-[min(92vw,720px)] max-h-[86vh] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-hidden rounded-[var(--radius-lg)] border border-border bg-card p-5 shadow-[0_18px_50px_-12px_rgba(40,35,25,0.28)]',
+          'fixed left-1/2 top-1/2 z-50 grid w-[min(92vw,720px)] max-h-[86vh] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-hidden rounded-[var(--radius-xl)] border border-border bg-card p-6 shadow-modal',
           className,
         )}
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none">
+        <DialogPrimitive.Close className="absolute right-4 top-4 rounded-[var(--radius-sm)] p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
           <X size={16} strokeWidth={1.5} />
           <span className="sr-only">关闭</span>
         </DialogPrimitive.Close>

@@ -1,37 +1,104 @@
 @import "tailwindcss";
+@import "@fontsource-variable/inter/opsz.css";
 
+/* Tokens follow DESIGN.md §2–§4. Names stay shadcn-compatible. */
 @theme {
-  --color-background: #faf9f6;
-  --color-foreground: #1f1e1b;
-  --color-card: #ffffff;
-  --color-card-foreground: #1f1e1b;
-  --color-muted: #f2f0eb;
-  --color-muted-foreground: #6f6b62;
-  --color-subtle: #f7f5f0;
-  --color-border: #e7e3da;
-  --color-border-strong: #d8d3c8;
-  --color-primary: #24231f;
-  --color-primary-foreground: #faf9f6;
+  /* Surfaces */
+  --color-background: #f7f7f6;           /* SIDEBAR / window */
+  --color-card: #ffffff;                 /* CANVAS */
+  --color-card-foreground: #1f1e1c;
+  --color-subtle: #f7f7f6;               /* inset panels on canvas */
+  --color-muted: #f2f1ee;                /* SUBTLE: hover, segment track, user bubble */
+  --color-active: #eceae6;               /* ACTIVE_SURFACE: pressed, selected pill */
+
+  /* Labels */
+  --color-foreground: #1f1e1c;           /* INK */
+  --color-muted-foreground: #6b6862;     /* SECONDARY */
+  --color-faint: #9c9890;                /* MUTED (tertiary) */
+
+  /* Lines */
+  --color-border: #e8e6e1;               /* HAIRLINE */
+  --color-border-strong: #d8d5ce;        /* HAIRLINE_STRONG */
+
+  /* Actions */
+  --color-primary: #1f1e1c;
+  --color-primary-foreground: #ffffff;
   --color-secondary: #ffffff;
-  --color-secondary-foreground: #1f1e1b;
-  --color-accent: #f4e7ce;
-  --color-accent-foreground: #5d4414;
-  --color-amber: #c98a1b;
-  --color-amber-soft: #fbf3e2;
-  --color-amber-border: #eed9ae;
-  --color-success: #2f7a55;
-  --color-success-soft: #eaf5ee;
-  --color-danger: #b23b32;
-  --color-danger-soft: #fbeeed;
-  --color-danger-border: #f0c9c5;
-  --color-info: #36618e;
-  --color-info-soft: #edf3f9;
-  --font-sans: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Code", Consolas, "Courier New", monospace;
-  --radius-sm: 6px;
-  --radius-md: 10px;
+  --color-secondary-foreground: #1f1e1c;
+  --color-accent: #ece6da;               /* text selection */
+  --color-accent-foreground: #7c4a0b;    /* readable amber text on cream */
+  --color-focus: #8c877e;
+
+  /* Status */
+  --color-amber: #d97706;
+  --color-amber-soft: #fdf8f0;           /* APPROVAL_BG */
+  --color-amber-border: #f2d9b1;         /* APPROVAL_BORDER */
+  --color-info: #4f46e5;                 /* WORKING */
+  --color-info-soft: #eef2ff;
+  --color-cyan: #0891b2;                 /* VERIFYING */
+  --color-success: #047857;              /* READY_FOR_REVIEW (text-safe) */
+  --color-success-soft: #ecfdf5;
+  --color-danger: #be123c;
+  --color-danger-soft: #fff1f2;
+  --color-danger-border: #fecdd3;
+  --color-sleeping: #8c8881;
+
+  /* Type */
+  --font-sans: "Inter Variable", "Microsoft YaHei UI", "Segoe UI Variable", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  /* Concentric radii: CHIP 6 · CONTROL 8 · CARD 12 · COMPOSER 14 · MODAL 16 */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
   --radius-lg: 14px;
-  --radius-xl: 18px;
+  --radius-xl: 16px;
+
+  /* Elevation */
+  --specular: rgb(255 255 255 / 72%);
+  --shadow-segment: 0 1px 2px rgb(31 30 28 / 8%), 0 0 0 0.5px rgb(31 30 28 / 6%);
+  --shadow-panel: 0 4px 16px -2px rgb(31 30 28 / 7%), 0 1px 3px rgb(31 30 28 / 5%);
+  --shadow-modal: 0 12px 32px -4px rgb(31 30 28 / 16%), 0 2px 8px rgb(31 30 28 / 6%);
+
+  --ease-press: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.dark {
+  color-scheme: dark;
+  --color-background: #22211f;
+  --color-card: #1a1918;
+  --color-card-foreground: #f2f1ee;
+  --color-subtle: #22211f;
+  --color-muted: #2f2d2a;
+  --color-active: #3a3733;
+  --color-foreground: #f2f1ee;
+  --color-muted-foreground: #c8c5be;
+  --color-faint: #9e9a92;
+  --color-border: #3d3a36;
+  --color-border-strong: #524e48;
+  --color-primary: #f2f1ee;
+  --color-primary-foreground: #1a1918;
+  --color-secondary: #22211f;
+  --color-secondary-foreground: #f2f1ee;
+  --color-accent: #3d3a36;
+  --color-accent-foreground: #f6cc93;
+  --color-focus: #9e9a92;
+  --color-amber: #f5b765;
+  --color-amber-soft: #3d311e;
+  --color-amber-border: #7a5c2e;
+  --color-info: #aba5ff;
+  --color-info-soft: #25234a;
+  --color-cyan: #71d6e4;
+  --color-success: #72d6ab;
+  --color-success-soft: #183328;
+  --color-danger: #ff98a9;
+  --color-danger-soft: #3b2227;
+  --color-danger-border: #6b373e;
+  --color-sleeping: #9a968e;
+  --specular: rgb(255 255 255 / 8%);
+  --shadow-segment: 0 1px 2px rgb(0 0 0 / 30%), inset 0 0.5px 0 var(--specular);
+  --shadow-panel: 0 4px 16px -2px rgb(0 0 0 / 40%), inset 0 0.5px 0 var(--specular);
+  --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 55%), inset 0 0.5px 0 var(--specular);
 }
 
 @layer base {
@@ -47,70 +114,138 @@
     color: var(--color-foreground);
     font-family: var(--font-sans);
     font-size: 14px;
+    font-optical-sizing: auto;
+    font-feature-settings: "cv11", "ss03";
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
     overflow: hidden;
   }
 
   button,
   input,
-  textarea {
+  textarea,
+  select {
     font: inherit;
   }
 
   ::selection {
-    background: #f1d7a4;
+    background: var(--color-accent);
+    color: inherit;
+  }
+
+  ::placeholder {
+    color: var(--color-faint);
+  }
+
+  .lucide { stroke-width: 1.5; flex-shrink: 0; }
+  button:enabled, select { cursor: pointer; }
+
+  /* Focus halo: follows each control's own radius. */
+  :is(button, summary, select, a, [tabindex]):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--color-focus) 55%, transparent);
+    outline-offset: 1px;
+  }
+
+  /* Press: respond on pointer-down. */
+  button {
+    transition: background-color 120ms ease, color 120ms ease, scale 160ms var(--ease-press);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button:active:not(:focus-visible):enabled { scale: .97; }
+    .row-press:active:enabled { scale: .99; }
   }
 }
 
 @layer utilities {
   .scrollbar-thin {
     scrollbar-width: thin;
-    scrollbar-color: #d8d3c8 transparent;
+    scrollbar-color: var(--color-border-strong) transparent;
   }
+  .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scrollbar-thin::-webkit-scrollbar-thumb { background: var(--color-border-strong); border-radius: 999px; }
+  .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
 
-  .scrollbar-thin::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+  .drag-region { -webkit-app-region: drag; }
+
+  .text-hero {
+    font-size: 28px;
+    line-height: 1.18;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
-
-  .scrollbar-thin::-webkit-scrollbar-thumb {
-    background: #d8d3c8;
-    border-radius: 999px;
-  }
-
-  .scrollbar-thin::-webkit-scrollbar-track {
-    background: transparent;
-  }
-
-  .drag-region {
-    -webkit-app-region: drag;
+  .text-micro {
+    font-size: 11px;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
   }
 }
 
-@keyframes vela-fade-in {
-  from {
-    opacity: 0;
+@layer components {
+  .workspace {
+    @apply flex min-w-0 flex-1 overflow-hidden border-l border-border bg-card;
+    container-type: inline-size;
   }
-  to {
-    opacity: 1;
+
+  /* Floating composer: the single focal surface. */
+  .composer {
+    @apply rounded-[var(--radius-lg)] border border-border-strong/80 bg-card shadow-panel;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .composer:focus-within {
+    @apply border-border-strong;
+    box-shadow: var(--shadow-panel), 0 0 0 4px color-mix(in srgb, var(--color-focus) 14%, transparent);
+  }
+  .composer textarea {
+    field-sizing: content;
+    max-height: 28vh;
+    overflow-y: auto;
+  }
+
+  /* Soft scroll edge above the floating composer. */
+  .scroll-edge {
+    @apply relative;
+  }
+  .scroll-edge::before {
+    content: "";
+    @apply pointer-events-none absolute inset-x-0 -top-8 h-8;
+    background: linear-gradient(to bottom, transparent, var(--color-card));
+  }
+
+  .picker {
+    @apply relative flex items-center rounded-[var(--radius-sm)] text-xs text-muted-foreground hover:bg-muted hover:text-foreground;
+  }
+  .picker option { @apply bg-card text-foreground; }
+  .picker select {
+    @apply h-8 max-w-44 appearance-none truncate rounded-[var(--radius-sm)] bg-transparent pr-6 pl-7 outline-none;
+  }
+  .picker svg { @apply pointer-events-none absolute left-2 size-3.5; }
+  .picker svg:last-child { @apply right-1.5 left-auto size-3; }
+
+  .status-dot {
+    @apply inline-block size-1.5 shrink-0 rounded-full;
   }
 }
 
-@keyframes vela-zoom-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-  }
+@media (prefers-reduced-motion: no-preference) {
+  .breathe { animation: breathe 1800ms ease-in-out infinite; }
+}
+@keyframes breathe {
+  50% { opacity: .35; }
 }
 
-[data-radix-dialog-overlay] {
-  animation: vela-fade-in 140ms ease-out;
+[data-radix-dialog-content], [data-radix-dialog-overlay] {
+  transition: opacity 150ms ease, scale 220ms var(--ease-press);
+  @starting-style { opacity: 0; }
 }
-
-[data-radix-dialog-content] {
-  animation: vela-zoom-in 160ms ease-out;
+@media (prefers-reduced-motion: no-preference) {
+  [data-radix-dialog-content] {
+    @starting-style { scale: .97; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin { animation: none; }
+  summary svg { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .composer { @apply border-border-strong; }
 }

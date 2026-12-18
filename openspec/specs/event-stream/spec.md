@@ -78,10 +78,10 @@ WebSocket 连接携带 `after_seq` 时，系统 SHALL 先重放 `seq > after_seq
 
 ### Requirement: 内核中断与压缩事件前端最小消费
 
-`apps/native` 的事件投影 SHALL 直接消费 `kernel.interrupt` 与 `kernel.compacted` 归一化事件，并 MUST 沿用既有无边框系统文本样式展示中断原因与压缩结果，不得新增视觉控件或产生同一次中断的双重重复提示。
+`apps/web` 的事件投影 SHALL 直接消费 `kernel.interrupt` 与 `kernel.compacted` 归一化事件，并 MUST 沿用既有无边框系统文本样式展示中断原因与压缩结果，不得新增视觉控件或产生同一次中断的双重重复提示。
 
 #### Scenario: 重开已中断任务展示明确中断原因
 
-- **WHEN** `apps/native` 通过 `events.seq` 投影包含 `kernel.interrupt` 或 `kernel.compacted` 的任务转录
+- **WHEN** `apps/web` 通过 `events.seq` 投影包含 `kernel.interrupt` 或 `kernel.compacted` 的任务转录
 - **THEN** 界面以既有无边框系统文本样式单次展示明确的中断原因或压缩提示，不新增额外面板或控件
 

@@ -6,7 +6,7 @@
 
 ## 边界不变
 
-- [1007 轨道 B](../roadmap/v0.1.1007.md) 的生产调度仍卡在 Windows Mission Control 的 3–5 个受管 Worktree 前台门槛。[Windows 五工作树无头脚本](windows-worktree-orchestration.md) 与旧版 CI 证据不能替它打勾。
+- 1007 轨道 B 的生产调度仍卡在 Windows Mission Control 的 3–5 个受管 Worktree 前台门槛。[Windows 五工作树无头脚本](windows-worktree-orchestration.md) 与旧版 CI 证据不能替它打勾。
 - 不新增从草稿、模板或原型到生产任务状态、SQLite 调度写入或 Agent 启动的入口。角色仍是计划字段，不代表 AgentsTeams 自动编排。
 - 不调用真实提供方，不在列表或交接快捷面板中自动发送、批准、执行终端命令或提交代码。不触发远端 CI、推送、发版。
 - 使用 Vela 的原生归一化协议与任务/环境隔离。测试只用固定合成数据、临时 Git 和必要的本机回环。

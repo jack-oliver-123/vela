@@ -53,7 +53,6 @@
 - 能力基线与验收场景（需求唯一真相源）：`openspec/specs/`；进行中的变更：`openspec/changes/`
 - 分版本演进路线、缺口排期与规划真相源：`ROADMAP.md` + `docs/roadmap/`
 - Cargo 工作区边界与依赖拓扑：`docs/ARCHITECTURE.md`
-- 历史三件套（PRD / 详细设计 / 实施计划，v0.1.1001–1005，已冻结）：`docs/archive/legacy/`
 - 产品与设计规范、视觉 Token 与禁忌：`DESIGN.md`（凡改界面、交互或文案必读）
 - 活跃避坑清单：`LESSONS.md`（每次开工前必速览）
 - 仓库工作区与验收配置：`.vela.yaml`

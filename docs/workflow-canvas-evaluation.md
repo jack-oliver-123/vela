@@ -30,7 +30,7 @@ openteams 的工作流模式于 v0.4.4（2026.05.20）上线 beta，v1.0.9（202
 
 ## 三、不复用代码的具体原因
 
-1. **技术栈冲突**：openteams = Rust 后端 + Tauri + React + React Flow + SQLx。Vela 自 v0.1.1003 起为 `apps/native`（GPUI）+ `crates/vela-core`，发布包不含 Node、浏览器或 WebView2。引入其画布等于推翻 1003 的 BREAKING 决策。
+1. **技术栈可对照但不可直接复用**：openteams = Rust 后端 + Tauri + React + React Flow + SQLx，与 Vela 当前 Tauri 2 + React 主线同源；但 Vela 的状态真相源是 `crates/vela-core` 的 `events.seq`，不能直接照搬 openteams 的前端驱动状态。引入其画布代码前必须重新检索并核对审批、事件与 Git 真相源约束。
 2. **真相源不可移植**：openteams 运行记录落 `.openteams/`，工作流状态由 Tauri 侧驱动；Vela 要求前端只消费 `events.seq` 归一化事件，Diff/Checkpoint 以真实 Git Worktree 为真相源。
 3. **审批模型未知**：README 提到 v1.0.5 支持「ACP 审批和 agent 权限配置」，但未说明是否物理分表、是否透传命中规则名。Vela 的 `Ask`/`Deny` 透传与分表是红线，不能靠未核验的外部实现替代。
 
