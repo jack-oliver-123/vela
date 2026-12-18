@@ -20,6 +20,7 @@
 | A10 任务休眠、唤醒、程序重启恢复 | [Orca：Agents & Sessions](https://orca.dev/docs/model/agents-sessions) · [Zed：Agent Panel](https://zed.dev/docs/ai/agent-panel) | **源码核对/部分**：[核心](../crates/vela-core/src/lib.rs) 有休眠释放槽位、唤醒重查工作树/信任、启动恢复用例；UI 快切的游标安全不是退出重启恢复。Windows 前台强退、外部 Agent 重新加载仍未验。 |
 | A11 独立终端与终端会话生命周期 | [Warp：Terminal/Agent 模式](https://docs.warp.dev/agents/local-agents/interacting-with-agents/terminal-and-agent-modes/) · [Orca：标签与分屏](https://orca.dev/docs/model/tabs-panes-splits) | **源码核对/部分**：[UI](../apps/web/src/components/ReviewView.tsx) 上可打开、送入命令、读快照及关闭；[核心](../crates/vela-core/src/terminal.rs) 有后端。基线不等于完整 VT 终端：缺逐键交互验收；快照不能证明颜色、备用屏及完整滚屏。未实测 PowerShell/ConPTY、Job 回收。 |
 | A12 MCP 服务、工具权限与记忆 | [Zed：Agent Settings](https://zed.dev/docs/ai/agent-settings) · [Paseo：MCP](https://paseo.sh/docs/mcp) | **源码核对/部分**：[设置](../apps/web/src/components/SettingsDialog.tsx) 可管理 MCP、操作策略和文本记忆；内核将全局策略与会话授权分开。每个外部工具的 live 路径、敏感数据边界和异常恢复需单测；不把 MCP 等同于自研 LSP。 |
+| A13 从指定基准分支创建工作树 | [T3 Code：线程与工作树](https://t3.codes/docs/thread-sidebar) · [Vibe Kanban：工作区启动](https://github.com/BloopAI/vibe-kanban/blob/main/docs/getting-started.mdx) | **基线缺口**：默认按当前检出创建，未暴露本地基准分支选择。下一步允许选择当前仓库实际存在的本地分支，仍以 HEAD 为默认，不自动切换主仓库或取远端引用；需要真实 Git 证明分支起点与原检出均正确。 |
 
 ## B. 审查、验收与交付
 
@@ -47,7 +48,7 @@
 
 ## 下一轮排程
 
-1. **P0：交付闭环。** 并行接入明确发起的只读 PR/CI、独立终端按键/错误状态、全局应用内快捷跳转。每条独立 `feature/` worktree；在本地集成树跑生产前端 IPC fixture。远端读权限、Windows ConPTY 和系统级键位单独记账。
+1. **P0：交付闭环。** 并行接入明确发起的只读 PR/CI、独立终端按键/错误状态、全局应用内快捷跳转和显式工作树基准分支。每条独立 `feature/` worktree；在本地集成树跑生产前端 IPC fixture。远端读权限、Windows ConPTY 和系统级键位单独记账。
 2. **P0：补测试证据。** 核对真实 Git 任务从启动、人工拒绝/批准、Diff、验收至提交的完整结果；Windows 壳/WSL/托盘只用受控隔离环境，无 CUA。没有设备、授权或二进制证据就保留未验。
 3. **P1：补任务计划、按行审查反馈与历史验收证据。** 先写明确的进出状态和故障用例：计划确认后才开工、评论绑定文件与行、切换旧轮不串产物。不要把显示文本伪装成完整闭环。
 4. **P2：依照现有路线深化 SubAgent、Teams、Worktree 依赖与可视工作流。** 独立会话是基础，不提前改现有业务范围。移动/Relay、自研编辑器/LSP、向量记忆先不做。
