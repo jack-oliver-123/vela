@@ -23,8 +23,11 @@ export const api = {
   register: (path: string) => invoke<string>('vela_register', { path }),
   preview: (repo: string) => invoke<[string, string]>('vela_preview', { repo }),
   trust: (repo: string, hash: string) => invoke<void>('vela_trust', { repo, hash }),
-  createTask: (repo: string, title: string, managed: boolean, engine?: string) =>
-    invoke<string>('vela_create_task', { repo, title, managed, engine: engine ?? null }),
+  localBranchRefs: (repo: string) => invoke<string[]>('vela_local_branch_refs', { repo }),
+  createTask: (repo: string, title: string, managed: boolean, engine?: string, baseRef?: string) =>
+    invoke<string>('vela_create_task', {
+      repo, title, managed, engine: engine ?? null, ...(baseRef === undefined ? {} : { baseRef }),
+    }),
   prompt: (task: string, text: string) => invoke<void>('vela_prompt', { task, text }),
   steer: (task: string, text: string) => invoke<void>('vela_steer', { task, text }),
   queue: (task: string, text: string) => invoke<void>('vela_queue', { task, text }),
@@ -47,6 +50,7 @@ export const api = {
   evidence: (task: string, run: string, step: number, name: string) =>
     invoke<string>('vela_evidence', { task, runId: run, step, name }),
   repair: (task: string, run: string) => invoke<void>('vela_repair', { task, runId: run }),
+  integrationPreflight: (task: string) => invoke<unknown>('vela_integration_preflight', { task }),
   reviewAction: (task: string, action: string) =>
     invoke<void>('vela_review_action', { task, action }),
   today: () => invoke<string>('vela_today'),
@@ -76,6 +80,7 @@ export const api = {
     invoke<number>('vela_terminal_open', { task, rows, cols }),
   terminalWrite: (task: string, data: string) =>
     invoke<void>('vela_terminal_write', { task, data }),
+  terminalFrame: (task: string) => invoke<unknown>('vela_terminal_frame', { task }),
   terminalSnapshot: (task: string) =>
     invoke<string>('vela_terminal_snapshot', { task }),
   terminalClose: (task: string, reason: string) =>

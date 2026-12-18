@@ -127,6 +127,14 @@ impl Terminal {
             .contents())
     }
 
+    pub fn frame(&self) -> Result<Option<crate::TerminalFrame>> {
+        let parser = self
+            .parser
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端解析锁异常"))?;
+        Ok(crate::TerminalFrame::from_screen(parser.screen()))
+    }
+
     pub fn size(&self) -> Result<(u16, u16)> {
         let parser = self
             .parser

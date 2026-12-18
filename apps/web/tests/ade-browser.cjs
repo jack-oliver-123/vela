@@ -1,0 +1,1739 @@
+// Build first. Run with VELA_PLAYWRIGHT_MODULE pointing to an installed Playwright.
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
+const path = require('node:path');
+const { readFile } = require('node:fs/promises');
+const evidenceImages = require('../src/lib/evidence-preview.fixtures.json');
+const historicalArtifacts = ['old.txt','safe.html',...Object.keys(evidenceImages).map((ext) => 'fixture.' + ext),'bad.png'];
+const { chromium } = require(process.env.VELA_PLAYWRIGHT_MODULE || 'playwright');
+
+const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id });
+const repos = [repo('a', 'Alpha'), repo('b', 'Beta')];
+const task = (id, repo, state, branch, title) => ({
+  id, repo, state, branch, title, path: 'C:/fixture/' + id, base: 'main', slot: null,
+  ports: {}, managed: true, engine: 'vela-builtin', updated: 1760000000000,
+  accepting_prompts: true, terminal_open: false,
+});
+const tasks = [
+  task('t1', 'a', 'WORKING', 'auth/alpha', '修复登录 Alpha'),
+  task('t2', 'b', 'NEEDS_YOU', 'auth/beta', '修复登录 Beta'),
+  task('t3', 'a', 'NEEDS_YOU', 'verify/failing', '验收待处理'),
+  task('t4', 'b', 'READY_FOR_REVIEW', 'review/ready', '等待审查'),
+  task('t5', 'a', 'NEEDS_YOU', 'work/approval', '等待审批'),
+];
+const engines = [
+  { id: 'vela-builtin', name: 'Vela', status: 'verified', command: null, args: [], protocol: null, version: null, digest: '', reason: '' },
+  { id: 'pending', name: 'Unchecked Agent', status: 'unverified', command: 'test', args: [], protocol: null, version: null, digest: '', reason: '' },
+  { id: 'extra', name: 'Other Agent', status: 'verified', command: 'test', args: [], protocol: 1, version: null, digest: '', reason: '' },
+];
+const diff = ['first.ts', 'second.ts'].map((name, i) =>
+  `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+unique-change-${i + 1}\n`).join('');
+
+async function main() {
+  const browser = await chromium.launch({
+    executablePath: process.env.VELA_CHROMIUM_EXECUTABLE,
+    headless: true,
+    args: process.env.VELA_CHROMIUM_EXECUTABLE ? ['--disable-dev-shm-usage', '--no-sandbox'] : [],
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(7000);
+    const calls = [];
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    let liveTasks = [...tasks];
+    let checkpointFixture = null;
+    const integrationPreflightReplies = [];
+    let lifecycleReply = null;
+    let lifecycleTaskRead = null;
+    let alphaQueueEvents = null;
+    let holdAlphaQueueReply = null;
+    let failPrompt = true;
+    let clipboard = null;
+    let environmentHome = 'C:/fixture/vela-home';
+    let activeEnvironment = '';
+    let portCopyFailure = false;
+    let holdPortCopy = false;
+    const oldPortCopy = Promise.withResolvers();
+    const oldGraphReply = Promise.withResolvers();
+    let holdGraphReply = false;
+    const testGraph = (nodes) => {
+      if (process.env.VELA_GRAPH_CHECKER) {
+        const result = JSON.parse(execFileSync(process.env.VELA_GRAPH_CHECKER, [], {
+          input: JSON.stringify(nodes), encoding: 'utf8', timeout: 5000,
+        }));
+        if (result.error) throw result.error;
+        return result.preview;
+      }
+      // The JS fallback is an IPC fixture; CI requires the Rust adapter.
+      assert.deepEqual(nodes.map((node) => node.id), ['task-1','task-2','task-3']);
+      assert.deepEqual(nodes[1].dependsOn, ['task-1']);
+      if (nodes[0].dependsOn.includes('task-2')) throw '任务依赖存在循环';
+      return {layers:[['task-1','task-3'],['task-2']]};
+    };
+    let delayedRecovery = null;
+    let failedRecovery = false;
+    const recoveryCommand = 'vela_preview_scheduler_recovery';
+    const statusRows = (...entries) => entries.map(([id, status]) => ({id,status}));
+    const expectedRecovery = {
+      interruptedNode: 'task-1',
+      beforeRestart: statusRows(['task-1','running'],['task-2','awaiting_dependencies'],['task-3','ready']),
+      afterRestart: statusRows(['task-1','unreconciled'],['task-2','blocked'],['task-3','ready']),
+      readyAfterRestart: ['task-3'],
+    };
+    const testRecovery = (nodes) => {
+      assert.deepEqual(nodes.map(({id, dependsOn}) => [id,dependsOn]), [
+        ['task-1',[]],['task-2',['task-1']],['task-3',[]],
+      ]);
+      if (!process.env.VELA_GRAPH_CHECKER) return expectedRecovery;
+      const result = JSON.parse(execFileSync(process.env.VELA_GRAPH_CHECKER, ['scheduler-recovery'], {
+        input: JSON.stringify(nodes), encoding: 'utf8', timeout: 5000,
+      }));
+      if (result.error) throw result.error;
+      assert.equal(result.preview.interruptedNode,expectedRecovery.interruptedNode);
+      assert.deepEqual(result.preview.readyAfterRestart,expectedRecovery.readyAfterRestart);
+      for (const when of ['beforeRestart','afterRestart']) {
+        assert.deepEqual([...result.preview[when]].sort((a,b) => a.id.localeCompare(b.id)),expectedRecovery[when]);
+      }
+      return result.preview;
+    };
+    let rejectTaskList = false;
+    let environmentDisconnected = false;
+    let approvalDenied = false;
+    let liveEngines = [...engines];
+    let probeAttempts = 0;
+    let terminalTask = null;
+    let changeInlineFixture = false;
+    let terminalFrame = 0;
+    let useLegacyTerminal = false;
+    let createAttempts = 0;
+    let failNextCreate = false;
+    const slowOldEvidence = Promise.withResolvers();
+    let holdOldEvidence = true;
+    const livePr = 'https://github.com/jack-oliver-123/vela/pull/25';
+    const emptyPr = 'https://github.com/jack-oliver-123/vela/pull/26';
+    let alphaDiffCalls = 0;
+    let betaEventCalls = 0;
+    let betaDiffRace = false;
+    let betaRaceCalls = 0;
+    const staleBetaDiff = Promise.withResolvers();
+    const staleAlphaDiff = Promise.withResolvers();
+    const staleBetaEvents = Promise.withResolvers();
+    const event = (task, seq, chunk) => ({task, seq, kind: 'message.delta', data: {role: 'agent', chunk}});
+    await page.exposeFunction('fixtureInvoke', (cmd, args) => {
+      calls.push([cmd, args]);
+      switch (cmd) {
+        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
+        case 'vela_repositories': return repos;
+        case 'vela_tasks': {
+          if (rejectTaskList) throw new Error('fixture: task list unavailable');
+          const snapshot = liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask}));
+          if (!lifecycleTaskRead) return snapshot;
+          const pending = lifecycleTaskRead;
+          lifecycleTaskRead = null;
+          pending.requested.resolve();
+          return pending.release.promise.then(({error} = {}) => {
+            if (error) throw new Error(error);
+            return snapshot;
+          });
+        }
+        case 'vela_sleep':
+        case 'vela_wake': {
+          assert(lifecycleReply,'unexpected extra lifecycle command');
+          const pending = lifecycleReply;
+          lifecycleReply = null;
+          assert.equal(cmd,pending.command);
+          assert.deepEqual(args,{task:'t4'});
+          pending.requested.resolve();
+          return pending.release.promise.then(({error,state,slot}) => {
+            if (error) throw new Error(error);
+            liveTasks = liveTasks.map((item) => item.id === args.task ? {...item,state,slot} : item);
+            return null;
+          });
+        }
+        case 'vela_engines': return liveEngines;
+        case 'vela_add_engine':
+          liveEngines = [...liveEngines, {...args, id:'saved-engine',status:'unverified',protocol:null,version:null,digest:'',reason:''}];
+          return 'saved-engine';
+        case 'vela_probe_engine': {
+          if (++probeAttempts === 1) throw new Error('fixture: handshake unavailable');
+          const index = liveEngines.findIndex((item) => item.id === args.id);
+          assert(index >= 0);
+          liveEngines[index] = {...liveEngines[index],status:'verified',protocol:1};
+          return liveEngines[index];
+        }
+        case 'vela_memory_enabled': return false;
+        case 'vela_memory': return '';
+        case 'vela_policies': return [];
+        case 'vela_preview': return ['hash-' + args.repo, '{}'];
+        case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
+        case 'vela_preview_task_graph':
+          if (holdGraphReply) { holdGraphReply = false; return oldGraphReply.promise.then(() => testGraph(args.nodes)); }
+          return testGraph(args.nodes);
+        case recoveryCommand: {
+          if (failedRecovery) { failedRecovery = false; throw '演练测试：恢复失败'; }
+          if (!delayedRecovery) return testRecovery(args.nodes);
+          const reply = delayedRecovery;
+          delayedRecovery = null;
+          reply.requested.resolve();
+          return reply.resume.promise.then(() => testRecovery(args.nodes));
+        }
+        case 'vela_preview_commit': {
+          if (!checkpointFixture || args.task !== 't4') return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
+          const next = checkpointFixture.previews.shift();
+          assert(next,'unexpected t4 commit preview');
+          if (next.wait) {
+            next.wait.requested.resolve();
+            return next.wait.release.promise.then(() => next.value);
+          }
+          return next.value;
+        }
+        case 'vela_checkpoint': {
+          assert(checkpointFixture && args.task === 't4');
+          if (!args.restore) {
+            checkpointFixture.working = checkpointFixture.afterCreate;
+            return 'checkpoint-created';
+          }
+          if (checkpointFixture.rejectRestore) {
+            checkpointFixture.rejectRestore = false;
+            throw new Error('fixture: 检查点恢复被拒绝');
+          }
+          checkpointFixture.working = checkpointFixture.afterRestore;
+          return 'checkpoint-restored';
+        }
+        case 'vela_commit': {
+          assert(checkpointFixture);
+          assert.deepEqual(args,{preview:checkpointFixture.freshPreview,message:'验收提交草稿'});
+          checkpointFixture.working = '';
+          return 'f'.repeat(40);
+        }
+        case 'vela_diff':
+          if (args.task==='t4' && checkpointFixture) {
+            const held = checkpointFixture.holdDiff;
+            const value = checkpointFixture.working;
+            if (!held) return value;
+            checkpointFixture.holdDiff = null;
+            held.requested.resolve();
+            return held.release.promise.then(() => value);
+          }
+          if (args.task==='t4' && changeInlineFixture) return diff.replace('unique-change-1','refreshed-unique');
+          if (args.task === 't2' && betaDiffRace) {
+            return ++betaRaceCalls === 1 ? staleBetaDiff.promise : diff.replace('unique-change-1', 'latest-diff');
+          }
+          if (args.task !== 't1') return diff;
+          if (++alphaDiffCalls > 1) return staleAlphaDiff.promise;
+          return diff.replace('unique-change-1', 'alpha-diff');
+        case 'vela_revision': return 1;
+        case 'vela_integration_preflight': {
+          assert.deepEqual(args,{task:'t4'});
+          const reply = integrationPreflightReplies.shift();
+          assert(reply,'no explicit integration preflight reply expected');
+          const result = () => {
+            if (reply.error) throw new Error(reply.error);
+            return reply.value;
+          };
+          if (!reply.wait) return result();
+          reply.wait.requested.resolve();
+          return reply.wait.release.promise.then(result);
+        }
+        case 'vela_github_pr_checks':
+          if (args.url === livePr) return {
+            number:25,title:'Published fixture',state:'merged',head:'e9a5b72241a6c06cc8d03b6ed129b62e6a92681a',
+            checks:[{name:'native-windows',state:'success'}],truncated:false,
+          };
+          if (args.url === emptyPr) return {
+            number:26,title:'Awaiting checks',state:'open',head:'a'.repeat(40),checks:[],truncated:false,
+          };
+          throw '未找到公开记录；请确认链接和仓库可见性。';
+        case 'vela_terminal_open': terminalTask = args.task; terminalFrame = 0; return 123;
+        case 'vela_terminal_close': terminalTask = null; return true;
+        case 'vela_terminal_write': return null;
+        case 'vela_terminal_frame':
+          if (useLegacyTerminal) throw 'Command vela_terminal_frame not found';
+          if (++terminalFrame >= 2 && terminalFrame <= 4) throw new Error('fixture: temporary terminal snapshot error');
+          return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
+        case 'vela_terminal_snapshot': return 'legacy screen';
+        case 'vela_events':
+          if (args.task === 't1' && alphaQueueEvents !== null) {
+            const rows = alphaQueueEvents.filter((item) => item.seq > args.cursor);
+            if (holdAlphaQueueReply) {
+              const held = holdAlphaQueueReply;
+              holdAlphaQueueReply = null;
+              held.requested.resolve();
+              return held.release.promise.then(() => rows);
+            }
+            return rows;
+          }
+          if (args.task === 'mru-failed') throw new Error('fixture: recent session transcript unavailable');
+          if (args.cursor !== 0) return [];
+          if (args.task === 'mru-first' || args.task === 'mru-second') {
+            return [event(args.task, 1, 'transcript ' + args.task)];
+          }
+          if (args.task === 't1') return [event('t1', 100, 'alpha-transcript')];
+          if (args.task === 't2') {
+            return ++betaEventCalls === 1 ? staleBetaEvents.promise : [
+              event('t2', 4, 'beta-transcript'),
+              { task: 't2', seq: 5, kind: 'permission.request',
+                data: {reqId: 'fixture-approval', target: 'README.md', ruleName: 'fixture', reason: 'fixture approval', allowSessionOption: false} },
+              { task: 't2', seq: 6, kind: 'task.state_changed', data: {nextState: 'NEEDS_YOU', reason: '等待批准'} },
+              ...(approvalDenied ? [{task:'t2', seq:7, kind:'permission.decision', data:{reqId:'fixture-approval'}}] : []),
+            ];
+          }
+          if (args.task === 't3') return [
+            {task:'t3',seq:1,kind:'verify.result',data:{runId:'old',stepIndex:0,stepName:'Historical result',status:'passed',artifactPaths:historicalArtifacts}},
+            {task:'t3',seq:2,kind:'verify.result',data:{runId:'v1',stepIndex:0,stepName:'Fixture failing test',status:'timeout'}},
+            {task:'t3',seq:3,kind:'verify.result',data:{runId:'v1',stepIndex:1,stepName:'Fixture missing file',status:'passed',artifactPaths:['missing.txt']}},
+            {task:'t3',seq:4,kind:'task.state_changed',data:{nextState:'NEEDS_YOU',reason:'验收失败'}},
+          ];
+          if (args.task === 't5') return [
+            {task:'t5',seq:1,kind:'permission.request',data:{reqId:'second-approval',target:'approval-fixture-file',ruleName:'fixture',reason:'fixture only'}},
+            {task:'t5',seq:2,kind:'task.state_changed',data:{nextState:'NEEDS_YOU',reason:'等待批准'}},
+          ];
+          return [];
+        case 'vela_evidence_index': {
+          const names = args.runId === 'old' ? historicalArtifacts : ['missing.txt'];
+          const entries = names.map((name) => ({
+            run:args.runId,step:args.step,name,size:1,
+            kind:name.endsWith('.txt')?'log':name.endsWith('.html')?'report':'image',
+          }));
+          if (args.runId === 'old' && holdOldEvidence) {
+            holdOldEvidence = false;
+            return slowOldEvidence.promise.then(() => entries);
+          }
+          return entries;
+        }
+        case 'vela_evidence':
+          if (args.name === 'missing.txt') throw '已登记文件不存在';
+          if (args.name === 'bad.png') return Buffer.from([137,80,78,71,13,10,26,10,1]).toString('base64');
+          if (args.name === 'old.txt') return Buffer.from('historical-file-body 中文','utf8').toString('base64');
+          if (args.name === 'safe.html') return Buffer.from('<script>window.evidenceFixtureExecuted=true</script>').toString('base64');
+          return evidenceImages[args.name.split('.').at(-1)];
+        case 'vela_mcp_servers':
+        case 'vela_mcp_templates': return [];
+        case 'plugin:event|listen': return args.handler;
+        case 'plugin:event|unlisten': return null;
+        case 'vela_decide': approvalDenied = true; return null;
+        case 'vela_create_task': {
+          if (failNextCreate) { failNextCreate = false; throw '创建暂时失败'; }
+          const id = ++createAttempts === 1 ? 'created' : 'created-' + createAttempts;
+          liveTasks = [...liveTasks, task(id, args.repo, 'IDLE', 'main', args.title)];
+          return id;
+        }
+        case 'vela_queue': return null;
+        case 'vela_prompt':
+          if (failPrompt) { failPrompt = false; throw new Error('fixture: send failed'); }
+          return null;
+        default: throw new Error('Unexpected IPC ' + cmd);
+      }
+    });
+    await page.exposeFunction('fixtureCopy', (value) => {
+      if (portCopyFailure) throw new Error('clipboard unavailable');
+      clipboard = value;
+      if (holdPortCopy) return oldPortCopy.promise;
+    });
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {value: {writeText: window.fixtureCopy}, configurable: true});
+      const listeners = new Map();
+      let nextId = 0;
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (cmd, args) => {
+          try {
+            return await window.fixtureInvoke(cmd, args);
+          } finally {
+            if (cmd === 'vela_preview_scheduler_recovery') {
+              window.velaRecoveryFixtureReplies = (window.velaRecoveryFixtureReplies || 0) + 1;
+            }
+            if (cmd === 'vela_events' && args.task === 't1') {
+              window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
+            }
+            if (cmd === 'vela_integration_preflight') {
+              window.velaIntegrationFixtureReplies = (window.velaIntegrationFixtureReplies || 0) + 1;
+            }
+            if (cmd === 'vela_preview_commit' && args.task === 't4') {
+              window.velaCheckpointPreviewReplies = (window.velaCheckpointPreviewReplies || 0) + 1;
+            }
+            if (cmd === 'vela_sleep' || cmd === 'vela_wake') {
+              window.velaLifecycleReplies = (window.velaLifecycleReplies || 0) + 1;
+            }
+          }
+        },
+        transformCallback: (handler) => { listeners.set(++nextId, handler); return nextId; },
+      };
+      window.velaRefreshFixture = () => listeners.forEach((handler) =>
+        handler({ event: 'vela://changed', id: 0, payload: 2 }));
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    });
+    const origin = 'http://vela-fixture.test';
+    const dist = path.resolve(__dirname, '../dist');
+    await page.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      const target = path.resolve(dist, '.' + (url.pathname === '/' ? '/index.html' : url.pathname));
+      if (!target.startsWith(dist + path.sep)) return route.abort();
+      try {
+        await readFile(target);
+        await route.fulfill({ path: target });
+      } catch {
+        await route.fulfill({ status: 404, body: 'fixture asset not found' });
+      }
+    });
+    await page.goto(origin);
+
+    await page.getByRole('button', { name: /^修复登录 Alpha/ }).click();
+    await page.getByText('alpha-transcript', {exact: true}).waitFor();
+    await page.getByText('+alpha-diff', {exact: true}).waitFor();
+    await page.getByTitle('刷新 Diff').click();
+    const search = page.getByRole('searchbox', { name: '搜索会话' });
+    await page.getByRole('combobox', { name: '按仓库筛选会话' }).selectOption('b');
+    await search.fill('AUTH 修复');
+    await page.getByRole('button', { name: /^修复登录 Beta/ }).waitFor();
+    assert.equal(await page.getByRole('button', { name: /^修复登录 Alpha/ }).count(), 0);
+    await search.press('Enter');
+    await page.getByRole('heading', { name: '修复登录 Beta' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: /^修复登录 Beta/ }).getAttribute('aria-current'), 'true');
+    assert.equal(await page.getByText('alpha-transcript', {exact: true}).count(), 0);
+    assert.equal(await page.getByText('+alpha-diff', {exact: true}).count(), 0);
+    for (let i = 0; i < 60 && betaEventCalls === 0; i++) await delay(20);
+    assert(betaEventCalls >= 1, 'the first Beta transcript request used cursor 0');
+    await page.evaluate(() => window.velaRefreshFixture());
+    await page.getByText('beta-transcript', {exact: true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd, args]) => cmd === 'vela_events' && args.task === 't2')
+      .slice(0, 2).map(([, args]) => args.cursor), [0, 0]);
+    staleBetaEvents.resolve([event('t2', 99, 'discarded-beta-response')]);
+    staleAlphaDiff.resolve(diff.replace('unique-change-1', 'discarded-alpha-diff'));
+    await page.getByText('+unique-change-1', {exact: true}).waitFor();
+    assert.equal(await page.getByText('discarded-beta-response', {exact: true}).count(), 0);
+    assert.equal(await page.getByText('+discarded-alpha-diff', {exact: true}).count(), 0);
+    console.log('PASS fast session switch isolates transcript cursor and late diff');
+    await search.fill('does-not-exist');
+    await page.getByText('没有匹配的会话').waitFor();
+    await page.getByRole('button', { name: '清除筛选' }).click();
+    await page.getByRole('button', { name: /^修复登录 Alpha/ }).waitFor();
+    await page.getByRole('heading', { name: '修复登录 Beta' }).waitFor();
+    console.log('PASS session search, keyboard selection and empty-state reset');
+
+    await page.getByRole('button', { name: '拒绝', exact: true }).press('Enter');
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_decide'), [
+      ['vela_decide', { request: 'fixture-approval', choice: 'deny' }],
+    ]);
+    console.log('PASS keyboard activates the focused Deny button');
+
+    const select = page.getByRole('combobox', { name: '跳转到改动文件' });
+    await page.getByText('+unique-change-1', { exact: true }).waitFor();
+    const diffSearch = page.getByRole('textbox', { name: '筛选改动文件' });
+    await diffSearch.fill('second');
+    await select.selectOption({ label: 'second.ts' });
+    assert.equal(await page.getByText('+unique-change-1', { exact: true }).count(), 0);
+    await page.getByText('+unique-change-2', { exact: true }).waitFor();
+    await select.selectOption('');
+    await page.getByText('+unique-change-1', { exact: true }).waitFor();
+    await diffSearch.fill('absent');
+    await page.getByText('没有匹配的文件', { exact: false }).waitFor();
+    console.log('PASS Git diff file navigation, reset and empty state');
+
+    betaDiffRace = true;
+    await page.getByTitle('刷新 Diff').click();
+    for (let i = 0; i < 60 && betaRaceCalls === 0; i++) await delay(20);
+    assert.equal(betaRaceCalls, 1);
+    await page.getByTitle('刷新 Diff').click();
+    await page.getByText('+latest-diff', { exact: true }).waitFor();
+    staleBetaDiff.resolve(diff.replace('unique-change-1', 'stale-diff'));
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.getByText('+stale-diff', { exact: true }).count(), 0);
+    await page.getByText('+latest-diff', { exact: true }).waitFor();
+    console.log('PASS latest Git diff wins when two refreshes finish out of order');
+
+    await page.getByRole('button', { name: '生成 PR 交付摘要' }).click();
+    const summary = page.getByRole('textbox', { name: 'PR 交付摘要' });
+    await summary.waitFor();
+    const report = await summary.inputValue();
+    assert.match(report, /本地改动：2 个文件/);
+    assert.match(report, /远端 PR \x2f CI：未查询/);
+    assert.doesNotMatch(report, /first\.ts|second\.ts|unique-change|latest-diff|C:\x2f|fixture-approval/);
+    await page.getByRole('button', { name: '复制摘要', exact: true }).click();
+    await page.getByText('已复制', {exact:true}).waitFor();
+    assert.equal(clipboard, report);
+    await page.getByRole('button', { name: '关闭摘要', exact: true }).click();
+    console.log('PASS PR summary can be copied without raw diff, absolute paths or a claimed CI status');
+
+    await page.getByRole('button', { name: '新建会话' }).click();
+    await page.getByRole('combobox', { name: '项目', exact: true }).selectOption('b');
+    const agent = page.getByRole('combobox', { name: 'Agent', exact: true });
+    const launch = page.getByRole('button', { name: '开始会话' });
+    await agent.selectOption('pending');
+    await page.getByRole('textbox', { name: '任务描述' }).fill('启动验收任务');
+    assert(await launch.isDisabled());
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_create_task').length, 0);
+    await agent.selectOption('extra');
+    await page.getByRole('combobox', { name: '工作位置' }).selectOption('project');
+    await page.getByRole('textbox', { name: '任务描述' }).fill('启动验收任务');
+    await page.getByRole('button', { name: '开始会话' }).click();
+    await page.getByRole('button', { name: '重试发送' }).click();
+    await page.getByRole('heading', { name: '启动验收任务' }).waitFor();
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_create_task'), [
+      ['vela_create_task', {repo: 'b', title: '启动验收任务', managed: false, engine: 'extra'}],
+    ]);
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_prompt').map(([, args]) => args),
+      Array(2).fill({task: 'created', text: '启动验收任务'}));
+    console.log('PASS launch with chosen project/agent/location and retry without duplicate task');
+
+    await page.getByRole('combobox', {name:'会话分组'}).selectOption('project');
+    const sidebar = page.locator('aside').first();
+    await sidebar.getByText('需要你', {exact:true}).first().waitFor();
+    await sidebar.getByRole('button', {name:'收藏：等待审查', exact:true}).click();
+    await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
+    await page.reload();
+    await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
+    console.log('PASS project grouping retains urgent sessions and favorites persist across reload');
+
+    const openInbox = () => sidebar.getByRole('button', {name:/待办收件箱/}).click();
+    await openInbox();
+    const inbox = page.getByRole('dialog', {name:'待办收件箱'});
+    await inbox.getByRole('button', {name:/验收待处理.*验收失败/}).click();
+    await inbox.waitFor({state:'hidden'});
+    await page.getByRole('heading', {name:'验收待处理'}).waitFor();
+    assert.equal(await page.getByRole('tab', {name:'验收',exact:true}).getAttribute('aria-selected'), 'true');
+    await page.getByText('Fixture failing test', {exact:true}).first().waitFor();
+    const verification = page.getByRole('tabpanel',{name:'验收',exact:true});
+    const runSelect = verification.getByRole('combobox',{name:'验收轮次',exact:true});
+    await runSelect.waitFor();
+    await verification.getByText('超时',{exact:true}).waitFor();
+    assert.equal(await verification.getByText('Historical result',{exact:true}).count(),0);
+    assert.equal(await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).count(),1);
+    assert.equal(calls.filter(([cmd]) => cmd.startsWith('vela_evidence')).length,0);
+    await runSelect.selectOption('old');
+    await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
+    for (let i=0; i<60 && !calls.some(([cmd,args]) => cmd==='vela_evidence_index' && args.runId==='old'); i++) await delay(20);
+    await runSelect.selectOption('');
+    slowOldEvidence.resolve();
+    await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).click();
+    const evidence = verification.getByRole('region',{name:'验收证据',exact:true});
+    await evidence.getByRole('button',{name:'missing.txt',exact:true}).click();
+    await evidence.getByRole('alert').getByText(/已登记文件不存在/).waitFor();
+    assert.equal(await evidence.getByRole('button',{name:'old.txt',exact:true}).count(),0);
+    await runSelect.selectOption('old');
+    await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
+    await evidence.getByRole('button',{name:'old.txt',exact:true}).click();
+    await evidence.getByText('historical-file-body 中文',{exact:true}).waitFor();
+    for (const ext of Object.keys(evidenceImages)) {
+      const name = 'fixture.' + ext;
+      await evidence.getByRole('button',{name,exact:true}).click();
+      await evidence.getByRole('img',{name,exact:true}).waitFor();
+      await page.waitForFunction((alt)=>Array.from(document.images).some(
+        (img)=>img.alt===alt && img.complete && img.naturalWidth===2),name);
+    }
+    await evidence.getByRole('button',{name:'safe.html',exact:true}).click();
+    await evidence.getByText('<script>window.evidenceFixtureExecuted=true</script>',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.evidenceFixtureExecuted),undefined);
+    await evidence.getByRole('button',{name:'bad.png',exact:true}).click();
+    await evidence.getByText('图片无法解码。',{exact:true}).waitFor();
+    console.log('PASS real base64 payload decodes UTF-8 and five raster formats, keeps HTML inert and reports a corrupt image');
+    console.log('PASS Verify history separates runs, ignores delayed results and reports missing files without querying empty steps');
+
+    await openInbox();
+    await inbox.getByRole('button', {name:/等待审查.*待审查/}).click();
+    await page.getByRole('heading', {name:'等待审查',exact:true}).waitFor();
+    assert.equal(await page.getByRole('tab', {name:'审查',exact:true}).getAttribute('aria-selected'), 'true');
+    await openInbox();
+    await inbox.getByRole('button', {name:/等待审批.*待审批/}).click();
+    await page.getByRole('heading', {name:'等待审批',exact:true}).waitFor();
+    await page.getByText('approval-fixture-file', {exact:true}).waitFor();
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_decide').length, 1);
+
+    rejectTaskList = true;
+    await openInbox();
+    await page.evaluate(() => window.velaRefreshFixture());
+    await inbox.getByText('暂时无法读取待办。').waitFor();
+    assert.equal(await inbox.getByText('当前没有待处理的会话。').count(), 0);
+    console.log('PASS inbox routes failed verification and review, never acts for the user or misreports an unavailable list as empty');
+
+    rejectTaskList = false;
+    await page.keyboard.press('Escape');
+    await inbox.waitFor({state:'hidden'});
+    await sidebar.getByRole('button', {name:'设置',exact:true}).click();
+    const settings = page.getByRole('dialog',{name:'设置'});
+    const executable = String.raw`C:\Program Files\Fixture ACP\agent.exe`;
+    const argv = ['--workspace', String.raw`C:\Work Space\project`, '"literal quote"', ''];
+    await settings.getByRole('textbox',{name:'引擎名称'}).fill('Fixture Engine');
+    await settings.getByRole('textbox',{name:'可执行文件'}).fill(executable);
+    for (const [index, arg] of argv.entries()) {
+      await settings.getByRole('button',{name:'添加一个参数',exact:true}).click();
+      await settings.getByRole('textbox',{name:'参数 '+(index+1),exact:true}).fill(arg);
+    }
+    await settings.getByRole('button',{name:'添加配置',exact:true}).click();
+    const probe = settings.getByRole('button',{name:'探测 Fixture Engine',exact:true});
+    await probe.waitFor();
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_add_engine'), [
+      ['vela_add_engine', {name:'Fixture Engine',command:executable,args:argv}],
+    ]);
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_probe_engine').length, 0);
+    await probe.click();
+    await settings.getByText(/未收到探测结果/).waitFor();
+    await probe.click();
+    await settings.getByText('探测通过。',{exact:true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_probe_engine'), Array(2).fill(['vela_probe_engine',{id:'saved-engine'}]));
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_add_engine').length, 1);
+    console.log('PASS ACP configuration preserves exact Windows argv, and retry probes the existing engine');
+    const palette = page.getByRole('dialog',{name:'快速切换'});
+    await settings.getByRole('tab',{name:'引擎'}).focus();
+    await page.keyboard.press('Control+k');
+    assert.equal(await palette.count(), 0);
+    await page.keyboard.press('Escape');
+    await settings.waitFor({state:'hidden'});
+
+    const approvalButton = page.getByRole('button',{name:'拒绝',exact:true});
+    await approvalButton.focus();
+    await page.keyboard.press('Control+k');
+    assert.equal(await palette.count(), 0);
+
+    const opener = sidebar.getByRole('button',{name:'快速切换',exact:true});
+    await opener.focus();
+    await page.keyboard.press('Control+k');
+    await palette.waitFor();
+    const quick = palette.getByRole('combobox',{name:'查找会话或操作'});
+    assert(await quick.evaluate((input) => document.activeElement === input));
+    await quick.fill('auth');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Beta')), true);
+    await quick.press('ArrowDown');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Alpha')), true);
+    await palette.getByRole('combobox',{name:'筛选会话状态'}).selectOption('NEEDS_YOU');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option').count(), 1);
+    await quick.focus();
+    await quick.dispatchEvent('keydown',{key:'Enter',bubbles:true,isComposing:true});
+    assert(await palette.isVisible());
+    await quick.press('Escape');
+    await palette.waitFor({state:'hidden'});
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '快速切换');
+
+    await opener.click();
+    await quick.fill('Alpha verify');
+    await quick.press('Enter');
+    await palette.waitFor({state:'hidden'});
+    await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_decide').length, 1);
+    console.log('PASS quick switch global shortcut, state filtering, focus return, IME protection and task routing');
+    await page.getByRole('tab',{name:'审查',exact:true}).click();
+    await page.getByText('GitHub PR / CI',{exact:true}).click();
+    const prInput = page.getByRole('textbox',{name:'GitHub PR 链接'});
+    await prInput.fill(livePr);
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_github_pr_checks').length, 0);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByLabel('GitHub 查询结果').getByText('native-windows · 通过',{exact:true}).waitFor();
+    await prInput.fill(emptyPr);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByText('暂无 CI 检查',{exact:true}).waitFor();
+    const missingPr = livePr.replace('/25','/999');
+    await prInput.fill(missingPr);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByText('未找到公开记录；请确认链接和仓库可见性。',{exact:true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_github_pr_checks').map(([, args]) => args),
+      [{url:livePr},{url:emptyPr},{url:missingPr}]);
+    console.log('PASS explicit read-only GitHub PR/CI action distinguishes results, empty checks and failure');
+
+    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByRole('button',{name:'打开终端',exact:true}).click();
+    const terminal = page.getByRole('textbox',{name:'终端输入'});
+    await terminal.waitFor();
+    await page.getByRole('status').filter({hasText:'fixture: temporary terminal snapshot error'}).waitFor();
+    await terminal.focus();
+    await page.keyboard.type('echo');
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Enter');
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Input.imeSetComposition',{text:'测',selectionStart:1,selectionEnd:1});
+    await cdp.send('Input.insertText',{text:'测试'});
+    await cdp.detach();
+    const paste = (text) => terminal.evaluate((el, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain',value);
+      el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    },text);
+    await paste(' single line');
+    for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 9; i++) await delay(20);
+    await paste('first\nsecond');
+    await page.getByText('终端不会直接粘贴多行内容，请逐行粘贴。',{exact:true}).waitFor();
+    const styledFrame = page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true});
+    await styledFrame.waitFor();
+    assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).color),'rgb(12, 34, 56)');
+    assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).fontWeight),'700');
+    assert.equal(calls.filter(([cmd])=>cmd==='vela_terminal_snapshot').length,0,
+      'a real read error should remain visible, not be hidden by plain fallback');
+    await page.getByRole('tab',{name:'验收',exact:true}).click();
+    assert.equal(calls.filter(([cmd]) => cmd==='vela_terminal_close').length,0);
+    useLegacyTerminal = true;
+    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByTestId('terminal-snapshot').getByText('legacy screen',{exact:true}).waitFor();
+    assert(calls.some(([cmd])=>cmd==='vela_terminal_snapshot'));
+    console.log('PASS structured terminal color and fallback for an older shell, distinct from real frame errors');
+    await page.getByRole('button',{name:'关闭终端',exact:true}).click();
+    await page.getByRole('button',{name:'打开终端',exact:true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_open'),[['vela_terminal_open',{task:'t3',rows:30,cols:120}]]);
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_write').map(([,x])=>x.data),
+      ['e','c','h','o','\x1b[A','\x03','\r','测试',' single line']);
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_close'),[['vela_terminal_close',{task:'t3',reason:'用户关闭'}]]);
+    console.log('PASS terminal forwards realtime input and IME exactly once, recovers snapshots, and explicitly closes');
+    {
+      await page.getByRole('button',{name:'新建会话',exact:true}).click();
+      const basis = page.getByRole('combobox',{name:'基准分支'});
+      const scopeNote = page.getByText('基准分支只决定隔离工作树从哪里开始，不改变交付目标。',{exact:true});
+      await scopeNote.waitFor();
+      const scopeId = await scopeNote.getAttribute('id');
+      assert(scopeId);
+      assert.equal(await basis.getAttribute('aria-describedby'), scopeId);
+      await basis.selectOption('refs/heads/release');
+      await page.getByRole('textbox',{name:'任务描述',exact:true}).fill('从发布分支开始');
+      await page.getByRole('button',{name:'开始会话',exact:true}).click();
+      await page.getByRole('heading',{name:'从发布分支开始',exact:true}).waitFor();
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_local_branch_refs').length >= 1, true);
+      const [, basePayload] = calls.filter(([cmd]) => cmd === 'vela_create_task').at(-1);
+      assert.equal(basePayload.baseRef, 'refs/heads/release');
+      assert.equal(basePayload.managed, true);
+      assert(!calls.some(([cmd]) => cmd === 'vela_review_action'));
+      console.log('PASS Git base explains worktree scope and reaches managed-task IPC unchanged');
+    }
+    const reviewSession = sidebar.getByRole('button',{name:/^等待审查/});
+    await reviewSession.click();
+    await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
+    const reviewReads = new Set([
+      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
+      'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies',
+      'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
+    ]);
+    const reviewCallsBefore = calls.length;
+    const reviewComposer = page.getByRole('textbox',{name:'消息草稿',exact:true});
+    await reviewComposer.fill('原有审查消息草稿');
+    const dialog = page.getByRole('dialog',{name:'行审查草稿'});
+    const comment = dialog.getByRole('textbox',{name:'审查评论'});
+    const save = dialog.getByRole('button',{name:'保存评论',exact:true});
+    const drafts = page.getByRole('button',{name:/^审查草稿/});
+    const closeDrafts = async () => { await page.keyboard.press('Escape'); await dialog.waitFor({state:'hidden'}); };
+    await page.getByRole('button',{name:'评论 first.ts 旧行 1',exact:true}).waitFor();
+    await page.getByRole('button',{name:'评论 first.ts 新行 1',exact:true}).click();
+    await comment.fill('第一行建议');
+    await save.click();
+    await dialog.getByText('已保存草稿。').waitFor();
+    await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
+    await comment.fill('更新了建议');
+    await save.click();
+    await dialog.getByRole('button',{name:'复制审查反馈',exact:true}).click();
+    await dialog.getByText('已复制审查反馈。').waitFor();
+    assert.equal(clipboard, 'first.ts 新行 1\n  更新了建议');
+    assert(!clipboard.includes('unique-change-1'));
+
+    const prepareReviewMessage = dialog.getByRole('button',{name:'预览到消息草稿',exact:true});
+    const reviewMessagePreview = dialog.getByRole('textbox',{name:'审查消息预览',exact:true});
+    const applyReviewMessage = dialog.getByRole('button',{name:'放入当前消息草稿',exact:true});
+    const expectedReviewMessage = '行审查反馈\n\nfirst.ts 新行 1\n  更新了建议';
+    const previewReviewMessage = async () => {
+      await prepareReviewMessage.click();
+      await reviewMessagePreview.waitFor();
+      assert.equal(await reviewMessagePreview.inputValue(),expectedReviewMessage);
+      assert(await reviewMessagePreview.evaluate((el) => el.readOnly));
+    };
+    await previewReviewMessage();
+    assert(await applyReviewMessage.isDisabled(),'an existing message draft needs explicit append');
+    await closeDrafts();
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
+
+    await drafts.click();
+    await previewReviewMessage();
+    await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
+    await comment.fill('再次调整');
+    await save.click();
+    await dialog.getByText('审查草稿或消息已变化，请重新预览。',{exact:true}).waitFor();
+    assert.equal(await reviewMessagePreview.count(),0,'editing feedback invalidates the prior preview');
+    assert(await applyReviewMessage.count() === 0 || await applyReviewMessage.isDisabled());
+    await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
+    await comment.fill('更新了建议');
+    await save.click();
+    await previewReviewMessage();
+    await dialog.getByRole('checkbox',{name:'追加到现有消息草稿',exact:true}).check();
+    await applyReviewMessage.click();
+    await dialog.waitFor({state:'hidden'});
+    assert.match(await reviewComposer.inputValue(),/^原有审查消息草稿\n+行审查反馈\n\nfirst\.ts 新行 1\n  更新了建议$/);
+    await page.getByText('已加入审查反馈，尚未发送。',{exact:true}).waitFor();
+    const undoReview = page.getByRole('button',{name:'撤销审查附加',exact:true});
+    await undoReview.click();
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
+    await drafts.click();
+    await previewReviewMessage();
+    await dialog.getByRole('checkbox',{name:'追加到现有消息草稿',exact:true}).check();
+    await applyReviewMessage.click();
+    await dialog.waitFor({state:'hidden'});
+    await undoReview.waitFor();
+    await reviewComposer.fill('原有审查消息草稿：新的手动编辑');
+    await undoReview.waitFor({state:'hidden'});
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿：新的手动编辑');
+    await reviewComposer.fill('原有审查消息草稿');
+    await page.getByRole('button',{name:'预览提交',exact:true}).click();
+    await page.getByPlaceholder('提交说明').waitFor();
+    assert.equal(await drafts.count(),0);
+    await page.getByRole('button',{name:'取消',exact:true}).click();
+    await drafts.waitFor();
+
+    await sidebar.getByRole('button',{name:/^验收待处理/}).click();
+    await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
+    assert.equal(await reviewComposer.inputValue(),'');
+    await reviewComposer.fill('另一任务的原稿');
+    await drafts.click();
+    await dialog.getByText('还没有草稿。可从差异中的某一行开始。').waitFor();
+    await closeDrafts();
+    await reviewSession.click();
+    await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
+    changeInlineFixture = true;
+    await page.getByTitle('刷新 Diff').click();
+    await page.getByText('+refreshed-unique',{exact:true}).waitFor();
+    await drafts.click();
+    await dialog.getByText('锚点已过期',{exact:true}).waitFor();
+    assert(await dialog.getByRole('button',{name:'复制审查反馈',exact:true}).isDisabled());
+    assert(await prepareReviewMessage.isDisabled(),'an outdated anchor cannot prepare an Agent message');
+    await dialog.getByRole('button',{name:'删除评论',exact:true}).click();
+    await dialog.getByText('已删除草稿。').waitFor();
+    console.log('PASS inline working diff review draft, edit, clipboard, task and preview isolation, stale anchor and delete');
+    await closeDrafts();
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
+    await sidebar.getByRole('button',{name:/^验收待处理/}).click();
+    await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
+    assert.equal(await reviewComposer.inputValue(),'另一任务的原稿');
+    assert.deepEqual(calls.slice(reviewCallsBefore).filter(([name]) => !reviewReads.has(name)),[],
+      'staging review feedback must not prompt/queue/steer an Agent or trigger any delivery mutation');
+    console.log('PASS inline review message requires a current preview and explicit append, cancels/undoes safely, isolates composers and never sends');
+    await page.getByRole('button',{name:'新建会话',exact:true}).click();
+    const normalDraft = page.getByRole('textbox',{name:'任务描述',exact:true});
+    await normalDraft.fill('原草稿');
+    await page.getByRole('combobox',{name:'基准分支'}).selectOption('refs/heads/release');
+    const priorStarts = calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).length;
+    const planStarts = () => calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).slice(priorStarts);
+    await page.getByRole('button',{name:'制定计划'}).click();
+    await page.getByRole('textbox',{name:'执行步骤'}).fill('未应用草稿');
+    await page.getByRole('textbox',{name:'执行步骤'}).press('Enter');
+    await page.keyboard.press('Escape');
+    assert.equal(await normalDraft.inputValue(),'原草稿');
+    assert.deepEqual(planStarts(),[]);
+    const expectedPlan = '修复导出\n\n执行步骤：\n1. 检查报错\n2. 跑测试\n\n验收条件：\n- CSV 可下载';
+    const editPlan = async () => {
+      await page.getByRole('button',{name:'制定计划'}).click();
+      await page.getByRole('textbox',{name:'任务目标'}).fill('修复导出');
+      await page.getByRole('textbox',{name:'执行步骤'}).fill('检查报错\n跑测试');
+      await page.getByRole('textbox',{name:'验收条件'}).fill('CSV 可下载');
+      await page.getByRole('button',{name:'审阅计划'}).click();
+      assert.equal(await page.getByLabel('完整计划消息').textContent(),expectedPlan);
+      await page.getByRole('button',{name:'应用计划'}).click();
+      await page.getByText('已应用计划，尚未开始').waitFor();
+    };
+    await editPlan();
+    assert.deepEqual(planStarts(),[]);
+    await page.getByRole('button',{name:'移除计划'}).click();
+    assert.equal(await normalDraft.inputValue(),'原草稿');
+    await editPlan();
+    failNextCreate = true;
+    await page.getByRole('button',{name:'开始会话',exact:true}).click();
+    await page.getByText('创建暂时失败',{exact:false}).waitFor();
+    assert.equal(await page.getByLabel('待发送的任务计划').textContent(),expectedPlan);
+    assert.equal(planStarts().length,1);
+    await page.getByRole('button',{name:'开始会话',exact:true}).click();
+    await page.getByRole('heading',{name:/^修复导出/}).waitFor();
+    const applied = planStarts();
+    assert.equal(applied.length,3);
+    assert.equal(applied[1][1].baseRef,'refs/heads/release');
+    assert.equal(applied[2][0],'vela_prompt');
+    assert.equal(applied[2][1].text,expectedPlan);
+    console.log('PASS plan review and cancel send nothing, creation failure preserves it, explicit launch sends exactly what was reviewed');
+    const runCallsBeforeGraph = calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length;
+    await page.getByRole('button',{name:'新建会话',exact:true}).click();
+    const openGraph = () => page.getByRole('button',{name:'团队依赖计划',exact:true}).click();
+    const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
+    const originalProject = await projectSelector.inputValue();
+    const otherProject = originalProject === 'a' ? 'b' : 'a';
+    await openGraph();
+    const graph = page.getByRole('dialog',{name:'团队依赖计划',exact:true});
+    const graphTitle = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 标题',exact:true});
+    const graphRole = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 角色',exact:true});
+    const addNode = graph.getByRole('button',{name:'添加任务',exact:true});
+    const validateGraph = graph.getByRole('button',{name:'校验计划',exact:true});
+    const copyGraph = graph.getByRole('button',{name:'复制已校验计划',exact:true});
+    const layers = graph.getByRole('region',{name:'执行分层',exact:true});
+    await graphTitle(1).fill('实现仓库接口');
+    await graphRole(1).fill('开发');
+    await addNode.click();
+    await graphTitle(2).fill('接口验收');
+    await graphRole(2).fill('验收');
+    await addNode.click();
+    await graphTitle(3).fill('整理发布说明');
+    await graph.getByLabel('选择任务 2 的依赖').click();
+    await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).check();
+    assert(await copyGraph.isDisabled());
+    const recovery = graph.getByRole('button',{name:'演练调度恢复',exact:true});
+    const recoveryRegion = graph.getByRole('region',{name:'离线调度恢复演练',exact:true});
+    const recovered = recoveryRegion.getByText(/^模拟中断：/);
+    assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true,'unverified drafts cannot rehearse');
+    assert.equal(await recovered.count(),0);
+    const graphReadOnlyStart = calls.length;
+
+    holdGraphReply = true;
+    await validateGraph.click();
+    await graphRole(1).fill('实现者');
+    oldGraphReply.resolve();
+    assert.equal(await layers.count(),0);
+    assert(await copyGraph.isDisabled());
+    await validateGraph.click();
+    await layers.getByText('第 1 层 · 可并行安排',{exact:true}).waitFor();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+    await layers.getByText('等待：实现仓库接口',{exact:true}).waitFor();
+
+    const beginDelayedRehearsal = async () => {
+      const completed = await page.evaluate(() => window.velaRecoveryFixtureReplies || 0);
+      const reply = {requested:Promise.withResolvers(),resume:Promise.withResolvers()};
+      delayedRecovery = reply;
+      await recovery.click();
+      await Promise.race([
+        reply.requested.promise,
+        delay(5000, null, {ref:false}).then(() => { throw new Error('rehearsal IPC did not arrive'); }),
+      ]);
+      assert(await recoveryRegion.getByRole('button',{name:'正在演练…',exact:true}).isDisabled());
+      return async () => {
+        reply.resume.resolve();
+        await page.waitForFunction((n) => window.velaRecoveryFixtureReplies > n,completed);
+        // Allow the IPC Promise continuation and the following React commit to run.
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      };
+    };
+    const replyAfterEdit = await beginDelayedRehearsal();
+    await graphRole(1).fill('实现者（改稿）');
+    assert.equal(await recovered.count(),0);
+    assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true);
+    await graphRole(1).fill('实现者');
+    await validateGraph.click();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+    // Deliver the old response after the new graph passes validation, when it
+    // would be visibly rendered if the generation guard were missing.
+    await replyAfterEdit();
+    assert.equal(await recovered.count(),0);
+
+    failedRecovery = true;
+    await recovery.click();
+    await graph.getByRole('alert').filter({hasText:/演练测试：恢复失败/}).waitFor();
+    assert.equal(await recovered.count(),0);
+    await recovery.click();
+    await recoveryRegion.getByRole('heading',{name:'离线调度恢复演练',exact:true}).waitFor();
+    await recoveryRegion.getByText('模拟中断：实现仓库接口',{exact:true}).waitFor();
+    await recoveryRegion.getByText('实现仓库接口：运行中（模拟） → 待对账（模拟）',{exact:true}).waitFor();
+    await recoveryRegion.getByText('接口验收：等待依赖 → 已阻塞',{exact:true}).waitFor();
+    await recoveryRegion.getByText('整理发布说明：可安排',{exact:true}).waitFor();
+    await recoveryRegion.getByText('恢复后可安排（模拟）：整理发布说明',{exact:true}).waitFor();
+    await recoveryRegion.getByText(/不会启动 Agent 或真实任务/).waitFor();
+    const replyAfterSwitch = await beginDelayedRehearsal();
+    await graph.getByRole('button',{name:'保存本地草稿',exact:true}).click();
+    await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    await projectSelector.selectOption(otherProject);
+    await openGraph();
+    await replyAfterSwitch();
+    assert.equal(await recovered.count(),0);
+    assert.equal(await graphTitle(1).inputValue(),'');
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    await projectSelector.selectOption(originalProject);
+    await openGraph();
+    assert.equal(await graphTitle(1).inputValue(),'实现仓库接口');
+    assert.equal(await recovered.count(),0);
+    await validateGraph.click();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+    const readOnlyCommands = new Set([
+      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
+      'vela_memory','vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
+      recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
+    ]);
+    assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
+      'the rehearsal does not create a task/worktree, prompt an agent, or otherwise mutate Vela state');
+    console.log('PASS offline recovery rehearsal uses ' + (process.env.VELA_GRAPH_CHECKER?'real Rust/SQLite':'IPC fixture')
+      + ', handles errors, ignores stale results, isolates projects and sends no mutation IPC');
+
+    await copyGraph.click();
+    await graph.getByText('已复制校验后的计划。',{exact:true}).waitFor();
+    assert.match(clipboard,/接口验收/);
+    assert.match(clipboard,/实现者/);
+    const openTransfer = () => graph.getByText('导入 / 导出 JSON',{exact:true}).click();
+    const transferInput = graph.getByRole('textbox',{name:'待导入的草稿 JSON',exact:true});
+    const transferPreview = graph.getByRole('button',{name:'预览导入',exact:true});
+    await openTransfer();
+    await graph.getByRole('button',{name:'导出草稿 JSON',exact:true}).click();
+    const transfer = JSON.parse(await graph.getByRole('textbox',{name:'导出的草稿 JSON',exact:true}).inputValue());
+    assert.equal(transfer.version,1);
+    assert.deepEqual(transfer.nodes[1].dependsOn,['task-1']);
+    await transferInput.fill('{broken');
+    await transferPreview.click();
+    await graph.getByRole('alert').getByText(/不是有效的 JSON/).waitFor();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    assert(await copyGraph.isEnabled());
+
+    await graph.getByLabel('选择任务 1 的依赖').click();
+    await graph.getByRole('checkbox',{name:'任务 1 依赖任务 2',exact:true}).check();
+    assert(await copyGraph.isDisabled());
+    await validateGraph.click();
+    await graph.getByRole('alert').filter({hasText:/循环/}).waitFor();
+    await graph.getByRole('checkbox',{name:'任务 1 依赖任务 2',exact:true}).uncheck();
+    await graph.getByRole('button',{name:'保存本地草稿',exact:true}).click();
+    await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    await graph.getByLabel('选择任务 2 的依赖').click();
+    assert(await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).isChecked());
+    assert(await copyGraph.isDisabled());
+    await openTransfer();
+    const graphReadsBeforeImport = calls.filter(([name]) => name === 'vela_preview_task_graph').length;
+    transfer.nodes[1].title = '从其他工作区导入';
+    await transferInput.fill(JSON.stringify(transfer));
+    await transferPreview.click();
+    await graph.getByRole('region',{name:'导入预览',exact:true}).getByText('从其他工作区导入',{exact:false}).waitFor();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    await graph.getByRole('button',{name:'替换当前草稿',exact:true}).click();
+    assert.equal(await graphTitle(2).inputValue(),'从其他工作区导入');
+    assert(await copyGraph.isDisabled());
+    assert.equal(calls.filter(([name]) => name === 'vela_preview_task_graph').length,graphReadsBeforeImport);
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    console.log('PASS versioned graph JSON round trip, bad input leaves validation intact and explicit replacement does not auto-save or validate');
+    environmentHome = 'C:/fixture/another-vela-home';
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(1).inputValue(),'');
+    assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
+    console.log('PASS team graph uses ' + (process.env.VELA_GRAPH_CHECKER?'real Rust':'IPC fixture') + ' to check order and cycles, ignores stale validation, isolates saved drafts and never launches tasks');
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    const targetHandoff = sidebar.getByRole('button',{name:/^修复登录 Beta/});
+    const sourceHandoff = sidebar.getByRole('button',{name:/^等待审查/});
+    const composer = page.getByRole('textbox',{name:'消息草稿',exact:true});
+    await targetHandoff.click();
+    await composer.fill('保留目标草稿');
+    await sourceHandoff.click();
+    const handoff = page.getByRole('dialog',{name:'会话交接',exact:true});
+    const startHandoff = async () => {
+      await page.getByRole('button',{name:'交接',exact:true}).click();
+      const selector = handoff.getByRole('combobox',{name:'目标会话',exact:true});
+      assert.equal(await selector.locator('option[value="t1"]').count(),0);
+      await selector.selectOption('t2');
+      await handoff.getByRole('textbox',{name:'交接内容',exact:true}).fill('请检查测试覆盖，不执行其他操作。');
+      await handoff.getByRole('button',{name:'预览交接',exact:true}).click();
+      await handoff.getByLabel('交接预览',{exact:true}).waitFor();
+    };
+    await startHandoff();
+    await page.keyboard.press('Escape');
+    await handoff.waitFor({state:'hidden'});
+    await targetHandoff.click();
+    assert.equal(await composer.inputValue(),'保留目标草稿');
+    await sourceHandoff.click();
+    await startHandoff();
+    const applyHandoff = handoff.getByRole('button',{name:'放入目标草稿',exact:true});
+    assert(await applyHandoff.isDisabled());
+    await handoff.getByRole('checkbox',{name:'追加到现有草稿',exact:true}).check();
+    await applyHandoff.click();
+    await handoff.waitFor({state:'hidden'});
+    await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+    assert.match(await composer.inputValue(),/^保留目标草稿[\s\S]*请检查测试覆盖，不执行其他操作。$/);
+    await page.getByText('已加入交接草稿，尚未发送。',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'撤销交接',exact:true}).click();
+    assert.equal(await composer.inputValue(),'保留目标草稿');
+    assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
+    console.log('PASS handoff scopes to an existing task, preserves its draft, supports explicit append/undo and never sends');
+    {
+      const backlogStart = calls.length;
+      const refresh = () => page.evaluate(() => window.velaRefreshFixture());
+      const savedTasks = liveTasks;
+      const nonReview = savedTasks.filter(({state}) => state !== 'READY_FOR_REVIEW');
+      const reviewTasks = [1, 2, 3, 4].map((id) =>
+        task('queue-' + id, 'a', 'READY_FOR_REVIEW', 'review/queue-' + id, '审查积压 ' + id));
+      const hint = sidebar.getByText('有 4 个会话待审查，可以先处理已有改动。',{exact:true});
+      liveTasks = [...nonReview, ...reviewTasks.slice(0,3)];
+      await refresh();
+      await sidebar.getByRole('button',{name:/^审查积压 3/}).waitFor();
+      assert.equal(await hint.count(),0);
+
+      liveTasks = [...nonReview, ...reviewTasks];
+      await refresh();
+      await hint.waitFor();
+      const hintId = await hint.getAttribute('id');
+      const inboxEntry = sidebar.getByRole('button',{name:/^待办收件箱/});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
+      await sidebar.getByRole('button',{name:'收起侧栏',exact:true}).click();
+      assert.equal(await inboxEntry.getAttribute('title'),'有 4 个会话待审查，可以先处理已有改动。');
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
+      await sidebar.getByRole('button',{name:'展开侧栏',exact:true}).click();
+
+      environmentDisconnected = true;
+      await refresh();
+      await hint.waitFor({state:'hidden'});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),null);
+      environmentDisconnected = false;
+      await refresh();
+      await hint.waitFor();
+      rejectTaskList = true;
+      await refresh();
+      await hint.waitFor({state:'hidden'});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),null);
+      rejectTaskList = false;
+      liveTasks = savedTasks;
+      await refresh();
+      await sidebar.getByRole('button',{name:/^等待审查/}).waitFor();
+      assert(!calls.slice(backlogStart).some(([cmd]) =>
+        ['vela_create_task','vela_prompt','vela_decide','vela_review_action'].includes(cmd)));
+      console.log('PASS review backlog nudges only above three fresh review tasks, never acts, and hides on disconnect or failed refresh');
+    }
+    {
+      const portCallsStart = calls.length;
+      const unexpectedNetwork = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).origin !== origin) unexpectedNetwork.push(request.url());
+      });
+      const putPorts = (id, properties) => {
+        liveTasks = liveTasks.map((item) => item.id === id ? {...item, ...properties} : item);
+      };
+      const refreshPorts = () => page.evaluate(() => window.velaRefreshFixture());
+      const portsSummary = page.getByText('工作树端口',{exact:true});
+      const openPorts = async () => {
+        await page.getByRole('tab',{name:'终端',exact:true}).click();
+        if (!await portsSummary.evaluate((summary) => summary.parentElement.open)) await portsSummary.click();
+      };
+      const openAlpha = () => sidebar.getByRole('button',{name:/^修复登录 Alpha/}).click();
+
+      putPorts('t1', {slot:1, ports:{WEB_PORT:49321, invalid:65536}});
+      putPorts('t2', {slot:2, ports:{WEB_PORT:49322}});
+      await refreshPorts();
+      await openAlpha();
+      await openPorts();
+      const oldAddress = page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49321',exact:true});
+      await oldAddress.waitFor();
+      assert.equal(await page.getByText(/invalid:/).count(),0);
+      assert.equal(await page.getByRole('link',{name:'127.0.0.1:49321',exact:true}).count(),0);
+      portCopyFailure = true;
+      await oldAddress.click();
+      await page.getByText('复制失败，请选中文本手动复制。',{exact:true}).waitFor();
+      portCopyFailure = false;
+      holdPortCopy = true;
+      await oldAddress.click();
+      assert.equal(clipboard,'127.0.0.1:49321');
+      await targetHandoff.click();
+      await openPorts();
+      await page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49322',exact:true}).waitFor();
+      holdPortCopy = false;
+      oldPortCopy.resolve();
+      assert.equal(await oldAddress.count(),0);
+      assert.equal(await page.getByText('已复制 127.0.0.1:49321',{exact:true}).count(),0);
+
+      putPorts('t2', {slot:null, ports:{}});
+      await refreshPorts();
+      await page.waitForFunction(() => !document.body.textContent.includes('49322'));
+      await openPorts();
+      await page.getByText('当前工作树没有分配端口。',{exact:true}).waitFor();
+
+      activeEnvironment = 'Ubuntu';
+      await refreshPorts();
+      await openAlpha();
+      await openPorts();
+      const remotePort = page.getByRole('button',{name:'复制 WEB_PORT 49321',exact:true});
+      await remotePort.click();
+      await page.getByText('已复制 49321',{exact:true}).waitFor();
+      assert.equal(clipboard,'49321');
+      assert.equal(await oldAddress.count(),0);
+
+      rejectTaskList = true;
+      await refreshPorts();
+      await page.waitForFunction(() => !document.body.textContent.includes('49321'));
+      await openPorts();
+      await page.getByText('暂时无法读取工作树端口。',{exact:true}).waitFor();
+      assert.deepEqual(unexpectedNetwork,[]);
+      assert(!calls.slice(portCallsStart).some(([cmd]) =>
+        ['vela_terminal_open','vela_terminal_write','vela_create_task','vela_prompt','vela_decide'].includes(cmd)));
+      console.log('PASS worktree allocation view copies scoped ports, clears stale and unavailable values, and never probes or starts a service');
+    }
+    {
+      rejectTaskList = false;
+      activeEnvironment = '';
+      await page.evaluate(() => window.velaRefreshFixture());
+      const divider = page.getByRole('separator',{name:'审查区宽度',exact:true});
+      const width = async () => Number(await divider.getAttribute('aria-valuenow'));
+      const reviewTab = page.getByRole('tab',{name:'终端',exact:true});
+      await reviewTab.click();
+      const openCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_open').length;
+      const closeCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_close').length;
+      await page.getByRole('button',{name:'打开终端',exact:true}).click();
+      const terminalInput = page.getByRole('textbox',{name:'终端输入',exact:true});
+      const terminalBefore = await terminalInput.elementHandle();
+      await divider.waitFor();
+      assert.equal(await divider.getAttribute('tabindex'),'0');
+      const controlledId = await divider.getAttribute('aria-controls');
+      const panel = page.locator('[id=' + JSON.stringify(controlledId) + ']');
+      const chat = page.getByRole('heading',{name:'修复登录 Alpha',exact:true}).locator('xpath=ancestor::section[1]');
+      const actualWidth = async () => Math.round((await panel.boundingBox()).width);
+      const initial = await width();
+      assert.equal(await actualWidth(), initial);
+      await divider.focus();
+      await page.keyboard.press('ArrowLeft');
+      assert.equal(await width(), initial + 24);
+      await page.keyboard.press('ArrowRight');
+      assert.equal(await width(), initial);
+      await page.keyboard.press('Home');
+      assert.equal(await width(), 260);
+      await page.keyboard.press('End');
+      assert.equal(await width(), Number(await divider.getAttribute('aria-valuemax')));
+
+      // Pointer capture keeps dragging when the cursor leaves the thin handle.
+      await page.keyboard.press('Home');
+      const center = await divider.boundingBox();
+      const x = center.x + center.width / 2;
+      const y = center.y + center.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x - 128, y, {steps: 3});
+      await page.mouse.up();
+      const preferred = await width();
+      assert.equal(preferred, 388);
+      assert.equal(await actualWidth(), preferred);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+
+      await page.setViewportSize({width:840,height:900});
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+      assert((await chat.boundingBox()).width >= 280);
+      assert.equal(await actualWidth(), 264);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+      await divider.press('ArrowLeft'); // A no-op at the bound must preserve the wider preference.
+      await page.getByTitle('收起侧栏',{exact:true}).click();
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '388');
+      await page.getByTitle('展开侧栏',{exact:true}).click();
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+
+      // Below the desktop's minimum, keep both panes available by stacking.
+      await page.setViewportSize({width:700,height:900});
+      await divider.waitFor({state:'hidden'});
+      const chatBox = await chat.boundingBox();
+      const panelBox = await panel.boundingBox();
+      assert(chatBox.width >= 280 && chatBox.height > 0);
+      assert.equal(panelBox.x, chatBox.x);
+      assert(panelBox.y >= chatBox.y + chatBox.height - 1);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+
+      await page.setViewportSize({width:1440,height:900});
+      await divider.waitFor();
+      assert.equal(await width(), preferred);
+      assert(await terminalBefore.evaluate((input) => input.isConnected));
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
+      const toggle = page.getByTitle('审查面板',{exact:true});
+      await toggle.click();
+      await divider.waitFor({state:'hidden'});
+      await toggle.click();
+      await divider.waitFor();
+      assert.equal(await width(), preferred);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
+      console.log('PASS keyboard and pointer resize the review pane, preserve chat at minimum size, stack narrowly, and restore the chosen width');
+    }
+    {
+      const mruNetwork = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).origin !== origin) mruNetwork.push(request.url());
+      });
+      const mruCallStart = calls.length;
+      const firstMru = '最近测试 Alpha 首个';
+      const secondMru = '最近测试 Alpha 次个';
+      const failedMru = '最近测试 Beta 读取失败';
+      liveTasks = [
+        ...liveTasks,
+        task('mru-first','a','READY_FOR_REVIEW','mru/older',firstMru),
+        task('mru-second','a','READY_FOR_REVIEW','mru/newer',secondMru),
+        task('mru-failed','b','READY_FOR_REVIEW','mru/failed',failedMru),
+      ];
+      const sidebarSession = (title) => sidebar.getByRole('button',{name:new RegExp('^' + title)});
+      const refreshMru = () => page.evaluate(() => window.velaRefreshFixture());
+      await refreshMru();
+      await sidebarSession(firstMru).click();
+      await page.getByText('transcript mru-first',{exact:true}).waitFor();
+      await sidebarSession(secondMru).click();
+      await page.getByText('transcript mru-second',{exact:true}).waitFor();
+      const mruOptions = palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option');
+      const row = (title) => mruOptions.filter({has:page.getByText(title,{exact:true})});
+      const marked = (title) => row(title).getByText('最近打开',{exact:true});
+      const paletteOpen = async () => { await opener.click(); await palette.waitFor(); };
+      const paletteClose = async () => { await page.keyboard.press('Escape'); await palette.waitFor({state:'hidden'}); };
+      await paletteOpen();
+      await marked(firstMru).waitFor();
+      await marked(secondMru).waitFor();
+      assert.equal(await marked(failedMru).count(),0);
+      const ordered = await mruOptions.allTextContents();
+      const position = (title) => ordered.findIndex((text) => text.includes(title));
+      assert(position(secondMru) < position(firstMru),'most recent successful open must win within the regular group');
+      for (const title of ['验收待处理','修复登录 Alpha']) {
+        assert(position(title) >= 0 && position(title) < position(secondMru),'urgent and running tasks carry their existing priority');
+      }
+      await paletteClose();
+      await sidebarSession(failedMru).click();
+      await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
+      await paletteOpen();
+      await row(failedMru).waitFor();
+      assert.equal(await marked(failedMru).count(),0,'the failed Beta visit was never recorded');
+      assert.equal(await marked(firstMru).count(),0,'Alpha history is not shown in Beta');
+      assert.equal(await marked(secondMru).count(),0,'Alpha history is not shown in Beta');
+      await paletteClose();
+      await sidebarSession(secondMru).click();
+      await page.getByText('transcript mru-second',{exact:true}).waitFor();
+      await paletteOpen();
+      await marked(secondMru).waitFor();
+      await quick.fill('最近测试');
+      await row(secondMru).waitFor();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await quick.clear();
+      await marked(secondMru).waitFor();
+      const stateFilter = palette.getByRole('combobox',{name:'筛选会话状态'});
+      await stateFilter.selectOption('READY_FOR_REVIEW');
+      await row(secondMru).waitFor();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await stateFilter.selectOption('');
+      await marked(secondMru).waitFor();
+      await paletteClose();
+
+      rejectTaskList = true;
+      await refreshMru();
+      await page.getByText(/fixture: task list unavailable/).waitFor();
+      await paletteOpen();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await paletteClose();
+
+      rejectTaskList = false;
+      activeEnvironment = 'mru-fixture-ubuntu';
+      liveTasks = liveTasks.filter((item) => item.id !== 'mru-first');
+      await refreshMru();
+      await sidebarSession(firstMru).waitFor({state:'hidden'});
+      await paletteOpen();
+      await row(secondMru).waitFor();
+      assert.equal(await row(firstMru).count(),0);
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await paletteClose();
+      assert.deepEqual(mruNetwork,[]);
+      const mruReads = new Set([
+        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
+        'vela_memory','vela_policies','vela_terminal_frame','vela_terminal_snapshot',
+        'plugin:event|listen','plugin:event|unlisten',
+      ]);
+      assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
+      console.log('PASS quick switch records only successfully opened sessions, preserves priority, hides recent badges when filtered or unavailable, and isolates environments');
+    }
+    {
+      const alpha = sidebar.getByRole('button',{name:/^修复登录 Alpha/});
+      const queueButton = page.getByRole('button',{name:'排队',exact:true});
+      const alphaEvent = (kind,data) => alphaQueueEvents.push({task:'t1',seq:100+alphaQueueEvents.length,kind,data});
+      const refreshQueue = () => page.evaluate(() => window.velaRefreshFixture());
+      const exactText = (text) => page.getByText(text,{exact:true});
+      const beginQueueCalls = calls.length;
+      alphaQueueEvents = [event('t1', 100, 'alpha-transcript')];
+      await alpha.click();
+      await exactText('alpha-transcript').waitFor();
+      const clickQueue = async (text) => {
+        await composer.fill(text);
+        await queueButton.click();
+        await page.waitForFunction(() => document.querySelector('[aria-label="消息草稿"]')?.value === '');
+        assert.equal(await exactText(text).count(),0,'an accepted queue IPC is not proof of message delivery');
+      };
+      const delivered = '排队验收：成功送达';
+      await clickQueue(delivered);
+      alphaEvent('prompt.queued',{queueId:'q-delivered',text:delivered});
+      await refreshQueue();
+      await exactText('已排队 · '+delivered).waitFor();
+      assert.equal(await exactText(delivered).count(),0);
+      alphaEvent('prompt.dispatching',{queueId:'q-delivered',text:delivered});
+      await refreshQueue();
+      await exactText('交接中 · '+delivered).waitFor();
+      assert.equal(await exactText('已排队 · '+delivered).count(),0);
+      assert.equal(await exactText(delivered).count(),0);
+      alphaEvent('message.delta',{role:'user',chunk:delivered,turnId:'q-delivered',queueId:'q-delivered',queued:true});
+      await refreshQueue();
+      await exactText(delivered).waitFor();
+      assert.equal(await exactText('交接中 · '+delivered).count(),0);
+      assert.equal(await exactText(delivered).count(),1);
+
+      const unknown = '排队验收：送达未知';
+      await clickQueue(unknown);
+      alphaEvent('prompt.queued',{queueId:'q-unknown',text:unknown});
+      await refreshQueue();
+      await exactText('已排队 · '+unknown).waitFor();
+      alphaEvent('prompt.dispatching',{queueId:'q-unknown',text:unknown});
+      await refreshQueue();
+      await exactText('交接中 · '+unknown).waitFor();
+      alphaEvent('prompt.delivery_unknown',{queueId:'q-unknown',text:unknown,reason:'测试连接中断'});
+      await refreshQueue();
+      await exactText('无法确认追问是否送达，未自动重发：'+unknown+' · 测试连接中断').waitFor();
+      assert.equal(await exactText(unknown).count(),0);
+      assert.equal(await exactText('交接中 · '+unknown).count(),0);
+
+      const cancelled = '排队验收：已取消';
+      await clickQueue(cancelled);
+      alphaEvent('prompt.queued',{queueId:'q-cancelled',text:cancelled});
+      await refreshQueue();
+      await exactText('已排队 · '+cancelled).waitFor();
+      alphaEvent('prompt.cancelled',{queueId:'q-cancelled',text:cancelled,reason:'测试停止后取消'});
+      await refreshQueue();
+      await exactText('排队消息未发送：'+cancelled+' · 测试停止后取消').waitFor();
+      assert.equal(await exactText(cancelled).count(),0);
+      assert.equal(await exactText('已排队 · '+cancelled).count(),0);
+
+      const alphaReplies = await page.evaluate(() => window.velaAlphaEventReplies || 0);
+      const lateAlpha = {requested:Promise.withResolvers(),release:Promise.withResolvers()};
+      holdAlphaQueueReply = lateAlpha;
+      alphaEvent('message.delta',{role:'agent',chunk:'陈旧 Alpha 回包'});
+      await refreshQueue();
+      await Promise.race([lateAlpha.requested.promise,delay(5000,null,{ref:false}).then(() => {
+        throw new Error('Alpha did not request its late events');
+      })]);
+      await targetHandoff.click();
+      await exactText('beta-transcript').waitFor();
+      const currentBetaDraft = await composer.inputValue();
+      lateAlpha.release.resolve();
+      await page.waitForFunction((n) => window.velaAlphaEventReplies > n,alphaReplies);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await composer.inputValue(),currentBetaDraft);
+      assert.equal(await exactText('陈旧 Alpha 回包').count(),0);
+      assert.equal(await exactText(delivered).count(),0);
+      assert.equal(await exactText('排队消息未发送：'+cancelled+' · 测试停止后取消').count(),0);
+      assert.deepEqual(calls.slice(beginQueueCalls).filter(([cmd])=>['vela_prompt','vela_queue','vela_steer'].includes(cmd)),[
+        ['vela_queue',{task:'t1',text:delivered}],
+        ['vela_queue',{task:'t1',text:unknown}],
+        ['vela_queue',{task:'t1',text:cancelled}],
+      ]);
+      console.log('PASS queue uses explicit queue IPC only, distinguishes confirmed delivery, unknown and cancellation, and rejects late Alpha events in Beta');
+    }
+    {
+      const lifecycleStart = calls.length;
+      const lifecycleReads = () => calls.slice(lifecycleStart).filter(([cmd]) => ['vela_sleep','vela_wake'].includes(cmd));
+      const preciseSnapshot = (state,slot) => liveTasks = liveTasks.map((item) =>
+        item.id === 't4' ? {...item,state,slot} : item);
+      const scopedChat = (title) => page.getByRole('heading',{name:title,exact:true}).locator('xpath=ancestor::section[1]');
+      const reviewChat = scopedChat('等待审查');
+      const betaChat = scopedChat('修复登录 Beta');
+      const badge = (scope,label) => scope.locator('header').getByText(label,{exact:true});
+      const sleep = reviewChat.getByTitle('休眠任务',{exact:true});
+      const wake = reviewChat.getByTitle('唤醒任务',{exact:true});
+      const waitForRequest = (pending) => Promise.race([
+        pending.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('lifecycle IPC did not arrive'); }),
+      ]);
+      const beginLifecycle = async (command,control) => {
+        const request = {command,requested:Promise.withResolvers(),release:Promise.withResolvers()};
+        lifecycleReply = request;
+        const replies = await page.evaluate(() => window.velaLifecycleReplies || 0);
+        await control.click();
+        await waitForRequest(request);
+        assert(await control.isDisabled(),'lifecycle action must be disabled while awaiting its response');
+        const afterFirst = lifecycleReads().length;
+        await control.evaluate((button) => button.click());
+        assert.equal(lifecycleReads().length,afterFirst,'a disabled control cannot queue a duplicate command');
+        return async (result) => {
+          request.release.resolve(result);
+          await page.waitForFunction((n) => window.velaLifecycleReplies > n,replies);
+          await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        };
+      };
+      const completeAndHoldSnapshot = async (resolve,result) => {
+        const read = {requested:Promise.withResolvers(),release:Promise.withResolvers()};
+        lifecycleTaskRead = read;
+        await resolve(result);
+        await waitForRequest(read);
+        return (result) => read.release.resolve(result);
+      };
+      preciseSnapshot('READY_FOR_REVIEW',4);
+      await page.evaluate(() => window.velaRefreshFixture());
+      await reviewSession.click();
+      await badge(reviewChat,'待审查').waitFor();
+      await sleep.waitFor();
+
+      const sleepRejected = 'fixture: 休眠拒绝：仍有工作区进程';
+      let resolve = await beginLifecycle('vela_sleep',sleep);
+      assert(await badge(reviewChat,'待审查').isVisible());
+      assert.equal(await wake.count(),0);
+      await resolve({error:sleepRejected});
+      await reviewChat.getByRole('alert').filter({hasText:sleepRejected}).waitFor();
+      assert(await sleep.isEnabled());
+      assert(await badge(reviewChat,'待审查').isVisible());
+
+      resolve = await beginLifecycle('vela_sleep',sleep);
+      const releaseSleepSnapshot = await completeAndHoldSnapshot(resolve,{state:'SLEEPING_DONE',slot:null});
+      assert(await badge(reviewChat,'待审查').isVisible(),'IPC success must wait for the refreshed state');
+      assert.equal(await wake.count(),0);
+      releaseSleepSnapshot();
+      await badge(reviewChat,'已休眠').waitFor();
+      await wake.waitFor();
+      assert.equal(await reviewChat.getByText(sleepRejected,{exact:false}).count(),0);
+
+      const wakeRejected = 'fixture: 唤醒拒绝：没有可用槽位';
+      resolve = await beginLifecycle('vela_wake',wake);
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      await resolve({error:wakeRejected});
+      await reviewChat.getByRole('alert').filter({hasText:wakeRejected}).waitFor();
+      assert(await wake.isEnabled());
+      assert(await badge(reviewChat,'已休眠').isVisible());
+
+      resolve = await beginLifecycle('vela_wake',wake);
+      const releaseWakeSnapshot = await completeAndHoldSnapshot(resolve,{state:'READY_FOR_REVIEW',slot:4});
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      assert.equal(await sleep.count(),0);
+      releaseWakeSnapshot({error:'fixture: wake succeeded but task snapshot is unavailable'});
+      await reviewChat.getByRole('alert').filter({hasText:'暂时无法确认任务状态。请重新读取任务。'}).waitFor();
+      assert(await wake.isDisabled(),'unknown snapshot cannot safely offer another wake');
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      const lastCommands = lifecycleReads().length;
+      await reviewChat.getByRole('button',{name:'重新读取任务',exact:true}).click();
+      await badge(reviewChat,'待审查').waitFor();
+      await sleep.waitFor();
+      assert.equal(lifecycleReads().length,lastCommands,'retry reads task status rather than repeating a successful wake');
+
+      resolve = await beginLifecycle('vela_sleep',sleep);
+      await targetHandoff.click();
+      await badge(betaChat,'需要你').waitFor();
+      const lateFailure = 'fixture: 迟到休眠失败';
+      await resolve({error:lateFailure});
+      assert(await badge(betaChat,'需要你').isVisible());
+      assert.equal(await page.getByText(lateFailure,{exact:false}).count(),0);
+      assert.equal(await betaChat.getByRole('alert').filter({hasText:wakeRejected}).count(),0);
+      assert.deepEqual(lifecycleReads(),[
+        ['vela_sleep',{task:'t4'}],['vela_sleep',{task:'t4'}],
+        ['vela_wake',{task:'t4'}],['vela_wake',{task:'t4'}],['vela_sleep',{task:'t4'}],
+      ]);
+      assert.deepEqual(calls.slice(lifecycleStart).filter(([cmd]) =>
+        ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
+      console.log('PASS sleep and wake wait for refreshed state, preserve state on refusal, suppress duplicates, and isolate late operation errors');
+    }
+    {
+      const makeDiff = (marker) => diff.replace('unique-change-1',marker);
+      const makePreview = (sha,marker) => ({task:'t4',diff:makeDiff(marker),head:sha.repeat(40),tree:'c'.repeat(40)});
+      const oldPreview = makePreview('a','stale-commit-snapshot');
+      const freshPreview = makePreview('b','fresh-commit-snapshot');
+      checkpointFixture = {
+        working:makeDiff('working-before-checkpoint'),
+        afterCreate:makeDiff('working-after-checkpoint'),
+        afterRestore:makeDiff('working-from-checkpoint'),
+        previews:[{value:oldPreview},{value:freshPreview}],
+        freshPreview,holdDiff:null,rejectRestore:false,
+      };
+      const checkpointStart = calls.length;
+      const operations = () => calls.slice(checkpointStart).filter(([cmd])=>['vela_checkpoint','vela_commit'].includes(cmd));
+      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
+      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
+      const openPreview = reviewPanel.getByRole('button',{name:'预览提交',exact:true});
+      const commit = reviewPanel.getByRole('button',{name:'提交',exact:true});
+      const commitDraft = reviewPanel.getByPlaceholder('提交说明');
+      const refreshDiff = reviewPanel.getByTitle('刷新 Diff',{exact:true});
+      const line = (text) => reviewPanel.getByText('+'+text,{exact:true});
+      const barrier = () => ({requested:Promise.withResolvers(),release:Promise.withResolvers()});
+      const waitRequested = (gate) => Promise.race([
+        gate.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('expected review IPC did not arrive'); }),
+      ]);
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      await line('working-before-checkpoint').waitFor();
+      await openPreview.click();
+      await line('stale-commit-snapshot').waitFor();
+      await commitDraft.fill('验收提交草稿');
+
+      const heldDiff = barrier();
+      checkpointFixture.holdDiff = heldDiff;
+      await refreshDiff.click();
+      await waitRequested(heldDiff);
+      assert.equal(await commit.count(),0,'manual Diff refresh must immediately drop a rendered commit preview');
+      assert.equal(await line('stale-commit-snapshot').count(),0);
+      assert.deepEqual(operations(),[]);
+      heldDiff.release.resolve();
+      await line('working-before-checkpoint').waitFor();
+      assert.equal(await commit.count(),0);
+      const createPoint = reviewPanel.getByRole('button',{name:'创建检查点',exact:true});
+      const restorePoint = reviewPanel.getByRole('button',{name:'回退',exact:true});
+      await createPoint.click();
+      await line('working-after-checkpoint').waitFor();
+      assert.deepEqual(operations(),[['vela_checkpoint',{task:'t4',restore:false}]]);
+      async function confirmRestore(accept) {
+        const dialog = Promise.withResolvers();
+        page.once('dialog', async (surface) => {
+          dialog.resolve({type:surface.type(),message:surface.message()});
+          await (accept ? surface.accept() : surface.dismiss());
+        });
+        await restorePoint.click();
+        const confirm = await dialog.promise;
+        assert.equal(confirm.type,'confirm');
+        assert.match(confirm.message,/回退到最近检查点.*当前未提交改动会被覆盖/);
+      }
+
+      await confirmRestore(false);
+      assert.deepEqual(operations(),[['vela_checkpoint',{task:'t4',restore:false}]]);
+      assert(await line('working-after-checkpoint').isVisible());
+
+      checkpointFixture.rejectRestore = true;
+      await confirmRestore(true);
+      await page.getByText(/fixture: 检查点恢复被拒绝/).waitFor();
+      assert(await line('working-after-checkpoint').isVisible());
+      assert.equal(await line('working-from-checkpoint').count(),0);
+
+      await confirmRestore(true);
+      await line('working-from-checkpoint').waitFor();
+      assert.deepEqual(operations(),[
+        ['vela_checkpoint',{task:'t4',restore:false}],
+        ['vela_checkpoint',{task:'t4',restore:true}],
+        ['vela_checkpoint',{task:'t4',restore:true}],
+      ]);
+      await openPreview.click();
+      await line('fresh-commit-snapshot').waitFor();
+      assert.equal(operations().length,3,'fresh preview itself cannot submit');
+      if (await commitDraft.inputValue() === '') await commitDraft.fill('验收提交草稿');
+      await commit.click();
+      await reviewPanel.getByText('当前没有未提交改动。',{exact:true}).waitFor();
+      assert.deepEqual(operations().at(-1),['vela_commit',{preview:freshPreview,message:'验收提交草稿'}]);
+
+      checkpointFixture.working = makeDiff('working-before-late-preview');
+      await refreshDiff.click();
+      await line('working-before-late-preview').waitFor();
+      const latePreview = barrier();
+      checkpointFixture.previews.push({value:makePreview('d','late-t4-commit-snapshot'),wait:latePreview});
+      const replyCount = await page.evaluate(() => window.velaCheckpointPreviewReplies || 0);
+      await openPreview.click();
+      await waitRequested(latePreview);
+      await targetHandoff.click();
+      await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+      await reviewTab.click();
+      latePreview.release.resolve();
+      await page.waitForFunction((n) => window.velaCheckpointPreviewReplies > n,replyCount);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await commit.count(),0);
+      assert.equal(await line('late-t4-commit-snapshot').count(),0);
+      assert.equal(operations().length,4);
+      assert.deepEqual(calls.slice(checkpointStart).filter(([cmd]) => ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
+      console.log('PASS Diff refresh revokes stale commits, checkpoint restore requires confirmation, and stale previews never cross tasks');
+    }
+    {
+      const preflightNetwork = [];
+      page.on('request',(request) => {
+        if (new URL(request.url()).origin !== origin) preflightNetwork.push(request.url());
+      });
+      const preflightStart = calls.length;
+      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
+      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
+      const check = reviewPanel.getByRole('button',{name:'检查本地集成条件',exact:true});
+      const readyText = reviewPanel.getByText('条件齐备，未执行集成。',{exact:true});
+      const notReadyText = reviewPanel.getByText('条件未齐备，未执行集成。',{exact:true});
+      const readError = reviewPanel.getByText('暂无法读取本地集成条件。',{exact:false});
+      const preflightCalls = () => calls.slice(preflightStart).filter(([cmd]) => cmd === 'vela_integration_preflight');
+      const barrier = () => ({requested:Promise.withResolvers(),release:Promise.withResolvers()});
+      const waitRequested = (gate) => Promise.race([
+        gate.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('explicit preflight IPC did not arrive'); }),
+      ]);
+      const readyResult = {
+        task:'t4',worktreeBranch:'vela/task-t4',targetBranch:'main',workingTree:'clean',
+        independentCommits:true,verificationConfigured:true,ready:true,
+      };
+      const unknownResult = {...readyResult,targetBranch:null,workingTree:'unknown',workingTreeReason:'filter_configuration',
+        independentCommits:null,verificationConfigured:false,ready:false};
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).waitFor();
+      await check.waitFor();
+      assert.deepEqual(preflightCalls(),[],'opening review must not contact Git preflight');
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      await reviewPanel.getByText('vela/task-t4',{exact:true}).waitFor();
+      await reviewPanel.getByText('main',{exact:true}).waitFor();
+      for (const text of ['任务分支','集成目标','工作树状态','独立提交','验证配置','干净','有',
+        '已配置 build / test','这不是执行授权。']) {
+        await reviewPanel.getByText(text,{exact:true}).waitFor();
+      }
+
+      const unknown = barrier();
+      integrationPreflightReplies.push({value:unknownResult,wait:unknown});
+      await check.click();
+      await waitRequested(unknown);
+      assert.equal(await readyText.count(),0,'a new check must hide old readiness');
+      unknown.release.resolve();
+      await notReadyText.waitFor();
+      assert.equal(await readyText.count(),0);
+      assert.equal(await reviewPanel.getByText('未确认',{exact:true}).count(),3);
+      await reviewPanel.getByText('检测到 Git 过滤器配置（可能来自全局设置）。为避免执行过滤命令，未读取工作树状态。',{exact:true}).waitFor();
+      await reviewPanel.getByText('缺少有效的 build / test',{exact:true}).waitFor();
+      await reviewPanel.getByText('这不是执行授权。',{exact:true}).waitFor();
+
+      integrationPreflightReplies.push({error:'fixture: local branch metadata unavailable'});
+      await check.click();
+      await readError.waitFor();
+      assert.equal(await readyText.count(),0);
+      assert.equal(await notReadyText.count(),0);
+
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      const changedDiff = barrier();
+      checkpointFixture.holdDiff = changedDiff;
+      await reviewPanel.getByTitle('刷新 Diff',{exact:true}).click();
+      await waitRequested(changedDiff);
+      assert.equal(await readyText.count(),0,'refreshing Diff invalidates a previously ready preflight');
+      changedDiff.release.resolve();
+
+      const late = barrier();
+      const replyCounter = await page.evaluate(() => window.velaIntegrationFixtureReplies || 0);
+      integrationPreflightReplies.push({error:'fixture: late t4 preflight failure',wait:late});
+      await check.click();
+      await waitRequested(late);
+      await targetHandoff.click();
+      await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+      await reviewTab.click();
+      late.release.resolve();
+      await page.waitForFunction((n) => window.velaIntegrationFixtureReplies > n,replyCounter);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await readError.count(),0);
+      assert.equal(await readyText.count(),0);
+      assert.equal(await page.getByText(/late t4 preflight failure/).count(),0);
+
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      environmentDisconnected = true;
+      await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => {
+        const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
+        return !control || control.disabled;
+      });
+      assert.equal(await readyText.count(),0,'a disconnected snapshot cannot present cached readiness');
+      await readError.waitFor();
+      environmentDisconnected = false;
+      await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => {
+        const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
+        return Boolean(control && !control.disabled);
+      });
+      assert.equal(await readyText.count(),0,'reconnecting does not revive readiness without a new check');
+      assert.deepEqual(preflightCalls(),Array.from({length:6},() => ['vela_integration_preflight',{task:'t4'}]));
+      assert.deepEqual(preflightNetwork,[]);
+      const safeReads = new Set([
+        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
+        'vela_memory','vela_policies','vela_integration_preflight','vela_terminal_frame',
+        'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
+      ]);
+      assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
+        'preflight cannot request review, start integration, prompt an agent or send writes');
+      console.log('PASS local integration preflight is explicit and read-only, invalidates unknown or stale results, and scopes failures');
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+main().catch((error) => {console.error(error); process.exitCode = 1;});

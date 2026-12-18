@@ -1,16 +1,25 @@
+import { useId, useRef, useState } from 'react';
 import {
   Clock3,
   GitBranch,
+  Inbox,
+  Keyboard,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Search,
   Settings,
+  Star,
 } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../lib/types';
+import { organizedTasks, organizerKey, readFavorites, toggleFavorite } from '../lib/sessionOrganizer';
+import { reviewBacklog } from '../lib/taskInbox';
+import { taskNavigation } from '../lib/taskNavigation';
 import { cn, relativeTime } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
+import { Input } from './ui/input';
 
 interface SidebarProps {
   env: EnvironmentInfo | null;
@@ -22,6 +31,9 @@ interface SidebarProps {
   onSelectTask: (id: string | null) => void;
   onOpenSettings: () => void;
   onOpenToday: () => void;
+  onOpenInbox?: () => void;
+  onOpenQuickSwitch?: () => void;
+  inboxCount?: number;
 }
 
 const stateMeta: Record<string, { label: string; variant: 'info' | 'warning' | 'secondary' | 'outline' }> = {
@@ -38,12 +50,16 @@ function TaskGroup({
   repos,
   selectedTaskId,
   onSelectTask,
+  favorites,
+  onFavorite,
 }: {
   title: string;
   tasks: Task[];
   repos: Repository[];
   selectedTaskId: string | null;
   onSelectTask: (id: string) => void;
+  favorites: readonly string[];
+  onFavorite?: (id: string) => void;
 }) {
   if (tasks.length === 0) return null;
   return (
@@ -55,49 +71,65 @@ function TaskGroup({
         {tasks.map((task) => {
           const meta = stateMeta[task.state] ?? { label: task.state, variant: 'outline' as const };
           const repo = repos.find((item) => item.id === task.repo);
+          const starred = favorites.includes(task.id);
           return (
-            <button
-              key={task.id}
-              type="button"
-              onClick={() => onSelectTask(task.id)}
-              className={cn(
-                'group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-2 text-left transition-colors',
-                selectedTaskId === task.id
-                  ? 'bg-[#efebe2] text-foreground'
-                  : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
-              )}
-            >
-              <span
+            <div key={task.id} className="group flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => onSelectTask(task.id)}
+                aria-current={selectedTaskId === task.id ? true : undefined}
                 className={cn(
-                  'mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full',
-                  task.state === 'WORKING'
-                    ? 'bg-info'
-                    : task.state === 'NEEDS_YOU'
-                      ? 'bg-amber'
-                      : task.state === 'SLEEPING_DONE'
-                        ? 'bg-border-strong'
-                        : 'bg-success',
+                  'flex min-w-0 flex-1 items-start gap-2 rounded-[var(--radius-sm)] px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary',
+                  selectedTaskId === task.id
+                    ? 'bg-[#efebe2] text-foreground'
+                    : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
                 )}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px] font-medium text-foreground">
-                  {task.title}
+              >
+                <span
+                  className={cn(
+                    'mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full',
+                    task.state === 'WORKING'
+                      ? 'bg-info'
+                      : task.state === 'NEEDS_YOU'
+                        ? 'bg-amber'
+                        : task.state === 'SLEEPING_DONE'
+                          ? 'bg-border-strong'
+                          : 'bg-success',
+                  )}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-medium text-foreground">
+                    {task.title}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-muted-foreground">
+                    <span className="truncate">{repo?.name ?? task.repo}</span>
+                    <GitBranch size={10} strokeWidth={1.5} />
+                    <span className="truncate">{task.branch || 'local'}</span>
+                  </span>
                 </span>
-                <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-muted-foreground">
-                  <span className="truncate">{repo?.name ?? task.repo}</span>
-                  <GitBranch size={10} strokeWidth={1.5} />
-                  <span className="truncate">{task.branch || 'local'}</span>
+                <span className="flex shrink-0 flex-col items-end gap-1">
+                  <Badge variant={meta.variant} className="px-1.5 py-0 text-[10px]">
+                    {meta.label}
+                  </Badge>
+                  <span className="text-[10px] text-muted-foreground/80">
+                    {relativeTime(task.updated)}
+                  </span>
                 </span>
-              </span>
-              <span className="flex shrink-0 flex-col items-end gap-1">
-                <Badge variant={meta.variant} className="px-1.5 py-0 text-[10px]">
-                  {meta.label}
-                </Badge>
-                <span className="text-[10px] text-muted-foreground/80">
-                  {relativeTime(task.updated)}
-                </span>
-              </span>
-            </button>
+              </button>
+              {onFavorite && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={cn('h-6 w-6 shrink-0 text-muted-foreground', !starred && 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100')}
+                  onClick={() => onFavorite(task.id)}
+                  aria-label={`${starred ? '取消收藏' : '收藏'}：${task.title}`}
+                  aria-pressed={starred}
+                  title={starred ? '取消收藏' : '收藏'}
+                >
+                  <Star size={13} fill={starred ? 'currentColor' : 'none'} />
+                </Button>
+              )}
+            </div>
           );
         })}
       </div>
@@ -105,7 +137,12 @@ function TaskGroup({
   );
 }
 
-export function Sidebar({
+export function Sidebar(props: SidebarProps) {
+  const storageKey = organizerKey(props.env);
+  return <ScopedSidebar key={storageKey} storageKey={storageKey} {...props} />;
+}
+
+function ScopedSidebar({
   env,
   repos,
   tasks,
@@ -115,7 +152,36 @@ export function Sidebar({
   onSelectTask,
   onOpenSettings,
   onOpenToday,
-}: SidebarProps) {
+  onOpenInbox,
+  onOpenQuickSwitch,
+  inboxCount,
+  storageKey,
+}: SidebarProps & { storageKey: string | null }) {
+  const [byProject, setByProject] = useState(false);
+  const [favoriteState, setFavoriteState] = useState<{ ids: string[]; notice: string }>(() => {
+    try {
+      return { ids: storageKey ? readFavorites(window.localStorage, storageKey) : [], notice: '' };
+    } catch {
+      return { ids: [], notice: '无法读取当前环境的收藏。' };
+    }
+  });
+  const updateFavorite = storageKey && !env?.disconnected ? (taskId: string) => {
+    const ids = toggleFavorite(favoriteState.ids, taskId);
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(ids));
+      setFavoriteState({ ids, notice: '' });
+    } catch {
+      setFavoriteState({ ids, notice: '收藏暂未保存，关闭应用后可能丢失。' });
+    }
+  } : undefined;
+  const [query, setQuery] = useState('');
+  const [filterRepoId, setFilterRepoId] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const reviewHintId = useId();
+  const waiting = reviewBacklog(tasks, !!env && !env.disconnected && inboxCount !== undefined);
+  const reviewHint = waiting === null ? null : `有 ${waiting} 个会话待审查，可以先处理已有改动。`;
+
+
   if (collapsed) {
     return (
       <aside className="flex w-14 shrink-0 flex-col items-center border-r border-border bg-subtle py-3">
@@ -134,6 +200,22 @@ export function Sidebar({
         >
           <Plus size={17} strokeWidth={1.5} />
         </Button>
+        {onOpenInbox && (
+          <>
+            <Button
+              variant="ghost" size="icon" onClick={onOpenInbox} aria-label="待办收件箱"
+              title={reviewHint ?? '待办收件箱'} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={16} strokeWidth={1.5} />
+            </Button>
+            {reviewHint && <span id={reviewHintId} className="sr-only">{reviewHint}</span>}
+          </>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="icon" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)" aria-label="快速切换">
+            <Keyboard size={16} strokeWidth={1.5} />
+          </Button>
+        )}
         <div className="flex-1" />
         <Button variant="ghost" size="icon" onClick={onOpenToday} title="今天">
           <Clock3 size={16} strokeWidth={1.5} />
@@ -145,11 +227,15 @@ export function Sidebar({
     );
   }
 
-  const running = tasks.filter((task) => task.state === 'WORKING' || task.state === 'VERIFYING');
-  const needsYou = tasks.filter((task) => task.state === 'NEEDS_YOU');
-  const recent = tasks.filter(
-    (task) => !['WORKING', 'VERIFYING', 'NEEDS_YOU'].includes(task.state),
-  );
+  const repoId = repos.some((repo) => repo.id === filterRepoId) ? filterRepoId : '';
+  const navigation = taskNavigation(tasks, repos, query, repoId);
+  const { count } = navigation;
+  const organized = organizedTasks(navigation, repos, favoriteState.ids, byProject);
+  const first = byProject
+    ? organized.urgent[0] ?? organized.favorite[0] ?? organized.projects[0]?.tasks[0]
+    : navigation.first;
+  const groupProps = { repos, selectedTaskId, onSelectTask, favorites: favoriteState.ids, onFavorite: updateFavorite };
+  const filtered = Boolean(query.trim() || repoId);
 
   return (
     <aside className="flex w-[272px] shrink-0 flex-col border-r border-border bg-subtle">
@@ -186,30 +272,104 @@ export function Sidebar({
           <Plus size={15} strokeWidth={1.5} />
           新建会话
         </Button>
+        {onOpenInbox && (
+          <>
+            <Button
+              variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2"
+              onClick={onOpenInbox} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={15} strokeWidth={1.5} />
+              待办收件箱
+              {inboxCount !== undefined && inboxCount > 0 && <Badge variant="secondary" className="ml-auto">{inboxCount}</Badge>}
+            </Button>
+            {reviewHint && <p id={reviewHintId} className="px-2 pb-1 text-xs text-muted-foreground">{reviewHint}</p>}
+          </>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)">
+            <Keyboard size={15} strokeWidth={1.5} />
+            快速切换
+          </Button>
+        )}
       </div>
 
+      {tasks.length > 0 && (
+        <div className="space-y-1.5 px-3 pb-3">
+          <div className="relative">
+            <Search
+              size={14}
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              ref={searchRef}
+              type="search"
+              aria-label="搜索会话"
+              className="h-8 pl-8 text-[13px]"
+              placeholder="搜索会话、仓库或分支"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' && query.trim() && first) {
+                  event.preventDefault();
+                  onSelectTask(first.id);
+                } else if (event.key === 'Escape' && query) {
+                  event.preventDefault();
+                  setQuery('');
+                }
+              }}
+            />
+          </div>
+          <select
+            aria-label="会话分组"
+            className="h-8 w-full rounded-[var(--radius-sm)] border border-border bg-card px-2.5 text-[13px] text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+            value={byProject ? 'project' : 'status'}
+            onChange={(event) => setByProject(event.currentTarget.value === 'project')}
+          >
+            <option value="status">按状态</option>
+            <option value="project">按项目</option>
+          </select>
+          {favoriteState.notice && <p role="status" className="px-1 text-xs text-muted-foreground">{favoriteState.notice}</p>}
+          {repos.length > 1 && (
+            <select
+              aria-label="按仓库筛选会话"
+              className="h-8 w-full rounded-[var(--radius-sm)] border border-border bg-card px-2.5 text-[13px] text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+              value={repoId}
+              onChange={(event) => setFilterRepoId(event.currentTarget.value)}
+            >
+              <option value="">全部仓库</option>
+              {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        <TaskGroup
-          title="运行中"
-          tasks={running}
-          repos={repos}
-          selectedTaskId={selectedTaskId}
-          onSelectTask={onSelectTask}
-        />
-        <TaskGroup
-          title="需要你"
-          tasks={needsYou}
-          repos={repos}
-          selectedTaskId={selectedTaskId}
-          onSelectTask={onSelectTask}
-        />
-        <TaskGroup
-          title="最近"
-          tasks={recent}
-          repos={repos}
-          selectedTaskId={selectedTaskId}
-          onSelectTask={onSelectTask}
-        />
+        <TaskGroup title="运行中" tasks={organized.running} {...groupProps} />
+        <TaskGroup title="需要你" tasks={organized.urgent} {...groupProps} />
+        <TaskGroup title="收藏" tasks={organized.favorite} {...groupProps} />
+        <TaskGroup title="最近" tasks={organized.remaining} {...groupProps} />
+        {organized.projects.map((project) => (
+          <TaskGroup key={project.id} title={project.title} tasks={project.tasks} {...groupProps} />
+        ))}
+        {filtered && tasks.length > 0 && count === 0 && (
+          <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+            <p role="status">没有匹配的会话</p>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-1"
+              onClick={() => {
+                setQuery('');
+                setFilterRepoId('');
+                searchRef.current?.focus();
+              }}
+            >
+              清除筛选
+            </Button>
+          </div>
+        )}
         {tasks.length === 0 && (
           <div className="px-2 py-8 text-center text-xs leading-relaxed text-muted-foreground">
             还没有会话。

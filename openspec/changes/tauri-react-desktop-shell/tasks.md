@@ -80,6 +80,15 @@
 - Rust stable 的 `x86_64-pc-windows-gnu` 目标对 vela-desktop、vela-native、vela-core 执行了全目标类型检查和 Clippy。未运行 Windows 测试二进制。
 - Linux 核心 Clippy、工作区格式检查和 release 构建通过。将 `target/wsl/vela-wsl` 复制到 tmpfs 后运行 `doctor`，返回版本 0.1.1008、Git 2.47.3、目录可写、Bash 可用、`wsl2: false`。
 
+### GitHub Actions 跨平台复验
+
+[临时分支提交 4b83497 的全部五项检查通过](https://github.com/jack-oliver-123/vela/actions/runs/50246971060)。以下证据仅适用于该提交。验收期间主线合入 PR #26，合并后的验收结果以临时分支最新一次 CI 为准。
+
+- [Windows Server 2025](https://github.com/jack-oliver-123/vela/actions/runs/50246971060/job/154974123755) 的核心库常规测试通过 88 项，另通过 MCP stdio 写入开关、原生 helper、真实 Playwright MCP 测试。覆盖 ConPTY 中文交互、终端隔离和停止回收。Serena 实测跳过。
+- [真实 WSL2](https://github.com/jack-oliver-123/vela/actions/runs/50246971060/job/154974123774) 导入 Ubuntu 后验证注册、信任、受管任务、审批、停止、归档和断线重连。首轮曾在握手时提前断开。修复后保留监听直到握手成功，认证前断连可在原超时范围内重连，接受的连接显式设置为阻塞模式。Windows 与 Linux 的断连回归及错误密钥、重放检查均通过。
+- [Linux 核心](https://github.com/jack-oliver-123/vela/actions/runs/50246971060/job/154972837058) 通过 10 项单元测试和 5 项集成测试，真实账号 ACP 测试跳过。
+- 临时分支专用 CI 完成 10.4 MB ZIP 打包、SHA256 校验、解压、文件清单检查、原生冒烟与 Vela.exe 诊断。未上传或发布 ZIP，验收用 CI 步骤仅存在于临时分支。
+
 ### Windows 11 x64 复验清单
 
 使用独立测试账号或已退出其他 Vela 实例的测试环境。按 [README](../../../README.md) 构建前端和 Windows release 程序，运行 Windows 测试。将同一提交构建的 Linux 核心放在 `target/wsl/vela-wsl`。在仓库根目录执行以下 PowerShell 命令，每一步成功后再继续。
