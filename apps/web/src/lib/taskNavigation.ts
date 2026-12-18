@@ -32,3 +32,18 @@ export function taskNavigation(
     first: running[0] ?? needsYou[0] ?? recent[0],
   };
 }
+
+/**
+ * Keep the selected task only while it exists in the current environment's
+ * task list. After an environment switch (local/WSL) the old id is absent and
+ * must clear instead of leaving the session view loading forever. While
+ * disconnected the list may be incomplete, so the selection is retained.
+ */
+export function retainedTaskSelection(
+  selectedId: string | null,
+  tasks: readonly Task[],
+  disconnected: boolean,
+): string | null {
+  if (!selectedId || disconnected) return selectedId;
+  return tasks.some((task) => task.id === selectedId) ? selectedId : null;
+}

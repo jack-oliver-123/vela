@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { deliverySummary } from '../lib/delivery-summary';
+import { deliverySummary, type RemoteChecks } from '../lib/delivery-summary';
 import type { Task, TranscriptRow } from '../lib/types';
 import { Button } from './ui/button';
 import { GitHubChecks } from './GitHubChecks';
@@ -11,6 +11,7 @@ export function DeliverySummary({ task, verification }: { task: Task; verificati
   const [diff, setDiff] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [remote, setRemote] = useState<RemoteChecks | null>(null);
   const request = useRef(0);
 
   useEffect(() => () => { request.current++; }, []);
@@ -30,10 +31,10 @@ export function DeliverySummary({ task, verification }: { task: Task; verificati
     }
   }
 
-  const summary = diff === null ? null : deliverySummary(task, diff, verification);
+  const summary = diff === null ? null : deliverySummary(task, diff, verification, remote);
   return (
     <div className="shrink-0 space-y-2">
-      <GitHubChecks />
+      <GitHubChecks onResult={setRemote} />
       <Button size="sm" variant="ghost" disabled={busy} onClick={generate}>
         {busy ? '正在读取改动…' : summary === null ? '生成 PR 交付摘要' : '刷新 PR 交付摘要'}
       </Button>

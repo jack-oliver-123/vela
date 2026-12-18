@@ -234,7 +234,13 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
 
   return (
     <aside className="flex min-w-0 flex-1 flex-col bg-background">
-      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
+      <Tabs value={tab} onValueChange={(next) => {
+        setTab(next);
+        // Returning to review (e.g. after editing files in the task terminal)
+        // re-reads the working-tree diff so draft anchors are re-validated
+        // against current content instead of showing stale anchors as fresh.
+        if (next === 'review') void loadDiff();
+      }} className="flex min-h-0 flex-1 flex-col">
         <div className="flex h-12 shrink-0 items-center border-b border-border px-3">
           <TabsList>
             <TabsTrigger value="review">审查</TabsTrigger>

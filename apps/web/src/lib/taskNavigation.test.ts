@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { taskNavigation } from './taskNavigation';
+import { retainedTaskSelection, taskNavigation } from './taskNavigation';
 import type { Repository, Task } from './types';
 
 const repos: Repository[] = [
@@ -52,5 +52,14 @@ describe('task navigation', () => {
     const result = taskNavigation(tasks, repos, 'checkout', 'ui');
     expect(result.count).toBe(0);
     expect(result.first).toBeUndefined();
+  });
+  it('clears a selection left dangling by an environment switch', () => {
+    expect(retainedTaskSelection('running', tasks, false)).toBe('running');
+    expect(retainedTaskSelection('from-other-env', tasks, false)).toBeNull();
+    expect(retainedTaskSelection(null, tasks, false)).toBeNull();
+  });
+
+  it('retains the selection while disconnected, when the list may be incomplete', () => {
+    expect(retainedTaskSelection('from-other-env', [], true)).toBe('from-other-env');
   });
 });

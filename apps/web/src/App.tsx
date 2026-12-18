@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { api } from './lib/api';
 import { launchSession, previewForRepository } from './lib/sessionLaunch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
+import { retainedTaskSelection } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
@@ -101,6 +102,8 @@ export default function App() {
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
       setTasks(taskList);
+      setSelectedTaskId((current) =>
+        retainedTaskSelection(current, taskList, environment.disconnected));
       setEngines(engineList);
       setMcps(mcpList);
       setTemplates(templateList);

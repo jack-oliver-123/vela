@@ -1,15 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState } from 'react';
+import type { RemoteChecks } from '../lib/delivery-summary';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 
-interface PullChecks {
-  number: number;
+interface PullChecks extends RemoteChecks {
   title: string;
-  state: 'merged' | 'closed' | 'draft' | 'open';
   head: string;
-  checks: { name: string; state: string }[];
-  truncated: boolean;
 }
 
 const states = { merged: '已合并', closed: '已关闭', draft: '草稿', open: '开放' };
@@ -19,7 +16,7 @@ const checkStates: Record<string, string> = {
   timed_out: '超时', action_required: '需要处理', error: '出错', neutral: '中立',
 };
 
-export function GitHubChecks() {
+export function GitHubChecks({ onResult }: { onResult?: (result: RemoteChecks | null) => void }) {
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PullChecks | null>(null);
@@ -28,9 +25,12 @@ export function GitHubChecks() {
   async function query() {
     setLoading(true);
     setResult(null);
+    onResult?.(null);
     setError('');
     try {
-      setResult(await invoke<PullChecks>('vela_github_pr_checks', { url }));
+      const queried = await invoke<PullChecks>('vela_github_pr_checks', { url });
+      setResult(queried);
+      onResult?.(queried);
     } catch (reason) {
       setError(typeof reason === 'string' ? reason : 'GitHub 查询未完成。');
     } finally {
@@ -45,7 +45,7 @@ export function GitHubChecks() {
         <div className="flex gap-2">
           <Input aria-label="GitHub PR 链接" placeholder="https://github.com/owner/repo/pull/123"
             disabled={loading} value={url} maxLength={250}
-            onChange={(event) => { setUrl(event.target.value); setResult(null); setError(''); }} />
+            onChange={(event) => { setUrl(event.target.value); setResult(null); onResult?.(null); setError(''); }} />
           <Button type="submit" size="sm" variant="secondary" disabled={loading || !url.trim()}>
             {loading ? '查询中…' : '查询 PR / CI'}
           </Button>

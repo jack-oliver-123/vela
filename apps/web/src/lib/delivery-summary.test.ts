@@ -21,6 +21,19 @@ test('summarizes the actual Git headers and latest local evidence without leakin
   expect(summary).not.toMatch(/SECRET|test\.log|private-step|main\.ts/);
 });
 
+test('reports the queried remote PR and CI state instead of claiming unqueried', () => {
+  const summary = deliverySummary(task, '', [], {
+    number: 26, state: 'open', truncated: false,
+    checks: [
+      { name: 'checks', state: 'success' },
+      { name: 'ade-headless', state: 'failure' },
+      { name: 'windows', state: 'in_progress' },
+    ],
+  });
+  expect(summary).toContain('远端 PR / CI：#26 开放，CI 通过 1 项、失败 1 项、其他 1 项');
+  expect(summary).not.toContain('未查询');
+});
+
 test('does not invent branch, remote verification or a passing result without evidence', () => {
   const result = deliverySummary({ id: 'C:/private', branch: 'token-in-branch', managed: false }, '', []);
   expect(result).toContain('请手动填写');
