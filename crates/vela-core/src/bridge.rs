@@ -151,6 +151,8 @@ operations! {
     trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
     create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
     create_with_engine(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool, engine: Option<&str> => Option<String>; as_deref) -> String;
+    local_branch_refs(repo: &str => String; borrow) -> Vec<String>;
+    create_at_branch(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool, engine: Option<&str> => Option<String>; as_deref, base_ref: &str => String; borrow) -> String;
     add_engine(name: &str => String; borrow, command: &Path => PathBuf; borrow, args: &[String] => Vec<String>; borrow) -> String;
     remove_engine(id: &str => String; borrow) -> ();
     probe_engine(id: &str => String; borrow) -> Engine;
