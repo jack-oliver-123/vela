@@ -19,6 +19,7 @@ import type {
 import { ChatView } from './components/ChatView';
 import { HomeView } from './components/HomeView';
 import { ReviewView } from './components/ReviewView';
+import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { TaskInbox } from './components/TaskInbox';
@@ -365,8 +366,8 @@ export default function App() {
       />
 
       {selectedTask ? (
-        <>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-quick-switch-approval={transcript.approval ? true : undefined}>
+        <ReviewSplit
+          conversation={<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-quick-switch-approval={transcript.approval ? true : undefined}>
             {initialPromptFailure && (
               <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                 <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
@@ -415,8 +416,8 @@ export default function App() {
               }
               onToggleReview={() => setReviewOpen((value) => !value)}
             />
-          </div>
-          {reviewOpen && (
+          </div>}
+          review={reviewOpen && (
             <ReviewView
               {...reviewInboxProps}
               key={composeKey ?? selectedTask.id}
@@ -429,7 +430,7 @@ export default function App() {
               onError={setError}
             />
           )}
-        </>
+        />
       ) : selectedTaskId ? (
         <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
           正在载入会话…
