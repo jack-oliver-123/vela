@@ -67,3 +67,37 @@
 - WSL 发行版枚举、连接、切回本地与缺失核心安装命令已实现，但未在 Tauri 界面中做真实 WSL 业务闭环；核心 WSL 测试沿用既有覆盖。
 - 终端面板的真实 ConPTY 交互未在本次 Tauri 窗口内实测。
 - 自动更新、代码签名、Linux WebKitGTK 与 macOS WKWebView 不在本轮范围。
+
+## Preview.3 候选版复验
+
+以下为本轮增量检查。上文的 Windows 记录来自迁移时的构建，不能代替本轮复验。
+
+### Linux 自动化已通过
+
+- 前端类型检查、Vitest 10 项与生产构建。另用 jsdom 和模拟的 Tauri 接口对生产构建检查了审批按钮、任务切换、终端内容隔离和设置中的 WSL 连接错误。模拟宽度为 1280、1024、840，未检查实际渲染与 DPI。
+- `cargo test --locked -p vela-core -- --test-threads=1` 通过 9 项单元测试、5 项集成测试。真实 ACP 登录测试按原有标记跳过。测试目录、辅助程序和 Git 放在原生 tmpfs，保留原有文件系统检查。
+- `mcp_prompt_denial_and_session_grant_use_normalized_events` 直接调用核心写入入口，以本地 ACP 适配器回复。通过 MCP 的 `approvals_list` 和 `events_query` 核对请求、拒绝、会话授权、再次派发、回复及游标，并核对全局策略未改变。
+- Rust stable 的 `x86_64-pc-windows-gnu` 目标对 vela-desktop、vela-native、vela-core 执行了全目标类型检查和 Clippy。未运行 Windows 测试二进制。
+- Linux 核心 Clippy、工作区格式检查和 release 构建通过。将 `target/wsl/vela-wsl` 复制到 tmpfs 后运行 `doctor`，返回版本 0.1.1008、Git 2.47.3、目录可写、Bash 可用、`wsl2: false`。
+
+### Windows 11 x64 复验清单
+
+使用独立测试账号或已退出其他 Vela 实例的测试环境。按 [README](../../../README.md) 构建前端和 Windows release 程序，运行 Windows 测试。将同一提交构建的 Linux 核心放在 `target/wsl/vela-wsl`。在仓库根目录执行以下 PowerShell 命令，每一步成功后再继续。
+
+```powershell
+$label = '0.1.1008-native-preview.3'
+$folder = ".\release\vela-$label-win-x64"
+cargo +nightly run --locked -p xtask -- build-portable --label $label
+cargo +nightly run --locked -p xtask -- smoke-native-preview $folder
+$env:VELA_HOME = Join-Path $env:USERPROFILE ('.vela-test-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+& "$folder\Vela.exe" --doctor-json
+Start-Process "$folder\Vela.exe"
+```
+
+- [ ] **便携包**。核对 ZIP、SHA256、诊断输出及冒烟结果。记录提交、Windows 版本、WebView2 版本与产物摘要。
+- [ ] **MCP**。信任临时 Git 仓库，添加包内 Vela.exe 作为 ACP 测试引擎，参数为 `--acp-fixture`。通过探针后创建受管任务并等待空闲。让外部 MCP 客户端以相同的 VELA_HOME 启动 `vela-mcp.exe serve --allow-write`。用 `tasks_list` 取任务 ID。调用 `prompt_send`，参数为 `{"task":"任务 ID","text":"第一次"}`。核对 `approvals_list` 的 reqId，在桌面聚焦「拒绝」按回车，确认恢复空闲且无回复。第二次发送时选择「本次会话允许」，第三次发送应免弹窗。用 `events_query` 按 nextCursor 续读，核对两次回复及无重复派发。保存脱敏事件和截图后再核销 MCP 变更第 6.1 项。
+- [ ] **ConPTY**。在两个本地任务分别执行 `echo A-中文` 和 `echo B-only`，切换任务确认快照、输入与输出隔离。核对输入法选词、关闭重开及停止任务后的进程回收。
+- [ ] **WSL2**。在隔离发行版测试缺少核心的错误提示、安装连接、接入 Linux 原生目录下的仓库、运行任务与切回本地，确认任务和审批不串环境。
+- [ ] **托盘**。核对悬停提示、关闭隐藏、左键恢复、菜单恢复和菜单退出。退出后核对进程与托盘图标消失。
+- [ ] **缩放**。在 125%、150%、200% 下逐屏检查首页、长会话、审批、审查、终端和设置。覆盖最小窗口、跨屏切换、字体裁切、焦点和减弱动态，保存截图和结论。
+- [ ] **归档**。实机问题修复并复测后更新候选说明，核对两个变更的验收记录，运行 OpenSpec 严格校验再归档。

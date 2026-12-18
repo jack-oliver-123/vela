@@ -2,6 +2,7 @@ import type { Approval, Event, TranscriptRow, TranscriptState } from './types';
 
 export function emptyTranscript(): TranscriptState {
   return {
+    task: null,
     cursor: 0,
     diffSeq: -1,
     approval: null,
@@ -78,8 +79,10 @@ export function applyEvents(
   task: string,
   events: Event[],
 ): TranscriptState {
+  if (state.task !== task) state = emptyTranscript();
   const next: TranscriptState = {
     ...state,
+    task,
     rows: [...state.rows],
     approval: state.approval ? { ...state.approval } : null,
   };

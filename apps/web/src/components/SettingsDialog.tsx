@@ -29,7 +29,6 @@ interface SettingsDialogProps {
   templates: McpTemplate[];
   selectedTask: Task | null;
   onChanged: () => void;
-  onError: (message: string) => void;
 }
 
 const statusVariant = (status: string) =>
@@ -44,8 +43,8 @@ export function SettingsDialog({
   templates,
   selectedTask,
   onChanged,
-  onError,
 }: SettingsDialogProps) {
+  const [errorMessage, setErrorMessage] = useState('');
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [engineName, setEngineName] = useState('');
   const [engineCommand, setEngineCommand] = useState('');
@@ -64,9 +63,9 @@ export function SettingsDialog({
     try {
       setPolicies(await api.policies());
     } catch (error) {
-      onError(String(error));
+      setErrorMessage(String(error));
     }
-  }, [onError]);
+  }, []);
 
   const loadMemory = useCallback(async () => {
     if (!selectedTask) return;
@@ -79,26 +78,29 @@ export function SettingsDialog({
       setMemoryText(text);
       setMemoryExpected(text);
     } catch (error) {
-      onError(String(error));
+      setErrorMessage(String(error));
     }
-  }, [selectedTask, memoryProject, onError]);
+  }, [selectedTask, memoryProject]);
 
   useEffect(() => {
     if (!open) return;
+    setErrorMessage('');
+    setPolicies([]);
     loadPolicies();
-  }, [open, loadPolicies]);
+  }, [open, loadPolicies, env?.environment]);
 
   useEffect(() => {
     if (open) loadMemory();
   }, [open, loadMemory]);
 
   const run = async (action: () => Promise<void>) => {
+    setErrorMessage('');
     setBusy(true);
     try {
       await action();
       onChanged();
     } catch (error) {
-      onError(String(error));
+      setErrorMessage(String(error));
     } finally {
       setBusy(false);
     }
@@ -110,6 +112,11 @@ export function SettingsDialog({
         <DialogHeader>
           <DialogTitle>设置</DialogTitle>
           <DialogDescription>引擎、MCP、审批策略、记忆与环境。</DialogDescription>
+          {errorMessage && (
+            <div role="alert" className="max-h-20 overflow-auto break-words text-xs text-danger">
+              {errorMessage}
+            </div>
+          )}
         </DialogHeader>
         <Tabs defaultValue="engines" className="flex min-h-0 flex-col">
           <TabsList className="self-start">
@@ -422,7 +429,9 @@ export function SettingsDialog({
                   </div>
                 </div>
               ))}
-              {(!env || env.distros.length === 0) && (
+              {env?.distroError ? (
+                <div role="alert" className="text-xs text-danger">{env.distroError}</div>
+              ) : env?.distros.length === 0 && (
                 <div className="text-xs text-muted-foreground">未发现可用的 WSL 发行版。</div>
               )}
             </div>

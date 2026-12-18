@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
@@ -26,6 +26,9 @@ import {
   DialogTitle,
 } from './components/ui/dialog';
 
+// Keep room for chat when the sidebar and review pane would occupy 712px.
+const compactQuery = '(max-width: 1119px)';
+
 export default function App() {
   const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
@@ -36,7 +39,7 @@ export default function App() {
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptState>(emptyTranscript());
+  const [loadedTranscript, setTranscript] = useState<TranscriptState>(emptyTranscript());
   const [preview, setPreview] = useState<{ hash: string; config: string } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -45,17 +48,25 @@ export default function App() {
   const [todayText, setTodayText] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(true);
+  const [compact, setCompact] = useState(() => window.matchMedia(compactQuery).matches);
+  useEffect(() => {
+    const media = window.matchMedia(compactQuery);
+    const resize = () => setCompact(media.matches);
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, []);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const transcriptRef = useRef(transcript);
-  const lastTaskRef = useRef<string | null>(null);
+  const transcript = loadedTranscript.task === selectedTaskId ? loadedTranscript : emptyTranscript();
+  const cursorRef = useRef(0);
+  const refreshId = useRef(0);
+  const environmentRef = useRef<string | null>(null);
   const revisionRef = useRef<number | null>(null);
-  const selectedRepoRef = useRef<string | null>(null);
 
-  transcriptRef.current = transcript;
-  selectedRepoRef.current = selectedRepoId;
+  cursorRef.current = transcript.cursor;
 
   const refreshAll = useCallback(async () => {
+    const id = ++refreshId.current;
     try {
       const [environment, repositories, taskList, engineList, mcpList, templateList] =
         await Promise.all([
@@ -66,6 +77,14 @@ export default function App() {
           api.mcpServers(),
           api.mcpTemplates(),
         ]);
+      if (id !== refreshId.current) return;
+      if (environmentRef.current !== environment.environment) {
+        environmentRef.current = environment.environment;
+        setSelectedTaskId(null);
+        setTranscript(emptyTranscript());
+        setPreview(null);
+        setSelectedRepoId(repositories[0]?.id ?? null);
+      }
       setEnv(environment);
       setRepos(repositories);
       setTasks(taskList);
@@ -86,7 +105,7 @@ export default function App() {
       );
       setRefreshTick((value) => value + 1);
     } catch (cause) {
-      setError(String(cause));
+      if (id === refreshId.current) setError(String(cause));
     }
   }, []);
 
@@ -136,24 +155,20 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedRepoId]);
+  }, [selectedRepoId, env?.environment]);
 
   useEffect(() => {
     if (!selectedTaskId) {
-      lastTaskRef.current = null;
       setTranscript(emptyTranscript());
       return;
     }
-    const reset = lastTaskRef.current !== selectedTaskId;
-    lastTaskRef.current = selectedTaskId;
-    const base = reset ? emptyTranscript() : transcriptRef.current;
     let cancelled = false;
     api
-      .events(selectedTaskId, base.cursor)
+      .events(selectedTaskId, cursorRef.current)
       .then((events) => {
         if (cancelled) return;
         setTranscript((current) =>
-          applyEvents(reset ? emptyTranscript() : current, selectedTaskId, events),
+          applyEvents(current, selectedTaskId, events),
         );
       })
       .catch((cause) => {
@@ -165,6 +180,8 @@ export default function App() {
   }, [selectedTaskId, refreshTick]);
 
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+
+  const compactReview = compact && !!selectedTask && reviewOpen;
 
   const run = useCallback(
     async (action: () => Promise<void>, after?: () => void) => {
@@ -225,15 +242,22 @@ export default function App() {
         repos={repos}
         tasks={tasks}
         selectedTaskId={selectedTaskId}
-        collapsed={sidebarCollapsed}
-        onToggle={() => setSidebarCollapsed((value) => !value)}
+        collapsed={sidebarCollapsed || compactReview}
+        onToggle={() => {
+          if (compactReview) {
+            setReviewOpen(false);
+            setSidebarCollapsed(false);
+          } else {
+            setSidebarCollapsed((value) => !value);
+          }
+        }}
         onSelectTask={(id) => setSelectedTaskId(id)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
 
       {selectedTask ? (
-        <>
+        <Fragment key={selectedTask.id}>
           <ChatView
             task={selectedTask}
             transcript={transcript}
@@ -272,13 +296,14 @@ export default function App() {
               onError={setError}
             />
           )}
-        </>
+        </Fragment>
       ) : selectedTaskId ? (
         <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
           正在载入会话…
         </div>
       ) : (
         <HomeView
+          key={env?.environment}
           repos={repos}
           engines={engines}
           selectedRepoId={selectedRepoId}
@@ -305,7 +330,6 @@ export default function App() {
         onChanged={() => {
           refreshAll();
         }}
-        onError={setError}
       />
 
       <Dialog open={todayOpen} onOpenChange={setTodayOpen}>

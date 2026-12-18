@@ -310,3 +310,93 @@ fn verify_repair_evidence_and_hook_approval() -> Result<()> {
     assert!(core.repair(&task, run).is_err());
     Ok(())
 }
+
+#[test]
+fn mcp_prompt_denial_and_session_grant_use_normalized_events() -> Result<()> {
+    use serde_json::json;
+    use vela_core::{mcp_server, Event, PromptDispatchResult};
+    std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-b", "main"])?;
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    )?;
+    let home = temp.path().join("home");
+    let core = Core::open(home.clone())?;
+    let repo = core.register(&root)?;
+    core.trust(&repo, &core.preview(&repo)?.0)?;
+    let engine = core.add_engine(
+        "MCP fixture",
+        Path::new(env!("CARGO_BIN_EXE_vela-wsl")),
+        &["--acp-fixture".into()],
+    )?;
+    let profile = core.probe_engine(&engine)?;
+    ensure!(profile.status == "verified", "{}", profile.reason);
+    let task = core.create_with_engine(&repo, "MCP", true, Some(&engine))?;
+    let query = |name, args| -> Result<_> {
+        let result = mcp_server::invoke(&home, None, name, args, false)?;
+        ensure!(result.is_error != Some(true), "{:?}", result.content);
+        result.structured_content.context("缺少 MCP 查询结果")
+    };
+    let policies = core.policies()?;
+    let mut cursor = 0;
+    for (text, choice) in [
+        ("拒绝内容", "deny"),
+        ("你好", "allow_session"),
+        ("再次问好", ""),
+    ] {
+        let result = core.prompt_from_mcp(&task, text)?;
+        if choice.is_empty() {
+            assert!(matches!(result, PromptDispatchResult::Dispatched { .. }));
+        } else {
+            let PromptDispatchResult::PendingApproval { req_id, .. } = result else {
+                anyhow::bail!("缺少 MCP 审批")
+            };
+            assert_eq!(core.task(&task)?.state, "NEEDS_YOU");
+            let pending = core.events(&task, cursor)?;
+            assert!(pending.iter().any(|e| e.kind == "permission.request"
+                && e.data["reqId"] == req_id
+                && e.data["allowSessionOption"] == true));
+            assert!(!pending.iter().any(|e| e.kind == "message.delta"));
+            let approvals = query("approvals_list", json!({"task": task}))?;
+            assert_eq!(approvals["approvals"][0]["reqId"], req_id);
+            core.decide(&req_id, choice)?;
+        }
+        wait(|| Ok(core.task(&task)?.state == "READY_FOR_REVIEW"))?;
+        let page = query("events_query", json!({"task":task, "cursor":cursor}))?;
+        let events: Vec<Event> = serde_json::from_value(page["events"].clone())?;
+        assert_eq!(
+            query("approvals_list", json!({"task": task}))?["approvals"],
+            json!([])
+        );
+        if choice == "deny" {
+            assert!(!events.iter().any(|e| e.data.to_string().contains(text)));
+        } else {
+            assert!(events.iter().any(|e| e.kind == "message.delta"
+                && e.data["role"] == "user"
+                && e.data["chunk"] == text));
+            assert!(events.iter().any(|e| e.kind == "message.delta"
+                && e.data["role"] == "agent"
+                && e.data["chunk"] == format!("收到：{text}")));
+        }
+        if choice.is_empty() {
+            assert!(!events.iter().any(|e| e.kind == "permission.request"));
+        }
+        cursor = page["nextCursor"].as_i64().context("缺少事件游标")?;
+        assert_eq!(cursor, events.last().context("缺少事件")?.seq);
+    }
+    assert_eq!(core.policies()?, policies);
+    Ok(())
+}

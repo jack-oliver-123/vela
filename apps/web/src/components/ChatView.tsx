@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { Approval, Task, TranscriptRow, TranscriptState } from '../lib/types';
+import { approvalShortcut } from '../lib/approval';
 import { cn, shortPath } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -95,13 +96,10 @@ function ApprovalCard({
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      onDecide(approval.request, 'allow_once');
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      onDecide(approval.request, 'deny');
-    }
+    const choice = approvalShortcut(event);
+    if (!choice) return;
+    event.preventDefault();
+    onDecide(approval.request, choice);
   };
   return (
     <div
@@ -312,7 +310,7 @@ export function ChatView({
               value={text}
               onChange={(event) => setText(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   submit(running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt');
                 }

@@ -100,21 +100,25 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
   useEffect(() => {
     if (tab !== 'terminal' || !terminalOpen) return;
     let cancelled = false;
+    let timer: number | undefined;
+    let failed = false;
     const poll = async () => {
       try {
         const snapshot = await api.terminalSnapshot(task.id);
         if (!cancelled) setTerminalText(snapshot);
-      } catch {
-        /* 终端关闭后忽略轮询错误 */
+        failed = false;
+      } catch (error) {
+        if (!cancelled && !failed) onError(String(error));
+        failed = true;
       }
+      if (!cancelled) timer = window.setTimeout(poll, failed ? 2000 : 350);
     };
     poll();
-    const timer = window.setInterval(poll, 350);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [tab, terminalOpen, task.id]);
+  }, [tab, terminalOpen, task.id, onError]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -152,7 +156,7 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
   };
 
   return (
-    <aside className="flex w-[440px] shrink-0 flex-col border-l border-border bg-background">
+    <aside className="flex w-[min(440px,45vw)] shrink-0 flex-col border-l border-border bg-background">
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
         <div className="flex h-12 shrink-0 items-center border-b border-border px-3">
           <TabsList>
@@ -375,7 +379,7 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
                   placeholder="输入命令，Enter 发送"
                   className="font-mono"
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                       event.preventDefault();
                       const value = terminalInput;
                       setTerminalInput('');
