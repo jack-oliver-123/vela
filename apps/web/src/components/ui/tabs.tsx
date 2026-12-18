@@ -31,7 +31,7 @@ export function TabsList({
   return (
     <TabsPrimitive.List
       className={cn(
-        'inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto rounded-md bg-muted p-0.5 text-muted-foreground',
+        'inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto rounded-[10px] bg-muted p-[3px] text-muted-foreground',
         className,
       )}
       {...props}
@@ -48,7 +48,7 @@ export function TabsTrigger({
   return (
     <TabsPrimitive.Trigger
       className={cn(
-        'relative isolate inline-flex h-8 shrink-0 items-center justify-center rounded-sm px-2.5 text-xs font-medium transition-colors data-[state=active]:text-foreground hover:text-foreground',
+        'relative isolate inline-flex h-7 shrink-0 items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors data-[state=active]:text-foreground hover:text-foreground',
         className,
       )}
       {...props}
@@ -57,7 +57,7 @@ export function TabsTrigger({
         <motion.span
           layoutId="segment"
           transition={{ type: 'spring', duration: 0.26, bounce: 0.12 }}
-          className="absolute inset-0 -z-10 rounded-sm bg-card shadow-sm"
+          className="absolute inset-0 -z-10 rounded-[7px] bg-card shadow-segment"
         />
       )}
       {children}

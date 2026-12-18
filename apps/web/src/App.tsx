@@ -43,10 +43,14 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
   const [todayText, setTodayText] = useState('');
-  const [dark, setDark] = useState(true);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const [dark, setDark] = useState(() => localStorage.getItem('vela.theme') === 'dark');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => window.matchMedia('(max-width: 1099px)').matches,
+  );
+  const [adding, setAdding] = useState(false);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
+    localStorage.setItem('vela.theme', dark ? 'dark' : 'light');
   }, [dark]);
 
   useEffect(() => {
@@ -202,6 +206,7 @@ export default function App() {
       const id = await api.register(path);
       if (id !== selectedRepoRef.current) setPreview(null);
       setSelectedRepoId(id);
+      setAdding(false);
       onRegistered();
     });
 
@@ -239,8 +244,35 @@ export default function App() {
       setPreview(null);
       setSelectedRepoId(id);
     }
+    setAdding(false);
     setSelectedTaskId(null);
   };
+
+  const openTask = (id: string) => {
+    const owner = tasks.find((task) => task.id === id)?.repo;
+    if (owner && owner !== selectedRepoId) {
+      setPreview(null);
+      setSelectedRepoId(owner);
+    }
+    setAdding(false);
+    setSelectedTaskId(id);
+  };
+
+  const toggleSidebar = useCallback(() => {
+    if (sidebarCollapsed && window.innerWidth < 1100) setReviewOpen(false);
+    setSidebarCollapsed(!sidebarCollapsed);
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleSidebar]);
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-background text-foreground">
@@ -249,14 +281,18 @@ export default function App() {
         repos={repos}
         tasks={tasks}
         selectedRepoId={selectedRepoId}
+        selectedTaskId={selectedTaskId}
         dark={dark}
         onTheme={() => setDark((value) => !value)}
         collapsed={sidebarCollapsed}
-        onToggle={() => {
-          if (sidebarCollapsed && window.innerWidth < 1100) setReviewOpen(false);
-          setSidebarCollapsed((value) => !value);
+        onToggle={toggleSidebar}
+        onOpenProject={openProject}
+        onOpenTask={openTask}
+        onAddRepo={() => {
+          setSelectedTaskId(null);
+          setAdding(true);
         }}
-        onHome={openProject}
+        onNewSession={() => openProject(selectedRepoId)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
@@ -267,6 +303,9 @@ export default function App() {
             <ChatView
               onBack={() => openProject(selectedTask.repo)}
               task={selectedTask}
+              repoName={repos.find((repo) => repo.id === selectedTask.repo)?.name ?? ''}
+              sidebarCollapsed={sidebarCollapsed}
+              onToggleSidebar={toggleSidebar}
               transcript={transcript}
               busy={busy}
               reviewOpen={reviewOpen}
@@ -321,8 +360,11 @@ export default function App() {
             preview={preview}
             busy={busy}
             tasks={tasks.filter((task) => task.repo === selectedRepoId)}
-            onOpen={setSelectedTaskId}
-            environment={env?.environment ? 'WSL · ' + env.environment : 'Windows 本地'}
+            onOpen={openTask}
+            adding={adding}
+            onCancelAdd={() => setAdding(false)}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebar={toggleSidebar}
             onSelectEngine={setSelectedEngineId}
             onRegister={register}
             onTrust={trust}
