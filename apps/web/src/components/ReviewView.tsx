@@ -17,11 +17,13 @@ import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewRow }
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { TaskTerminal } from './TaskTerminal';
+import { WorkspacePorts } from './WorkspacePorts';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 
 interface ReviewViewProps {
   task: Task;
   transcript: TranscriptState;
+  portSource: 'local' | 'remote' | 'unavailable';
   navigation?: { tab: 'review' | 'verify'; nonce: number };
   onChanged: () => void;
   onError: (message: string) => void;
@@ -158,7 +160,7 @@ function DiffView({ diff, inlineScope, ready, revision }: {
   );
 }
 
-export function ReviewView({ task, transcript, navigation, onChanged, onError }: ReviewViewProps) {
+export function ReviewView({ task, transcript, portSource, navigation, onChanged, onError }: ReviewViewProps) {
   const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
   const [verifyRunId, setVerifyRunId] = useState('');
   const requestedTab = navigation?.tab;
@@ -355,7 +357,10 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
             <VerifyHistory key={task.id} taskId={task.id} rows={verifyRows} selected={verifyRunId} onSelect={setVerifyRunId} />
           </TabsContent>
           <TabsContent value="terminal" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-3">
-            {tab === 'terminal' && <TaskTerminal key={task.id} taskId={task.id} serverOpen={task.terminal_open} onChanged={onChanged} />}
+            {tab === 'terminal' && (<>
+              <WorkspacePorts task={task} source={portSource} />
+              <TaskTerminal key={task.id} taskId={task.id} serverOpen={task.terminal_open} onChanged={onChanged} />
+            </>)}
           </TabsContent>
       </Tabs>
     </aside>

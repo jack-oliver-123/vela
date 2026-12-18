@@ -46,6 +46,10 @@ async function main() {
     let failPrompt = true;
     let clipboard = null;
     let environmentHome = 'C:/fixture/vela-home';
+    let activeEnvironment = '';
+    let portCopyFailure = false;
+    let holdPortCopy = false;
+    const oldPortCopy = Promise.withResolvers();
     const oldGraphReply = Promise.withResolvers();
     let holdGraphReply = false;
     const testGraph = (nodes) => {
@@ -113,7 +117,7 @@ async function main() {
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
       switch (cmd) {
-        case 'vela_environment': return { home: environmentHome, environment: '', distros: [], disconnected: false, version: 'fixture' };
+        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: false, version: 'fixture' };
         case 'vela_repositories': return repos;
         case 'vela_tasks':
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
@@ -230,7 +234,11 @@ async function main() {
         default: throw new Error('Unexpected IPC ' + cmd);
       }
     });
-    await page.exposeFunction('fixtureCopy', (value) => { clipboard = value; });
+    await page.exposeFunction('fixtureCopy', (value) => {
+      if (portCopyFailure) throw new Error('clipboard unavailable');
+      clipboard = value;
+      if (holdPortCopy) return oldPortCopy.promise;
+    });
     await page.addInitScript(() => {
       Object.defineProperty(navigator, 'clipboard', {value: {writeText: window.fixtureCopy}, configurable: true});
       const listeners = new Map();
@@ -860,6 +868,73 @@ async function main() {
     assert.equal(await composer.inputValue(),'保留目标草稿');
     assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
     console.log('PASS handoff scopes to an existing task, preserves its draft, supports explicit append/undo and never sends');
+    {
+      const portCallsStart = calls.length;
+      const unexpectedNetwork = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).origin !== origin) unexpectedNetwork.push(request.url());
+      });
+      const putPorts = (id, properties) => {
+        liveTasks = liveTasks.map((item) => item.id === id ? {...item, ...properties} : item);
+      };
+      const refreshPorts = () => page.evaluate(() => window.velaRefreshFixture());
+      const portsSummary = page.getByText('工作树端口',{exact:true});
+      const openPorts = async () => {
+        await page.getByRole('tab',{name:'终端',exact:true}).click();
+        if (!await portsSummary.evaluate((summary) => summary.parentElement.open)) await portsSummary.click();
+      };
+      const openAlpha = () => sidebar.getByRole('button',{name:/^修复登录 Alpha/}).click();
+
+      putPorts('t1', {slot:1, ports:{WEB_PORT:49321, invalid:65536}});
+      putPorts('t2', {slot:2, ports:{WEB_PORT:49322}});
+      await refreshPorts();
+      await openAlpha();
+      await openPorts();
+      const oldAddress = page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49321',exact:true});
+      await oldAddress.waitFor();
+      assert.equal(await page.getByText(/invalid:/).count(),0);
+      assert.equal(await page.getByRole('link',{name:'127.0.0.1:49321',exact:true}).count(),0);
+      portCopyFailure = true;
+      await oldAddress.click();
+      await page.getByText('复制失败，请选中文本手动复制。',{exact:true}).waitFor();
+      portCopyFailure = false;
+      holdPortCopy = true;
+      await oldAddress.click();
+      assert.equal(clipboard,'127.0.0.1:49321');
+      await targetHandoff.click();
+      await openPorts();
+      await page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49322',exact:true}).waitFor();
+      holdPortCopy = false;
+      oldPortCopy.resolve();
+      assert.equal(await oldAddress.count(),0);
+      assert.equal(await page.getByText('已复制 127.0.0.1:49321',{exact:true}).count(),0);
+
+      putPorts('t2', {slot:null, ports:{}});
+      await refreshPorts();
+      await page.waitForFunction(() => !document.body.textContent.includes('49322'));
+      await openPorts();
+      await page.getByText('当前工作树没有分配端口。',{exact:true}).waitFor();
+
+      activeEnvironment = 'Ubuntu';
+      await refreshPorts();
+      await openAlpha();
+      await openPorts();
+      const remotePort = page.getByRole('button',{name:'复制 WEB_PORT 49321',exact:true});
+      await remotePort.click();
+      await page.getByText('已复制 49321',{exact:true}).waitFor();
+      assert.equal(clipboard,'49321');
+      assert.equal(await oldAddress.count(),0);
+
+      rejectTaskList = true;
+      await refreshPorts();
+      await page.waitForFunction(() => !document.body.textContent.includes('49321'));
+      await openPorts();
+      await page.getByText('暂时无法读取工作树端口。',{exact:true}).waitFor();
+      assert.deepEqual(unexpectedNetwork,[]);
+      assert(!calls.slice(portCallsStart).some(([cmd]) =>
+        ['vela_terminal_open','vela_terminal_write','vela_create_task','vela_prompt','vela_decide'].includes(cmd)));
+      console.log('PASS worktree allocation view copies scoped ports, clears stale and unavailable values, and never probes or starts a service');
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
