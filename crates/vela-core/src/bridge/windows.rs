@@ -198,9 +198,6 @@ fn handshake(child: &mut Child) -> Result<Channel> {
         response == json!(["connected", VERSION]),
         "WSL 连接失败：{response}"
     );
-    channel
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(65)))?;
     Ok(channel)
 }
 

@@ -150,6 +150,15 @@ pub struct Remote {
     child: std::process::Child,
 }
 
+fn response_timeout(method: &str) -> Duration {
+    // ACP probe can wait for initialization, auth, and a 90s prompt;
+    // MCP can wait 120s for initialize plus 30s for tools/list.
+    Duration::from_secs(match method {
+        "probe_engine" | "probe_mcp" => 180,
+        _ => 65,
+    })
+}
+
 impl Remote {
     fn call<T: serde::de::DeserializeOwned>(&self, method: &str, args: Value) -> Result<T> {
         // Local encoding failure writes no bytes and must not drop a healthy connection.
@@ -159,6 +168,9 @@ impl Remote {
             .lock()
             .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
         let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
+        channel
+            .stream
+            .set_read_timeout(Some(response_timeout(method)))?;
         channel.send_frame(&request)?;
         let reply = channel.read().context("WSL 连接中断，操作结果未知")?;
         *stored = Some(channel);
@@ -445,5 +457,18 @@ mod frame_responses {
         sender.send_response(&json!({"result":true}), limit)?;
         assert_eq!(receiver.read()?, json!({"result":true}));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod operation_timeouts {
+    use super::*;
+
+    #[test]
+    fn slow_probe_budgets_do_not_extend_other_calls() {
+        assert!(response_timeout("probe_engine") > Duration::from_secs(145));
+        assert!(response_timeout("probe_mcp") > Duration::from_secs(150));
+        assert_eq!(response_timeout("revision"), Duration::from_secs(65));
+        assert_eq!(HANDSHAKE, Duration::from_secs(8));
     }
 }
