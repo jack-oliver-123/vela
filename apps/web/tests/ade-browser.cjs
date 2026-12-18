@@ -703,7 +703,11 @@ async function main() {
       const reply = {requested:Promise.withResolvers(),resume:Promise.withResolvers()};
       delayedRecovery = reply;
       await recovery.click();
-      await reply.requested.promise;
+      await Promise.race([
+        reply.requested.promise,
+        delay(5000, null, {ref:false}).then(() => { throw new Error('rehearsal IPC did not arrive'); }),
+      ]);
+      assert(await recoveryRegion.getByRole('button',{name:'正在演练…',exact:true}).isDisabled());
       return async () => {
         reply.resume.resolve();
         await page.waitForFunction((n) => window.velaRecoveryFixtureReplies > n,completed);
@@ -713,12 +717,15 @@ async function main() {
     };
     const replyAfterEdit = await beginDelayedRehearsal();
     await graphRole(1).fill('实现者（改稿）');
-    await replyAfterEdit();
     assert.equal(await recovered.count(),0);
     assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true);
     await graphRole(1).fill('实现者');
     await validateGraph.click();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
+    // Deliver the old response after the new graph passes validation, when it
+    // would be visibly rendered if the generation guard were missing.
+    await replyAfterEdit();
+    assert.equal(await recovered.count(),0);
 
     failedRecovery = true;
     await recovery.click();
