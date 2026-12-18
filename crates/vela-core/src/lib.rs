@@ -147,6 +147,13 @@ pub struct McpTemplate {
     pub note: String,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptPage {
+    pub events: Vec<Event>,
+    pub has_more: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub seq: i64,
@@ -1998,6 +2005,42 @@ impl Core {
 
     pub fn events(&self, task: &str, cursor: i64) -> Result<Vec<Event>> {
         self.event_page(task, cursor, -1)
+    }
+
+    pub fn transcript_page(&self, task: &str, cursor: i64) -> Result<TranscriptPage> {
+        const EVENT_LIMIT: usize = 200;
+        const BYTE_LIMIT: i64 = 512 * 1024;
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT seq, kind, length(CAST(payload_json AS BLOB)), CASE
+             WHEN length(CAST(payload_json AS BLOB)) <= ?3 THEN payload_json END
+             FROM events WHERE task_id=?1 AND seq>?2 ORDER BY seq LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![task, cursor, BYTE_LIMIT, EVENT_LIMIT + 1])?;
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let size: i64 = row.get(2)?;
+            if events.len() == EVENT_LIMIT || bytes + size > BYTE_LIMIT {
+                ensure!(!events.is_empty(), "此会话包含超大事件，无法安全加载该页");
+                return Ok(TranscriptPage {
+                    events,
+                    has_more: true,
+                });
+            }
+            let payload: String = row.get(3)?;
+            events.push(Event {
+                seq: row.get(0)?,
+                task: task.to_owned(),
+                kind: row.get(1)?,
+                data: serde_json::from_str(&payload)?,
+            });
+            bytes += size;
+        }
+        Ok(TranscriptPage {
+            events,
+            has_more: false,
+        })
     }
 
     fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
@@ -4637,5 +4680,50 @@ verify:
         assert!(workspace::safe_path(repo.path(), ".git/config").is_err());
         assert!(workspace::safe_path(repo.path(), "../outside").is_err());
         assert!(workspace::safe_path(repo.path(), "src/file").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod transcript_page_regression {
+    use super::*;
+
+    #[test]
+    fn bounded_pages_order_history_and_exclude_other_tasks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::open(dir.path().into())?;
+        {
+            let db = core.db()?;
+            db.execute(
+                "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('repo','fixture','fixture','windows',0)",
+                [],
+            )?;
+            for task in ["alpha", "beta"] {
+                db.execute(
+                    "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,state,created_at,updated_at)
+                     VALUES(?1,'repo','vela','local','readOnly','fixture',?1,'WORKING',0,0)",
+                    [task],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,'fixture',0)",
+                    [task],
+                )?;
+                for i in 0..201 {
+                    append(&db, task, "message.delta", json!({"chunk":i}))?;
+                }
+            }
+        }
+        let first = core.transcript_page("alpha", 0)?;
+        assert_eq!(first.events.len(), 200);
+        assert!(first.has_more && first.events.iter().all(|e| e.task == "alpha"));
+        let next = core.transcript_page("alpha", first.events.last().unwrap().seq)?;
+        assert_eq!(next.events.len(), 1);
+        assert!(!next.has_more);
+        core.event(
+            "alpha",
+            "message.delta",
+            json!({"chunk":"x".repeat(512*1024)}),
+        )?;
+        assert!(core.transcript_page("alpha", next.events[0].seq).is_err());
+        Ok(())
     }
 }

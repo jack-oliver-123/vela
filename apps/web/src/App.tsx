@@ -51,8 +51,11 @@ export default function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
     taskKey: string;
+    hasMore: boolean;
     state: TranscriptState;
   } | null>(null);
+  const [transcriptRead, setTranscriptRead] = useState(0);
+  const [transcriptReadError, setTranscriptReadError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
@@ -178,6 +181,10 @@ export default function App() {
     };
   }, [previewRepoId, env?.home, env?.environment]);
 
+  const transcriptPollingTick = transcriptSnapshot?.taskKey === transcriptTaskKey && transcriptSnapshot?.hasMore
+    ? null : refreshTick;
+  const consumedTranscriptRead = useRef(transcriptRead);
+
   useEffect(() => {
     const taskId = selectedTaskId;
     const taskKey = transcriptTaskKey;
@@ -186,25 +193,31 @@ export default function App() {
       return;
     }
     const previous = transcriptRef.current;
+    if (previous?.taskKey === taskKey && previous.hasMore && consumedTranscriptRead.current === transcriptRead) return;
+    consumedTranscriptRead.current = transcriptRead;
     const cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
     let cancelled = false;
     api
-      .events(taskId, cursor)
-      .then((events) => {
+      .transcriptPage(taskId, cursor)
+      .then(({events, hasMore}) => {
         if (cancelled) return;
+        setTranscriptReadError(null);
         setTranscriptSnapshot((current) => ({
           taskKey,
+          hasMore,
           state: applyEvents(current?.taskKey === taskKey ? current.state : emptyTranscript(), taskId, events),
         }));
       })
       .catch((cause) => {
-        if (!cancelled) setError(String(cause));
+        if (!cancelled) setTranscriptReadError(taskKey);
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, transcriptTaskKey, refreshTick]);
+  }, [selectedTaskId, transcriptTaskKey, transcriptPollingTick, transcriptRead]);
 
+  const transcriptPageIncomplete = transcriptSnapshot?.taskKey === transcriptTaskKey && transcriptSnapshot?.hasMore;
+  const transcriptPageFailed = transcriptTaskKey !== null && transcriptReadError === transcriptTaskKey;
   const transcript = transcriptSnapshot?.taskKey === transcriptTaskKey
     ? transcriptSnapshot.state
     : emptyTaskTranscript;
@@ -451,10 +464,18 @@ export default function App() {
                 <Button size="sm" disabled={busy} onClick={() => retryInitialPrompt(selectedTask.id, initialPromptFailure.text)}>重试发送</Button>
               </div>
             )}
+            {(transcriptPageIncomplete || transcriptPageFailed) && (
+              <div className="flex items-center gap-2 p-2 text-xs" role="status">
+                <span>{transcriptPageFailed ? '会话记录未能完整读取。' : '会话记录仍有更多内容，审批待最新状态确认后显示。'}</span>
+                <Button size="sm" onClick={() => setTranscriptRead((n) => n + 1)}>
+                  {transcriptPageFailed ? '重试读取会话' : '继续读取会话'}
+                </Button>
+              </div>
+            )}
             <ChatView
               key={composeKey ?? selectedTask.id}
               task={selectedTask}
-              transcript={transcript}
+              transcript={transcriptPageIncomplete || transcriptPageFailed ? {...transcript, approval: null} : transcript}
               busy={busy}
               reviewOpen={reviewOpen}
               text={composer.text}

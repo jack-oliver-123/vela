@@ -121,7 +121,21 @@ async function main() {
     const staleAlphaDiff = Promise.withResolvers();
     const staleBetaEvents = Promise.withResolvers();
     const event = (task, seq, chunk) => ({task, seq, kind: 'message.delta', data: {role: 'agent', chunk}});
-    await page.exposeFunction('fixtureInvoke', (cmd, args) => {
+    let transcriptCount = 0;
+    async function invokeFixture(cmd, args) {
+      if (cmd === 'vela_transcript_page') {
+        if (process.env.VELA_TRANSCRIPT_PAGE_TEST && args.task === 't2') {
+          transcriptCount++;
+          if (transcriptCount === 1) return {events:[{task:'t2',seq:10,kind:'permission.request',data:{reqId:'old',target:'fixture',rule:'fixture',reason:'old',session:false}}],hasMore:true};
+          if (transcriptCount === 2) {
+            assert.equal(args.cursor,10);
+            return {events:[{task:'t2',seq:11,kind:'permission.decision',data:{reqId:'old',decision:'deny'}}],hasMore:false};
+          }
+          assert.equal(args.cursor,11);
+          return {events:[],hasMore:false};
+        }
+        return {events: await invokeFixture('vela_events', args), hasMore: false};
+      }
       calls.push([cmd, args]);
       switch (cmd) {
         case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
@@ -326,7 +340,8 @@ async function main() {
           return null;
         default: throw new Error('Unexpected IPC ' + cmd);
       }
-    });
+    }
+    await page.exposeFunction('fixtureInvoke', invokeFixture);
     await page.exposeFunction('fixtureCopy', (value) => {
       if (portCopyFailure) throw new Error('clipboard unavailable');
       clipboard = value;
@@ -344,7 +359,7 @@ async function main() {
             if (cmd === 'vela_preview_scheduler_recovery') {
               window.velaRecoveryFixtureReplies = (window.velaRecoveryFixtureReplies || 0) + 1;
             }
-            if (cmd === 'vela_events' && args.task === 't1') {
+            if ((cmd === 'vela_events' || cmd === 'vela_transcript_page') && args.task === 't1') {
               window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
             }
             if (cmd === 'vela_integration_preflight') {
@@ -379,6 +394,19 @@ async function main() {
       }
     });
     await page.goto(origin);
+    if (process.env.VELA_TRANSCRIPT_PAGE_TEST) {
+      await page.getByRole('button',{name:/^修复登录 Beta/}).click();
+      const next = page.getByRole('button',{name:'继续读取会话'});
+      await next.waitFor();
+      assert.equal(await page.getByRole('button',{name:'拒绝',exact:true}).count(),0);
+      assert.equal(transcriptCount,1);
+      await next.click();
+      await next.waitFor({state:'hidden'});
+      assert(transcriptCount >= 2);
+      assert.equal(await page.getByRole('button',{name:'拒绝',exact:true}).count(),0);
+      console.log('PASS bounded transcript page preserves cursor and hides stale approval');
+      return;
+    }
 
     await page.getByRole('button', { name: /^修复登录 Alpha/ }).click();
     await page.getByText('alpha-transcript', {exact: true}).waitFor();
@@ -1274,7 +1302,7 @@ async function main() {
       }
       await paletteClose();
       await sidebarSession(failedMru).click();
-      await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
+      await page.getByText("会话记录未能完整读取。",{exact:true}).waitFor();
       await paletteOpen();
       await row(failedMru).waitFor();
       assert.equal(await marked(failedMru).count(),0,'the failed Beta visit was never recorded');

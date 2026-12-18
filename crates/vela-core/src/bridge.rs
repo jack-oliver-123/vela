@@ -225,6 +225,7 @@ operations! {
     tasks() -> Vec<Task>;
     engines() -> Vec<Engine>;
     mcp_servers() -> Vec<McpServer>;
+    transcript_page(task: &str => String; borrow, cursor: i64 => i64) -> crate::TranscriptPage;
     events(task: &str => String; borrow, cursor: i64 => i64) -> Vec<Event>;
     register(path: &Path => PathBuf; borrow) -> String;
     preview(repo: &str => String; borrow) -> (String, String);

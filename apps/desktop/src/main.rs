@@ -272,6 +272,18 @@ async fn vela_decide(
 }
 
 #[tauri::command]
+async fn vela_transcript_page(
+    app: AppHandle,
+    task: String,
+    cursor: i64,
+) -> std::result::Result<vela_core::TranscriptPage, String> {
+    run(&app, move |endpoint| {
+        endpoint.transcript_page(&task, cursor)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn vela_events(
     app: AppHandle,
     task: String,
@@ -808,6 +820,7 @@ fn main() {
             vela_archive,
             vela_decide,
             vela_events,
+            vela_transcript_page,
             vela_diff,
             github_checks::vela_github_pr_checks,
             vela_preview_commit,
