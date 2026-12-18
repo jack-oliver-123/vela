@@ -1157,9 +1157,6 @@ async function main() {
       await page.getByText('transcript mru-first',{exact:true}).waitFor();
       await sidebarSession(secondMru).click();
       await page.getByText('transcript mru-second',{exact:true}).waitFor();
-      await sidebarSession(failedMru).click();
-      await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
-
       const mruOptions = palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option');
       const row = (title) => mruOptions.filter({has:page.getByText(title,{exact:true})});
       const marked = (title) => row(title).getByText('最近打开',{exact:true});
@@ -1175,6 +1172,18 @@ async function main() {
       for (const title of ['验收待处理','修复登录 Alpha']) {
         assert(position(title) >= 0 && position(title) < position(secondMru),'urgent and running tasks carry their existing priority');
       }
+      await paletteClose();
+      await sidebarSession(failedMru).click();
+      await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
+      await paletteOpen();
+      await row(failedMru).waitFor();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0,
+        'Beta must not show failed visits or Alpha visit badges');
+      await paletteClose();
+      await sidebarSession(secondMru).click();
+      await page.getByText('transcript mru-second',{exact:true}).waitFor();
+      await paletteOpen();
+      await marked(secondMru).waitFor();
       await quick.fill('最近测试');
       await row(secondMru).waitFor();
       assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
