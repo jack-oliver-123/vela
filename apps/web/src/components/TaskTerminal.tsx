@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { TerminalSquare } from 'lucide-react';
 import { api } from '../lib/api';
+import { parseTerminalFrame, unavailableTerminalFrameCommand, type TerminalSpan } from '../lib/terminalFrame';
 import { terminalKey } from '../lib/terminalInput';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
@@ -11,7 +12,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   onChanged: () => void;
 }) {
   const [open, setOpen] = useState(serverOpen);
-  const [snapshot, setSnapshot] = useState('');
+  const [snapshot, setSnapshot] = useState<string | TerminalSpan[][]>('');
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -38,9 +39,20 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     }
     let cancelled = false;
     let timer: number | undefined;
+    let useFrame = true;
     const poll = async () => {
       try {
-        const next = await api.terminalSnapshot(taskId);
+        let frame: TerminalSpan[][] | null = null;
+        if (useFrame) {
+          try {
+            frame = parseTerminalFrame(await api.terminalFrame(taskId));
+          } catch (error) {
+            if (!unavailableTerminalFrameCommand(error)) throw error;
+            useFrame = false;
+          }
+        }
+        if (cancelled) return;
+        const next = frame ?? await api.terminalSnapshot(taskId);
         if (!cancelled) {
           setSnapshot(next); // Complete current viewport, never append/replay it.
           setReadError('');
@@ -112,7 +124,14 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
         <>
           {readError && <p role="status" className="text-xs text-danger">无法读取终端输出：{readError}</p>}
           <pre aria-label="终端输出" data-testid="terminal-snapshot" className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
-            {snapshot}
+            {typeof snapshot === 'string' ? snapshot : snapshot.map((row, rowIndex) => (
+              <Fragment key={rowIndex}>
+                {rowIndex > 0 && '\n'}
+                {row.map((span, index) => (
+                  <span key={index} style={span.style}>{span.text}</span>
+                ))}
+              </Fragment>
+            ))}
           </pre>
           <Textarea
             aria-label="终端输入"
