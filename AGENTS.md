@@ -65,3 +65,17 @@
 3. **验证先于“完成”**：未运行对应 `check` / `test` / `build` 前，禁止宣称完成；状态汇报仅用客观二值结果（“已通过”或“未通过 + 报错”），禁止“大约 95% 完成”类模糊表述。
 4. **错误必须响亮**：禁止吞掉异常返回空值掩盖故障；无法验证时直说未验证并给出验证步骤。
 5. **自我改进闭环（Self-Improvement Loop）**：只要被用户指出错误或返工，**在继续任务前**先按规则更新 `LESSONS.md`（存在同类则累加 `[xN]`，达到 `[x3]` 时提醒用户晋升为 Lint/单测或本文件规则）。
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for jack-oliver-123/vela. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary (needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
