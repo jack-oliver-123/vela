@@ -13,6 +13,10 @@ import type {
 } from './types';
 
 export const api = {
+  workspaceSnapshot: () => invoke<{
+    environment: EnvironmentInfo; repositories: Repository[]; tasks: Task[];
+    engines: Engine[]; mcpServers: McpServer[]; mcpTemplates: McpTemplate[];
+  }>('vela_workspace_snapshot'),
   environment: () => invoke<EnvironmentInfo>('vela_environment'),
   repositories: () => invoke<Repository[]>('vela_repositories'),
   tasks: () => invoke<Task[]>('vela_tasks'),

@@ -19,11 +19,15 @@ use vela_core::{
     McpTemplate, Repository, Task,
 };
 
+struct EnvironmentRoute {
+    endpoint: Arc<Endpoint>,
+    name: String,
+}
+
 struct AppState {
     home: PathBuf,
     local: Arc<Core>,
-    endpoint: Mutex<Arc<Endpoint>>,
-    environment: Mutex<String>,
+    route: Mutex<Arc<EnvironmentRoute>>,
     #[cfg(windows)]
     mcp_pipe: Mutex<Option<vela_core::mcp_pipe::Server>>,
     mcp_error: Mutex<Option<String>>,
@@ -44,28 +48,36 @@ impl AppState {
         Ok(Self {
             home,
             local,
-            endpoint: Mutex::new(endpoint),
-            environment: Mutex::new(String::new()),
+            route: Mutex::new(Arc::new(EnvironmentRoute {
+                endpoint,
+                name: String::new(),
+            })),
             #[cfg(windows)]
             mcp_pipe: Mutex::new(mcp_pipe),
             mcp_error: Mutex::new(mcp_error),
         })
     }
 
-    fn endpoint(&self) -> Arc<Endpoint> {
-        self.endpoint
+    fn route(&self) -> Arc<EnvironmentRoute> {
+        self.route
             .lock()
-            .map(|value| value.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn endpoint(&self) -> Arc<Endpoint> {
+        self.route().endpoint.clone()
     }
 
     fn swap(&self, name: String, endpoint: Arc<Endpoint>) {
-        if let Ok(mut current) = self.endpoint.lock() {
-            *current = endpoint.clone();
-        }
-        if let Ok(mut environment) = self.environment.lock() {
-            *environment = name;
-        }
+        let mut route = self
+            .route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *route = Arc::new(EnvironmentRoute {
+            endpoint: endpoint.clone(),
+            name,
+        });
         #[cfg(windows)]
         if let Ok(pipe) = self.mcp_pipe.lock() {
             if let Some(server) = pipe.as_ref() {
@@ -122,7 +134,10 @@ async fn vela_preview_scheduler_recovery(
 #[tauri::command]
 fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let state = app.state::<AppState>();
-    let endpoint = state.endpoint();
+    environment_info(&state, &state.route())
+}
+
+fn environment_info(state: &AppState, route: &EnvironmentRoute) -> EnvironmentInfo {
     #[cfg(windows)]
     let (distros, distro_error) = match vela_core::bridge::distributions() {
         Ok(names) => (names, None),
@@ -132,17 +147,53 @@ fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let (distros, distro_error) = (Vec::new(), None);
     EnvironmentInfo {
         home: state.home.to_string_lossy().to_string(),
-        environment: state
-            .environment
-            .lock()
-            .map(|value| value.clone())
-            .unwrap_or_default(),
+        environment: route.name.clone(),
         distros,
         distro_error,
-        disconnected: endpoint.disconnected(),
+        disconnected: route.endpoint.disconnected(),
         mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
         version: vela_core::VERSION.into(),
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSnapshot {
+    environment: EnvironmentInfo,
+    repositories: Vec<Repository>,
+    tasks: Vec<Task>,
+    engines: Vec<Engine>,
+    mcp_servers: Vec<McpServer>,
+    mcp_templates: Vec<McpTemplate>,
+}
+
+#[tauri::command]
+async fn vela_workspace_snapshot(app: AppHandle) -> std::result::Result<WorkspaceSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<WorkspaceSnapshot> {
+        let state = app.state::<AppState>();
+        let route = state.route();
+        let endpoint = &route.endpoint;
+        let mut environment = environment_info(&state, &route);
+        let snapshot = WorkspaceSnapshot {
+            repositories: endpoint.repositories()?,
+            tasks: endpoint.tasks()?,
+            engines: endpoint.engines()?,
+            mcp_servers: endpoint.mcp_servers()?,
+            mcp_templates: endpoint.mcp_templates()?,
+            environment: {
+                environment.disconnected = endpoint.disconnected();
+                environment
+            },
+        };
+        anyhow::ensure!(
+            Arc::ptr_eq(&route, &state.route()),
+            "环境已切换，请重新读取状态"
+        );
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -783,6 +834,7 @@ fn main() {
             vela_preview_task_graph,
             vela_preview_scheduler_recovery,
             vela_environment,
+            vela_workspace_snapshot,
             vela_repositories,
             vela_tasks,
             vela_engines,

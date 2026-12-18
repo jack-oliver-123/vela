@@ -88,15 +88,10 @@ export default function App() {
   const refreshAll = useCallback(async (reportError = true) => {
     const request = ++snapshotRequest.current;
     try {
-      const [environment, repositories, taskList, engineList, mcpList, templateList] =
-        await Promise.all([
-          api.environment(),
-          api.repositories(),
-          api.tasks(),
-          api.engines(),
-          api.mcpServers(),
-          api.mcpTemplates(),
-        ]);
+      const {
+        environment, repositories, tasks: taskList, engines: engineList,
+        mcpServers: mcpList, mcpTemplates: templateList,
+      } = await api.workspaceSnapshot();
       if (snapshotRequest.current !== request) return;
       setEnv(environment);
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
