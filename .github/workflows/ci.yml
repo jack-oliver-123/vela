@@ -74,7 +74,12 @@ jobs:
         run: |
           pnpm --dir apps/web install --frozen-lockfile
           pnpm --dir apps/web build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the real Rust planner for browser acceptance
+        run: cargo build --locked -p vela-core --example task_graph_headless
       - name: Exercise ADE flows in headless Chromium
+        env:
+          VELA_GRAPH_CHECKER: ${{ github.workspace }}/target/debug/examples/task_graph_headless
         run: |
           tools="$RUNNER_TEMP/vela-ade-tests"
           npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund playwright@1.59.1

@@ -1,5 +1,6 @@
 // Build first. Run with VELA_PLAYWRIGHT_MODULE pointing to an installed Playwright.
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const { readFile } = require('node:fs/promises');
@@ -44,6 +45,23 @@ async function main() {
     let liveTasks = [...tasks];
     let failPrompt = true;
     let clipboard = null;
+    let environmentHome = 'C:/fixture/vela-home';
+    const oldGraphReply = Promise.withResolvers();
+    let holdGraphReply = false;
+    const testGraph = (nodes) => {
+      if (process.env.VELA_GRAPH_CHECKER) {
+        const result = JSON.parse(execFileSync(process.env.VELA_GRAPH_CHECKER, [], {
+          input: JSON.stringify(nodes), encoding: 'utf8', timeout: 5000,
+        }));
+        if (result.error) throw result.error;
+        return result.preview;
+      }
+      // The JS fallback is an IPC fixture; CI requires the Rust adapter.
+      assert.deepEqual(nodes.map((node) => node.id), ['task-1','task-2','task-3']);
+      assert.deepEqual(nodes[1].dependsOn, ['task-1']);
+      if (nodes[0].dependsOn.includes('task-2')) throw '任务依赖存在循环';
+      return {layers:[['task-1','task-3'],['task-2']]};
+    };
     let rejectTaskList = false;
     let approvalDenied = false;
     let liveEngines = [...engines];
@@ -68,7 +86,7 @@ async function main() {
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
       switch (cmd) {
-        case 'vela_environment': return { home: 'C:/fixture/vela-home', environment: '', distros: [], disconnected: false, version: 'fixture' };
+        case 'vela_environment': return { home: environmentHome, environment: '', distros: [], disconnected: false, version: 'fixture' };
         case 'vela_repositories': return repos;
         case 'vela_tasks':
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
@@ -89,6 +107,9 @@ async function main() {
         case 'vela_policies': return [];
         case 'vela_preview': return ['hash-' + args.repo, '{}'];
         case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
+        case 'vela_preview_task_graph':
+          if (holdGraphReply) { holdGraphReply = false; return oldGraphReply.promise.then(() => testGraph(args.nodes)); }
+          return testGraph(args.nodes);
         case 'vela_preview_commit': return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
         case 'vela_diff':
           if (args.task==='t4' && changeInlineFixture) return diff.replace('unique-change-1','refreshed-unique');
@@ -584,6 +605,63 @@ async function main() {
     assert.equal(applied[2][0],'vela_prompt');
     assert.equal(applied[2][1].text,expectedPlan);
     console.log('PASS plan review and cancel send nothing, creation failure preserves it, explicit launch sends exactly what was reviewed');
+    const runCallsBeforeGraph = calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length;
+    await page.getByRole('button',{name:'新建会话',exact:true}).click();
+    const openGraph = () => page.getByRole('button',{name:'团队依赖计划',exact:true}).click();
+    await openGraph();
+    const graph = page.getByRole('dialog',{name:'团队依赖计划',exact:true});
+    const graphTitle = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 标题',exact:true});
+    const graphRole = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 角色',exact:true});
+    const addNode = graph.getByRole('button',{name:'添加任务',exact:true});
+    const validateGraph = graph.getByRole('button',{name:'校验计划',exact:true});
+    const copyGraph = graph.getByRole('button',{name:'复制已校验计划',exact:true});
+    const layers = graph.getByRole('region',{name:'执行分层',exact:true});
+    await graphTitle(1).fill('实现仓库接口');
+    await graphRole(1).fill('开发');
+    await addNode.click();
+    await graphTitle(2).fill('接口验收');
+    await graphRole(2).fill('验收');
+    await addNode.click();
+    await graphTitle(3).fill('整理发布说明');
+    await graph.getByLabel('选择任务 2 的依赖').click();
+    await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).check();
+    assert(await copyGraph.isDisabled());
+
+    holdGraphReply = true;
+    await validateGraph.click();
+    await graphRole(1).fill('实现者');
+    oldGraphReply.resolve();
+    assert.equal(await layers.count(),0);
+    assert(await copyGraph.isDisabled());
+    await validateGraph.click();
+    await layers.getByText('第 1 层 · 可并行安排',{exact:true}).waitFor();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+    await layers.getByText('等待：实现仓库接口',{exact:true}).waitFor();
+    await copyGraph.click();
+    await graph.getByText('已复制校验后的计划。',{exact:true}).waitFor();
+    assert.match(clipboard,/接口验收/);
+    assert.match(clipboard,/实现者/);
+
+    await graph.getByLabel('选择任务 1 的依赖').click();
+    await graph.getByRole('checkbox',{name:'任务 1 依赖任务 2',exact:true}).check();
+    assert(await copyGraph.isDisabled());
+    await validateGraph.click();
+    await graph.getByRole('alert').filter({hasText:/循环/}).waitFor();
+    await graph.getByRole('checkbox',{name:'任务 1 依赖任务 2',exact:true}).uncheck();
+    await graph.getByRole('button',{name:'保存本地草稿',exact:true}).click();
+    await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    await graph.getByLabel('选择任务 2 的依赖').click();
+    assert(await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).isChecked());
+    assert(await copyGraph.isDisabled());
+    environmentHome = 'C:/fixture/another-vela-home';
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(1).inputValue(),'');
+    assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
+    console.log('PASS team graph uses ' + (process.env.VELA_GRAPH_CHECKER?'real Rust':'IPC fixture') + ' to check order and cycles, ignores stale validation, isolates saved drafts and never launches tasks');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

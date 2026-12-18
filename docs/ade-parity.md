@@ -72,3 +72,9 @@
 - **B4：本地无头已验。** 历史轮次隔离，空产物不查，缺件明确报错；以核心的 Base64 返回契约验了 UTF-8、真实 PNG/JPEG/GIF/BMP/WebP、损坏图和惰性 HTML。Windows WebView2 尚未执行。
 - **B7：真实公共数据契约已核对。** 使用相同解析代码、Linux 测试传输读取 [Vela PR #25](https://github.com/jack-oliver-123/vela/pull/25)，按其 head 得到 5 个 check/status 记录；完整 Windows 应用的原生传输尚未实连。
 - **整体验收**：48 项 Vitest、18 条生产前端 Chromium 交互、类型检查、生产构建、Rust 格式及仓库文档断链检查通过。GitHub Actions 未触发；真实外部 Agent、Windows ConPTY/系统键位与 WSL 等保留在未验栏。
+
+### 任务依赖与团队角色计划
+
+- **A8：规划层已实现。** 可写角色、依赖，草稿按环境和仓库保存；真实 Rust 从同一份计划稳定分层并拒绝环。角色是计划标签，不指定真实 Agent，也没有自动拆分、执行器或重启恢复。
+- **A6：隔离 Windows 验收入口已备。** [五工作树无头脚本](acceptance/windows-worktree-orchestration.md) 明确要求隔离 runner。PowerShell 语法通过，Linux 构建识别测试为忽略；当前未运行 Windows，未勾生产调度前置。
+- **本地验证**：51 项前端测试、4 项 Rust 图校验、19 条生产前端 Chromium 交互通过；最后一条通过测试接口驱动真实 Rust。类型检查与生产构建通过，未触发远端 CI。
