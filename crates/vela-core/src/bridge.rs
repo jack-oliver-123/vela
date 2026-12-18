@@ -27,6 +27,34 @@ fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     mac
 }
 
+struct CappedFrame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for CappedFrame {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("bridge frame limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_frame(value: &Value, limit: usize) -> Result<Vec<u8>> {
+    let mut frame = CappedFrame {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut frame, value).context("核心消息过大，请缩小请求范围")?;
+    Ok(frame.bytes)
+}
+
 struct Channel {
     stream: TcpStream,
     key: [u8; 32],
@@ -47,14 +75,26 @@ impl Channel {
     }
 
     fn send(&mut self, value: &Value) -> Result<()> {
-        let data = serde_json::to_vec(value)?;
-        ensure!(data.len() <= LIMIT, "核心消息过大");
-        let tag = signature(&self.key, self.counter, &data)
+        self.send_frame(&encode_frame(value, LIMIT)?)
+    }
+
+    fn send_response(&mut self, value: &Value, limit: usize) -> Result<()> {
+        let data = encode_frame(value, limit).or_else(|_| {
+            encode_frame(
+                &json!({"error":"核心响应过大，请缩小事件或差异查询范围"}),
+                limit,
+            )
+        })?;
+        self.send_frame(&data)
+    }
+
+    fn send_frame(&mut self, data: &[u8]) -> Result<()> {
+        let tag = signature(&self.key, self.counter, data)
             .finalize()
             .into_bytes();
         self.stream.write_all(&(data.len() as u32).to_be_bytes())?;
         self.stream.write_all(&tag)?;
-        self.stream.write_all(&data)?;
+        self.stream.write_all(data)?;
         self.counter += 1;
         Ok(())
     }
@@ -112,12 +152,14 @@ pub struct Remote {
 
 impl Remote {
     fn call<T: serde::de::DeserializeOwned>(&self, method: &str, args: Value) -> Result<T> {
+        // Local encoding failure writes no bytes and must not drop a healthy connection.
+        let request = encode_frame(&json!([method, args]), LIMIT)?;
         let mut stored = self
             .channel
             .lock()
             .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
         let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
-        channel.send(&json!([method, args]))?;
+        channel.send_frame(&request)?;
         let reply = channel.read().context("WSL 连接中断，操作结果未知")?;
         *stored = Some(channel);
         if let Some(error) = reply["error"].as_str() {
@@ -317,7 +359,7 @@ pub fn serve() -> Result<()> {
             Ok(result) => json!({"result":result}),
             Err(error) => json!({"error":format!("{error:#}")}),
         };
-        channel.send(&response)?;
+        channel.send_response(&response, LIMIT)?;
     }
 }
 
@@ -380,6 +422,28 @@ mod tests {
         sender.counter = 0;
         sender.send(&json!("hello"))?;
         assert!(receiver.read().is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frame_responses {
+    use super::*;
+
+    #[test]
+    fn oversized_reply_is_a_bounded_error_and_next_frame_stays_authenticated() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        let mut sender = Channel::new(stream, [7; 32])?;
+        let mut receiver = Channel::new(peer, [7; 32])?;
+        let limit = 128;
+        let big = json!({"result":"字".repeat(100)});
+        assert!(encode_frame(&big, limit).is_err());
+        sender.send_response(&big, limit)?;
+        assert!(receiver.read()?["error"].as_str().unwrap().contains("过大"));
+        sender.send_response(&json!({"result":true}), limit)?;
+        assert_eq!(receiver.read()?, json!({"result":true}));
         Ok(())
     }
 }
