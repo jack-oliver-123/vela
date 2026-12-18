@@ -11,11 +11,14 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
+const HANDSHAKE_FRAME_LIMIT: usize = 1024;
+const HANDSHAKE_PEER_TIMEOUT: Duration = Duration::from_millis(750);
+const HANDSHAKE_ATTEMPTS: usize = 16;
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -57,14 +60,37 @@ impl Channel {
     }
 
     fn read(&mut self) -> Result<Value> {
+        self.read_frame(LIMIT, None)
+    }
+
+    fn read_exact(&mut self, buffer: &mut [u8], until: Option<Instant>) -> Result<()> {
+        let Some(until) = until else {
+            return Ok(self.stream.read_exact(buffer)?);
+        };
+        let mut remaining = buffer;
+        while !remaining.is_empty() {
+            let duration = until.saturating_duration_since(Instant::now());
+            ensure!(!duration.is_zero(), "WSL 握手读取超时");
+            self.stream.set_read_timeout(Some(duration))?;
+            match self.stream.read(remaining) {
+                Ok(0) => bail!("WSL 握手已断开"),
+                Ok(count) => remaining = &mut remaining[count..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, limit: usize, until: Option<Instant>) -> Result<Value> {
         let mut size = [0; 4];
-        self.stream.read_exact(&mut size)?;
+        self.read_exact(&mut size, until)?;
         let len = u32::from_be_bytes(size) as usize;
-        ensure!(len <= LIMIT, "核心消息过大");
+        ensure!(len <= limit, "核心消息过大");
         let mut tag = [0; 32];
-        self.stream.read_exact(&mut tag)?;
+        self.read_exact(&mut tag, until)?;
         let mut data = vec![0; len];
-        self.stream.read_exact(&mut data)?;
+        self.read_exact(&mut data, until)?;
         signature(&self.key, self.counter, &data)
             .verify_slice(&tag)
             .map_err(|_| anyhow::anyhow!("WSL 授权无效"))?;
@@ -230,9 +256,11 @@ impl Endpoint {
 }
 
 fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
-    let start = std::time::Instant::now();
+    let deadline = Instant::now() + HANDSHAKE;
+    let mut attempts = 0;
     loop {
-        ensure!(start.elapsed() < HANDSHAKE, "WSL 连接超时");
+        ensure!(Instant::now() < deadline, "WSL 连接超时");
+        ensure!(attempts < HANDSHAKE_ATTEMPTS, "WSL 握手重试次数已用尽");
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -241,34 +269,27 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
             }
             Err(error) => return Err(error.into()),
         };
-        // Winsock inherits the listener's nonblocking mode. Framed reads
-        // must wait for the peer, subject to the handshake timeout.
+        attempts += 1;
+        // Winsock inherits the listener's nonblocking mode.
         stream.set_nonblocking(false)?;
         let mut channel = Channel::new(stream, key)?;
-        let remaining = HANDSHAKE.saturating_sub(start.elapsed());
-        ensure!(!remaining.is_zero(), "WSL 连接超时");
-        channel.stream.set_read_timeout(Some(remaining))?;
-        // A localhost forwarder can open and drop the first connection.
-        // Only retry a transport disconnect, never an authentication failure.
+        let until = deadline.min(Instant::now() + HANDSHAKE_PEER_TIMEOUT);
+        let write_budget = until.saturating_duration_since(Instant::now());
+        ensure!(!write_budget.is_zero(), "WSL 连接超时");
+        channel.stream.set_write_timeout(Some(write_budget))?;
         let reply = channel
             .send(&json!(["hello", VERSION]))
-            .and_then(|_| channel.read());
+            .and_then(|_| channel.read_frame(HANDSHAKE_FRAME_LIMIT, Some(until)));
         match reply {
-            Err(error)
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    )
-                }) =>
-            {
-                continue
+            Ok(value) => ensure!(value == json!(["connect", VERSION]), "核心版本不一致"),
+            // Nothing unauthenticated can become a connected client. Reject
+            // this one and let a healthy peer finish within the shared budget.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
-            result => ensure!(result? == json!(["connect", VERSION]), "核心版本不一致"),
         }
+        channel.stream.set_write_timeout(Some(HANDSHAKE))?;
         return Ok(channel);
     }
 }
