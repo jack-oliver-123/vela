@@ -131,7 +131,10 @@ async function main() {
           const pending = lifecycleTaskRead;
           lifecycleTaskRead = null;
           pending.requested.resolve();
-          return pending.release.promise.then(() => snapshot);
+          return pending.release.promise.then(({error} = {}) => {
+            if (error) throw new Error(error);
+            return snapshot;
+          });
         }
         case 'vela_sleep':
         case 'vela_wake': {
@@ -1385,7 +1388,7 @@ async function main() {
         lifecycleTaskRead = read;
         await resolve(result);
         await waitForRequest(read);
-        return () => read.release.resolve();
+        return (result) => read.release.resolve(result);
       };
       preciseSnapshot('READY_FOR_REVIEW',4);
       await page.evaluate(() => window.velaRefreshFixture());
@@ -1423,9 +1426,15 @@ async function main() {
       const releaseWakeSnapshot = await completeAndHoldSnapshot(resolve,{state:'READY_FOR_REVIEW',slot:4});
       assert(await badge(reviewChat,'已休眠').isVisible());
       assert.equal(await sleep.count(),0);
-      releaseWakeSnapshot();
+      releaseWakeSnapshot({error:'fixture: wake succeeded but task snapshot is unavailable'});
+      await reviewChat.getByRole('alert').filter({hasText:'暂时无法确认任务状态。请重新读取任务。'}).waitFor();
+      assert(await wake.isDisabled(),'unknown snapshot cannot safely offer another wake');
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      const lastCommands = lifecycleReads().length;
+      await reviewChat.getByRole('button',{name:'重新读取任务',exact:true}).click();
       await badge(reviewChat,'待审查').waitFor();
       await sleep.waitFor();
+      assert.equal(lifecycleReads().length,lastCommands,'retry reads task status rather than repeating a successful wake');
 
       resolve = await beginLifecycle('vela_sleep',sleep);
       await targetHandoff.click();
