@@ -5,7 +5,6 @@ import {
   History,
   Play,
   RefreshCw,
-  TerminalSquare,
   XCircle,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -16,6 +15,7 @@ import { DeliverySummary } from './DeliverySummary';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
+import { TaskTerminal } from './TaskTerminal';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 
 interface ReviewViewProps {
@@ -121,9 +121,6 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
   const [evidence, setEvidence] = useState<EvidenceEntry[]>([]);
   const [evidenceText, setEvidenceText] = useState('');
   const [evidenceKey, setEvidenceKey] = useState('');
-  const [terminalOpen, setTerminalOpen] = useState(task.terminal_open);
-  const [terminalText, setTerminalText] = useState('');
-  const [terminalInput, setTerminalInput] = useState('');
 
   const diffRequest = useRef(new LatestReviewRequest());
   const previewRequest = useRef(new LatestReviewRequest());
@@ -144,7 +141,6 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
     setEvidence([]);
     setEvidenceText('');
     setEvidenceKey('');
-    setTerminalOpen(task.terminal_open);
     loadDiff();
     const pendingDiff = diffRequest.current;
     const pendingPreview = previewRequest.current;
@@ -152,26 +148,7 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
       pendingDiff.invalidate();
       pendingPreview.invalidate();
     };
-  }, [task.id, transcript.diffSeq, task.terminal_open, loadDiff]);
-
-  useEffect(() => {
-    if (tab !== 'terminal' || !terminalOpen) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const snapshot = await api.terminalSnapshot(task.id);
-        if (!cancelled) setTerminalText(snapshot);
-      } catch {
-        /* 终端关闭后忽略轮询错误 */
-      }
-    };
-    poll();
-    const timer = window.setInterval(poll, 350);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [tab, terminalOpen, task.id]);
+  }, [task.id, transcript.diffSeq, loadDiff]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -394,64 +371,8 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
             </div>
           </TabsContent>
           <TabsContent value="terminal" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-3">
-            <div className="flex items-center gap-2">
-              <TerminalSquare size={14} strokeWidth={1.5} className="text-muted-foreground" />
-              <span className="text-xs text-muted-foreground">任务终端</span>
-              {!terminalOpen ? (
-                <Button
-                  size="sm"
-                  className="ml-auto"
-                  disabled={busy}
-                  onClick={() =>
-                    run(async () => {
-                      await api.terminalOpen(task.id, 30, 120);
-                      setTerminalOpen(true);
-                    })
-                  }
-                >
-                  打开终端
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  className="ml-auto"
-                  onClick={() =>
-                    run(async () => {
-                      await api.terminalClose(task.id, '用户关闭');
-                      setTerminalOpen(false);
-                      setTerminalText('');
-                    })
-                  }
-                >
-                  关闭
-                </Button>
-              )}
-            </div>
-            {terminalOpen && (
-              <>
-                <pre className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
-                  {terminalText || '终端已打开，输入命令后回车。'}
-                </pre>
-                <Input
-                  value={terminalInput}
-                  onChange={(event) => setTerminalInput(event.target.value)}
-                  placeholder="输入命令，Enter 发送"
-                  className="font-mono"
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      const value = terminalInput;
-                      setTerminalInput('');
-                      run(async () => {
-                        await api.terminalWrite(task.id, `${value}\r`);
-                      });
-                    }
-                  }}
-                />
-              </>
-            )}
-        </TabsContent>
+            {tab === 'terminal' && <TaskTerminal key={task.id} taskId={task.id} serverOpen={task.terminal_open} onChanged={onChanged} />}
+          </TabsContent>
       </Tabs>
     </aside>
   );
