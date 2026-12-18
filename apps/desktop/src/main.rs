@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod github_checks;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
@@ -745,6 +747,7 @@ fn main() {
             vela_decide,
             vela_events,
             vela_diff,
+            github_checks::vela_github_pr_checks,
             vela_preview_commit,
             vela_commit,
             vela_checkpoint,

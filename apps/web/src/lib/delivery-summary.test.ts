@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { deliverySummary } from './delivery-summary';
 import type { TranscriptRow } from './types';
 
-const id = 'a'.repeat(32);
+const id = 'a'.repeat(8);
 const task = { id, branch: `vela/task-${id}`, managed: true };
 const step = (run: string, status: string): Extract<TranscriptRow, { kind: 'verify' }> => ({
   kind: 'verify', run, status, key: `${run}:${status}`, step: 0, name: 'private-step',

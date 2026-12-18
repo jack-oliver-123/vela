@@ -16,8 +16,8 @@ export function deliverySummary(
   const running = count('running');
   const skipped = count('skipped');
   const other = rows.length - passed - failed - running - skipped;
-  const identifier = /^[0-9a-f]{32}$/.test(task.id) ? `\`${task.id}\`` : '未显示';
-  const branch = task.managed && /^vela\/task-[0-9a-f]{32}$/.test(task.branch)
+  const identifier = /^(?:[0-9a-f]{8}|[0-9a-f]{32})$/.test(task.id) ? `\`${task.id}\`` : '未显示';
+  const branch = task.managed && /^vela\/task-(?:[0-9a-f]{8}|[0-9a-f]{32})$/.test(task.branch)
     ? `\`${task.branch}\``
     : '请手动填写';
   return [
