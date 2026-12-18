@@ -203,7 +203,7 @@ fn handshake(child: &mut Child) -> Result<Channel> {
 
 pub fn connect(distro: &str) -> Result<Endpoint> {
     doctor(distro)?;
-    let child = launch(distro, "serve")?
+    let mut child = launch(distro, "serve")?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(if cfg!(test) {
@@ -212,20 +212,42 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
             Stdio::null()
         })
         .spawn()?;
-    let mut remote = Remote {
-        channel: Mutex::new(None),
-        child,
+    let channel = match handshake(&mut child) {
+        Ok(channel) => channel,
+        Err(error) => {
+            stop_launcher(child);
+            return Err(error);
+        }
     };
-    let channel = handshake(&mut remote.child)?;
-    remote.channel = Mutex::new(Some(channel));
-    Ok(Endpoint::Wsl(remote))
+    Ok(Endpoint::Wsl(Remote {
+        channel: Mutex::new(Some(channel)),
+        child: Mutex::new(Some(child)),
+    }))
+}
+
+fn stop_launcher(mut child: Child) {
+    // The Windows helper owns a kill-on-close job. Do not block recovery
+    // indefinitely if the launcher cannot be reaped immediately.
+    let _ = crate::workspace::terminate(&mut child);
+    let started = std::time::Instant::now();
+    while matches!(child.try_wait(), Ok(None)) && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Remote {
+    pub(super) fn close_launcher(&self) {
+        let mut launcher = self.child.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(child) = launcher.take() {
+            stop_launcher(child);
+        }
+    }
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
         self.channel = Mutex::new(None);
-        let _ = crate::workspace::terminate(&mut self.child);
-        let _ = self.child.wait();
+        self.close_launcher();
     }
 }
 
@@ -290,8 +312,7 @@ mod tests {
         remote.archive(&task)?;
         assert!(!remote.tasks()?.iter().any(|entry| entry.id == task));
         if let Endpoint::Wsl(connection) = &mut remote {
-            crate::workspace::terminate(&mut connection.child)?;
-            connection.child.wait()?;
+            connection.close_launcher();
         }
         assert!(remote.revision().is_err());
         assert!(remote.disconnected());

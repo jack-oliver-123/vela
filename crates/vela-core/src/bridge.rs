@@ -110,10 +110,10 @@ impl Channel {
         let mut remaining = buffer;
         while !remaining.is_empty() {
             let duration = until.saturating_duration_since(Instant::now());
-            ensure!(!duration.is_zero(), "WSL 握手读取超时");
+            ensure!(!duration.is_zero(), "WSL 响应读取超时");
             self.stream.set_read_timeout(Some(duration))?;
             match self.stream.read(remaining) {
-                Ok(0) => bail!("WSL 握手已断开"),
+                Ok(0) => bail!("WSL 读取已断开"),
                 Ok(count) => remaining = &mut remaining[count..],
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
@@ -147,7 +147,7 @@ pub enum Endpoint {
 pub struct Remote {
     channel: Mutex<Option<Channel>>,
     #[cfg(windows)]
-    child: std::process::Child,
+    child: Mutex<Option<std::process::Child>>,
 }
 
 fn response_timeout(method: &str) -> Duration {
@@ -168,11 +168,21 @@ impl Remote {
             .lock()
             .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
         let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
-        channel
-            .stream
-            .set_read_timeout(Some(response_timeout(method)))?;
-        channel.send_frame(&request)?;
-        let reply = channel.read().context("WSL 连接中断，操作结果未知")?;
+        let reply = channel.send_frame(&request).and_then(|()| {
+            channel.read_frame(LIMIT, Some(Instant::now() + response_timeout(method)))
+        });
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                // Neither a partial write nor a lost response proves the operation was not run.
+                // Close the old transport and launcher so an explicit reconnect can start fresh.
+                drop(channel);
+                #[cfg(windows)]
+                self.close_launcher();
+                return Err(error)
+                    .context("WSL 已断开，操作结果未知。请在设置中重新连接；不会自动重试");
+            }
+        };
         *stored = Some(channel);
         if let Some(error) = reply["error"].as_str() {
             bail!("{error}");
@@ -470,5 +480,48 @@ mod operation_timeouts {
         assert!(response_timeout("probe_mcp") > Duration::from_secs(150));
         assert_eq!(response_timeout("revision"), Duration::from_secs(65));
         assert_eq!(HANDSHAKE, Duration::from_secs(8));
+    }
+}
+
+#[cfg(test)]
+mod explicit_reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn lost_reply_invalidates_channel_until_explicit_replacement() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        let first = Remote {
+            channel: Mutex::new(Some(Channel::new(stream, [1; 32])?)),
+            #[cfg(windows)]
+            child: Mutex::new(None),
+        };
+        let worker =
+            std::thread::spawn(move || -> Result<Value> { Channel::new(peer, [1; 32])?.read() });
+        let error = first.call::<u64>("revision", json!([])).unwrap_err();
+        assert!(error.to_string().contains("操作结果未知"));
+        assert_eq!(worker.join().unwrap()?, json!(["revision", []]));
+        assert!(first
+            .call::<u64>("revision", json!([]))
+            .unwrap_err()
+            .to_string()
+            .contains("请重新连接"));
+
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        let replacement = Remote {
+            channel: Mutex::new(Some(Channel::new(stream, [2; 32])?)),
+            #[cfg(windows)]
+            child: Mutex::new(None),
+        };
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let mut server = Channel::new(peer, [2; 32])?;
+            assert_eq!(server.read()?, json!(["revision", []]));
+            server.send(&json!({"result":1}))
+        });
+        assert_eq!(replacement.call::<u64>("revision", json!([]))?, 1);
+        worker.join().unwrap()?;
+        Ok(())
     }
 }
