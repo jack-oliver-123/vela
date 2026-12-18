@@ -15,6 +15,7 @@ use std::{
 };
 
 const LIMIT: usize = 32 * 1024 * 1024;
+const CONTROL_LIMIT: usize = 16 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
 const HANDSHAKE_FRAME_LIMIT: usize = 1024;
 const HANDSHAKE_PEER_TIMEOUT: Duration = Duration::from_millis(750);
@@ -25,6 +26,19 @@ fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     mac.update(&counter.to_be_bytes());
     mac.update(data);
     mac
+}
+
+// A control lane belongs to this launcher session, and its signed frames
+// cannot be mistaken for the normal lane's frames.
+fn control_key(key: &[u8; 32]) -> [u8; 32] {
+    signature(key, 0, b"vela-wsl-control-v1")
+        .finalize()
+        .into_bytes()
+        .into()
+}
+
+fn is_control_method(method: &str) -> bool {
+    matches!(method, "stop" | "decide")
 }
 
 struct CappedFrame {
@@ -146,6 +160,7 @@ pub enum Endpoint {
 
 pub struct Remote {
     channel: Mutex<Option<Channel>>,
+    control: Mutex<Option<Channel>>,
     #[cfg(windows)]
     child: Mutex<Option<std::process::Child>>,
 }
@@ -161,15 +176,30 @@ fn response_timeout(method: &str) -> Duration {
 
 impl Remote {
     fn call<T: serde::de::DeserializeOwned>(&self, method: &str, args: Value) -> Result<T> {
+        let control = is_control_method(method);
+        let limit = if control { CONTROL_LIMIT } else { LIMIT };
         // Local encoding failure writes no bytes and must not drop a healthy connection.
-        let request = encode_frame(&json!([method, args]), LIMIT)?;
-        let mut stored = self
-            .channel
-            .lock()
-            .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
-        let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
+        let request = encode_frame(&json!([method, args]), limit)?;
+        let mut stored = if control {
+            // There is at most one control call in flight, and no waiting queue
+            // can grow behind it. An explicit busy result has not been sent.
+            self.control
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("WSL 控制通道忙，操作未发送"))?
+        } else {
+            self.channel
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?
+        };
+        let mut channel = stored.take().with_context(|| {
+            if control {
+                "WSL 控制通道已断开，请重新连接"
+            } else {
+                "WSL 已断开，请重新连接"
+            }
+        })?;
         let reply = channel.send_frame(&request).and_then(|()| {
-            channel.read_frame(LIMIT, Some(Instant::now() + response_timeout(method)))
+            channel.read_frame(limit, Some(Instant::now() + response_timeout(method)))
         });
         let reply = match reply {
             Ok(reply) => reply,
@@ -177,6 +207,11 @@ impl Remote {
                 // Neither a partial write nor a lost response proves the operation was not run.
                 // Close the old transport and launcher so an explicit reconnect can start fresh.
                 drop(channel);
+                if control {
+                    return Err(error).context(
+                        "WSL 控制通道中断，操作结果未知。请检查状态后再重新连接；不会自动重试",
+                    );
+                }
                 #[cfg(windows)]
                 self.close_launcher();
                 return Err(error)
@@ -358,11 +393,37 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
     }
 }
 
+fn serve_lane(
+    mut channel: Channel,
+    control: bool,
+    mut execute: impl FnMut(Value) -> Result<Value>,
+) -> Result<()> {
+    let limit = if control { CONTROL_LIMIT } else { LIMIT };
+    channel.stream.set_read_timeout(None)?;
+    loop {
+        let request = channel.read_frame(limit, None)?;
+        let method = request.get(0).and_then(Value::as_str);
+        let result = match method {
+            Some(method) if is_control_method(method) == control => execute(request),
+            _ => Err(anyhow::anyhow!("WSL 请求使用了错误的通道")),
+        };
+        let response = match result {
+            Ok(result) => json!({"result":result}),
+            Err(error) => json!({"error":format!("{error:#}")}),
+        };
+        channel.send_response(&response, limit)?;
+    }
+}
+
 pub fn serve() -> Result<()> {
     let mut key = [0; 32];
     std::io::stdin().read_exact(&mut key)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
+    let bind = || -> Result<TcpListener> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    };
+    let listener = bind()?;
     std::io::stdout().write_all(&listener.local_addr()?.port().to_be_bytes())?;
     std::io::stdout().flush()?;
     let mut channel = accept_client(listener, key)?;
@@ -373,16 +434,23 @@ pub fn serve() -> Result<()> {
             return Err(error);
         }
     };
-    channel.send(&json!(["connected", VERSION]))?;
-    channel.stream.set_read_timeout(None)?;
-    loop {
-        let request = channel.read()?;
-        let response = match dispatch(&core, request) {
-            Ok(result) => json!({"result":result}),
-            Err(error) => json!({"error":format!("{error:#}")}),
-        };
-        channel.send_response(&response, LIMIT)?;
-    }
+    let control_listener = bind()?;
+    // The port is announced inside the signed primary session.
+    channel.send(&json!([
+        "connected",
+        VERSION,
+        control_listener.local_addr()?.port()
+    ]))?;
+    let mut control = accept_client(control_listener, control_key(&key))?;
+    control.send(&json!(["control_ready", VERSION]))?;
+    let close_control = control.stream.try_clone()?;
+    let control_core = Arc::clone(&core);
+    std::thread::spawn(move || {
+        let _ = serve_lane(control, true, |request| dispatch(&control_core, request));
+    });
+    let result = serve_lane(channel, false, |request| dispatch(&core, request));
+    let _ = close_control.shutdown(std::net::Shutdown::Both);
+    result
 }
 
 #[cfg(windows)]
@@ -493,6 +561,7 @@ mod explicit_reconnect_tests {
         let stream = TcpStream::connect(listener.local_addr()?)?;
         let (peer, _) = listener.accept()?;
         let first = Remote {
+            control: Mutex::new(None),
             channel: Mutex::new(Some(Channel::new(stream, [1; 32])?)),
             #[cfg(windows)]
             child: Mutex::new(None),
@@ -511,6 +580,7 @@ mod explicit_reconnect_tests {
         let stream = TcpStream::connect(listener.local_addr()?)?;
         let (peer, _) = listener.accept()?;
         let replacement = Remote {
+            control: Mutex::new(None),
             channel: Mutex::new(Some(Channel::new(stream, [2; 32])?)),
             #[cfg(windows)]
             child: Mutex::new(None),
@@ -522,6 +592,101 @@ mod explicit_reconnect_tests {
         });
         assert_eq!(replacement.call::<u64>("revision", json!([]))?, 1);
         worker.join().unwrap()?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod control_lane_tests {
+    use super::*;
+
+    fn pair(key: [u8; 32]) -> Result<(Channel, Channel)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        Ok((Channel::new(client, key)?, Channel::new(server, key)?))
+    }
+
+    #[test]
+    fn waiting_normal_request_does_not_block_control_responses() -> Result<()> {
+        use std::sync::mpsc;
+        let key = [7; 32];
+        let (client, server) = pair(key)?;
+        let (control_client, control_server) = pair(control_key(&key))?;
+        let remote = Arc::new(Remote {
+            channel: Mutex::new(Some(client)),
+            control: Mutex::new(Some(control_client)),
+        });
+        let (started, waiting) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let normal_worker = std::thread::spawn(move || {
+            serve_lane(server, false, |_| {
+                started.send(())?;
+                gate.recv_timeout(Duration::from_secs(3))?;
+                Ok(json!("finished after control"))
+            })
+        });
+        let control_worker = std::thread::spawn(move || {
+            serve_lane(control_server, true, |request| Ok(request[0].clone()))
+        });
+        let read_client = Arc::clone(&remote);
+        let slow = std::thread::spawn(move || read_client.call::<String>("revision", json!([])));
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(remote.call::<String>("stop", json!(["fixture"]))?, "stop");
+        assert_eq!(
+            remote.call::<String>("decide", json!(["approval", "deny"]))?,
+            "decide"
+        );
+        assert!(!slow.is_finished());
+        release.send(())?;
+        assert_eq!(slow.join().unwrap()?, "finished after control");
+        drop(remote);
+        assert!(normal_worker.join().unwrap().is_err());
+        assert!(control_worker.join().unwrap().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn control_lane_cannot_dispatch_normal_methods() -> Result<()> {
+        let (mut client, server) = pair(control_key(&[8; 32]))?;
+        let worker = std::thread::spawn(move || {
+            serve_lane(server, true, |_| {
+                panic!("a normal method reached control dispatch")
+            })
+        });
+        client.send(&json!(["revision", []]))?;
+        assert!(client.read()?["error"].as_str().unwrap().contains("通道"));
+        drop(client);
+        assert!(worker.join().unwrap().is_err());
+        Ok(())
+    }
+    #[test]
+    fn busy_or_disconnected_control_does_not_use_normal_lane() -> Result<()> {
+        let key = [9; 32];
+        let (client, server) = pair(key)?;
+        let (control_client, control_server) = pair(control_key(&key))?;
+        let remote = Remote {
+            channel: Mutex::new(Some(client)),
+            control: Mutex::new(Some(control_client)),
+        };
+        let held = remote.control.lock().unwrap();
+        assert!(remote
+            .call::<Value>("stop", json!(["fixture"]))
+            .unwrap_err()
+            .to_string()
+            .contains("未发送"));
+        drop(held);
+        drop(control_server);
+        assert!(remote
+            .call::<Value>("stop", json!(["fixture"]))
+            .unwrap_err()
+            .to_string()
+            .contains("结果未知"));
+        let normal =
+            std::thread::spawn(move || serve_lane(server, false, |request| Ok(request[0].clone())));
+        assert_eq!(remote.call::<String>("revision", json!([]))?, "revision");
+        drop(remote);
+        assert!(normal.join().unwrap().is_err());
         Ok(())
     }
 }

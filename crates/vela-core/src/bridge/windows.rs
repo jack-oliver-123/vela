@@ -146,7 +146,7 @@ pub fn doctor(distro: &str) -> Result<Value> {
     Ok(info)
 }
 
-fn handshake(child: &mut Child) -> Result<Channel> {
+fn handshake(child: &mut Child) -> Result<(Channel, Channel)> {
     let mut key = [0; 32];
     for chunk in key.chunks_mut(16) {
         chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -169,8 +169,30 @@ fn handshake(child: &mut Child) -> Result<Channel> {
     let port = receiver
         .recv_timeout(HANDSHAKE)
         .context("启动 WSL 超时")??;
+    let mut channel = dial(child, port, key)?;
+    channel.send(&json!(["connect", VERSION]))?;
+    let response = channel.read()?;
+    ensure!(
+        response[0] == "connected" && response[1] == VERSION,
+        "WSL 连接失败：{response}"
+    );
+    let port = response[2]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .context("WSL 核心未提供控制通道，请更新到匹配版本")?;
+    let mut control = dial(child, port, super::control_key(&key))?;
+    control.send(&json!(["connect", VERSION]))?;
+    ensure!(
+        control.read()? == json!(["control_ready", VERSION]),
+        "WSL 控制通道握手失败"
+    );
+    Ok((channel, control))
+}
+
+fn dial(child: &mut Child, port: u16, key: [u8; 32]) -> Result<Channel> {
     let start = std::time::Instant::now();
-    let mut channel = loop {
+    let channel = loop {
         match TcpStream::connect_timeout(
             &(Ipv4Addr::LOCALHOST, port).into(),
             Duration::from_millis(500),
@@ -192,12 +214,6 @@ fn handshake(child: &mut Child) -> Result<Channel> {
             Err(error) => return Err(error).context("请检查 WSL localhost 转发"),
         }
     };
-    channel.send(&json!(["connect", VERSION]))?;
-    let response = channel.read()?;
-    ensure!(
-        response == json!(["connected", VERSION]),
-        "WSL 连接失败：{response}"
-    );
     Ok(channel)
 }
 
@@ -212,7 +228,7 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
             Stdio::null()
         })
         .spawn()?;
-    let channel = match handshake(&mut child) {
+    let (channel, control) = match handshake(&mut child) {
         Ok(channel) => channel,
         Err(error) => {
             stop_launcher(child);
@@ -221,6 +237,7 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
     };
     Ok(Endpoint::Wsl(Remote {
         channel: Mutex::new(Some(channel)),
+        control: Mutex::new(Some(control)),
         child: Mutex::new(Some(child)),
     }))
 }
@@ -247,6 +264,7 @@ impl Remote {
 impl Drop for Remote {
     fn drop(&mut self) {
         self.channel = Mutex::new(None);
+        self.control = Mutex::new(None);
         self.close_launcher();
     }
 }
