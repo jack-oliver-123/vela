@@ -27,3 +27,6 @@ windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "W
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+vt100 = "0.16"

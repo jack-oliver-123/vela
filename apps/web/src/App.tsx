@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
+import { launchSession, previewForRepository } from './lib/sessionLaunch';
+import { inboxTasks, type InboxDestination } from './lib/taskInbox';
+import { retainedTaskSelection } from './lib/taskNavigation';
+import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
+import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
+import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, sessionDraftScope, SessionDraftStore, type HandoffPlacement } from './lib/sessionHandoff';
 import type {
   Engine,
   EnvironmentInfo,
@@ -15,8 +21,11 @@ import type {
 import { ChatView } from './components/ChatView';
 import { HomeView } from './components/HomeView';
 import { ReviewView } from './components/ReviewView';
+import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
+import { TaskInbox } from './components/TaskInbox';
+import { QuickSwitch } from './components/QuickSwitch';
 import { Button } from './components/ui/button';
 import {
   Dialog,
@@ -26,36 +35,58 @@ import {
   DialogTitle,
 } from './components/ui/dialog';
 
+const emptyTaskTranscript = emptyTranscript();
+
 export default function App() {
   const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [sessionDrafts] = useState(() => new SessionDraftStore());
+  useSyncExternalStore(sessionDrafts.subscribe, sessionDrafts.snapshot);
   const [engines, setEngines] = useState<Engine[]>([]);
   const [mcps, setMcps] = useState<McpServer[]>([]);
   const [templates, setTemplates] = useState<McpTemplate[]>([]);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptState>(emptyTranscript());
-  const [preview, setPreview] = useState<{ hash: string; config: string } | null>(null);
+  const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
+    taskKey: string;
+    state: TranscriptState;
+  } | null>(null);
+  const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
+  const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const lifecycleFlight = useRef(false);
+  const [lifecycleError, setLifecycleError] = useState<{key: string; text: string; refresh: boolean} | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [recentTrail, setRecentTrail] = useState<readonly SessionVisit[]>([]);
+  const [recentIntent, setRecentIntent] = useState<SessionVisit | null>(null);
+  const quickSwitchReturnFocus = useRef<HTMLElement | null>(null);
   const [todayText, setTodayText] = useState('');
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxStatus, setInboxStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+  const [reviewNavigation, setReviewNavigation] = useState<{ taskId: string; tab: 'review' | 'verify'; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const transcriptRef = useRef(transcript);
-  const lastTaskRef = useRef<string | null>(null);
+  const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
+  const snapshotRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
 
-  transcriptRef.current = transcript;
+  const draftScope = sessionDraftScope(env);
+  const transcriptTaskKey = draftScope && selectedTaskId ? JSON.stringify([draftScope, selectedTaskId]) : null;
+
+  transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (reportError = true) => {
+    const request = ++snapshotRequest.current;
     try {
       const [environment, repositories, taskList, engineList, mcpList, templateList] =
         await Promise.all([
@@ -66,9 +97,13 @@ export default function App() {
           api.mcpServers(),
           api.mcpTemplates(),
         ]);
+      if (snapshotRequest.current !== request) return;
       setEnv(environment);
+      setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
       setTasks(taskList);
+      setSelectedTaskId((current) =>
+        retainedTaskSelection(current, taskList, environment.disconnected));
       setEngines(engineList);
       setMcps(mcpList);
       setTemplates(templateList);
@@ -85,8 +120,12 @@ export default function App() {
             'vela-builtin'),
       );
       setRefreshTick((value) => value + 1);
+      return !environment.disconnected;
     } catch (cause) {
-      setError(String(cause));
+      if (snapshotRequest.current !== request) return;
+      setInboxStatus('unavailable');
+      if (reportError) setError(String(cause));
+      return false;
     }
   }, []);
 
@@ -125,7 +164,7 @@ export default function App() {
     api
       .preview(repoId)
       .then(([hash, config]) => {
-        if (!cancelled) setPreview({ hash, config });
+        if (!cancelled) setPreview({ repoId, hash, config });
       })
       .catch((cause) => {
         if (!cancelled) {
@@ -139,22 +178,23 @@ export default function App() {
   }, [selectedRepoId]);
 
   useEffect(() => {
-    if (!selectedTaskId) {
-      lastTaskRef.current = null;
-      setTranscript(emptyTranscript());
+    const taskId = selectedTaskId;
+    const taskKey = transcriptTaskKey;
+    if (!taskId || !taskKey) {
+      setTranscriptSnapshot(null);
       return;
     }
-    const reset = lastTaskRef.current !== selectedTaskId;
-    lastTaskRef.current = selectedTaskId;
-    const base = reset ? emptyTranscript() : transcriptRef.current;
+    const previous = transcriptRef.current;
+    const cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
     let cancelled = false;
     api
-      .events(selectedTaskId, base.cursor)
+      .events(taskId, cursor)
       .then((events) => {
         if (cancelled) return;
-        setTranscript((current) =>
-          applyEvents(reset ? emptyTranscript() : current, selectedTaskId, events),
-        );
+        setTranscriptSnapshot((current) => ({
+          taskKey,
+          state: applyEvents(current?.taskKey === taskKey ? current.state : emptyTranscript(), taskId, events),
+        }));
       })
       .catch((cause) => {
         if (!cancelled) setError(String(cause));
@@ -162,9 +202,98 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, refreshTick]);
+  }, [selectedTaskId, transcriptTaskKey, refreshTick]);
 
+  const transcript = transcriptSnapshot?.taskKey === transcriptTaskKey
+    ? transcriptSnapshot.state
+    : emptyTaskTranscript;
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+  const rememberScope = inboxStatus === 'ready' ? draftScope : null;
+  const recentProject = selectedTask?.repo ?? selectedRepoId;
+  const recentIds = useMemo(() => recentSessionsFor(recentTrail, rememberScope, recentProject, tasks),
+    [recentTrail, rememberScope, recentProject, tasks]);
+
+  // Only successful loading of an explicitly opened session counts. Polls,
+  // WSL/window switches, and cached tasks cannot invent a visit.
+  useEffect(() => {
+    if (rememberScope) setRecentTrail((trail) => pruneSessions(trail, rememberScope, tasks));
+  }, [rememberScope, tasks]);
+  useEffect(() => {
+    if (!recentIntent) return;
+    if (!rememberScope || recentIntent.scope !== rememberScope || recentIntent.id !== selectedTaskId) {
+      setRecentIntent(null);
+      return;
+    }
+    if (canRememberSession(recentIntent, rememberScope, selectedTask, transcriptSnapshot?.taskKey ?? null, true)) {
+      setRecentTrail((trail) => rememberSession(trail, recentIntent));
+      setRecentIntent(null);
+    }
+  }, [recentIntent, rememberScope, selectedTaskId, selectedTask, transcriptSnapshot]);
+
+  function navigateSession(id: string | null, knownRepo?: string) {
+    const repo = knownRepo ?? tasks.find((task) => task.id === id)?.repo;
+    setRecentIntent(rememberScope && id && repo ? {scope: rememberScope, repo, id} : null);
+    setSelectedTaskId(id);
+  }
+
+  const composeKey = draftScope && selectedTask ? sessionDraftKey(draftScope, selectedTask) : null;
+  const composer = sessionDrafts.read(composeKey);
+  const draftAvailable = composeKey !== null;
+  const handoffAvailable = draftAvailable && inboxStatus === 'ready';
+  const inlineReviewScope = composeKey && selectedTask ? JSON.stringify([composeKey, selectedTask.path]) : null;
+  const reviewPlacement = composeKey && handoffAvailable && !busy
+    ? {
+      revision: composer.revision,
+      hasText: composer.text !== '',
+      apply: (revision: number, text: string, append: boolean) => sessionDrafts.placeReview(composeKey, revision, text, append),
+    }
+    : undefined;
+  const targets = handoffAvailable && selectedTask ? sameProjectHandoffTargets(selectedTask, tasks) : [];
+
+  const lifecycleAvailable = !!inlineReviewScope && inboxStatus === 'ready' && !busy && !lifecycleBusy;
+  const currentLifecycleError = lifecycleError?.key === inlineReviewScope ? lifecycleError : null;
+
+  async function changeLifecycle(action: 'sleep' | 'wake' | 'refresh') {
+    const key = inlineReviewScope;
+    if (!key || !selectedTask || busy || lifecycleFlight.current) return;
+    if (action === 'refresh') {
+      if (!currentLifecycleError?.refresh) return;
+    } else if (!lifecycleAvailable) {
+      return;
+    }
+    lifecycleFlight.current = true;
+    setLifecycleBusy(true);
+    setLifecycleError(null);
+    try {
+      if (action === 'sleep') await api.sleep(selectedTask.id);
+      if (action === 'wake') await api.wake(selectedTask.id);
+      if (await refreshAll(false) === false) {
+        setLifecycleError({key, text:'暂时无法确认任务状态。请重新读取任务。', refresh:true});
+      }
+    } catch (cause) {
+      setLifecycleError({key, text: String(cause), refresh:false});
+    } finally {
+      lifecycleFlight.current = false;
+      setLifecycleBusy(false);
+    }
+  }
+
+
+  const readHandoffTarget = (id: string) => {
+    const task = targets.find((candidate) => candidate.id === id);
+    if (!draftScope || !task) return null;
+    const draft = sessionDrafts.read(sessionDraftKey(draftScope, task));
+    return { revision: draft.revision, hasText: draft.text !== '' };
+  };
+
+  const applyHandoff = ({targetId, text, revision, append}: HandoffPlacement) => {
+    const target = targets.find((candidate) => candidate.id === targetId);
+    if (!draftScope || !target || busy) return false;
+    if (!sessionDrafts.placeHandoff(sessionDraftKey(draftScope, target), revision, text, append)) return false;
+    setReviewNavigation(null);
+    navigateSession(targetId, target.repo);
+    return true;
+  };
 
   const run = useCallback(
     async (action: () => Promise<void>, after?: () => void) => {
@@ -174,8 +303,10 @@ export default function App() {
         after?.();
         await refreshAll();
         setError('');
+        return true;
       } catch (cause) {
         setError(String(cause));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -189,28 +320,47 @@ export default function App() {
       setSelectedRepoId(id);
     });
 
+  const selectedPreview = previewForRepository(preview, selectedRepoId);
   const trust = () => {
-    if (!selectedRepoId || !preview) return;
-    run(() => api.trust(selectedRepoId, preview.hash));
+    if (!selectedRepoId || !selectedPreview) return;
+    run(() => api.trust(selectedRepoId, selectedPreview.hash));
   };
 
-  const createTask = (text: string, managed: boolean) => {
-    if (!selectedRepoId) return;
-    const title = text.slice(0, 36);
-    run(
-      async () => {
-        const id = await api.createTask(
-          selectedRepoId,
-          title,
-          managed,
-          selectedEngineId,
-        );
-        setSelectedTaskId(id);
-        await api.prompt(id, text);
-      },
-      () => setReviewOpen(true),
-    );
+  const createTask = async (text: string, managed: boolean, baseRef?: string) => {
+    if (!selectedRepoId) return false;
+    let created = false;
+    await run(async () => {
+      const outcome = await launchSession(
+        () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId, baseRef),
+        (id) => api.prompt(id, text),
+      );
+      created = true;
+      const failure = outcome.failure;
+      if (failure) {
+        setInitialPromptFailures((previous) => ({
+          ...previous,
+          [outcome.id]: { text, error: String(failure.cause) },
+        }));
+      }
+      navigateSession(outcome.id, selectedRepoId);
+      setReviewOpen(true);
+    });
+    return created;
   };
+
+  const initialPromptFailure = selectedTaskId ? initialPromptFailures[selectedTaskId] : undefined;
+  const retryInitialPrompt = (id: string, text: string) =>
+    run(async () => {
+      try {
+        await api.prompt(id, text);
+        setInitialPromptFailures(({ [id]: _removed, ...rest }) => rest);
+      } catch (cause) {
+        setInitialPromptFailures((previous) => ({
+          ...previous,
+          [id]: { text, error: String(cause) },
+        }));
+      }
+    });
 
   const openToday = () =>
     run(async () => {
@@ -218,72 +368,164 @@ export default function App() {
       setTodayOpen(true);
     });
 
+  const reloadInbox = () => {
+    setInboxStatus('loading');
+    void refreshAll();
+  };
+
+  const openFromInbox = (taskId: string, destination: InboxDestination) => {
+    setInboxOpen(false);
+    navigateSession(taskId);
+    if (destination !== 'conversation') {
+      setReviewOpen(true);
+      setReviewNavigation((previous) => ({
+        taskId, tab: destination, nonce: (previous?.nonce ?? 0) + 1,
+      }));
+    } else {
+      setReviewNavigation(null);
+    }
+  };
+
+  // These optional interfaces are provided by the independent organizer and delivery branches.
+  const openQuickSwitch = useCallback(() => {
+    quickSwitchReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setQuickSwitchOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (quickSwitchOpen || settingsOpen || todayOpen || inboxOpen || busy) return;
+    const openByShortcut = (event: KeyboardEvent) => {
+      const focused = document.activeElement;
+      if ((focused instanceof Element && focused.closest('[data-quick-switch-approval]')) ||
+          document.querySelector('[role="dialog"][data-state="open"]') ||
+          !isQuickSwitchShortcut(event, isQuickSwitchEditor(event.target) || isQuickSwitchEditor(focused))) return;
+      event.preventDefault();
+      openQuickSwitch();
+    };
+    window.addEventListener('keydown', openByShortcut);
+    return () => window.removeEventListener('keydown', openByShortcut);
+  }, [busy, inboxOpen, openQuickSwitch, quickSwitchOpen, settingsOpen, todayOpen]);
+
+  const handleQuickChoice = (choice: QuickSwitchChoice) => {
+    setQuickSwitchOpen(false);
+    if (choice.kind === 'inbox') {
+      setInboxOpen(true);
+      reloadInbox();
+      return;
+    }
+    setReviewNavigation(null);
+    navigateSession(choice.kind === 'task' ? choice.task.id : null);
+  };
+
+  const sidebarInboxProps = {
+    inboxCount: inboxStatus === 'ready' ? inboxTasks(tasks).length : undefined,
+    onOpenInbox: () => { setInboxOpen(true); reloadInbox(); },
+  };
+  const reviewInboxProps = {
+    navigation: reviewNavigation?.taskId === selectedTaskId ? reviewNavigation ?? undefined : undefined,
+  };
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-background text-foreground">
       <Sidebar
+        {...sidebarInboxProps}
         env={env}
         repos={repos}
         tasks={tasks}
         selectedTaskId={selectedTaskId}
         collapsed={sidebarCollapsed}
         onToggle={() => setSidebarCollapsed((value) => !value)}
-        onSelectTask={(id) => setSelectedTaskId(id)}
+        onSelectTask={(id) => { setReviewNavigation(null); navigateSession(id); }}
+        onOpenQuickSwitch={openQuickSwitch}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
 
       {selectedTask ? (
-        <>
-          <ChatView
-            task={selectedTask}
-            transcript={transcript}
-            busy={busy}
-            reviewOpen={reviewOpen}
-            onSend={(text, mode) =>
-              run(() =>
-                mode === 'prompt'
-                  ? api.prompt(selectedTask.id, text)
-                  : mode === 'steer'
-                    ? api.steer(selectedTask.id, text)
-                    : api.queue(selectedTask.id, text),
-              )
-            }
-            onStop={() => run(() => api.stop(selectedTask.id))}
-            onSleep={() => run(() => api.sleep(selectedTask.id))}
-            onWake={() => run(() => api.wake(selectedTask.id))}
-            onArchive={() =>
-              run(
-                () => api.archive(selectedTask.id),
-                () => setSelectedTaskId(null),
-              )
-            }
-            onDecide={(request, choice) =>
-              run(() => api.decide(request, choice))
-            }
-            onToggleReview={() => setReviewOpen((value) => !value)}
-          />
-          {reviewOpen && (
-            <ReviewView
+        <ReviewSplit
+          conversation={<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-quick-switch-approval={transcript.approval ? true : undefined}>
+            {initialPromptFailure && (
+              <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
+                <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
+                <Button size="sm" disabled={busy} onClick={() => retryInitialPrompt(selectedTask.id, initialPromptFailure.text)}>重试发送</Button>
+              </div>
+            )}
+            <ChatView
+              key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
+              busy={busy}
+              reviewOpen={reviewOpen}
+              text={composer.text}
+              draftAvailable={draftAvailable}
+              undoHandoffAvailable={composer.beforeHandoff !== undefined}
+              undoReviewAvailable={composer.beforeReview !== undefined}
+              onChangeText={(text) => { if (composeKey && draftAvailable) sessionDrafts.set(composeKey, text); }}
+              onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
+              onUndoReview={() => { if (composeKey && draftAvailable) sessionDrafts.undoReview(composeKey); }}
+              handoffAvailable={handoffAvailable}
+              handoffTargets={targets}
+              readHandoffTarget={readHandoffTarget}
+              onApplyHandoff={applyHandoff}
+              onSend={(text, mode) => {
+                if (!composeKey || !draftAvailable || busy) return;
+                const current = sessionDrafts.read(composeKey);
+                if (current.text.trim() !== text) return;
+                void run(
+                  () => mode === 'prompt'
+                    ? api.prompt(selectedTask.id, text)
+                    : mode === 'steer'
+                      ? api.steer(selectedTask.id, text)
+                      : api.queue(selectedTask.id, text),
+                  () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
+                );
+              }}
+              onStop={() => run(() => api.stop(selectedTask.id))}
+              lifecycleAvailable={lifecycleAvailable}
+              lifecycleError={currentLifecycleError?.text}
+              onRefreshLifecycle={currentLifecycleError?.refresh && !lifecycleBusy ? () => void changeLifecycle('refresh') : undefined}
+              onSleep={() => void changeLifecycle('sleep')}
+              onWake={() => void changeLifecycle('wake')}
+              onArchive={() =>
+                run(
+                  () => api.archive(selectedTask.id),
+                  () => navigateSession(null),
+                )
+              }
+              onDecide={(request, choice) =>
+                run(() => api.decide(request, choice))
+              }
+              onToggleReview={() => setReviewOpen((value) => !value)}
+            />
+          </div>}
+          review={reviewOpen && (
+            <ReviewView
+              {...reviewInboxProps}
+              key={inlineReviewScope ?? composeKey ?? selectedTask.id}
+              task={selectedTask}
+              transcript={transcript}
+              inlineScope={inlineReviewScope}
+              reviewPlacement={reviewPlacement}
+              portSource={inboxStatus === 'ready' && env ? (env.environment ? 'remote' : 'local') : 'unavailable'}
               onChanged={() => {
                 refreshAll();
               }}
               onError={setError}
             />
           )}
-        </>
+        />
       ) : selectedTaskId ? (
         <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
           正在载入会话…
         </div>
       ) : (
         <HomeView
+          graphStorageScope={env?.home && !env.disconnected ? JSON.stringify([env.home, env.environment]) : undefined}
           repos={repos}
           engines={engines}
           selectedRepoId={selectedRepoId}
           selectedEngineId={selectedEngineId}
-          preview={preview}
+          preview={selectedPreview}
           busy={busy}
           error={error}
           onSelectRepo={setSelectedRepoId}
@@ -306,6 +548,28 @@ export default function App() {
           refreshAll();
         }}
         onError={setError}
+      />
+
+      <QuickSwitch
+        open={quickSwitchOpen}
+        onOpenChange={setQuickSwitchOpen}
+        onChoose={handleQuickChoice}
+        tasks={tasks}
+        repos={repos}
+        returnFocus={quickSwitchReturnFocus.current}
+        recentIds={recentIds}
+      />
+
+      <TaskInbox
+        open={inboxOpen}
+        onOpenChange={setInboxOpen}
+        tasks={tasks}
+        repos={repos}
+        status={inboxStatus}
+        scope={JSON.stringify([env?.home, env?.environment])}
+        revision={refreshTick}
+        onNavigate={openFromInbox}
+        onRetry={reloadInbox}
       />
 
       <Dialog open={todayOpen} onOpenChange={setTodayOpen}>

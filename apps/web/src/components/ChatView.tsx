@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -18,14 +18,30 @@ import { cn, shortPath } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
+import { SessionHandoffDialog } from './SessionHandoffDialog';
+import type { HandoffPlacement } from '../lib/sessionHandoff';
 
 interface ChatViewProps {
   task: Task;
   transcript: TranscriptState;
   busy: boolean;
   reviewOpen: boolean;
+  text: string;
+  draftAvailable: boolean;
+  undoHandoffAvailable: boolean;
+  undoReviewAvailable: boolean;
+  onChangeText: (text: string) => void;
+  onUndoHandoff: () => void;
+  onUndoReview: () => void;
+  handoffAvailable: boolean;
+  handoffTargets: Task[];
+  readHandoffTarget: (id: string) => { revision: number; hasText: boolean } | null;
+  onApplyHandoff: (placement: HandoffPlacement) => boolean;
   onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
   onStop: () => void;
+  lifecycleAvailable: boolean;
+  lifecycleError?: string;
+  onRefreshLifecycle?: () => void;
   onSleep: () => void;
   onWake: () => void;
   onArchive: () => void;
@@ -95,6 +111,14 @@ function ApprovalCard({
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
+    // Let focused buttons keep their native keyboard action (including Deny).
+    if (
+      event.target !== event.currentTarget ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.repeat ||
+      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
+    ) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       onDecide(approval.request, 'allow_once');
@@ -139,7 +163,7 @@ function ApprovalCard({
         >
           拒绝
         </Button>
-        <span className="ml-auto text-[10px] text-muted-foreground">Enter 允许 · Esc 拒绝</span>
+        <span className="ml-auto text-[10px] text-muted-foreground">卡片聚焦时：Enter 允许 · Esc 拒绝</span>
       </div>
     </div>
   );
@@ -201,15 +225,28 @@ export function ChatView({
   transcript,
   busy,
   reviewOpen,
+  text,
+  draftAvailable,
+  undoHandoffAvailable,
+  undoReviewAvailable,
+  onChangeText,
+  onUndoHandoff,
+  onUndoReview,
+  handoffAvailable,
+  handoffTargets,
+  readHandoffTarget,
+  onApplyHandoff,
   onSend,
   onStop,
+  lifecycleAvailable,
+  lifecycleError,
+  onRefreshLifecycle,
   onSleep,
   onWake,
   onArchive,
   onDecide,
   onToggleReview,
 }: ChatViewProps) {
-  const [text, setText] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
@@ -224,8 +261,7 @@ export function ChatView({
 
   const submit = (mode: 'prompt' | 'steer' | 'queue') => {
     const value = text.trim();
-    if (!value || busy) return;
-    setText('');
+    if (!value || busy || !draftAvailable) return;
     stickRef.current = true;
     onSend(value, mode);
   };
@@ -247,18 +283,19 @@ export function ChatView({
           </div>
         </div>
         <div className="flex items-center gap-1">
-          {task.slot === null ? (
-            <Button variant="ghost" size="sm" onClick={onWake} title="唤醒任务">
+          <SessionHandoffDialog source={task} targets={handoffTargets} disabled={busy || !handoffAvailable}
+            readTarget={readHandoffTarget} onApply={onApplyHandoff} />
+          {task.state === 'SLEEPING_DONE' && task.slot === null && (
+            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onWake} title="唤醒任务">
               <Sun size={14} strokeWidth={1.5} />
               唤醒
             </Button>
-          ) : (
-            !running && (
-              <Button variant="ghost" size="sm" onClick={onSleep} title="休眠任务">
-                <Moon size={14} strokeWidth={1.5} />
-                休眠
-              </Button>
-            )
+          )}
+          {task.state !== 'SLEEPING_DONE' && task.slot !== null && !running && (
+            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onSleep} title="休眠任务">
+              <Moon size={14} strokeWidth={1.5} />
+              休眠
+            </Button>
           )}
           <Button
             variant="ghost"
@@ -275,12 +312,19 @@ export function ChatView({
             size="sm"
             onClick={onToggleReview}
             title="审查面板"
+            aria-expanded={reviewOpen}
           >
             <PanelRight size={14} strokeWidth={1.5} />
             审查
           </Button>
         </div>
       </header>
+      {lifecycleError && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
+          <p role="alert" className="min-w-0 flex-1 break-words">{lifecycleError}</p>
+          {onRefreshLifecycle && <Button size="sm" variant="ghost" onClick={onRefreshLifecycle}>重新读取任务</Button>}
+        </div>
+      )}
 
       <div
         ref={scrollRef}
@@ -307,12 +351,26 @@ export function ChatView({
 
       <div className="shrink-0 border-t border-border bg-background px-4 py-3">
         <div className="mx-auto w-full max-w-[820px]">
+          {undoReviewAvailable && (
+            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span role="status">已加入审查反馈，尚未发送。</span>
+              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoReview}>撤销审查附加</Button>
+            </div>
+          )}
+          {undoHandoffAvailable && (
+            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span role="status">已加入交接草稿，尚未发送。</span>
+              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoHandoff}>撤销交接</Button>
+            </div>
+          )}
           <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2 shadow-[0_2px_10px_rgba(40,35,25,0.04)] focus-within:border-[#c9a25f]">
             <Textarea
               value={text}
-              onChange={(event) => setText(event.target.value)}
+              aria-label="消息草稿"
+              readOnly={busy || !draftAvailable}
+              onChange={(event) => onChangeText(event.currentTarget.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                   event.preventDefault();
                   submit(running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt');
                 }
@@ -327,7 +385,7 @@ export function ChatView({
                     <Button
                       size="sm"
                       onClick={() => submit('steer')}
-                      disabled={!text.trim() || busy}
+                      disabled={!text.trim() || busy || !draftAvailable}
                     >
                       <Send size={13} strokeWidth={1.6} />
                       插话
@@ -337,7 +395,7 @@ export function ChatView({
                     size="sm"
                     variant={task.accepting_prompts ? 'secondary' : 'default'}
                     onClick={() => submit('queue')}
-                    disabled={!text.trim() || busy}
+                    disabled={!text.trim() || busy || !draftAvailable}
                   >
                     排队
                   </Button>
@@ -360,7 +418,7 @@ export function ChatView({
                     size="sm"
                     className="ml-auto"
                     onClick={() => submit('prompt')}
-                    disabled={!text.trim() || busy}
+                    disabled={!text.trim() || busy || !draftAvailable}
                   >
                     <Send size={13} strokeWidth={1.6} />
                     发送

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -380,6 +380,14 @@ fn batch_arg(value: &str) -> Result<String> {
 }
 
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+    git_impl(path, args, index, false)
+}
+
+pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
+    git_impl(path, args, None, true)
+}
+
+fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
     let mut child = job(path, "run")?;
     for key in [
         "GIT_DIR",
@@ -405,6 +413,12 @@ fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    if readonly {
+        child
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
     if let Some(index) = index {
         child
             .env("GIT_INDEX_FILE", index)
@@ -430,11 +444,124 @@ pub fn git(path: &Path, args: &[&str]) -> Result<String> {
     git_env(path, args, None)
 }
 
+fn local_branches(path: &Path) -> Result<Vec<(String, String)>> {
+    let refs = git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+            "refs/heads/",
+        ],
+    )?;
+    Ok(refs
+        .lines()
+        .filter_map(|entry| {
+            let mut fields = entry.split('\t');
+            let (name, oid, symref) = (fields.next()?, fields.next()?, fields.next()?);
+            if !symref.is_empty() || !name.starts_with("refs/heads/") {
+                return None;
+            }
+            Some((name.to_owned(), oid.to_owned()))
+        })
+        .collect())
+}
+
+pub(crate) fn local_branch_refs(path: &Path) -> Result<Vec<String>> {
+    Ok(local_branches(path)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+pub(crate) fn worktree_base(path: &Path, managed: bool, branch: Option<&str>) -> Result<String> {
+    let revision = if let Some(reference) = branch {
+        ensure!(managed, "只有隔离工作树可以选择基准分支");
+        let (_, oid) = local_branches(path)?
+            .into_iter()
+            .find(|(name, _)| name == reference)
+            .context("基准分支不存在或不是本地分支，请重新选择")?;
+        format!("{oid}^{{commit}}")
+    } else {
+        "HEAD^{commit}".into()
+    };
+    git(
+        path,
+        &["rev-parse", "--verify", "--end-of-options", &revision],
+    )
+}
+
 fn index_directory(path: &Path) -> Result<tempfile::TempDir> {
     let dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
     Ok(tempfile::Builder::new()
         .prefix("vela-index-")
         .tempdir_in(dir)?)
+}
+
+fn worktree_path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn would_replace_ignored(path: &str, restored_paths: &BTreeSet<String>) -> bool {
+    let key = worktree_path_key(path);
+    if restored_paths.contains(&key)
+        || key
+            .match_indices('/')
+            .any(|(boundary, _)| restored_paths.contains(&key[..boundary]))
+    {
+        return true;
+    }
+    let prefix = format!("{key}/");
+    restored_paths
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(&prefix))
+}
+
+fn checked_restore_tree(
+    reference: &str,
+    run: impl Fn(&[&str]) -> Result<String>,
+) -> Result<String> {
+    ensure!(
+        reference.starts_with("refs/vela/checkpoints/"),
+        "无效检查点"
+    );
+    // Git can overwrite ignored files even in merge mode. They are not
+    // present in the safety snapshot, so reject exact and file/dir overlaps.
+    let tree = run(&["rev-parse", "--verify", &format!("{reference}^{{tree}}")])?;
+    let paths = run(&["ls-tree", "-r", "--name-only", "-z", &tree])?;
+    let restored_paths = paths
+        .split_terminator('\0')
+        .map(worktree_path_key)
+        .collect();
+    let ignored = run(&[
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ])?;
+    if let Some(path) = ignored
+        .split_terminator('\0')
+        .find(|path| would_replace_ignored(path, &restored_paths))
+    {
+        bail!("回退会覆盖已忽略、且未备份的文件：{path}");
+    }
+    Ok(tree)
+}
+
+pub(crate) fn check_checkpoint_restore(path: &Path, reference: &str) -> Result<()> {
+    // Read-only against the user's worktree and real index. Reject before the
+    // safety snapshot changes which checkpoint is the most recent one.
+    let directory = index_directory(path)?;
+    let index = directory.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&index));
+    run(&["read-tree", "HEAD"])?;
+    checked_restore_tree(reference, run)?;
+    Ok(())
 }
 
 pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
@@ -445,9 +572,11 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     let dir = index_directory(path)?;
     let temp = dir.path().join("index");
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    run(&["read-tree", "HEAD"])?;
     run(&["add", "-A"])?;
     if restore {
-        run(&["read-tree", "--reset", "-u", reference])?;
+        let tree = checked_restore_tree(reference, run)?;
+        run(&["read-tree", "-m", "-u", &tree])?;
     } else {
         let tree = run(&["write-tree"])?;
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
@@ -561,7 +690,43 @@ pub(crate) fn commit(task: &crate::Task, preview: &CommitPreview, message: &str)
             &preview.head,
         ],
     )?;
-    git(path, &["read-tree", "-m", &preview.head, &preview.tree])
-        .with_context(|| format!("已提交 {oid}，但暂存区发生变化，请检查 git status"))?;
+    // Update the real index under Git's lock, retaining unrelated staged
+    // updates and rejecting overlaps, without touching the working tree.
+    git(
+        path,
+        &["read-tree", "-i", "-m", &preview.head, &preview.tree],
+    )
+    .with_context(|| format!("已提交 {oid}，但暂存区发生变化，请检查 git status"))?;
     Ok(oid)
+}
+
+#[cfg(test)]
+mod checkpoint_path_tests {
+    use super::*;
+
+    #[test]
+    fn identifies_exact_file_and_directory_replacements_without_prefix_false_matches() {
+        let target = ["cache/logs/state", "notes", "子目录/历史"]
+            .into_iter()
+            .map(worktree_path_key)
+            .collect();
+        for collision in [
+            "cache/logs/state",
+            "cache/logs",
+            "notes/local.txt",
+            "子目录",
+        ] {
+            assert!(would_replace_ignored(collision, &target), "{collision}");
+        }
+        for separate in [
+            "cache/log",
+            "cache/logs/state-old",
+            "notes-local.txt",
+            "子目录/新",
+        ] {
+            assert!(!would_replace_ignored(separate, &target), "{separate}");
+        }
+        #[cfg(windows)]
+        assert!(would_replace_ignored("CACHE/LOGS", &target));
+    }
 }

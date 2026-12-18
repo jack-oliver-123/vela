@@ -1,0 +1,50 @@
+name: Windows worktree acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-worktree-acceptance.yml
+      - tools/test-windows-orchestration.ps1
+      - crates/vela-core/tests/windows_orchestration_acceptance.rs
+      - crates/vela-core/tests/fixtures/orchestration-listener.ps1
+      - crates/vela-core/src/workspace.rs
+      - crates/vela-core/src/terminal.rs
+      - crates/vela-core/src/jobs.rs
+      - crates/vela-core/src/lib.rs
+      - crates/vela-native/src/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated-backend:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Fetch locked Windows build dependencies
+        run: cargo +nightly fetch --locked --target x86_64-pc-windows-msvc
+      - name: Verify five real Windows worktrees without a desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'vela-worktree-acceptance.log'
+          .\tools\test-windows-orchestration.ps1 -ConfirmIsolatedRunner 2>&1 |
+            Tee-Object -FilePath $log
+      - name: Preserve backend acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-worktree-acceptance-log
+          path: ${{ runner.temp }}/vela-worktree-acceptance.log
+          if-no-files-found: ignore
+          retention-days: 3
