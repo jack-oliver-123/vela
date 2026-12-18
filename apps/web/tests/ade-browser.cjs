@@ -1649,6 +1649,10 @@ async function main() {
       await readyText.waitFor();
       await reviewPanel.getByText('vela/task-t4',{exact:true}).waitFor();
       await reviewPanel.getByText('main',{exact:true}).waitFor();
+      for (const text of ['任务分支','集成目标','工作树状态','独立提交','验证配置','干净','有',
+        '已配置 build / test','这不是执行授权。']) {
+        await reviewPanel.getByText(text,{exact:true}).waitFor();
+      }
 
       const unknown = barrier();
       integrationPreflightReplies.push({value:unknownResult,wait:unknown});
@@ -1658,6 +1662,9 @@ async function main() {
       unknown.release.resolve();
       await notReadyText.waitFor();
       assert.equal(await readyText.count(),0);
+      assert.equal(await reviewPanel.getByText('未确认',{exact:true}).count(),3);
+      await reviewPanel.getByText('缺少有效的 build / test',{exact:true}).waitFor();
+      await reviewPanel.getByText('这不是执行授权。',{exact:true}).waitFor();
 
       integrationPreflightReplies.push({error:'fixture: local branch metadata unavailable'});
       await check.click();
