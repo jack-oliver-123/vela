@@ -560,6 +560,14 @@ async fn vela_terminal_snapshot(
 }
 
 #[tauri::command]
+async fn vela_terminal_frame(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<Option<vela_core::TerminalFrame>, String> {
+    terminal_call(&app, move |core| core.terminal_frame(&task)).await
+}
+
+#[tauri::command]
 async fn vela_terminal_close(
     app: AppHandle,
     task: String,
@@ -798,6 +806,7 @@ fn main() {
             vela_terminal_open,
             vela_terminal_write,
             vela_terminal_snapshot,
+            vela_terminal_frame,
             vela_terminal_close
         ])
         .setup(move |app| {

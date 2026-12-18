@@ -18,8 +18,12 @@ pub mod scheduler_model;
 pub mod task_graph;
 #[cfg(windows)]
 mod terminal;
+#[cfg(any(windows, test))]
+mod terminal_frame;
 #[cfg(target_os = "linux")]
 use linux as terminal;
+#[cfg(windows)]
+pub use terminal_frame::TerminalFrame;
 pub mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -2367,6 +2371,16 @@ impl Core {
             .get(key)
             .context("终端未打开")?
             .snapshot()
+    }
+
+    #[cfg(windows)]
+    pub fn terminal_frame(&self, key: &str) -> Result<Option<TerminalFrame>> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .frame()
     }
 
     #[cfg(windows)]
