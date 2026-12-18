@@ -81,6 +81,7 @@ struct EnvironmentInfo {
     home: String,
     environment: String,
     distros: Vec<String>,
+    distro_error: Option<String>,
     disconnected: bool,
     mcp_error: Option<String>,
     version: String,
@@ -123,9 +124,12 @@ fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let state = app.state::<AppState>();
     let endpoint = state.endpoint();
     #[cfg(windows)]
-    let distros = vela_core::bridge::distributions().unwrap_or_default();
+    let (distros, distro_error) = match vela_core::bridge::distributions() {
+        Ok(names) => (names, None),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
     #[cfg(not(windows))]
-    let distros = Vec::new();
+    let (distros, distro_error) = (Vec::new(), None);
     EnvironmentInfo {
         home: state.home.to_string_lossy().to_string(),
         environment: state
@@ -134,6 +138,7 @@ fn vela_environment(app: AppHandle) -> EnvironmentInfo {
             .map(|value| value.clone())
             .unwrap_or_default(),
         distros,
+        distro_error,
         disconnected: endpoint.disconnected(),
         mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
         version: vela_core::VERSION.into(),

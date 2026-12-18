@@ -3,7 +3,7 @@ import { handoffContent, handoffTargets, sessionDraftKey, sessionDraftScope, Ses
 import type { EnvironmentInfo, Task } from './types';
 
 const local: EnvironmentInfo = {
-  home:'C:/test/vela', environment:'', disconnected:false, distros:[], mcpError:null, version:'fixture',
+  home:'C:/test/vela', environment:'', disconnected:false, distros:[], distroError:null, mcpError:null, version:'fixture',
 };
 const task = (id: string, repo: string, state: string): Task => ({
   id, repo, state, title:'task', path:'', branch:'main', base:'main', slot:1, ports:{}, managed:true,

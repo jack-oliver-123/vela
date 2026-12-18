@@ -119,18 +119,26 @@ impl Core {
         Ok(())
     }
 
-    fn memory_path(&self, task: &str, project: bool) -> Result<PathBuf> {
+    fn memory_relative(&self, task: &str, project: bool) -> Result<String> {
         let repo: String =
             self.db()?
                 .query_row("SELECT repo_id FROM tasks WHERE id=?", [task], |row| {
                     row.get(0)
                 })?;
-        let relative = if project {
+        Ok(if project {
             format!("projects/{repo}/memory/INDEX.md")
         } else {
             "memory/INDEX.md".into()
-        };
-        safe_path(&self.home, &relative)
+        })
+    }
+
+    /// 记忆索引相对 `~/.vela` 的位置，供 `/memory` 报告，不暴露绝对路径。
+    pub(super) fn memory_location(&self, task: &str, project: bool) -> Result<String> {
+        self.memory_relative(task, project)
+    }
+
+    fn memory_path(&self, task: &str, project: bool) -> Result<PathBuf> {
+        safe_path(&self.home, &self.memory_relative(task, project)?)
     }
 
     pub fn memory(&self, task: &str, project: bool) -> Result<String> {

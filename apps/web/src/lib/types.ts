@@ -97,6 +97,7 @@ export interface EnvironmentInfo {
   home: string;
   environment: string;
   distros: string[];
+  distroError: string | null;
   disconnected: boolean;
   mcpError: string | null;
   version: string;
@@ -125,6 +126,7 @@ export type TranscriptRow =
     };
 
 export interface TranscriptState {
+  task: string | null;
   cursor: number;
   diffSeq: number;
   approval: Approval | null;
