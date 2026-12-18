@@ -25,3 +25,12 @@ powershell.exe -NoProfile -File .\tools\test-windows-orchestration.ps1 -ConfirmI
 [独立工作流](../../.github/workflows/windows-worktree-acceptance.yml) 可在可见后手动触发，也在相关验证文件变动的普通 PR 中运行。
 它在短生命周期 Windows runner 上先下载锁定依赖，再离线运行工作树验收，不使用用户桌面、外部模型或发布凭据。
 成功仍只证明后端隔离和回收，不代表 Mission Control 前台验收或自动编排已通过。
+
+### Git for Windows 模板初始化回归
+
+PR #26 的隔离 Windows 首跑（50239328040 / 154947856417）在建仓时
+报 `fatal: The empty string is not a valid path`：`--template=` 传了空路径，
+五个工作树还未启动。本地修复向 Git 传独立的临时空模板绝对路径，
+路径以单个参数传递；原隔离 runner 的 Git 配置和禁用 hooks 设置均保留。
+Linux 上用真实 Git 跑相同 Rust 初始化函数，已验证 main 分支和未生成
+模板 hooks；Windows 与五工作树并行仍待重跑。

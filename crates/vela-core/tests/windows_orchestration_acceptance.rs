@@ -2,6 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader},
     net::{Shutdown, TcpListener, TcpStream},
@@ -17,7 +18,7 @@ const PORT: &str = "ADE_PROBE_PORT";
 const WINDOWS_FIXTURE: &str = include_str!("fixtures/orchestration-listener.ps1");
 const COUNT: usize = 5;
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+fn git(root: &Path, args: &[impl AsRef<OsStr> + std::fmt::Debug]) -> Result<String> {
     let result = Command::new("git")
         .current_dir(root)
         .args([
@@ -119,6 +120,38 @@ impl Drop for Running {
     }
 }
 
+fn init_fixture_repo(root: &Path) -> Result<()> {
+    // Git for Windows rejects an empty --template path. Use an actually
+    // empty directory outside the fixture repo, so no caller hooks are copied.
+    let template = tempfile::tempdir()?;
+    let absolute_template = std::path::absolute(template.path())?;
+    git(
+        root,
+        &[
+            OsStr::new("init"),
+            OsStr::new("--template"),
+            absolute_template.as_os_str(),
+            OsStr::new("-b"),
+            OsStr::new("main"),
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn acceptance_fixture_initializes_with_no_template_hooks() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let repo = scratch.path().join("fixture repo with spaces");
+    fs::create_dir(&repo)?;
+    init_fixture_repo(&repo)?;
+    ensure!(git(&repo, &["symbolic-ref", "--short", "HEAD"])?.trim() == "main");
+    ensure!(
+        !repo.join(".git/hooks").exists(),
+        "unexpected template hooks"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "explicit isolated Windows Job Object acceptance"]
 fn five_live_windows_worktrees_release_processes_ports_and_slots() -> Result<()> {
@@ -135,7 +168,7 @@ fn five_live_windows_worktrees_release_processes_ports_and_slots() -> Result<()>
     let home = tempfile::tempdir()?;
     let repo = tempfile::tempdir()?;
     let root = repo.path();
-    git(root, &["init", "--template=", "-b", "main"])?;
+    init_fixture_repo(root)?;
     git(root, &["config", "user.name", "Vela Acceptance"])?;
     git(root, &["config", "user.email", "vela@localhost"])?;
     git(root, &["config", "commit.gpgsign", "false"])?;
