@@ -1106,6 +1106,7 @@ impl Core {
     ) -> Result<Value> {
         let server = self.mcp(server)?;
         let current = self.task(task)?;
+        self.check_managed_task_directory(&current)?;
         let turn = self.active_turn(task).context("任务未运行")?;
         ensure!(
             self.trusted(&current.repo)?
@@ -1132,33 +1133,48 @@ impl Core {
             matches!(decision.as_str(), "allow_once" | "allow_session"),
             "MCP 工具调用被拒绝"
         );
-        ensure!(
-            self.active_turn(task).as_deref() == Some(&turn),
-            "MCP 轮次已结束"
-        );
-        ensure!(
-            self.trusted(&current.repo)?
-                .mcp_servers
-                .contains(&server.id),
-            "仓库未启用此 MCP 服务器"
-        );
-        ensure!(
-            Self::engine_digest(&server.command, &server.args)? == server.digest,
-            "MCP 文件已变化，请重新探针"
-        );
-        let protocol = server.protocol.as_deref().context("缺少 MCP 协议版本")?;
-        let process = {
+        let (process, protocol) = {
+            let _guard = self.workspace_lock()?;
+            let refreshed = self.task(task)?;
+            ensure!(
+                refreshed.path == current.path && refreshed.repo == current.repo,
+                "审批后任务目录已变化"
+            );
+            self.check_managed_task_directory(&refreshed)?;
+            let approved_server = self.mcp(&server.id)?;
+            ensure!(
+                approved_server.status == "verified"
+                    && approved_server.digest == server.digest
+                    && approved_server.command == server.command
+                    && approved_server.args == server.args,
+                "审批后 MCP 服务器已变化，请重新确认"
+            );
+            ensure!(
+                self.trusted(&refreshed.repo)?
+                    .mcp_servers
+                    .contains(&server.id),
+                "仓库未启用此 MCP 服务器"
+            );
+            ensure!(
+                Self::engine_digest(&approved_server.command, &approved_server.args)?
+                    == approved_server.digest,
+                "MCP 文件已变化，请重新探针"
+            );
+            let protocol = approved_server
+                .protocol
+                .clone()
+                .context("缺少 MCP 协议版本")?;
             let mut active = self.active()?;
             let entry = active
                 .get_mut(task)
                 .filter(|entry| entry.turn == turn)
                 .context("MCP 轮次已结束")?;
             ensure!(entry.mcp.is_none(), "MCP 正在执行");
-            let process = mcp::Process::spawn(&server, &current.path, &self.home)?;
+            let process = mcp::Process::spawn(&approved_server, &refreshed.path, &self.home)?;
             entry.mcp = Some(process.child.clone());
-            process
+            (process, protocol)
         };
-        let result = mcp::call(process, protocol, tool, arguments.clone());
+        let result = mcp::call(process, &protocol, tool, arguments.clone());
         let mut active = self.active()?;
         let entry = active
             .get_mut(task)
@@ -1562,6 +1578,13 @@ impl Core {
         self.prompt_locked(task, text).map(drop)
     }
 
+    fn check_managed_task_directory(&self, task: &Task) -> Result<()> {
+        if task.managed {
+            self.check_worktree(task)?;
+        }
+        Ok(())
+    }
+
     fn prompt_task(&self, task: &str, text: &str) -> Result<Task> {
         ensure!(!text.trim().is_empty(), "消息不能为空");
         personal::check_budget(&*self.db()?, task)?;
@@ -1573,6 +1596,7 @@ impl Core {
 
     fn prompt_locked(self: &Arc<Self>, task: &str, text: &str) -> Result<String> {
         let current = self.prompt_task(task, text)?;
+        self.check_managed_task_directory(&current)?;
         let work = self.work_for(&current.engine, text, &current.path)?;
         let turn = id();
         self.state(task, "WORKING", "发送消息")?;
