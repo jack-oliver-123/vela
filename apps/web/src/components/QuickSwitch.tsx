@@ -8,13 +8,14 @@ import { Input } from './ui/input';
 
 const MAX_RESULTS = 80;
 
-export function QuickSwitch({ open, tasks, repos, onOpenChange, onChoose, returnFocus }: {
+export function QuickSwitch({ open, tasks, repos, onOpenChange, onChoose, returnFocus, recentIds }: {
   open: boolean;
   tasks: Task[];
   repos: Repository[];
   onOpenChange: (open: boolean) => void;
   onChoose: (choice: QuickSwitchChoice) => void;
   returnFocus: HTMLElement | null;
+  recentIds: readonly string[];
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -30,16 +31,17 @@ export function QuickSwitch({ open, tasks, repos, onOpenChange, onChoose, return
           if (returnFocus?.isConnected) returnFocus.focus();
         }}
       >
-        <QuickSwitchContent tasks={tasks} repos={repos} onChoose={onChoose} />
+        <QuickSwitchContent tasks={tasks} repos={repos} onChoose={onChoose} recentIds={recentIds} />
       </DialogContent>
     </Dialog>
   );
 }
 
-function QuickSwitchContent({ tasks, repos, onChoose }: {
+function QuickSwitchContent({ tasks, repos, onChoose, recentIds }: {
   tasks: Task[];
   repos: Repository[];
   onChoose: (choice: QuickSwitchChoice) => void;
+  recentIds: readonly string[];
 }) {
   const [query, setQuery] = useState('');
   const [state, setState] = useState('');
@@ -49,7 +51,7 @@ function QuickSwitchContent({ tasks, repos, onChoose }: {
   if (state && !states.has(state)) states.set(state, state);
   const listId = useId();
   const resultNodes = useRef(new Map<string, HTMLElement>());
-  const all = useMemo(() => quickSwitchChoices(tasks, repos, query, state), [tasks, repos, query, state]);
+  const all = useMemo(() => quickSwitchChoices(tasks, repos, query, state, recentIds), [tasks, repos, query, state, recentIds]);
   const choices = all.slice(0, MAX_RESULTS);
   const foundIndex = choices.findIndex((item) => item.id === activeId);
   const index = foundIndex >= 0 ? foundIndex : choices.length > 0 ? 0 : -1;
@@ -139,7 +141,10 @@ function QuickSwitchContent({ tasks, repos, onChoose }: {
             {item.kind === 'new' && <Plus size={15} aria-hidden="true" />}
             {item.kind === 'inbox' && <Inbox size={15} aria-hidden="true" />}
             <div className="min-w-0 flex-1">
-              <div className="truncate font-medium">{item.title}</div>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-medium">{item.title}</span>
+                {item.kind === 'task' && item.recentlyOpened && <span className="shrink-0 text-xs text-muted-foreground">最近打开</span>}
+              </div>
               {item.kind === 'task' && (
                 <div className="truncate text-xs text-muted-foreground">
                   {item.project}{item.task.branch && ` · ${item.task.branch}`}

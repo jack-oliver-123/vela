@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
 import { launchSession, previewForRepository } from './lib/sessionLaunch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
+import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
 import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, sessionDraftScope, SessionDraftStore, type HandoffPlacement } from './lib/sessionHandoff';
@@ -58,6 +59,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [recentTrail, setRecentTrail] = useState<readonly SessionVisit[]>([]);
+  const [recentIntent, setRecentIntent] = useState<SessionVisit | null>(null);
   const quickSwitchReturnFocus = useRef<HTMLElement | null>(null);
   const [todayText, setTodayText] = useState('');
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -197,6 +200,34 @@ export default function App() {
     ? transcriptSnapshot.state
     : emptyTaskTranscript;
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+  const rememberScope = inboxStatus === 'ready' ? draftScope : null;
+  const recentProject = selectedTask?.repo ?? selectedRepoId;
+  const recentIds = useMemo(() => recentSessionsFor(recentTrail, rememberScope, recentProject, tasks),
+    [recentTrail, rememberScope, recentProject, tasks]);
+
+  // Only successful loading of an explicitly opened session counts. Polls,
+  // WSL/window switches, and cached tasks cannot invent a visit.
+  useEffect(() => {
+    if (rememberScope) setRecentTrail((trail) => pruneSessions(trail, rememberScope, tasks));
+  }, [rememberScope, tasks]);
+  useEffect(() => {
+    if (!recentIntent) return;
+    if (!rememberScope || recentIntent.scope !== rememberScope || recentIntent.id !== selectedTaskId) {
+      setRecentIntent(null);
+      return;
+    }
+    if (canRememberSession(recentIntent, rememberScope, selectedTask, transcriptSnapshot?.taskKey ?? null, true)) {
+      setRecentTrail((trail) => rememberSession(trail, recentIntent));
+      setRecentIntent(null);
+    }
+  }, [recentIntent, rememberScope, selectedTaskId, selectedTask, transcriptSnapshot]);
+
+  function navigateSession(id: string | null, knownRepo?: string) {
+    const repo = knownRepo ?? tasks.find((task) => task.id === id)?.repo;
+    setRecentIntent(rememberScope && id && repo ? {scope: rememberScope, repo, id} : null);
+    setSelectedTaskId(id);
+  }
+
   const composeKey = draftScope && selectedTask ? sessionDraftKey(draftScope, selectedTask) : null;
   const composer = sessionDrafts.read(composeKey);
   const draftAvailable = composeKey !== null;
@@ -223,7 +254,7 @@ export default function App() {
     if (!draftScope || !target || busy) return false;
     if (!sessionDrafts.placeHandoff(sessionDraftKey(draftScope, target), revision, text, append)) return false;
     setReviewNavigation(null);
-    setSelectedTaskId(targetId);
+    navigateSession(targetId, target.repo);
     return true;
   };
 
@@ -274,7 +305,7 @@ export default function App() {
           [outcome.id]: { text, error: String(failure.cause) },
         }));
       }
-      setSelectedTaskId(outcome.id);
+      navigateSession(outcome.id, selectedRepoId);
       setReviewOpen(true);
     });
     return created;
@@ -307,7 +338,7 @@ export default function App() {
 
   const openFromInbox = (taskId: string, destination: InboxDestination) => {
     setInboxOpen(false);
-    setSelectedTaskId(taskId);
+    navigateSession(taskId);
     if (destination !== 'conversation') {
       setReviewOpen(true);
       setReviewNavigation((previous) => ({
@@ -346,7 +377,7 @@ export default function App() {
       return;
     }
     setReviewNavigation(null);
-    setSelectedTaskId(choice.kind === 'task' ? choice.task.id : null);
+    navigateSession(choice.kind === 'task' ? choice.task.id : null);
   };
 
   const sidebarInboxProps = {
@@ -367,7 +398,7 @@ export default function App() {
         selectedTaskId={selectedTaskId}
         collapsed={sidebarCollapsed}
         onToggle={() => setSidebarCollapsed((value) => !value)}
-        onSelectTask={(id) => { setReviewNavigation(null); setSelectedTaskId(id); }}
+        onSelectTask={(id) => { setReviewNavigation(null); navigateSession(id); }}
         onOpenQuickSwitch={openQuickSwitch}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
@@ -418,7 +449,7 @@ export default function App() {
               onArchive={() =>
                 run(
                   () => api.archive(selectedTask.id),
-                  () => setSelectedTaskId(null),
+                  () => navigateSession(null),
                 )
               }
               onDecide={(request, choice) =>
@@ -486,6 +517,7 @@ export default function App() {
         tasks={tasks}
         repos={repos}
         returnFocus={quickSwitchReturnFocus.current}
+        recentIds={recentIds}
       />
 
       <TaskInbox

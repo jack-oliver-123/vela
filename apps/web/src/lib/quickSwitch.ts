@@ -11,7 +11,7 @@ export const quickTaskStates = {
 
 export type QuickSwitchChoice =
   | { kind: 'new' | 'inbox'; id: string; title: string }
-  | { kind: 'task'; id: string; title: string; task: Task; project: string; state: string };
+  | { kind: 'task'; id: string; title: string; task: Task; project: string; state: string; recentlyOpened?: boolean };
 
 const actions: QuickSwitchChoice[] = [
   { kind: 'new', id: 'new', title: '新建会话' },
@@ -23,16 +23,22 @@ export function quickSwitchChoices(
   repos: readonly Repository[],
   query: string,
   state: string,
+  recentIds: readonly string[] = [],
 ): QuickSwitchChoice[] {
   const search = query.normalize('NFKC').trim().toLowerCase();
   const scoped = state ? tasks.filter((task) => task.state === state) : tasks;
   const group = taskNavigation(scoped, repos, query, '');
   const names = new Map(repos.map((repo) => [repo.id, repo.name]));
+  // Recent navigation only changes unfiltered ordering within non-urgent work.
+  const rank = new Map((!state && !search ? recentIds : []).map((id, index) => [id, index]));
+  const ordinary = group.recent.sort((a, b) =>
+    (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
   return [
     ...(!state ? actions.filter((item) => !search || item.title.includes(search)) : []),
-    ...[...group.needsYou, ...group.running, ...group.recent].map((task): QuickSwitchChoice => ({
+    ...[...group.needsYou, ...group.running, ...ordinary].map((task): QuickSwitchChoice => ({
       kind: 'task', id: `task:${task.id}`, title: task.title, task,
       project: names.get(task.repo) ?? task.repo,
+      recentlyOpened: rank.has(task.id),
       state: quickTaskStates[task.state as keyof typeof quickTaskStates] ?? task.state,
     })),
   ];

@@ -53,3 +53,13 @@ it('opens from Ctrl or Command but not IME, editors, combinations, repeats, or h
     expect(isQuickSwitchShortcut({...ctrlK, ...patch}, false)).toBe(false);
   }
 });
+
+it('reorders only unfiltered ordinary tasks by visit and leaves busy or urgent work ahead', () => {
+  const all = [...tasks, task('first','b','READY_FOR_REVIEW','review/one'), task('last','b','READY_FOR_REVIEW','review/two')];
+  const initial = quickSwitchChoices(all, repos, '', '', ['last','first','t3','t1']);
+  expect(initial.map(({id}) => id)).toEqual(['new','inbox','task:t2','task:t1','task:last','task:first','task:t3']);
+  expect(initial.find(({id}) => id === 'task:last')).toMatchObject({recentlyOpened:true});
+  const activeFilter = quickSwitchChoices(all, repos, '', 'READY_FOR_REVIEW', ['last','first']);
+  expect(activeFilter.map(({id}) => id)).toEqual(['task:first','task:last']);
+  expect(activeFilter[1]).toMatchObject({recentlyOpened:false});
+});
