@@ -12,6 +12,7 @@ use std::{
 };
 
 mod model;
+mod observability;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -840,7 +841,8 @@ impl Turn<'_> {
         } else if let Some(command) = local {
             let content = if command == "status" {
                 let series = core.kernel_usage_series(task)?;
-                json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series)})
+                let tool_durations = observability::tool_durations(&*core.db()?, task)?;
+                json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series),"toolDurations":tool_durations})
             } else {
                 core.event(
                     task,
@@ -1010,11 +1012,18 @@ impl Turn<'_> {
             core.active_turn(self.task).as_deref() == Some(self.turn),
             "工具轮次已结束"
         );
-        let preview = match &result {
-            Ok(value) => value.to_string().chars().take(1000).collect::<String>(),
-            Err(error) => error.to_string(),
+        // `argsPreview` on tool.call is a single target scalar (path/task/
+        // title), never truncated, so it needs no truncated flag.
+        let (preview, preview_cut) = match &result {
+            Ok(value) => {
+                let serialized = value.to_string();
+                let cut = serialized.chars().count() > 1000;
+                (serialized.chars().take(1000).collect::<String>(), cut)
+            }
+            Err(error) => (error.to_string(), false),
         };
-        core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview}))?;
+        let truncated = observability::result_truncated(name, result.as_ref().ok(), preview_cut);
+        core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated}))?;
         result
     }
 
