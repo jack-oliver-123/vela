@@ -15,7 +15,7 @@
 
 - [x] 3.1 新增 Windows Named Pipe 服务端与客户端模块（管道名按 `VELA_HOME` 规范路径 SHA-256 前缀派生为 `\\.\pipe\vela-mcp-<16-hex>`，UTF-8 单行 JSON 帧，上限 1 MiB、超时 8s）
 - [x] 3.2 服务端启用 `first_pipe_instance(true)` 与 `reject_remote_clients(true)`，通过 `windows-sys` 读取当前进程 Token 用户 SID 构造 SDDL `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<USER_SID>)` 并用 RAII guard 释放 `LocalFree`；客户端启用 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，桌面端未运行时返回「请先启动 Vela 桌面端」
-- [x] 3.3 在 `apps/native/src/ui.rs` 持有 `Arc<Endpoint>` 的生命周期内启动/停止 Named Pipe 服务端（桌面审批卡本身复用既有事件流，零 UI 组件改动）
+- [x] 3.3 在 `apps/desktop/src/main.rs` 持有 `Arc<Endpoint>` 的生命周期内启动/停止 Named Pipe 服务端（桌面审批卡本身复用既有事件流，零 UI 组件改动）
 
 ## 4. `vela-mcp` 写工具、审计与内置 Skill
 
@@ -27,7 +27,7 @@
 
 - [x] 5.1 补充 `Core` 单元测试：覆盖 L3 `Deny` 无副作用透传、新建未运行任务（初始 `WORKING` 无 `active`）允许首轮派发、默认 `Ask` 异步返回、人工 `allow_once` / `allow_session` 自动派发且 `operator_policies` 未被改写、人工拒绝 / L3 重查拒绝 / 超时恢复为非 `WORKING` 空闲态（含新建任务落至 `READY_FOR_REVIEW`）、未唤醒或内存有 `active` 时直接拒绝
 - [x] 5.2 补充 `mcp_server` 与 Named Pipe 集成测试：覆盖默认只读拒绝 `prompt_send`、`--allow-write` 注册 7 工具、桌面端未运行时拒写但保留只读、Named Pipe 端到端转发、写入审计落库与审计失败阻断、更新后 `SKILL.md` 内容与覆盖保护
-- [x] 5.3 运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets`、`cargo test -p vela-core`、`cargo build --workspace`，并核验 `openspec validate v0-1-1007-mcp-prompt-send` 通过且无新增 Node / WebView2 / Chromium 运行依赖
+- [x] 5.3 运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets`、`cargo test -p vela-core`、`cargo build --workspace`，并核验 `openspec validate v0-1-1007-mcp-prompt-send` 通过且无新增 Node.js / Chromium 运行依赖
 
 ## 6. 本机实机验收（需人工介入）
 

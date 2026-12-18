@@ -48,7 +48,7 @@ rules:
     - 必须包含「未覆盖 / 未核验」段，逐条列出本版没做到的事，不得只写已交付内容。
     - 目标版本以 `ROADMAP.md` 与 `docs/roadmap/` 为准，不在 proposal 里另行分派版本范围。
   specs:
-    - 只把已核验的行为写成需求（来源为该版 roadmap 的 [x] 与 `docs/release/` 的「验证范围」）；未核验项留在 proposal 与版本缺口，不得写进 specs。
+    - 只把已核验的行为写成需求（来源为该版 roadmap 的 [x] 与发布验证记录）；未核验项留在 proposal 与版本缺口，不得写进 specs。
     - 每条需求至少一个场景，场景必须使用 4 个井号 `#### Scenario:` 与 WHEN/THEN。
     - 需求文本用 SHALL/MUST，避免 should/may。
   design:

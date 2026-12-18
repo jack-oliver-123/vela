@@ -6,7 +6,7 @@
 
 1. **与 `Vela.exe` 共存且零网络监听**：`Vela.exe` 运行时独占 `native.lock`（`crates/vela-core/src/lib.rs:258`），`vela-mcp` 不能调 `Core::open`，且 [agent-tool-surface/spec.md](../../specs/agent-tool-surface/spec.md) 明确禁止监听 TCP 或复用 `bridge.rs` 的 loopback TCP 通道。
 2. **策略与审批红线**：`Core::prompt` 目前本身不做策略检查，而 `Core::request_approval`（`lib.rs:1250`）目前仅面向运行中任务（要求 `active.get_mut(task)` 存在）。外部 `prompt_send` 必须经 `operator_policies`（L3 全局 `Deny` 优先且透传规则名与原因）与 `session_grants` 物理分表裁决，`Ask` 档回到人。
-3. **零 UI 改动复用既有审批卡**：`apps/native/src/ui.rs` 的审批卡完全由 `permission.request` 事件与 `task.state == "NEEDS_YOU"` 驱动，点击三选项直接调 `Endpoint::decide`（`ui.rs:1230`），无需改造桌面 UI 组件。
+3. **零 UI 改动复用既有审批卡**：`apps/web` 的审批卡完全由 `permission.request` 事件与 `task.state == "NEEDS_YOU"` 驱动，点击三选项直接调 `Endpoint::decide`，无需改造桌面 UI 组件。
 
 ```text
   [External Agent] <-- stdio (rmcp =3.13.0) --> [vela-mcp.exe]
