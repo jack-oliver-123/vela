@@ -2,7 +2,9 @@
 
 `ade-browser.cjs` 加载 Vela 的生产前端，操作真实 React 控件，并用固定应答替代 Tauri IPC。它不打开桌面窗口，不连接真实 Agent，不读取用户仓库。
 
-在有 Node.js 24 和 pnpm 11 的 Linux/macOS 环境，从仓库根目录执行：
+`CI / ade-headless` 在 Linux 上运行此套件；检查失败会使汇总检查失败，不使用账户或桌面会话。
+
+也可在有 Node.js 24 和 pnpm 11 的 Linux/macOS 环境，从仓库根目录执行：
 
 ```sh
 pnpm --dir apps/web install --frozen-lockfile

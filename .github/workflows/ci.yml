@@ -55,6 +55,32 @@ jobs:
           path: ubuntu.tar
           retention-days: 1
 
+  ade-headless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Build the production frontend
+        run: |
+          pnpm --dir apps/web install --frozen-lockfile
+          pnpm --dir apps/web build
+      - name: Exercise ADE flows in headless Chromium
+        run: |
+          tools="$RUNNER_TEMP/vela-ade-tests"
+          npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund playwright@1.59.1
+          "$tools/node_modules/.bin/playwright" install --with-deps chromium --only-shell
+          VELA_PLAYWRIGHT_MODULE="$tools/node_modules/playwright" node apps/web/tests/ade-browser.cjs
+
   native-windows:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -137,18 +163,19 @@ jobs:
 
   checks:
     if: always()
-    needs: [docs-links, native-linux, native-windows, wsl-smoke]
+    needs: [docs-links, native-linux, native-windows, ade-headless, wsl-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       DOCS_LINKS: ${{ needs.docs-links.result }}
       NATIVE_LINUX: ${{ needs.native-linux.result }}
       NATIVE_WINDOWS: ${{ needs.native-windows.result }}
+      ADE_HEADLESS: ${{ needs.ade-headless.result }}
       WSL_SMOKE: ${{ needs.wsl-smoke.result }}
     steps:
       - name: Verify required jobs
         run: |
-          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS"; do
+          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$ADE_HEADLESS"; do
             if [ "$result" != "success" ]; then
               echo "Required job failed: $result"
               exit 1
