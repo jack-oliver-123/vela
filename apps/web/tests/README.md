@@ -17,7 +17,8 @@ VELA_PLAYWRIGHT_MODULE="$TOOLS/node_modules/playwright" node apps/web/tests/ade-
 
 有现成的兼容 Chromium 时，可跳过浏览器下载，将 `VELA_CHROMIUM_EXECUTABLE` 指向其可执行文件。外置浏览器只接收测试生成的本地产物；这个入口不能代替 Windows Tauri、真实 Agent 或系统集成验证。
 
-任务依赖用例默认使用 IPC 测试替身。想让这一条用例通过真实 Rust 校验器（不启动 Tauri），先运行
+任务依赖和离线调度恢复演练默认使用 IPC 测试替身。想让两条用例通过真实 Rust（不启动 Tauri），先运行
 `cargo build --locked -p vela-core --example task_graph_headless`，再给浏览器命令设置
 `VELA_GRAPH_CHECKER="$PWD/target/debug/examples/task_graph_headless"`。CI 强制使用这个路径；
-规划器不会创建会话、启动任务子进程或修改工作树。
+恢复演练会把模拟状态写入独立临时 SQLite，关闭并重开后核对中断、依赖阻塞和独立任务状态。
+无论用哪条路径，规划和演练都不能创建会话、启动任务子进程或修改工作树。

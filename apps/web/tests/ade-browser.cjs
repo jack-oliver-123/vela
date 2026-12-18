@@ -62,6 +62,32 @@ async function main() {
       if (nodes[0].dependsOn.includes('task-2')) throw '任务依赖存在循环';
       return {layers:[['task-1','task-3'],['task-2']]};
     };
+    let delayedRecovery = null;
+    let failedRecovery = false;
+    const recoveryCommand = 'vela_preview_scheduler_recovery';
+    const statusRows = (...entries) => entries.map(([id, status]) => ({id,status}));
+    const expectedRecovery = {
+      interruptedNode: 'task-1',
+      beforeRestart: statusRows(['task-1','running'],['task-2','awaiting_dependencies'],['task-3','ready']),
+      afterRestart: statusRows(['task-1','unreconciled'],['task-2','blocked'],['task-3','ready']),
+      readyAfterRestart: ['task-3'],
+    };
+    const testRecovery = (nodes) => {
+      assert.deepEqual(nodes.map(({id, dependsOn}) => [id,dependsOn]), [
+        ['task-1',[]],['task-2',['task-1']],['task-3',[]],
+      ]);
+      if (!process.env.VELA_GRAPH_CHECKER) return expectedRecovery;
+      const result = JSON.parse(execFileSync(process.env.VELA_GRAPH_CHECKER, ['scheduler-recovery'], {
+        input: JSON.stringify(nodes), encoding: 'utf8', timeout: 5000,
+      }));
+      if (result.error) throw result.error;
+      assert.equal(result.preview.interruptedNode,expectedRecovery.interruptedNode);
+      assert.deepEqual(result.preview.readyAfterRestart,expectedRecovery.readyAfterRestart);
+      for (const when of ['beforeRestart','afterRestart']) {
+        assert.deepEqual([...result.preview[when]].sort((a,b) => a.id.localeCompare(b.id)),expectedRecovery[when]);
+      }
+      return result.preview;
+    };
     let rejectTaskList = false;
     let approvalDenied = false;
     let liveEngines = [...engines];
@@ -111,6 +137,14 @@ async function main() {
         case 'vela_preview_task_graph':
           if (holdGraphReply) { holdGraphReply = false; return oldGraphReply.promise.then(() => testGraph(args.nodes)); }
           return testGraph(args.nodes);
+        case recoveryCommand: {
+          if (failedRecovery) { failedRecovery = false; throw '演练测试：恢复失败'; }
+          if (!delayedRecovery) return testRecovery(args.nodes);
+          const reply = delayedRecovery;
+          delayedRecovery = null;
+          reply.requested.resolve();
+          return reply.resume.promise.then(() => testRecovery(args.nodes));
+        }
         case 'vela_preview_commit': return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
         case 'vela_diff':
           if (args.task==='t4' && changeInlineFixture) return diff.replace('unique-change-1','refreshed-unique');
@@ -202,7 +236,15 @@ async function main() {
       const listeners = new Map();
       let nextId = 0;
       window.__TAURI_INTERNALS__ = {
-        invoke: window.fixtureInvoke,
+        invoke: async (cmd, args) => {
+          try {
+            return await window.fixtureInvoke(cmd, args);
+          } finally {
+            if (cmd === 'vela_preview_scheduler_recovery') {
+              window.velaRecoveryFixtureReplies = (window.velaRecoveryFixtureReplies || 0) + 1;
+            }
+          }
+        },
         transformCallback: (handler) => { listeners.set(++nextId, handler); return nextId; },
       };
       window.velaRefreshFixture = () => listeners.forEach((handler) =>
@@ -638,6 +680,11 @@ async function main() {
     await graph.getByLabel('选择任务 2 的依赖').click();
     await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).check();
     assert(await copyGraph.isDisabled());
+    const recovery = graph.getByRole('button',{name:'演练调度恢复',exact:true});
+    const recoveryHeading = graph.getByRole('heading',{name:'离线调度恢复演练',exact:true});
+    assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true,'unverified drafts cannot rehearse');
+    assert.equal(await recoveryHeading.count(),0);
+    const graphReadOnlyStart = calls.length;
 
     holdGraphReply = true;
     await validateGraph.click();
@@ -649,6 +696,68 @@ async function main() {
     await layers.getByText('第 1 层 · 可并行安排',{exact:true}).waitFor();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     await layers.getByText('等待：实现仓库接口',{exact:true}).waitFor();
+
+    const beginDelayedRehearsal = async () => {
+      const completed = await page.evaluate(() => window.velaRecoveryFixtureReplies || 0);
+      const reply = {requested:Promise.withResolvers(),resume:Promise.withResolvers()};
+      delayedRecovery = reply;
+      await recovery.click();
+      await reply.requested.promise;
+      return async () => {
+        reply.resume.resolve();
+        await page.waitForFunction((n) => window.velaRecoveryFixtureReplies > n,completed);
+        // Allow the IPC Promise continuation and the following React commit to run.
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      };
+    };
+    const replyAfterEdit = await beginDelayedRehearsal();
+    await graphRole(1).fill('实现者（改稿）');
+    await replyAfterEdit();
+    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true);
+    await graphRole(1).fill('实现者');
+    await validateGraph.click();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+
+    failedRecovery = true;
+    await recovery.click();
+    await graph.getByRole('alert').filter({hasText:/演练测试：恢复失败/}).waitFor();
+    assert.equal(await recoveryHeading.count(),0);
+    await recovery.click();
+    await recoveryHeading.waitFor();
+    await graph.getByText('待对账（模拟）',{exact:true}).waitFor();
+    await graph.getByText(/不会启动 Agent 或真实任务/).waitFor();
+    const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
+    const originalProject = await projectSelector.inputValue();
+    const otherProject = originalProject === 'a' ? 'b' : 'a';
+    const replyAfterSwitch = await beginDelayedRehearsal();
+    await graph.getByRole('button',{name:'保存本地草稿',exact:true}).click();
+    await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    await projectSelector.selectOption(otherProject);
+    await openGraph();
+    await replyAfterSwitch();
+    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await graphTitle(1).inputValue(),'');
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    await projectSelector.selectOption(originalProject);
+    await openGraph();
+    assert.equal(await graphTitle(1).inputValue(),'实现仓库接口');
+    assert.equal(await recoveryHeading.count(),0);
+    await validateGraph.click();
+    await layers.getByText('第 2 层',{exact:true}).waitFor();
+    const readOnlyCommands = new Set([
+      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
+      'vela_memory','vela_policies','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
+      recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
+    ]);
+    assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
+      'the rehearsal does not create a task/worktree, prompt an agent, or otherwise mutate Vela state');
+    console.log('PASS offline recovery rehearsal uses ' + (process.env.VELA_GRAPH_CHECKER?'real Rust/SQLite':'IPC fixture')
+      + ', handles errors, ignores stale results, isolates projects and sends no mutation IPC');
+
     await copyGraph.click();
     await graph.getByText('已复制校验后的计划。',{exact:true}).waitFor();
     assert.match(clipboard,/接口验收/);
