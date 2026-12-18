@@ -43,6 +43,7 @@ async function main() {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let liveTasks = [...tasks];
+    let checkpointFixture = null;
     let lifecycleReply = null;
     let lifecycleTaskRead = null;
     let alphaQueueEvents = null;
@@ -177,8 +178,44 @@ async function main() {
           reply.requested.resolve();
           return reply.resume.promise.then(() => testRecovery(args.nodes));
         }
-        case 'vela_preview_commit': return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
+        case 'vela_preview_commit': {
+          if (!checkpointFixture || args.task !== 't4') return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
+          const next = checkpointFixture.previews.shift();
+          assert(next,'unexpected t4 commit preview');
+          if (next.wait) {
+            next.wait.requested.resolve();
+            return next.wait.release.promise.then(() => next.value);
+          }
+          return next.value;
+        }
+        case 'vela_checkpoint': {
+          assert(checkpointFixture && args.task === 't4');
+          if (!args.restore) {
+            checkpointFixture.working = checkpointFixture.afterCreate;
+            return 'checkpoint-created';
+          }
+          if (checkpointFixture.rejectRestore) {
+            checkpointFixture.rejectRestore = false;
+            throw new Error('fixture: 检查点恢复被拒绝');
+          }
+          checkpointFixture.working = checkpointFixture.afterRestore;
+          return 'checkpoint-restored';
+        }
+        case 'vela_commit': {
+          assert(checkpointFixture);
+          assert.deepEqual(args,{preview:checkpointFixture.freshPreview,message:'验收提交草稿'});
+          checkpointFixture.working = '';
+          return 'f'.repeat(40);
+        }
         case 'vela_diff':
+          if (args.task==='t4' && checkpointFixture) {
+            const held = checkpointFixture.holdDiff;
+            const value = checkpointFixture.working;
+            if (!held) return value;
+            checkpointFixture.holdDiff = null;
+            held.requested.resolve();
+            return held.release.promise.then(() => value);
+          }
           if (args.task==='t4' && changeInlineFixture) return diff.replace('unique-change-1','refreshed-unique');
           if (args.task === 't2' && betaDiffRace) {
             return ++betaRaceCalls === 1 ? staleBetaDiff.promise : diff.replace('unique-change-1', 'latest-diff');
@@ -296,6 +333,9 @@ async function main() {
             }
             if (cmd === 'vela_events' && args.task === 't1') {
               window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
+            }
+            if (cmd === 'vela_preview_commit' && args.task === 't4') {
+              window.velaCheckpointPreviewReplies = (window.velaCheckpointPreviewReplies || 0) + 1;
             }
             if (cmd === 'vela_sleep' || cmd === 'vela_wake') {
               window.velaLifecycleReplies = (window.velaLifecycleReplies || 0) + 1;
@@ -1451,6 +1491,109 @@ async function main() {
       assert.deepEqual(calls.slice(lifecycleStart).filter(([cmd]) =>
         ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
       console.log('PASS sleep and wake wait for refreshed state, preserve state on refusal, suppress duplicates, and isolate late operation errors');
+    }
+    {
+      const makeDiff = (marker) => diff.replace('unique-change-1',marker);
+      const makePreview = (sha,marker) => ({task:'t4',diff:makeDiff(marker),head:sha.repeat(40),tree:'c'.repeat(40)});
+      const oldPreview = makePreview('a','stale-commit-snapshot');
+      const freshPreview = makePreview('b','fresh-commit-snapshot');
+      checkpointFixture = {
+        working:makeDiff('working-before-checkpoint'),
+        afterCreate:makeDiff('working-after-checkpoint'),
+        afterRestore:makeDiff('working-from-checkpoint'),
+        previews:[{value:oldPreview},{value:freshPreview}],
+        freshPreview,holdDiff:null,rejectRestore:false,
+      };
+      const checkpointStart = calls.length;
+      const operations = () => calls.slice(checkpointStart).filter(([cmd])=>['vela_checkpoint','vela_commit'].includes(cmd));
+      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
+      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
+      const openPreview = reviewPanel.getByRole('button',{name:'预览提交',exact:true});
+      const commit = reviewPanel.getByRole('button',{name:'提交',exact:true});
+      const commitDraft = reviewPanel.getByPlaceholder('提交说明');
+      const refreshDiff = reviewPanel.getByTitle('刷新 Diff',{exact:true});
+      const line = (text) => reviewPanel.getByText('+'+text,{exact:true});
+      const barrier = () => ({requested:Promise.withResolvers(),release:Promise.withResolvers()});
+      const waitRequested = (gate) => Promise.race([
+        gate.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('expected review IPC did not arrive'); }),
+      ]);
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      await line('working-before-checkpoint').waitFor();
+      await openPreview.click();
+      await line('stale-commit-snapshot').waitFor();
+      await commitDraft.fill('验收提交草稿');
+
+      const heldDiff = barrier();
+      checkpointFixture.holdDiff = heldDiff;
+      await refreshDiff.click();
+      await waitRequested(heldDiff);
+      assert.equal(await commit.count(),0,'manual Diff refresh must immediately drop a rendered commit preview');
+      assert.equal(await line('stale-commit-snapshot').count(),0);
+      assert.deepEqual(operations(),[]);
+      heldDiff.release.resolve();
+      await line('working-before-checkpoint').waitFor();
+      assert.equal(await commit.count(),0);
+      const createPoint = reviewPanel.getByRole('button',{name:'创建检查点',exact:true});
+      const restorePoint = reviewPanel.getByRole('button',{name:'回退',exact:true});
+      await createPoint.click();
+      await line('working-after-checkpoint').waitFor();
+      assert.deepEqual(operations(),[['vela_checkpoint',{task:'t4',restore:false}]]);
+      async function confirmRestore(accept) {
+        const dialog = Promise.withResolvers();
+        page.once('dialog', async (surface) => {
+          dialog.resolve({type:surface.type(),message:surface.message()});
+          await (accept ? surface.accept() : surface.dismiss());
+        });
+        await restorePoint.click();
+        const confirm = await dialog.promise;
+        assert.equal(confirm.type,'confirm');
+        assert.match(confirm.message,/回退到最近检查点.*当前未提交改动会被覆盖/);
+      }
+
+      await confirmRestore(false);
+      assert.deepEqual(operations(),[['vela_checkpoint',{task:'t4',restore:false}]]);
+      assert(await line('working-after-checkpoint').isVisible());
+
+      checkpointFixture.rejectRestore = true;
+      await confirmRestore(true);
+      await page.getByText(/fixture: 检查点恢复被拒绝/).waitFor();
+      assert(await line('working-after-checkpoint').isVisible());
+      assert.equal(await line('working-from-checkpoint').count(),0);
+
+      await confirmRestore(true);
+      await line('working-from-checkpoint').waitFor();
+      assert.deepEqual(operations(),[
+        ['vela_checkpoint',{task:'t4',restore:false}],
+        ['vela_checkpoint',{task:'t4',restore:true}],
+        ['vela_checkpoint',{task:'t4',restore:true}],
+      ]);
+      await openPreview.click();
+      await line('fresh-commit-snapshot').waitFor();
+      assert.equal(operations().length,3,'fresh preview itself cannot submit');
+      if (await commitDraft.inputValue() === '') await commitDraft.fill('验收提交草稿');
+      await commit.click();
+      await reviewPanel.getByText('当前没有未提交改动。',{exact:true}).waitFor();
+      assert.deepEqual(operations().at(-1),['vela_commit',{preview:freshPreview,message:'验收提交草稿'}]);
+
+      const latePreview = barrier();
+      checkpointFixture.previews.push({value:makePreview('d','late-t4-commit-snapshot'),wait:latePreview});
+      const replyCount = await page.evaluate(() => window.velaCheckpointPreviewReplies || 0);
+      await openPreview.click();
+      await waitRequested(latePreview);
+      await targetHandoff.click();
+      await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+      await reviewTab.click();
+      latePreview.release.resolve();
+      await page.waitForFunction((n) => window.velaCheckpointPreviewReplies > n,replyCount);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await commit.count(),0);
+      assert.equal(await line('late-t4-commit-snapshot').count(),0);
+      assert.equal(operations().length,4);
+      assert.deepEqual(calls.slice(checkpointStart).filter(([cmd]) => ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
+      console.log('PASS Diff refresh revokes stale commits, checkpoint restore requires confirmation, and stale previews never cross tasks');
     }
     assert.deepEqual(errors, []);
   } finally {
