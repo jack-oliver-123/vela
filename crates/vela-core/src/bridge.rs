@@ -238,6 +238,9 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
             }
             Err(error) => return Err(error.into()),
         };
+        // Winsock inherits the listener's nonblocking mode. Framed reads
+        // must wait for the peer, subject to the handshake timeout.
+        stream.set_nonblocking(false)?;
         let mut channel = Channel::new(stream, key)?;
         let remaining = HANDSHAKE.saturating_sub(start.elapsed());
         ensure!(!remaining.is_zero(), "WSL 连接超时");
