@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   GitCommitHorizontal,
@@ -11,7 +11,7 @@ import {
 import { api } from '../lib/api';
 import type { CommitPreview, EvidenceEntry, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
-import { parseDiff } from '../lib/transcript';
+import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -26,43 +26,81 @@ interface ReviewViewProps {
 
 function DiffView({ diff }: { diff: string }) {
   const [expanded, setExpanded] = useState(false);
-  const lines = useMemo(() => parseDiff(diff), [diff]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const { files, lines: allLines } = useMemo(() => groupReviewDiff(diff), [diff]);
+  const filtered = filterReviewFiles(files, query);
+  const active = files.find((file) => file.path === selected);
+  const lines = active?.lines ?? allLines;
+
+  function selectFile(path: string | null) {
+    setSelected(path);
+    setExpanded(false);
+  }
   const visible = lines.length > 2000 && !expanded ? lines.slice(0, 400) : lines;
   return (
-    <div className="scrollbar-thin min-h-0 flex-1 overflow-auto rounded-[var(--radius-md)] border border-border bg-card">
-      {diff.trim() === '' ? (
-        <div className="p-6 text-center text-xs text-muted-foreground">当前没有未提交改动。</div>
-      ) : (
-        <div className="min-w-max py-1 font-mono text-[11px] leading-[1.65]">
-          {visible.map((line, index) => (
-            <div
-              key={index}
-              className={cn(
-                'flex whitespace-pre',
-                line.kind === '+' && 'bg-[#edf7f0] text-[#24613f]',
-                line.kind === '-' && 'bg-[#fbeeed] text-[#8f2f28]',
-                line.kind === '@' && 'bg-info-soft text-info',
-                line.kind === 'file' && 'border-t border-border bg-subtle py-0.5 text-muted-foreground first:border-t-0',
-              )}
-            >
-              <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
-                {line.old ?? ''}
-              </span>
-              <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
-                {line.new ?? ''}
-              </span>
-              <span className="pr-4">{line.text}</span>
-            </div>
-          ))}
-          {lines.length > 2000 && !expanded && (
-            <div className="border-t border-border p-2 text-center">
-              <Button size="sm" variant="secondary" onClick={() => setExpanded(true)}>
-                展开全部 {lines.length} 行
-              </Button>
-            </div>
-          )}
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {files.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            aria-label="筛选改动文件"
+            placeholder="筛选改动文件"
+            className="w-44"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          <select
+            aria-label="跳转到改动文件"
+            className="h-8 min-w-0 max-w-full rounded-md border border-border bg-card px-2 text-xs"
+            value={active ? String(active.id) : ''}
+            onChange={(event) => selectFile(event.target.value === ''
+              ? null
+              : files[Number(event.target.value)]?.path ?? null)}
+          >
+            <option value="">全部文件（{files.length}）</option>
+            {active && !filtered.includes(active) && (
+              <option value={active.id}>{active.path}（当前）</option>
+            )}
+            {filtered.map((file) => <option key={file.id} value={file.id}>{file.path}</option>)}
+          </select>
+          {filtered.length === 0 && <span role="status" className="text-xs text-muted-foreground">没有匹配的文件</span>}
         </div>
       )}
+      <div key={active?.id ?? 'all'} className="scrollbar-thin min-h-0 flex-1 overflow-auto rounded-[var(--radius-md)] border border-border bg-card">
+        {diff.trim() === '' ? (
+          <div className="p-6 text-center text-xs text-muted-foreground">当前没有未提交改动。</div>
+        ) : (
+          <div className="min-w-max py-1 font-mono text-[11px] leading-[1.65]">
+            {visible.map((line, index) => (
+              <div
+                key={index}
+                className={cn(
+                  'flex whitespace-pre',
+                  line.kind === '+' && 'bg-[#edf7f0] text-[#24613f]',
+                  line.kind === '-' && 'bg-[#fbeeed] text-[#8f2f28]',
+                  line.kind === '@' && 'bg-info-soft text-info',
+                  line.kind === 'file' && 'border-t border-border bg-subtle py-0.5 text-muted-foreground first:border-t-0',
+                )}
+              >
+                <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
+                  {line.old ?? ''}
+                </span>
+                <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
+                  {line.new ?? ''}
+                </span>
+                <span className="pr-4">{line.text}</span>
+              </div>
+            ))}
+            {lines.length > 2000 && !expanded && (
+              <div className="border-t border-border p-2 text-center">
+                <Button size="sm" variant="secondary" onClick={() => setExpanded(true)}>
+                  展开全部 {lines.length} 行
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -80,11 +118,17 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
   const [terminalText, setTerminalText] = useState('');
   const [terminalInput, setTerminalInput] = useState('');
 
+  const diffRequest = useRef(new LatestReviewRequest());
+  const previewRequest = useRef(new LatestReviewRequest());
+
   const loadDiff = useCallback(async () => {
+    const isCurrent = diffRequest.current.begin();
+    previewRequest.current.invalidate();
     try {
-      setDiff(await api.diff(task.id));
+      const nextDiff = await api.diff(task.id);
+      if (isCurrent()) setDiff(nextDiff);
     } catch (error) {
-      onError(String(error));
+      if (isCurrent()) onError(String(error));
     }
   }, [task.id, onError]);
 
@@ -95,6 +139,12 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
     setEvidenceKey('');
     setTerminalOpen(task.terminal_open);
     loadDiff();
+    const pendingDiff = diffRequest.current;
+    const pendingPreview = previewRequest.current;
+    return () => {
+      pendingDiff.invalidate();
+      pendingPreview.invalidate();
+    };
   }, [task.id, transcript.diffSeq, task.terminal_open, loadDiff]);
 
   useEffect(() => {
@@ -173,7 +223,13 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
                 disabled={busy}
                 onClick={() =>
                   run(async () => {
-                    setPreview(await api.previewCommit(task.id));
+                    const isCurrent = previewRequest.current.begin();
+                    try {
+                      const nextPreview = await api.previewCommit(task.id);
+                      if (isCurrent() && nextPreview.task === task.id) setPreview(nextPreview);
+                    } catch (error) {
+                      if (isCurrent()) throw error;
+                    }
                   })
                 }
               >
@@ -244,7 +300,7 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
                 </Button>
               </div>
             )}
-            <DiffView diff={preview?.diff ?? diff} />
+            <DiffView key={`${task.id}:${preview ? "preview" : "working"}`} diff={preview?.diff ?? diff} />
           </TabsContent>
           <TabsContent value="verify" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
             <div className="flex items-center gap-2">
