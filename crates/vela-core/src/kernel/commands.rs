@@ -73,7 +73,8 @@ pub fn command(text: &str) -> Option<&'static str> {
         .map(|spec| spec.name)
 }
 
-/// `/skills`：列出技能目录（`~/.vela/skills`）下的条目名；目录不存在即空态。
+/// `/skills`：列出技能目录（`~/.vela/skills`）下含 `SKILL.md` 的技能名，
+/// 最多 100 条；目录不存在即空态。只报告名称，不读技能内容。
 pub fn skills(dir: &Path) -> Result<Value> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -84,9 +85,13 @@ pub fn skills(dir: &Path) -> Result<Value> {
     };
     let mut names = Vec::new();
     for entry in entries {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
+        let entry = entry?;
+        if entry.path().join("SKILL.md").is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
     }
     names.sort();
+    names.truncate(100);
     Ok(json!({"skills": names}))
 }
 
@@ -109,12 +114,22 @@ pub fn agents(engines: &[crate::Engine]) -> Value {
     })
 }
 
-/// `/memory`：报告记忆开关与个人 / 项目索引是否存在。
-pub fn memory(enabled: bool, personal_index: bool, project_index: bool) -> Value {
+/// `/memory`：报告记忆开关，以及个人 / 项目索引的位置与条目数
+/// （条目数 = 索引非空行数，位置为相对 `~/.vela` 的路径）。
+/// 参数为 `(位置, 索引内容)`，内容本身不回显。
+pub fn memory(enabled: bool, personal: (&str, &str), project: (&str, &str)) -> Value {
+    let entries = |content: &str| {
+        content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    };
     json!({
         "enabled": enabled,
-        "personalIndex": personal_index,
-        "projectIndex": project_index,
+        "personalEntries": entries(personal.1),
+        "personalLocation": personal.0,
+        "projectEntries": entries(project.1),
+        "projectLocation": project.0,
     })
 }
 
@@ -183,12 +198,28 @@ mod tests {
     }
 
     #[test]
-    fn skills_lists_entries_sorted() {
+    fn skills_lists_only_skill_md_dirs_sorted_and_capped() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("skills");
-        fs::create_dir_all(dir.join("beta")).unwrap();
-        fs::create_dir_all(dir.join("alpha")).unwrap();
+        for name in ["beta", "alpha"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("SKILL.md"), "# skill\n").unwrap();
+        }
+        // 无 SKILL.md 的目录与普通文件不算技能。
+        fs::create_dir_all(dir.join("empty-dir")).unwrap();
+        fs::write(dir.join("stray.txt"), "stray\n").unwrap();
         assert_eq!(skills(&dir).unwrap(), json!({"skills": ["alpha", "beta"]}));
+
+        for index in 0..101 {
+            let name = format!("skill-{index:03}");
+            fs::create_dir_all(dir.join(&name)).unwrap();
+            fs::write(dir.join(&name).join("SKILL.md"), "# skill\n").unwrap();
+        }
+        let listed = skills(&dir).unwrap();
+        let names = listed["skills"].as_array().unwrap();
+        assert_eq!(names.len(), 100);
+        assert_eq!(names[0], "alpha");
+        assert_eq!(names[99], "skill-097");
     }
 
     #[test]
@@ -225,15 +256,177 @@ mod tests {
         );
     }
 
+    /// 发送一条 prompt 并等轮次结束，返回该轮 agent / system 文本。
+    fn prompt_text(
+        core: &std::sync::Arc<crate::Core>,
+        task: &str,
+        text: &str,
+    ) -> Result<(String, String)> {
+        let cursor = core
+            .events(task, 0)?
+            .last()
+            .map(|event| event.seq)
+            .unwrap_or(0);
+        core.prompt(task, text)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while core.task(task)?.state != "READY_FOR_REVIEW" {
+            assert!(std::time::Instant::now() < deadline, "{text} 轮次未结束");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut agent = String::new();
+        let mut system = String::new();
+        for event in core.events(task, cursor)? {
+            if event.kind != "message.delta" {
+                continue;
+            }
+            let chunk = event.data["chunk"].as_str().unwrap_or_default();
+            match event.data["role"].as_str() {
+                Some("agent") => agent.push_str(chunk),
+                Some("system") => system.push_str(chunk),
+                _ => {}
+            }
+        }
+        Ok((agent, system))
+    }
+
+    fn prompt_json(core: &std::sync::Arc<crate::Core>, task: &str, text: &str) -> Result<Value> {
+        let (agent, system) = prompt_text(core, task, text)?;
+        assert!(system.is_empty(), "{text} 不应中断：{system}");
+        assert!(!agent.trim().contains('\n'), "{text} 应为一行：{agent}");
+        let name = text.trim_start_matches('/');
+        Ok(serde_json::from_str(
+            agent
+                .strip_prefix(&format!("{name} "))
+                .unwrap_or_else(|| panic!("{text} 输出形态异常：{agent}")),
+        )?)
+    }
+
+    /// 接线层：曾信任仓库配置变更后，只读诊断命令仍可达且报告 trusted:false；
+    /// /mcp 仍被信任校验挡住。覆盖路径、哈希比较与参数顺序。
     #[test]
-    fn memory_states() {
+    fn prompt_commands_stay_reachable_after_trusted_config_changes() -> Result<()> {
+        use anyhow::Context as _;
+        let repo = tempfile::tempdir()?;
+        let hook = repo.path().join(".vela/hooks/PreTaskExec");
+        fs::create_dir_all(hook.parent().unwrap())?;
+        fs::write(&hook, "echo secret-hook-command\n")?;
+
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join("skills/alpha"))?;
+        fs::write(home.path().join("skills/alpha/SKILL.md"), "# alpha\n")?;
+        fs::create_dir_all(home.path().join("skills/empty-dir"))?;
+        fs::write(home.path().join("skills/stray.txt"), "stray\n")?;
+        let core = crate::Core::open(home.path().to_owned())?;
+        // 直接落仓库 / 任务 / 会话行：命令路径不调用 Git，而 Linux 下 Git
+        // 经原生 helper 执行，单测环境没有该 helper。信任与 prompt 走真实路径。
+        let repo_id = "repo-commands";
+        let task = "task-commands";
+        let root = repo.path().to_string_lossy().into_owned();
+        core.db()?.execute(
+            "INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at)
+             VALUES(?1,'repo',?2,?3,'HEAD',0)",
+            (
+                repo_id,
+                &root,
+                if cfg!(windows) { "windows" } else { "wsl" },
+            ),
+        )
+        .context("seed repository")?;
+        core.db()?.execute(
+            "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,
+             branch_name,base_ref,worktree_path,owns_worktree,slot,ports_json,state,
+             created_at,updated_at)
+             VALUES(?1,?2,'vela','local','workspaceWrite',?3,'命令','main','HEAD',?4,
+             0,0,'{}','READY_FOR_REVIEW',0,0)",
+            (task, repo_id, crate::kernel::ENGINE_ID, &root),
+        )
+        .context("seed task")?;
+        core.db()?.execute(
+            "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES(?1,?2,?3,0)",
+            (format!("session-{task}"), task, crate::kernel::ENGINE_ID),
+        )
+        .context("seed session")?;
+        core.trust(repo_id, &core.preview(repo_id)?.0).context("trust")?;
+        core.set_memory(task, true).context("set_memory")?;
+        core.save_memory(task, false, "", "个人甲\n个人乙\n")?;
+        core.save_memory(task, true, "", "项目丙\n")?;
+
+        // 信任有效时哈希比较为真。
         assert_eq!(
-            memory(false, false, false),
-            json!({"enabled": false, "personalIndex": false, "projectIndex": false})
+            prompt_json(&core, task, "/hooks")?,
+            json!({"PreTaskExec": true, "PostTaskExec": false, "trusted": true})
+        );
+
+        // 配置变更使已存哈希失效：诊断命令必须仍可达并报告 trusted:false。
+        fs::write(&hook, "echo changed-secret-hook\n")?;
+        assert_eq!(
+            prompt_json(&core, task, "/hooks")?,
+            json!({"PreTaskExec": true, "PostTaskExec": false, "trusted": false})
         );
         assert_eq!(
-            memory(true, true, false),
-            json!({"enabled": true, "personalIndex": true, "projectIndex": false})
+            prompt_json(&core, task, "/skills")?,
+            json!({"skills": ["alpha"]})
+        );
+        assert_eq!(
+            prompt_json(&core, task, "/memory")?,
+            json!({
+                "enabled": true,
+                "personalEntries": 2,
+                "personalLocation": "memory/INDEX.md",
+                "projectEntries": 1,
+                "projectLocation": format!("projects/{repo_id}/memory/INDEX.md"),
+            })
+        );
+        let status = prompt_json(&core, task, "/status")?;
+        assert_eq!(status["engine"], crate::kernel::ENGINE_ID);
+        assert_eq!(status["tools"], crate::kernel::tools().len());
+
+        // /mcp 会执行工具，信任校验不得被诊断路径放宽。
+        let (agent, system) = prompt_text(&core, task, "/mcp")?;
+        assert!(agent.is_empty(), "/mcp 不应在未信任时返回结果：{agent}");
+        assert!(
+            system.contains("仓库未信任或配置已变更"),
+            "/mcp 应被信任校验挡住：{system}"
+        );
+
+        // 钩子命令原文不得出现在任何事件文本中。
+        for event in core.events(task, 0)? {
+            let text = event.data.to_string();
+            assert!(!text.contains("secret-hook"), "钩子命令泄漏：{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn memory_states() {
+        // 空态仍是一行 JSON，计数为 0、位置照常报告。
+        assert_eq!(
+            memory(
+                false,
+                ("memory/INDEX.md", ""),
+                ("projects/repo-1/memory/INDEX.md", "  \n\n"),
+            ),
+            json!({
+                "enabled": false,
+                "personalEntries": 0,
+                "personalLocation": "memory/INDEX.md",
+                "projectEntries": 0,
+                "projectLocation": "projects/repo-1/memory/INDEX.md",
+            })
+        );
+        assert_eq!(
+            memory(
+                true,
+                ("memory/INDEX.md", "甲\n\n乙\n"),
+                ("projects/repo-1/memory/INDEX.md", "丙\n"),
+            ),
+            json!({
+                "enabled": true,
+                "personalEntries": 2,
+                "personalLocation": "memory/INDEX.md",
+                "projectEntries": 1,
+                "projectLocation": "projects/repo-1/memory/INDEX.md",
+            })
         );
     }
 }

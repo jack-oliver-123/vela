@@ -826,7 +826,16 @@ impl Turn<'_> {
             "轮次已结束"
         );
         let repo = core.repo(&core.task(task)?.repo)?;
-        let tools = tools_for(core, &repo)?;
+        let local = command(text);
+        let tools = match tools_for(core, &repo) {
+            Ok(tools) => tools,
+            // 本地命令不执行仓库配置中的任何命令（钩子 / MCP / verify 均不触发），
+            // 配置变更使信任哈希失效时仍须可达，否则 /hooks 恰在最需要诊断时
+            // 被挡住；此时只用基础工具表，不含 mcp_call。/mcp 会执行工具，
+            // 不在此列，仍由 tools_for 与 local_mcp 的信任校验把关。
+            Err(_) if local.is_some_and(|name| name != "mcp") => tools(),
+            Err(error) => return Err(error),
+        };
         let dynamic = dynamic_context(core, task)?;
         let (mut messages, history_len, prefix_len) =
             self.request_messages(&tools, text, Some(&dynamic))?;
@@ -834,7 +843,6 @@ impl Turn<'_> {
             input: estimate_messages(&messages),
             ..Default::default()
         };
-        let local = command(text);
         core.event(task, "kernel.context", json!({"turnId":turn,"messages":messages.len(),"history":history_len,"mode":if local.is_some() {"command"} else if model.is_some() {"model"} else {"local"},"tools":tools.iter().map(|tool|&tool.name).collect::<Vec<_>>() }))?;
         let answer = if local == Some("mcp") {
             self.local_mcp(text, &repo.id)?
@@ -860,8 +868,8 @@ impl Turn<'_> {
                 "agents" => commands::agents(&core.engines()?),
                 "memory" => commands::memory(
                     core.memory_enabled(task)?,
-                    !core.memory(task, false)?.trim().is_empty(),
-                    !core.memory(task, true)?.trim().is_empty(),
+                    (&core.memory_location(task, false)?, &core.memory(task, false)?),
+                    (&core.memory_location(task, true)?, &core.memory(task, true)?),
                 ),
                 _ => bail!("未知命令：{command}"),
             };
@@ -936,7 +944,8 @@ impl Turn<'_> {
                 result.to_string().chars().take(500).collect::<String>()
             )
         } else {
-            "未配置模型。可使用本地文件工具、/status 或 /compact。".into()
+            "未配置模型。可使用本地文件工具、/status、/compact、/skills、/hooks、/agents 或 /memory。"
+                .into()
         };
         self.chunk(&answer)?;
         budget.output = estimate_tokens(&answer);
