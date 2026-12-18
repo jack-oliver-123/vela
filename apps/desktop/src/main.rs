@@ -566,6 +566,24 @@ async fn vela_terminal_open(
 }
 
 #[tauri::command]
+async fn vela_terminal_resize(
+    app: AppHandle,
+    task: String,
+    rows: u16,
+    cols: u16,
+) -> std::result::Result<(), String> {
+    #[cfg(windows)]
+    {
+        terminal_call(&app, move |core| core.terminal_resize(&task, rows, cols)).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, task, rows, cols);
+        Err("当前平台不支持 Windows 终端".into())
+    }
+}
+
+#[tauri::command]
 async fn vela_terminal_write(
     app: AppHandle,
     task: String,
@@ -832,6 +850,7 @@ fn main() {
             vela_connect_wsl,
             vela_use_local,
             vela_terminal_open,
+            vela_terminal_resize,
             vela_terminal_write,
             vela_terminal_snapshot,
             vela_terminal_frame,

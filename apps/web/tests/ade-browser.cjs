@@ -248,6 +248,7 @@ async function main() {
           throw '未找到公开记录；请确认链接和仓库可见性。';
         case 'vela_terminal_open': terminalTask = args.task; terminalFrame = 0; return 123;
         case 'vela_terminal_close': terminalTask = null; return true;
+        case 'vela_terminal_resize': return null;
         case 'vela_terminal_write': return null;
         case 'vela_terminal_frame':
           if (useLegacyTerminal) throw 'Command vela_terminal_frame not found';
@@ -654,6 +655,9 @@ async function main() {
     for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 9; i++) await delay(20);
     await paste('first\nsecond');
     await page.getByText('终端不会直接粘贴多行内容，请逐行粘贴。',{exact:true}).waitFor();
+    for (let i=0; i<40 && !calls.some(([cmd]) => cmd==='vela_terminal_resize'); i++) await delay(50);
+    assert(calls.some(([cmd,args]) => cmd==='vela_terminal_resize' && args.task==='t3'
+      && args.rows >= 2 && args.cols >= 2));
     const styledFrame = page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true});
     await styledFrame.waitFor();
     assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).color),'rgb(12, 34, 56)');
@@ -1319,7 +1323,7 @@ async function main() {
       const mruReads = new Set([
         'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
         'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
-        'vela_memory','vela_policies','vela_terminal_frame','vela_terminal_snapshot',
+        'vela_memory','vela_policies','vela_terminal_resize','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
       ]);
       assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);

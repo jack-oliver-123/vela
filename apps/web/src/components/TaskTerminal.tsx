@@ -16,6 +16,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   const [readError, setReadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
+  const viewport = useRef<HTMLPreElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const writeLane = useRef<Promise<void>>(Promise.resolve());
@@ -71,6 +72,46 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     };
   }, [open, taskId]);
 
+  useEffect(() => {
+    const element = viewport.current;
+    if (!open || !element) return;
+    let timer = 0;
+    let stopped = false;
+    let running = false;
+    let previous = '';
+    let pending = false;
+    const resize = async () => {
+      if (running || stopped) { pending = !stopped; return; }
+      const style = getComputedStyle(element);
+      const width = element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const height = element.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      if (width <= 0 || height <= 0) return;
+      const context = document.createElement('canvas').getContext('2d');
+      if (!context) return;
+      context.font = `${style.fontSize} ${style.fontFamily}`;
+      const cell = context.measureText('M').width;
+      const line = parseFloat(style.lineHeight);
+      if (!cell || !line) return;
+      const rows = Math.min(200, Math.max(2, Math.floor(height / line)));
+      const cols = Math.min(300, Math.max(2, Math.floor(width / cell)));
+      if (previous === `${rows}:${cols}`) return;
+      previous = `${rows}:${cols}`;
+      running = true;
+      try { await api.terminalResize(taskId, rows, cols); }
+      catch (error) { if (!stopped) setActionError(String(error)); }
+      finally {
+        running = false;
+        if (pending && !stopped) { pending = false; void resize(); }
+      }
+    };
+    const observer = new ResizeObserver(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { void resize(); }, 120);
+    });
+    observer.observe(element);
+    return () => { stopped = true; observer.disconnect(); window.clearTimeout(timer); };
+  }, [open, taskId]);
+
   const send = (data: string) => {
     if (!data || !open || operation.current) return;
     const expected = generation.current;
@@ -123,7 +164,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       {open && (
         <>
           {readError && <p role="status" className="text-xs text-danger">无法读取终端输出：{readError}</p>}
-          <pre aria-label="终端输出" data-testid="terminal-snapshot" className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
+          <pre ref={viewport} aria-label="终端输出" data-testid="terminal-snapshot" className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
             {typeof snapshot === 'string' ? snapshot : snapshot.map((row, rowIndex) => (
               <Fragment key={rowIndex}>
                 {rowIndex > 0 && '\n'}

@@ -78,6 +78,8 @@ export const api = {
   useLocal: () => invoke<void>('vela_use_local'),
   terminalOpen: (task: string, rows: number, cols: number) =>
     invoke<number>('vela_terminal_open', { task, rows, cols }),
+  terminalResize: (task: string, rows: number, cols: number) =>
+    invoke<void>('vela_terminal_resize', { task, rows, cols }),
   terminalWrite: (task: string, data: string) =>
     invoke<void>('vela_terminal_write', { task, data }),
   terminalFrame: (task: string) => invoke<unknown>('vela_terminal_frame', { task }),
