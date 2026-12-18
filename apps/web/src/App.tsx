@@ -394,6 +394,7 @@ export default function App() {
         </div>
       ) : (
         <HomeView
+          graphStorageScope={env?.home && !env.disconnected ? JSON.stringify([env.home, env.environment]) : undefined}
           repos={repos}
           engines={engines}
           selectedRepoId={selectedRepoId}
