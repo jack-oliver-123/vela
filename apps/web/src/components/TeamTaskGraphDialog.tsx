@@ -15,6 +15,7 @@ import {
   type TaskGraphPreview,
 } from '../lib/taskGraphPlan';
 import { Button } from './ui/button';
+import { TaskGraphTransfer } from './TaskGraphTransfer';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog';
 import { Input, Textarea } from './ui/input';
 
@@ -221,6 +222,7 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
             </section>
           )}
           {manualCopy && exportText && <Textarea aria-label="已校验的计划文本" readOnly value={exportText} />}
+          <TaskGraphTransfer nodes={nodes} onApply={(next) => change(() => next)} />
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
