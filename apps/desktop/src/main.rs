@@ -661,12 +661,17 @@ fn setup_watcher(handle: AppHandle) {
         let mut last: Option<u64> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let revision = handle.state::<AppState>().endpoint().revision().ok();
-            if let Some(revision) = revision {
-                if last != Some(revision) {
-                    last = Some(revision);
-                    let _ = handle.emit("vela://changed", revision);
-                }
+            let endpoint = handle.state::<AppState>().endpoint();
+            // The frontend already polls the WSL endpoint. Do not add
+            // another background RPC to the same serialized bridge.
+            let Endpoint::Local(core) = endpoint.as_ref() else {
+                last = None;
+                continue;
+            };
+            let revision = core.revision();
+            if last != Some(revision) {
+                last = Some(revision);
+                let _ = handle.emit("vela://changed", revision);
             }
         }
     });
