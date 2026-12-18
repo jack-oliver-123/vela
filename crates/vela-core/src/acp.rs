@@ -808,6 +808,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         "params":{"sessionId":session_id,"prompt":[{"type":"text","text":text}]}
     }))?;
     let deadline = Instant::now() + Duration::from_secs(300);
+    // Start instant per external tool call, so `tool.result` can carry a
+    // real `durationMs` (including any permission-approval wait, matching
+    // the kernel caliber). A result whose start was never observed keeps
+    // `durationMs: 0`, which percentile sampling excludes.
+    let mut tool_started: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
@@ -851,6 +856,9 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                     }
                 }
                 Some("tool_call") => {
+                    if let Some(call_id) = update["toolCallId"].as_str() {
+                        tool_started.insert(call_id.to_string(), Instant::now());
+                    }
                     core.event(task, "tool.call", json!({
                         "callId":update["toolCallId"],
                         "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用"),
@@ -860,16 +868,37 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 Some("tool_call_update") => {
                     let status = update["status"].as_str().unwrap_or("completed");
                     if matches!(status, "completed" | "failed") {
+                        let duration_ms = update["toolCallId"]
+                            .as_str()
+                            .and_then(|call_id| tool_started.remove(call_id))
+                            .map_or(0, |started| started.elapsed().as_millis() as u64);
+                        // Same fields as kernel tool.result, always present
+                        // so missing is never confused with false:
+                        // `truncated` is result-level and only visible when
+                        // the external agent self-reports it in rawOutput;
+                        // `previewTruncated` is false because rawOutput is
+                        // passed through uncut as outputPreview.
+                        let truncated = update["rawOutput"]
+                            .get("truncated")
+                            .and_then(Value::as_bool)
+                            == Some(true);
                         core.event(
                             task,
                             "tool.result",
                             json!({
                                 "callId":update["toolCallId"],
                                 "status":status,
-                                "durationMs":0,
-                                "outputPreview":update["rawOutput"]
+                                "durationMs":duration_ms,
+                                "outputPreview":update["rawOutput"],
+                                "truncated":truncated,
+                                "previewTruncated":false
                             }),
                         )?;
+                    } else if let Some(call_id) = update["toolCallId"].as_str() {
+                        // First sighting is a non-terminal update: start
+                        // timing here so the terminal update still gets a
+                        // real (if slightly short) duration.
+                        tool_started.entry(call_id.to_string()).or_insert_with(Instant::now);
                     }
                 }
                 _ => {}
