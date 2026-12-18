@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Circle, RefreshCw, XCircle } from 'lucide-react';
+import { EVIDENCE_BYTES_LIMIT, previewEvidence, type EvidencePreview } from '../lib/evidence-preview';
 import { api } from '../lib/api';
 import { LatestReviewRequest } from '../lib/review-diff';
 import type { EvidenceEntry } from '../lib/types';
@@ -49,7 +50,8 @@ function verifyStatus(status: string) {
 function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
   const request = useRef(new LatestReviewRequest());
   const [evidence, setEvidence] = useState<EvidenceEntry[]>([]);
-  const [evidenceText, setEvidenceText] = useState<string | null>(null);
+  const [preview, setPreview] = useState<EvidencePreview | null>(null);
+  const [previewName, setPreviewName] = useState('');
   const [evidenceKey, setEvidenceKey] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -63,7 +65,7 @@ function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
     if (row.files.length === 0) return;
     const isCurrent = request.current.begin();
     setEvidence([]);
-    setEvidenceText(null);
+    setPreview(null);
     setEvidenceKey(`${row.run}:${row.step}`);
     setError('');
     setLoading(true);
@@ -80,12 +82,18 @@ function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
   async function loadEvidence(entry: EvidenceEntry) {
     if (evidenceKey !== `${entry.run}:${entry.step}`) return;
     const isCurrent = request.current.begin();
-    setEvidenceText(null);
+    setPreview(null);
     setError('');
+    setPreviewName(entry.name);
+    if (entry.size > EVIDENCE_BYTES_LIMIT) {
+      setLoading(false);
+      setPreview({ kind: 'unsupported', message: '证据超过 8 MiB，无法预览。' });
+      return;
+    }
     setLoading(true);
     try {
       const content = await api.evidence(taskId, entry.run, entry.step, entry.name);
-      if (isCurrent()) setEvidenceText(content);
+      if (isCurrent()) setPreview(previewEvidence(content, entry.kind));
     } catch (reason) {
       if (isCurrent()) setError(`无法读取证据：${String(reason)}`);
     } finally {
@@ -151,10 +159,24 @@ function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
           {loading && <p role="status">正在读取证据…</p>}
           {error && <p role="alert" className="mt-1 text-danger">{error}</p>}
           {!loading && !error && evidence.length === 0 && <p>没有可显示的证据。</p>}
-          {evidenceText !== null && (
-            <pre className="scrollbar-thin mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-card p-2 font-mono text-[10.5px]">
-              {evidenceText}
-            </pre>
+          {preview?.kind === 'unsupported' && <p role="status" className="mt-2 text-xs">{preview.message}</p>}
+          {preview?.kind === 'image' && (
+            <img
+              src={preview.src}
+              alt={previewName}
+              className="mt-2 max-h-64 max-w-full object-contain"
+              onError={() => setPreview((current) => current === preview
+                ? { kind: 'unsupported', message: '图片无法解码。' }
+                : current)}
+            />
+          )}
+          {preview?.kind === 'text' && (
+            <>
+              <pre className="scrollbar-thin mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-card p-2 font-mono text-[10.5px]">
+                {preview.text || '文件为空。'}
+              </pre>
+              {preview.truncated && <p role="status" className="text-xs text-muted-foreground">文本过长，仅显示开头。</p>}
+            </>
           )}
         </div>
       )}
