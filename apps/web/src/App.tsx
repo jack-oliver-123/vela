@@ -430,7 +430,7 @@ export default function App() {
           review={reviewOpen && (
             <ReviewView
               {...reviewInboxProps}
-              key={composeKey ?? selectedTask.id}
+              key={inlineReviewScope ?? composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
               inlineScope={inlineReviewScope}

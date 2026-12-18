@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { exportReviewFeedback, InlineDraftStore, inlineReviewRows } from './inlineReview';
+import { exportReviewFeedback, formatReviewPlacement, InlineDraftStore, inlineReviewRows } from './inlineReview';
 
 test('anchors genuine Git rows including a quoted Unicode path, a +++ source line and context', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'vela-inline-review-'));
@@ -71,4 +71,13 @@ test('drafts are scoped, remain editable, and never reactivate an old anchor aft
   expect(exportReviewFeedback(store.read('task A'))).toBe('src/app.ts 新行 8\n  new anchored note');
   store.remove('task A', old.id);
   expect(store.read('task A')).toHaveLength(1);
+});
+
+test('message preview includes only valid anchored review text and rejects an oversized excerpt', () => {
+  const good = { id:1, anchor:{path:'src/app.ts', side:'new' as const, line:8}, comment:'修正边界', stale:false };
+  const stale = { ...good, id:2, comment:'旧评论', stale:true };
+  const unsafe = { ...good, id:3, anchor:{...good.anchor,path:'C:/hidden'}, comment:'不展示' };
+  expect(formatReviewPlacement([stale, unsafe])).toBeNull();
+  expect(formatReviewPlacement([good, stale, unsafe])).toBe('行审查反馈\n\nsrc/app.ts 新行 8\n  修正边界');
+  expect(formatReviewPlacement([{ ...good, comment:'x'.repeat(8000) }])).toBeNull();
 });
