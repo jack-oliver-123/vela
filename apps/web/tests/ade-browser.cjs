@@ -762,7 +762,7 @@ async function main() {
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     const readOnlyCommands = new Set([
       'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
-      'vela_memory','vela_policies','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
+      'vela_memory','vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
     ]);
     assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
