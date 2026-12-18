@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
 import type {
   Engine,
   EnvironmentInfo,
@@ -49,7 +50,11 @@ export function SettingsDialog({
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [engineName, setEngineName] = useState('');
   const [engineCommand, setEngineCommand] = useState('');
-  const [engineArgs, setEngineArgs] = useState('');
+  const [engineArgs, setEngineArgs] = useState<{ id: number; value: string }[]>([]);
+  const nextEngineArgId = useRef(0);
+  const engineAction = useRef(false);
+  const [uncertainEngine, setUncertainEngine] = useState<EngineSetup | null>(null);
+  const [engineNotice, setEngineNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [policyPattern, setPolicyPattern] = useState('');
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
@@ -104,6 +109,77 @@ export function SettingsDialog({
     }
   };
 
+  const engineSetup = buildEngineSetup(engineName, engineCommand, engineArgs);
+  const engineFormLocked = busy || uncertainEngine !== null;
+
+  const resetEngineDraft = () => {
+    setEngineName('');
+    setEngineCommand('');
+    setEngineArgs([]);
+  };
+
+  const runEngineAction = async (action: () => Promise<void>) => {
+    if (busy || engineAction.current) return;
+    engineAction.current = true;
+    setBusy(true);
+    setEngineNotice(null);
+    try {
+      await action();
+    } catch (error) {
+      setEngineNotice({ error: true, text: String(error) });
+    } finally {
+      engineAction.current = false;
+      setBusy(false);
+    }
+  };
+
+  const registerEngine = () => {
+    if (!engineSetup || engineFormLocked) return;
+    void runEngineAction(async () => {
+      try {
+        await api.addEngine(engineSetup.name, engineSetup.command, engineSetup.args);
+      } catch (error) {
+        setUncertainEngine(engineSetup);
+        setEngineNotice({ error: true, text: `未确认是否保存。请先检查已添加的引擎：${String(error)}` });
+        return;
+      }
+      resetEngineDraft();
+      onChanged();
+      setEngineNotice({ error: false, text: '配置已保存。请在引擎列表中探测。' });
+    });
+  };
+
+  const reconcileEngine = () => {
+    if (!uncertainEngine) return;
+    void runEngineAction(async () => {
+      const existing = await api.engines();
+      const found = hasMatchingEngine(existing, uncertainEngine);
+      setUncertainEngine(null);
+      onChanged();
+      if (found) resetEngineDraft();
+      setEngineNotice({
+        error: false,
+        text: found ? '已找到相同配置，请在列表中探测。' : '列表中没有相同配置。请检查后重新添加。',
+      });
+    });
+  };
+
+  const probeEngine = (id: string) => {
+    void runEngineAction(async () => {
+      try {
+        const engine = await api.probeEngine(id);
+        setEngineNotice({
+          error: engine.status !== 'verified',
+          text: engine.status === 'verified' ? '探测通过。' : engine.reason || '探测未通过，可在列表中重试。',
+        });
+      } catch (error) {
+        setEngineNotice({ error: true, text: `未收到探测结果。可以在原配置上重试：${String(error)}` });
+      } finally {
+        onChanged();
+      }
+    });
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-rows-[auto_1fr]">
@@ -134,7 +210,8 @@ export function SettingsDialog({
                         size="sm"
                         variant="secondary"
                         disabled={busy}
-                        onClick={() => run(async () => void (await api.probeEngine(engine.id)))}
+                        aria-label={`探测 ${engine.name}`}
+                        onClick={() => probeEngine(engine.id)}
                       >
                         探测
                       </Button>
@@ -153,8 +230,14 @@ export function SettingsDialog({
                   </div>
                   {engine.command && (
                     <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                      {engine.command} {engine.args.join(' ')}
+                      {engine.command}
                     </div>
+                  )}
+                  {engine.args.length > 0 && (
+                    <details className="mt-1 text-muted-foreground">
+                      <summary>参数（{engine.args.length}）</summary>
+                      <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(engine.args, null, 2)}</pre>
+                    </details>
                   )}
                   {engine.reason && <div className="mt-1 text-muted-foreground">{engine.reason}</div>}
                 </div>
@@ -162,32 +245,66 @@ export function SettingsDialog({
             </div>
             <div className="mt-4 rounded-[var(--radius-md)] border border-border bg-subtle p-3">
               <div className="mb-2 text-xs font-medium">添加外部 ACP 引擎</div>
-              <div className="grid grid-cols-3 gap-2">
-                <Input placeholder="名称" value={engineName} onChange={(e) => setEngineName(e.target.value)} />
+              <div className="grid grid-cols-2 gap-2">
+                <Input aria-label="引擎名称" placeholder="名称" value={engineName} disabled={engineFormLocked} onChange={(e) => setEngineName(e.target.value)} />
                 <Input
-                  placeholder="C:\\Tools\\adapter.exe"
+                  aria-label="可执行文件"
+                  placeholder="C:\Tools\adapter.exe"
                   value={engineCommand}
+                  disabled={engineFormLocked}
                   onChange={(e) => setEngineCommand(e.target.value)}
                 />
-                <Input placeholder="参数，空格分隔" value={engineArgs} onChange={(e) => setEngineArgs(e.target.value)} />
               </div>
-              <Button
-                size="sm"
-                className="mt-2"
-                disabled={busy || !engineName.trim() || !engineCommand.trim()}
-                onClick={() =>
-                  run(async () => {
-                    const args = engineArgs.trim() ? engineArgs.trim().split(/\s+/) : [];
-                    const id = await api.addEngine(engineName.trim(), engineCommand.trim(), args);
-                    await api.probeEngine(id);
-                    setEngineName('');
-                    setEngineCommand('');
-                    setEngineArgs('');
-                  })
-                }
-              >
-                添加并探测
-              </Button>
+              {engineArgs.length > 0 && (
+                <div className="mt-2 space-y-2">
+                  {engineArgs.map((arg, index) => (
+                    <div key={arg.id} className="flex items-center gap-2">
+                      <Input
+                        aria-label={`参数 ${index + 1}`}
+                        placeholder="留空会传入空参数"
+                        value={arg.value}
+                        disabled={engineFormLocked}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value;
+                          setEngineArgs((rows) => rows.map((row) => row.id === arg.id ? { ...row, value } : row));
+                        }}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`移除参数 ${index + 1}`}
+                        disabled={engineFormLocked}
+                        onClick={() => setEngineArgs((rows) => rows.filter((row) => row.id !== arg.id))}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={engineFormLocked}
+                  onClick={() => {
+                    const id = nextEngineArgId.current++;
+                    setEngineArgs((rows) => [...rows, { id, value: '' }]);
+                  }}
+                >
+                  添加一个参数
+                </Button>
+                {uncertainEngine ? (
+                  <Button size="sm" disabled={busy} onClick={reconcileEngine}>检查引擎列表</Button>
+                ) : (
+                  <Button size="sm" disabled={!engineSetup || busy} onClick={registerEngine}>添加配置</Button>
+                )}
+              </div>
+              {engineNotice && (
+                <div role={engineNotice.error ? 'alert' : 'status'} className={`mt-2 break-words text-xs ${engineNotice.error ? 'text-danger' : 'text-muted-foreground'}`}>
+                  {engineNotice.text}
+                </div>
+              )}
             </div>
           </TabsContent>
 
