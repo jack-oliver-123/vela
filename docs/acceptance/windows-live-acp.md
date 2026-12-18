@@ -22,3 +22,27 @@ powershell.exe -NoProfile -NonInteractive -File .\tools\test-windows-live-acp.ps
 4. 提交仅落临时任务分支，主检出不变，测试工作树清理。
 
 两轮等待分别有限时，本地内容验收限时 15 秒；退出时只清理本轮临时工作区。它不能消除外部适配器自身的文件、网络或消费行为；实际限制由隔离 VM 和测试账号提供。单条通过不代替托盘、WSL、WebView2 或外部 Agent 会话重启恢复验收。3–5 并行工作树另用现有[隔离 Windows 无头脚本](windows-worktree-orchestration.md)，不将两个证据混记。没有当前 SHA 对应的 Windows 真运行记录以前，不勾选通过。
+
+## 官方 Codex ACP npm 包：仅校验离线包身份
+
+[Codex ACP v2.16.1](https://github.com/agentclientprotocol/codex-acp/releases/tag/v2.16.1)
+的 npm 入口是 `dist/index.js`，不是独立的 Windows EXE。现有真实验收入口
+不接收这个 JS 包，不能把 `node.exe` 当成已验的 ACP 适配器。
+
+在受控环境另行审查并制备一个专用目录，根目录包含固定版本的 `node.exe`、
+`package-lock.json` 和完整 `node_modules`（含 Codex ACP 的平台依赖）。
+在目录只读、无并发写入的条件下，用 Python 3.11+ 核对独立提供的预期 SHA-256：
+
+```powershell
+python -I -B tools/verify-codex-acp-bundle.py --bundle C:\isolated-tools\codex-acp --expected-sha256 <独立可信的 SHA-256>
+```
+
+校验摘要覆盖专用目录内所有普通文件的默认数据流（含 Node、入口、依赖、
+锁文件）及目录名，拒绝符号链接、重解析点、硬链接和大小写歧义。
+摘要格式是 `["vela-codex-acp-bundle-v1", {相对路径: 文件SHA256或目录null}]`，
+按键排序、ASCII JSON、无空白。不得用待校验目录自己生成的摘要充当信任来源。
+这只是比对已制备目录的字节身份，不证明来源、依赖安装完整性、Node 的运行时解析、
+Windows 签名或替代数据流，也不是针对并发修改的隔离机制。
+它不安装依赖、不启动 Node 或适配器、不发模型请求；结果始终是
+`liveValidation: NOT RUN`。实际通路仍需隔离 Windows、测试账号及明确限额，
+并另行锁住 Node 的加载环境。
