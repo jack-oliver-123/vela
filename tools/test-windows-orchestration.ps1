@@ -32,7 +32,10 @@ New-Item -ItemType Directory -Path $scratch | Out-Null
 Push-Location $root
 try {
     foreach ($name in ($names | Where-Object { $_ -like 'GIT_*' })) {
-        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        # Git treats GIT_DIR='' as an invalid path. Remove the entry entirely.
+        if (Test-Path -LiteralPath "Env:$name") {
+            Remove-Item -LiteralPath "Env:$name"
+        }
     }
     $env:GIT_CONFIG_NOSYSTEM = '1'
     $env:GIT_CONFIG_GLOBAL = Join-Path $scratch 'gitconfig'
@@ -60,6 +63,12 @@ try {
     }
 } finally {
     Pop-Location
-    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+    foreach ($name in $names) {
+        if ($null -ne $previous[$name]) {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        } elseif (Test-Path -LiteralPath "Env:$name") {
+            Remove-Item -LiteralPath "Env:$name"
+        }
+    }
     Remove-Item -LiteralPath $scratch -Force -Recurse
 }
