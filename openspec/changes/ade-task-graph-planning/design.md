@@ -25,4 +25,4 @@
 
 ### 已取得的旧基线证据
 
-[Tauri 桌面迁移 PR #25 的 Windows CI 日志](https://github.com/jack-oliver-123/vela/actions/runs/50014872087/job/154173376445) 中，\`five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits\` 与 \`terminals_are_interactive_isolated_and_reaped_with_their_task\` 实际执行并通过。它证明旧基线的 Windows 核心用例，并不证明当前集成、更长的重复并发验证或 Mission Control 前台交互。
+[Tauri 桌面迁移 PR #25 的 Windows CI 日志](https://github.com/jack-oliver-123/vela/actions/runs/50014872087/job/154173376445) 中，`five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits` 与 `terminals_are_interactive_isolated_and_reaped_with_their_task` 实际执行并通过。它证明旧基线的 Windows 核心用例，并不证明当前集成、更长的重复并发验证或 Mission Control 前台交互。
