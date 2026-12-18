@@ -1,3 +1,4 @@
+import { approvalShortcut } from '../lib/approval';
 import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
@@ -111,21 +112,10 @@ function ApprovalCard({
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
-    // Let focused buttons keep their native keyboard action (including Deny).
-    if (
-      event.target !== event.currentTarget ||
-      event.nativeEvent.isComposing ||
-      event.keyCode === 229 ||
-      event.repeat ||
-      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
-    ) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      onDecide(approval.request, 'allow_once');
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      onDecide(approval.request, 'deny');
-    }
+    const choice = approvalShortcut(event);
+    if (!choice) return;
+    event.preventDefault();
+    onDecide(approval.request, choice);
   };
   return (
     <div

@@ -149,3 +149,31 @@ describe('parseDiff', () => {
     expect(lines[4]).toMatchObject({ kind: ' ', old: 2, new: 2 });
   });
 });
+
+describe('task and approval isolation', () => {
+  const pending = applyEvents(emptyTranscript(), 't1', [
+    event(80, 'message.delta', { role: 'user', chunk: '旧消息' }),
+    event(81, 'permission.request', { reqId: 'r1', target: 'mcp:prompt_send:t1' }),
+  ]);
+
+  it('starts a fresh cursor even when a refresh interrupts the first fetch', () => {
+    const next = applyEvents(pending, 't2', [
+      { ...event(1, 'message.delta', { role: 'agent', chunk: '新回复' }), task: 't2' },
+      event(82, 'permission.request', { reqId: 'late' }),
+    ]);
+    expect(next.cursor).toBe(1);
+    expect(next.approval).toBeNull();
+    expect(next.rows).toEqual([{ kind: 'agent', text: '新回复' }]);
+    expect(applyEvents(pending, 't2', []).cursor).toBe(0);
+  });
+
+  it('dismisses only the matching request on denial', () => {
+    const stale = applyEvents(pending, 't1', [
+      event(82, 'permission.decision', { reqId: 'old', decision: 'deny' }),
+    ]);
+    expect(stale.approval?.request).toBe('r1');
+    expect(applyEvents(stale, 't1', [
+      event(83, 'permission.decision', { reqId: 'r1', decision: 'deny' }),
+    ]).approval).toBeNull();
+  });
+});

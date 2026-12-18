@@ -154,8 +154,9 @@ export default function App() {
     };
   }, [refreshAll]);
 
+  const previewRepoId = selectedTaskId ? null : selectedRepoId;
   useEffect(() => {
-    const repoId = selectedRepoId;
+    const repoId = previewRepoId;
     if (!repoId) {
       setPreview(null);
       return;
@@ -175,7 +176,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedRepoId]);
+  }, [previewRepoId, env?.home, env?.environment]);
 
   useEffect(() => {
     const taskId = selectedTaskId;
@@ -547,7 +548,6 @@ export default function App() {
         onChanged={() => {
           refreshAll();
         }}
-        onError={setError}
       />
 
       <QuickSwitch

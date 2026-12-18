@@ -9,7 +9,7 @@
 - **WHEN** 外部 Agent 依次调用 `tasks_list`、`events_query`、`diff_get`、`verify_evidence`
 - **THEN** 全程只读取归一化事件与 Git 数据，无写入副作用
 
-#### Scenario: 默认只读模式下写入工具不存在
+#### Scenario: 写入工具不存在
 
 - **WHEN** `vela-mcp serve` 未传入 `--allow-write` 且外部 Agent 调用 `prompt_send`
 - **THEN** 返回未注册工具错误，不产生任何副作用

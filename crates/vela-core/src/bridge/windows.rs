@@ -209,7 +209,11 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
     let child = launch(distro, "serve")?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if cfg!(test) {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()?;
     let mut remote = Remote {
         channel: Mutex::new(None),

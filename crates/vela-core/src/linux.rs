@@ -108,7 +108,16 @@ pub fn supervise() -> Result<i32> {
         libc::kill(-group, libc::SIGKILL);
     }
     loop {
-        let pids = fs::read_to_string("/proc/thread-self/children")?;
+        // Some WSL/Linux kernels omit CONFIG_PROC_CHILDREN. Reap the killed
+        // process group there, but never report success with live descendants.
+        let pids = match fs::read_to_string("/proc/thread-self/children") {
+            Ok(pids) => pids,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                reap_without_proc_children(group)?;
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if pids.trim().is_empty() {
             break;
         }
@@ -121,4 +130,24 @@ pub fn supervise() -> Result<i32> {
         }
     }
     Ok(status)
+}
+
+fn reap_without_proc_children(group: i32) -> Result<()> {
+    for (pid, flags) in [(-group, 0), (-1, libc::WNOHANG)] {
+        loop {
+            match unsafe { libc::waitpid(pid, std::ptr::null_mut(), flags) } {
+                -1 => {
+                    let error = std::io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(libc::ECHILD) => break,
+                        Some(libc::EINTR) => continue,
+                        _ => return Err(error.into()),
+                    }
+                }
+                0 => anyhow::bail!("内核缺少 /proc/thread-self/children，仍有进程组外的子进程"),
+                _ => continue,
+            }
+        }
+    }
+    Ok(())
 }
