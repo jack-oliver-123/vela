@@ -12,8 +12,11 @@ use std::{
 };
 
 mod model;
+pub mod registry;
 #[cfg(all(test, windows))]
 mod tests;
+
+pub use registry::{ToolEntry, ToolHandler, ToolRisk, ToolScope, ToolSpec};
 
 pub const ENGINE_ID: &str = "vela-builtin";
 pub const MODEL_COMMAND_ENV: &str = "VELA_KERNEL_MODEL_COMMAND";
@@ -107,67 +110,15 @@ pub struct Message {
     pub content: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    pub schema: Value,
-}
-
+/// Always-available tool declarations, derived from the unified
+/// registry (`kernel::registry`); conditional tools such as `mcp_call`
+/// are added by `tools_for`.
 pub fn tools() -> Vec<ToolSpec> {
-    let task = json!({"type":"string","minLength":1,"description":"Vela 任务 ID"});
-    vec![
-        ToolSpec {
-            name: "read_file".into(),
-            description: "读取任务工作区内的 UTF-8 文本文件。".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
-        },
-        ToolSpec {
-            name: "glob".into(),
-            description: "在任务工作区内按文件名模式查找文件。".into(),
-            schema: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
-        },
-        ToolSpec {
-            name: "grep".into(),
-            description: "在任务工作区内按字面量搜索文本。".into(),
-            schema: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
-        },
-        ToolSpec {
-            name: "write_file".into(),
-            description: "写入任务工作区内文件，执行前必须审批。".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
-        },
-        ToolSpec {
-            name: "vela_tasks".into(),
-            description: "只读列出 Vela 的受管任务摘要。需要工作树绝对路径时指定 includePaths。".into(),
-            schema: json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_task".into(),
-            description: "只读查询指定 Vela 任务的状态、引擎与工作树详情。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_events".into(),
-            description: "只读查询指定 Vela 任务在 cursor 之后的事件，使用 nextCursor 续读。".into(),
-            schema: json!({"type":"object","properties":{"task":task,"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_diff".into(),
-            description: "只读查询 Vela 任务的 Git 差异，超过 256 KiB 时标记 truncated。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_approvals".into(),
-            description: "只读列出 Vela 待审请求，可按任务筛选。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_create".into(),
-            description: "写入 Vela，创建受管任务和独立工作树，不派发指令。默认使用当前仓库和内置引擎，可指定仓库 ID 和已验证的引擎 ID。".into(),
-            schema: json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":ENGINE_ID}},"required":["title"],"additionalProperties":false}),
-        },
-    ]
+    registry::registry()
+        .iter()
+        .filter(|entry| entry.availability == registry::ToolAvailability::Always)
+        .map(|entry| entry.spec(None))
+        .collect()
 }
 
 pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<ToolSpec>> {
@@ -176,16 +127,21 @@ pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<Too
         let mut servers = core.trusted(&repo.id)?.mcp_servers;
         servers.sort();
         if !servers.is_empty() {
-            tools.push(ToolSpec {
-                name: "mcp_call".into(),
-                description: "调用已启用的 MCP 工具，每次由 Vela 校验授权。".into(),
-                schema: json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]}),
-            });
+            let entry = registry::lookup("mcp_call").context("mcp_call 未注册")?;
+            tools.push(entry.spec(Some(&servers)));
         }
     }
     Ok(tools)
 }
 
+/// Stable cache prefix: system prompt, tool schemas sorted by name,
+/// then the repository `AGENTS.md` (AGENTS.md §3.4, LESSONS L-03).
+/// Sorting makes the output byte-identical regardless of the order
+/// tools were registered or passed in. The model-facing schema stays
+/// name / description / inputSchema only: `risk` / `scope` are internal
+/// marking for the v0.1.1010 permission system, and serializing them
+/// here would churn this prefix (and leak policy metadata to the
+/// model) for no model benefit.
 pub fn context_prefix(cwd: &Path, tools: &[ToolSpec]) -> Result<Vec<Message>> {
     let agents = read_agents(cwd)?;
     let mut tools = tools.to_vec();
@@ -894,8 +850,9 @@ impl Turn<'_> {
                 let Some((name, args)) = reply.tool else {
                     return Ok(());
                 };
-                // Creation is governed by the user's request and available worktree slots.
-                if name != "vela_create" {
+                // Exemption is registry metadata (`vela_create`: creation is
+                // governed by the user's request and available worktree slots).
+                if registry::counts_toward_call_limit(&name) {
                     ensure!(bounded_calls < 8, "达到单轮工具调用上限");
                     bounded_calls += 1;
                 }
@@ -995,16 +952,20 @@ impl Turn<'_> {
             "tool.call",
             json!({"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
         )?;
-        let result = match name {
-            "write_file" => self.write(&call, args),
-            name if name.starts_with("vela_") => self.vela_tool(name, args),
-            "mcp_call" => core.mcp_call(
+        // Dispatch routing comes from the registry, not name matching:
+        // an unregistered tool fails loudly instead of falling through
+        // to a default handler.
+        let result = match registry::lookup(name).map(|entry| entry.handler) {
+            Some(registry::ToolHandler::Write) => self.write(&call, args),
+            Some(registry::ToolHandler::Vela) => self.vela_tool(name, args),
+            Some(registry::ToolHandler::Mcp) => core.mcp_call(
                 self.task,
                 args["server"].as_str().context("缺少 MCP 服务")?,
                 args["tool"].as_str().context("缺少 MCP 工具")?,
                 &args["arguments"],
             ),
-            _ => run_tool(self.cwd, name, args),
+            Some(registry::ToolHandler::File) => run_tool(self.cwd, name, args),
+            None => Err(anyhow::anyhow!("未知内置工具：{name}")),
         };
         ensure!(
             core.active_turn(self.task).as_deref() == Some(self.turn),
