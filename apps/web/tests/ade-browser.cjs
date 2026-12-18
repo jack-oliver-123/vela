@@ -1177,8 +1177,9 @@ async function main() {
       await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
       await paletteOpen();
       await row(failedMru).waitFor();
-      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0,
-        'Beta must not show failed visits or Alpha visit badges');
+      assert.equal(await marked(failedMru).count(),0,'the failed Beta visit was never recorded');
+      assert.equal(await marked(firstMru).count(),0,'Alpha history is not shown in Beta');
+      assert.equal(await marked(secondMru).count(),0,'Alpha history is not shown in Beta');
       await paletteClose();
       await sidebarSession(secondMru).click();
       await page.getByText('transcript mru-second',{exact:true}).waitFor();
@@ -1205,7 +1206,7 @@ async function main() {
       await paletteClose();
 
       rejectTaskList = false;
-      activeEnvironment = 'Ubuntu';
+      activeEnvironment = 'mru-fixture-ubuntu';
       liveTasks = liveTasks.filter((item) => item.id !== 'mru-first');
       await refreshMru();
       await sidebarSession(firstMru).waitFor({state:'hidden'});
