@@ -644,8 +644,11 @@ fn setup_tray(app: &tauri::App) -> Result<()> {
     Ok(())
 }
 
-fn setup_window(app: &tauri::App) -> Result<()> {
+fn setup_window(app: &tauri::App, tray_available: bool) -> Result<()> {
     let window = app.get_webview_window("main").context("缺少主窗口")?;
+    if !tray_available {
+        return Ok(());
+    }
     let hide = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -841,8 +844,14 @@ fn main() {
             let state =
                 AppState::new(home).map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             app.manage(state);
-            setup_window(app)?;
-            setup_tray(app)?;
+            let tray_available = match setup_tray(app) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("Vela 托盘不可用，将以普通窗口运行：{error:#}");
+                    false
+                }
+            };
+            setup_window(app, tray_available)?;
             setup_watcher(app.handle().clone());
             Ok(())
         })
