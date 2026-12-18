@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   GitCommitHorizontal,
   History,
+  MessageSquarePlus,
   Play,
   RefreshCw,
 } from 'lucide-react';
@@ -11,6 +12,9 @@ import { cn } from '../lib/utils';
 import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
 import { VerifyHistory } from './VerifyHistory';
 import { DeliverySummary } from './DeliverySummary';
+import { InlineReviewDrafts, type InlineReviewStart } from './InlineReviewDrafts';
+import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewRow } from '../lib/inlineReview';
+import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { TaskTerminal } from './TaskTerminal';
@@ -24,11 +28,24 @@ interface ReviewViewProps {
   onError: (message: string) => void;
 }
 
-function DiffView({ diff }: { diff: string }) {
+function DiffView({ diff, inlineScope, ready, revision }: {
+  diff: string;
+  inlineScope?: string;
+  ready: boolean;
+  revision: number;
+}) {
+  const [draftDialog, setDraftDialog] = useState<InlineReviewStart | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const drafts = useSyncExternalStore(inlineDraftStore.subscribe, () => inlineDraftStore.read(inlineScope ?? ''));
+  const rowPositions = useMemo(() => {
+    if (!inlineScope) return new Map<number, ReviewRow>();
+    return inlineReviewRows(diff);
+  }, [diff, inlineScope]);
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const { files, lines: allLines } = useMemo(() => groupReviewDiff(diff), [diff]);
+  const positionsByLine = useMemo(() => new Map(allLines.map((line, index) => [line, rowPositions.get(index)])), [allLines, rowPositions]);
   const filtered = filterReviewFiles(files, query);
   const active = files.find((file) => file.path === selected);
   const lines = active?.lines ?? allLines;
@@ -40,30 +57,40 @@ function DiffView({ diff }: { diff: string }) {
   const visible = lines.length > 2000 && !expanded ? lines.slice(0, 400) : lines;
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {files.length > 0 && (
+      {(files.length > 0 || (inlineScope && drafts.length > 0)) && (
         <div className="flex flex-wrap items-center gap-2">
-          <Input
-            aria-label="筛选改动文件"
-            placeholder="筛选改动文件"
-            className="w-44"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <select
-            aria-label="跳转到改动文件"
-            className="h-8 min-w-0 max-w-full rounded-md border border-border bg-card px-2 text-xs"
-            value={active ? String(active.id) : ''}
-            onChange={(event) => selectFile(event.target.value === ''
-              ? null
-              : files[Number(event.target.value)]?.path ?? null)}
-          >
-            <option value="">全部文件（{files.length}）</option>
-            {active && !filtered.includes(active) && (
-              <option value={active.id}>{active.path}（当前）</option>
-            )}
-            {filtered.map((file) => <option key={file.id} value={file.id}>{file.path}</option>)}
-          </select>
-          {filtered.length === 0 && <span role="status" className="text-xs text-muted-foreground">没有匹配的文件</span>}
+          {files.length > 0 && <>
+            <Input
+              aria-label="筛选改动文件"
+              placeholder="筛选改动文件"
+              className="w-44"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <select
+              aria-label="跳转到改动文件"
+              className="h-8 min-w-0 max-w-full rounded-md border border-border bg-card px-2 text-xs"
+              value={active ? String(active.id) : ''}
+              onChange={(event) => selectFile(event.target.value === ''
+                ? null
+                : files[Number(event.target.value)]?.path ?? null)}
+            >
+              <option value="">全部文件（{files.length}）</option>
+              {active && !filtered.includes(active) && (
+                <option value={active.id}>{active.path}（当前）</option>
+              )}
+              {filtered.map((file) => <option key={file.id} value={file.id}>{file.path}</option>)}
+            </select>
+            {filtered.length === 0 && <span role="status" className="text-xs text-muted-foreground">没有匹配的文件</span>}
+          </>}
+          {inlineScope && (
+            <Button size="sm" variant="ghost" className="ml-auto" onClick={(event) => {
+              returnFocus.current = event.currentTarget;
+              setDraftDialog(true);
+            }}>
+              审查草稿{drafts.length > 0 ? `（${drafts.length}）` : ''}
+            </Button>
+          )}
         </div>
       )}
       <div key={active?.id ?? 'all'} className="scrollbar-thin min-h-0 flex-1 overflow-auto rounded-[var(--radius-md)] border border-border bg-card">
@@ -71,26 +98,47 @@ function DiffView({ diff }: { diff: string }) {
           <div className="p-6 text-center text-xs text-muted-foreground">当前没有未提交改动。</div>
         ) : (
           <div className="min-w-max py-1 font-mono text-[11px] leading-[1.65]">
-            {visible.map((line, index) => (
-              <div
+            {visible.map((line, index) => {
+              const position = positionsByLine.get(line);
+              const kind = position?.kind ?? line.kind;
+              const anchor = position?.anchor;
+              return <div
                 key={index}
                 className={cn(
                   'flex whitespace-pre',
-                  line.kind === '+' && 'bg-[#edf7f0] text-[#24613f]',
-                  line.kind === '-' && 'bg-[#fbeeed] text-[#8f2f28]',
-                  line.kind === '@' && 'bg-info-soft text-info',
-                  line.kind === 'file' && 'border-t border-border bg-subtle py-0.5 text-muted-foreground first:border-t-0',
+                  kind === '+' && 'bg-[#edf7f0] text-[#24613f]',
+                  kind === '-' && 'bg-[#fbeeed] text-[#8f2f28]',
+                  kind === '@' && 'bg-info-soft text-info',
+                  kind === 'file' && 'border-t border-border bg-subtle py-0.5 text-muted-foreground first:border-t-0',
                 )}
               >
+                {inlineScope && (
+                  <span className="flex w-6 shrink-0 items-center justify-center">
+                    {anchor && ready && (
+                      <button
+                        type="button"
+                        aria-label={`评论 ${reviewAnchorLabel(anchor)}`}
+                        title="评论此行"
+                        className="pointer-events-auto rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+                        onClick={(event) => {
+                          returnFocus.current = event.currentTarget;
+                          setDraftDialog({ anchor, revision });
+                        }}
+                      >
+                        <MessageSquarePlus size={13} />
+                      </button>
+                    )}
+                  </span>
+                )}
                 <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
-                  {line.old ?? ''}
+                  {(position ? position.old : line.old) ?? ''}
                 </span>
                 <span className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/55">
-                  {line.new ?? ''}
+                  {(position ? position.new : line.new) ?? ''}
                 </span>
                 <span className="pr-4">{line.text}</span>
-              </div>
-            ))}
+              </div>;
+            })}
             {lines.length > 2000 && !expanded && (
               <div className="border-t border-border p-2 text-center">
                 <Button size="sm" variant="secondary" onClick={() => setExpanded(true)}>
@@ -101,6 +149,12 @@ function DiffView({ diff }: { diff: string }) {
           </div>
         )}
       </div>
+      {inlineScope && draftDialog && (
+        <InlineReviewDrafts
+          start={draftDialog} scope={inlineScope} diff={diff} revision={revision} ready={ready} drafts={drafts}
+          returnFocus={returnFocus.current} onClose={() => setDraftDialog(null)}
+        />
+      )}
     </div>
   );
 }
@@ -114,6 +168,10 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
     if (requestedTab) setTab(requestedTab);
   }, [requestedTab, navigationNonce]);
   const [diff, setDiff] = useState('');
+  const [diffReady, setDiffReady] = useState(false);
+  const [diffRevision, setDiffRevision] = useState(0);
+  const acceptedWorkspaceDiff = useRef<string | null>(null);
+  const inlineScope = JSON.stringify([task.id, task.repo, task.path]);
   const [commitMessage, setCommitMessage] = useState('');
   const [preview, setPreview] = useState<CommitPreview | null>(null);
   const [busy, setBusy] = useState(false);
@@ -124,13 +182,22 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
   const loadDiff = useCallback(async () => {
     const isCurrent = diffRequest.current.begin();
     previewRequest.current.invalidate();
+    setDiffReady(false);
     try {
       const nextDiff = await api.diff(task.id);
-      if (isCurrent()) setDiff(nextDiff);
+      if (isCurrent()) {
+        inlineDraftStore.observe(inlineScope, nextDiff);
+        if (acceptedWorkspaceDiff.current !== nextDiff) {
+          acceptedWorkspaceDiff.current = nextDiff;
+          setDiffRevision((revision) => revision + 1);
+        }
+        setDiff(nextDiff);
+        setDiffReady(true);
+      }
     } catch (error) {
       if (isCurrent()) onError(String(error));
     }
-  }, [task.id, onError]);
+  }, [task.id, onError, inlineScope]);
 
   useEffect(() => {
     setPreview(null);
@@ -259,7 +326,13 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
               </div>
             )}
             <DeliverySummary key={task.id} task={task} verification={verifyRows} />
-            <DiffView key={`${task.id}:${preview ? "preview" : "working"}`} diff={preview?.diff ?? diff} />
+            <DiffView
+              key={`${task.id}:${preview ? "preview" : "working"}`}
+              diff={preview?.diff ?? diff}
+              inlineScope={preview ? undefined : inlineScope}
+              ready={diffReady}
+              revision={diffRevision}
+            />
           </TabsContent>
           <TabsContent value="verify" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
             <div className="flex items-center gap-2">
