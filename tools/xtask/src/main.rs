@@ -436,6 +436,69 @@ fn smoke_native_preview(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+struct PortableLock(PathBuf);
+
+impl PortableLock {
+    fn acquire(dir: &Path, name: &str) -> Result<Self> {
+        let path = dir.join(format!(".{name}.packaging-lock"));
+        fs::create_dir(&path)
+            .with_context(|| format!("acquire packaging lock {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PortableLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+// Each rename is same-volume. Multiple paths do not form an atomic filesystem
+// transaction. Roll back completed renames if an ordinary promotion fails.
+fn promote_portable_outputs(pending: &Path, release: &Path, names: &[&str]) -> Result<()> {
+    let backup = tempfile::Builder::new()
+        .prefix(".vela-backup-")
+        .tempdir_in(release)?;
+    let mut saved = Vec::new();
+    let mut placed = Vec::new();
+    let result = (|| -> Result<()> {
+        for name in names {
+            let final_path = release.join(name);
+            if final_path.try_exists()? {
+                fs::rename(&final_path, backup.path().join(name))
+                    .with_context(|| format!("preserve old output {}", final_path.display()))?;
+                saved.push(*name);
+            }
+        }
+        for name in names {
+            fs::rename(pending.join(name), release.join(name))
+                .with_context(|| format!("promote new portable output {name}"))?;
+            placed.push(*name);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut rollback_failed = false;
+        for name in placed.into_iter().rev() {
+            rollback_failed |= fs::rename(release.join(name), pending.join(name)).is_err();
+        }
+        for name in saved.into_iter().rev() {
+            let final_path = release.join(name);
+            let free = matches!(final_path.try_exists(), Ok(false));
+            rollback_failed |= !free || fs::rename(backup.path().join(name), final_path).is_err();
+        }
+        if rollback_failed {
+            let retained = backup.keep();
+            bail!(
+                "{error:#}; portable rollback incomplete, preserved backup at {}",
+                retained.display()
+            );
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn build_portable(args: Vec<String>) -> Result<()> {
     let root = workspace_root()?;
     let version = workspace_version()?;
@@ -518,14 +581,13 @@ fn build_portable(args: Vec<String>) -> Result<()> {
 
     let release_dir = root.join("release");
     let name = format!("vela-{label}-win-x64");
-    let stage = release_dir.join(&name);
-    if stage.exists() {
-        if !stage.starts_with(&release_dir) {
-            bail!("refusing to clean stage outside release directory");
-        }
-        fs::remove_dir_all(&stage)?;
-    }
-    fs::create_dir_all(&stage)?;
+    fs::create_dir_all(&release_dir)?;
+    let _lock = PortableLock::acquire(&release_dir, &name)?;
+    let pending = tempfile::Builder::new()
+        .prefix(".vela-package-")
+        .tempdir_in(&release_dir)?;
+    let stage = pending.path().join(&name);
+    fs::create_dir(&stage)?;
     fs::copy(
         target_dir.join("release/vela-desktop.exe"),
         stage.join("Vela.exe"),
@@ -574,10 +636,7 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     }
     fs::write(stage.join("SHA256SUMS.txt"), lines.join("\r\n") + "\r\n")?;
 
-    let zip = release_dir.join(format!("{name}.zip"));
-    if zip.exists() {
-        fs::remove_file(&zip)?;
-    }
+    let zip = pending.path().join(format!("{name}.zip"));
     let source = stage.join("*").to_string_lossy().replace('\'', "''");
     let destination = zip.to_string_lossy().replace('\'', "''");
     let status = Command::new("powershell.exe")
@@ -598,6 +657,13 @@ fn build_portable(args: Vec<String>) -> Result<()> {
         zip.with_extension("zip.sha256"),
         format!("{}  {name}.zip\n", sha256(&zip)?),
     )?;
+    promote_portable_outputs(
+        pending.path(),
+        &release_dir,
+        &[&name, &format!("{name}.zip"), &format!("{name}.zip.sha256")],
+    )?;
+    let stage = release_dir.join(&name);
+    let zip = release_dir.join(format!("{name}.zip"));
     println!("folder: {}", stage.display());
     println!(
         "zip: {} ({:.1} MB)",
@@ -658,5 +724,55 @@ mod tests {
             normalize(Path::new("C:/Code/vela/docs/../README.md")),
             PathBuf::from("C:/Code/vela/README.md")
         );
+    }
+}
+
+#[cfg(test)]
+mod portable_promotion_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_complete_previous_generation_on_failed_promotion() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = tempfile::tempdir_in(release.path())?;
+        let names = ["stage", "package.zip", "package.zip.sha256"];
+        fs::create_dir(release.path().join("stage"))?;
+        fs::write(release.path().join("stage/version"), "old stage")?;
+        fs::create_dir(pending.path().join("stage"))?;
+        fs::write(pending.path().join("stage/version"), "new stage")?;
+        for name in &names[1..] {
+            fs::write(release.path().join(name), format!("old {name}"))?;
+        }
+        fs::write(pending.path().join(names[1]), "new zip")?;
+        let lock = PortableLock::acquire(release.path(), "fixture")?;
+        assert!(PortableLock::acquire(release.path(), "fixture").is_err());
+        assert!(promote_portable_outputs(pending.path(), release.path(), &names).is_err());
+        assert_eq!(
+            fs::read_to_string(release.path().join("stage/version"))?,
+            "old stage"
+        );
+        for name in &names[1..] {
+            assert_eq!(
+                fs::read_to_string(release.path().join(name))?,
+                format!("old {name}")
+            );
+        }
+        fs::write(pending.path().join(names[2]), "new checksum")?;
+        promote_portable_outputs(pending.path(), release.path(), &names)?;
+        assert_eq!(
+            fs::read_to_string(release.path().join("stage/version"))?,
+            "new stage"
+        );
+        assert_eq!(
+            fs::read_to_string(release.path().join(names[1]))?,
+            "new zip"
+        );
+        assert_eq!(
+            fs::read_to_string(release.path().join(names[2]))?,
+            "new checksum"
+        );
+        drop(lock);
+        assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
+        Ok(())
     }
 }
