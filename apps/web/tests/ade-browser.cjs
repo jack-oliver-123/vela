@@ -1295,7 +1295,7 @@ async function main() {
       await exactText('已排队 · '+cancelled).waitFor();
       alphaEvent('prompt.cancelled',{queueId:'q-cancelled',text:cancelled,reason:'测试停止后取消'});
       await refreshQueue();
-      await exactText('排队消息未发送：测试停止后取消').waitFor();
+      await exactText('排队消息未发送：'+cancelled+' · 测试停止后取消').waitFor();
       assert.equal(await exactText(cancelled).count(),0);
       assert.equal(await exactText('已排队 · '+cancelled).count(),0);
 
@@ -1316,7 +1316,7 @@ async function main() {
       assert.equal(await composer.inputValue(),currentBetaDraft);
       assert.equal(await exactText('陈旧 Alpha 回包').count(),0);
       assert.equal(await exactText(delivered).count(),0);
-      assert.equal(await exactText('排队消息未发送：测试停止后取消').count(),0);
+      assert.equal(await exactText('排队消息未发送：'+cancelled+' · 测试停止后取消').count(),0);
       assert.deepEqual(calls.slice(beginQueueCalls).filter(([cmd])=>['vela_prompt','vela_queue','vela_steer'].includes(cmd)),[
         ['vela_queue',{task:'t1',text:delivered}],
         ['vela_queue',{task:'t1',text:unknown}],
