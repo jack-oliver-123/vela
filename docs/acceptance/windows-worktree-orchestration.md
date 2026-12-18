@@ -19,3 +19,9 @@ powershell.exe -NoProfile -File .\tools\test-windows-orchestration.ps1 -ConfirmI
 历史参考：[PR #25 Windows job](https://github.com/jack-oliver-123/vela/actions/runs/50014872087/job/154173376445) 的既有五任务 mock 审批隔离测试和真实终端测试均曾通过。它们不是本入口的运行结果。只有当前提交在 Windows 产生上述三条记录，才能登记这一独立无头用例通过。保留提交 SHA、runner OS、三条记录和测试退出状态。
 
 本入口不覆盖 [1004](../roadmap/v0.1.1004.md) 的 10 轮组合复验、原生 Mission Control 前台呈现与操作、审批 UI、输入法和真实 Agent。也不代替 [1007 轨道 B](../roadmap/v0.1.1007.md#轨道-b--多-worktree-dag-编排) 的 Mission Control 实机开工门槛。没有隔离 Windows 时不得在路线图中勾选，Linux 编译通过也不算运行过真实 Job Object。
+
+## 隔离 GitHub runner
+
+[独立工作流](../../.github/workflows/windows-worktree-acceptance.yml) 可在可见后手动触发，也在相关验证文件变动的普通 PR 中运行。
+它在短生命周期 Windows runner 上先下载锁定依赖，再离线运行工作树验收，不使用用户桌面、外部模型或发布凭据。
+成功仍只证明后端隔离和回收，不代表 Mission Control 前台验收或自动编排已通过。
