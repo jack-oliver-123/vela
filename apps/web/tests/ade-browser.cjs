@@ -1710,6 +1710,14 @@ async function main() {
         return !control || control.disabled;
       });
       assert.equal(await readyText.count(),0,'a disconnected snapshot cannot present cached readiness');
+      await readError.waitFor();
+      environmentDisconnected = false;
+      await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => {
+        const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
+        return Boolean(control && !control.disabled);
+      });
+      assert.equal(await readyText.count(),0,'reconnecting does not revive readiness without a new check');
       assert.deepEqual(preflightCalls(),Array.from({length:6},() => ['vela_integration_preflight',{task:'t4'}]));
       assert.deepEqual(preflightNetwork,[]);
       const safeReads = new Set([
