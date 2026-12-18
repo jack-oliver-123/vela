@@ -1578,6 +1578,9 @@ async function main() {
       await reviewPanel.getByText('当前没有未提交改动。',{exact:true}).waitFor();
       assert.deepEqual(operations().at(-1),['vela_commit',{preview:freshPreview,message:'验收提交草稿'}]);
 
+      checkpointFixture.working = makeDiff('working-before-late-preview');
+      await refreshDiff.click();
+      await line('working-before-late-preview').waitFor();
       const latePreview = barrier();
       checkpointFixture.previews.push({value:makePreview('d','late-t4-commit-snapshot'),wait:latePreview});
       const replyCount = await page.evaluate(() => window.velaCheckpointPreviewReplies || 0);
