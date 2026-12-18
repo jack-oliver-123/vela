@@ -14,6 +14,7 @@ pub mod mcp_pipe;
 pub mod mcp_server;
 mod personal;
 mod queue;
+pub mod scheduler_model;
 pub mod task_graph;
 #[cfg(windows)]
 mod terminal;
