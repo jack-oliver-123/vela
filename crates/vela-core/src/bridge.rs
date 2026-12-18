@@ -226,6 +226,47 @@ impl Endpoint {
     }
 }
 
+fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
+    let start = std::time::Instant::now();
+    loop {
+        ensure!(start.elapsed() < HANDSHAKE, "WSL 连接超时");
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut channel = Channel::new(stream, key)?;
+        let remaining = HANDSHAKE.saturating_sub(start.elapsed());
+        ensure!(!remaining.is_zero(), "WSL 连接超时");
+        channel.stream.set_read_timeout(Some(remaining))?;
+        // A localhost forwarder can open and drop the first connection.
+        // Only retry a transport disconnect, never an authentication failure.
+        let reply = channel
+            .send(&json!(["hello", VERSION]))
+            .and_then(|_| channel.read());
+        match reply {
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionAborted
+                    )
+                }) =>
+            {
+                continue
+            }
+            result => ensure!(result? == json!(["connect", VERSION]), "核心版本不一致"),
+        }
+        return Ok(channel);
+    }
+}
+
 pub fn serve() -> Result<()> {
     let mut key = [0; 32];
     std::io::stdin().read_exact(&mut key)?;
@@ -233,24 +274,7 @@ pub fn serve() -> Result<()> {
     listener.set_nonblocking(true)?;
     std::io::stdout().write_all(&listener.local_addr()?.port().to_be_bytes())?;
     std::io::stdout().flush()?;
-    let start = std::time::Instant::now();
-    let stream = loop {
-        ensure!(start.elapsed() < HANDSHAKE, "WSL 连接超时");
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    drop(listener);
-    let mut channel = Channel::new(stream, key)?;
-    channel.send(&json!(["hello", VERSION]))?;
-    ensure!(
-        channel.read()? == json!(["connect", VERSION]),
-        "核心版本不一致"
-    );
+    let mut channel = accept_client(listener, key)?;
     let core = match Core::open(crate::home()?) {
         Ok(core) => core,
         Err(error) => {
@@ -294,6 +318,24 @@ mod tests {
         };
         dispatch(&core, json!(["decide", [req_id, "deny"]]))?;
         assert_eq!(core.task(&task)?.state, "READY_FOR_REVIEW");
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_probe_does_not_consume_the_bridge_listener() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut probe = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(probe.read()?, json!(["hello", VERSION]));
+        drop(probe);
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION]));
+        client.send(&json!(["connect", VERSION]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
         Ok(())
     }
 
