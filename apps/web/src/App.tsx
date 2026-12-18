@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { api } from './lib/api';
 import { launchSession, previewForRepository } from './lib/sessionLaunch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
+import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
 import type {
   Engine,
@@ -20,6 +21,7 @@ import { ReviewView } from './components/ReviewView';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { TaskInbox } from './components/TaskInbox';
+import { QuickSwitch } from './components/QuickSwitch';
 import { Button } from './components/ui/button';
 import {
   Dialog,
@@ -51,6 +53,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const quickSwitchReturnFocus = useRef<HTMLElement | null>(null);
   const [todayText, setTodayText] = useState('');
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxStatus, setInboxStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
@@ -278,6 +282,36 @@ export default function App() {
   };
 
   // These optional interfaces are provided by the independent organizer and delivery branches.
+  const openQuickSwitch = useCallback(() => {
+    quickSwitchReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setQuickSwitchOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (quickSwitchOpen || settingsOpen || todayOpen || inboxOpen || busy) return;
+    const openByShortcut = (event: KeyboardEvent) => {
+      const focused = document.activeElement;
+      if ((focused instanceof Element && focused.closest('[data-quick-switch-approval]')) ||
+          document.querySelector('[role="dialog"][data-state="open"]') ||
+          !isQuickSwitchShortcut(event, isQuickSwitchEditor(event.target) || isQuickSwitchEditor(focused))) return;
+      event.preventDefault();
+      openQuickSwitch();
+    };
+    window.addEventListener('keydown', openByShortcut);
+    return () => window.removeEventListener('keydown', openByShortcut);
+  }, [busy, inboxOpen, openQuickSwitch, quickSwitchOpen, settingsOpen, todayOpen]);
+
+  const handleQuickChoice = (choice: QuickSwitchChoice) => {
+    setQuickSwitchOpen(false);
+    if (choice.kind === 'inbox') {
+      setInboxOpen(true);
+      reloadInbox();
+      return;
+    }
+    setReviewNavigation(null);
+    setSelectedTaskId(choice.kind === 'task' ? choice.task.id : null);
+  };
+
   const sidebarInboxProps = {
     inboxCount: inboxStatus === 'ready' ? inboxTasks(tasks).length : undefined,
     onOpenInbox: () => { setInboxOpen(true); reloadInbox(); },
@@ -297,13 +331,14 @@ export default function App() {
         collapsed={sidebarCollapsed}
         onToggle={() => setSidebarCollapsed((value) => !value)}
         onSelectTask={(id) => { setReviewNavigation(null); setSelectedTaskId(id); }}
+        onOpenQuickSwitch={openQuickSwitch}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
 
       {selectedTask ? (
         <>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-quick-switch-approval={transcript.approval ? true : undefined}>
             {initialPromptFailure && (
               <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                 <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
@@ -386,6 +421,15 @@ export default function App() {
           refreshAll();
         }}
         onError={setError}
+      />
+
+      <QuickSwitch
+        open={quickSwitchOpen}
+        onOpenChange={setQuickSwitchOpen}
+        onChoose={handleQuickChoice}
+        tasks={tasks}
+        repos={repos}
+        returnFocus={quickSwitchReturnFocus.current}
       />
 
       <TaskInbox

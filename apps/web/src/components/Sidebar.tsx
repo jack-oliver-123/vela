@@ -3,6 +3,7 @@ import {
   Clock3,
   GitBranch,
   Inbox,
+  Keyboard,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
@@ -30,6 +31,7 @@ interface SidebarProps {
   onOpenSettings: () => void;
   onOpenToday: () => void;
   onOpenInbox?: () => void;
+  onOpenQuickSwitch?: () => void;
   inboxCount?: number;
 }
 
@@ -150,6 +152,7 @@ function ScopedSidebar({
   onOpenSettings,
   onOpenToday,
   onOpenInbox,
+  onOpenQuickSwitch,
   inboxCount,
   storageKey,
 }: SidebarProps & { storageKey: string | null }) {
@@ -195,6 +198,11 @@ function ScopedSidebar({
         {onOpenInbox && (
           <Button variant="ghost" size="icon" onClick={onOpenInbox} title="待办收件箱" aria-label="待办收件箱">
             <Inbox size={16} strokeWidth={1.5} />
+          </Button>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="icon" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)" aria-label="快速切换">
+            <Keyboard size={16} strokeWidth={1.5} />
           </Button>
         )}
         <div className="flex-1" />
@@ -258,6 +266,12 @@ function ScopedSidebar({
             <Inbox size={15} strokeWidth={1.5} />
             待办收件箱
             {inboxCount !== undefined && inboxCount > 0 && <Badge variant="secondary" className="ml-auto">{inboxCount}</Badge>}
+          </Button>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)">
+            <Keyboard size={15} strokeWidth={1.5} />
+            快速切换
           </Button>
         )}
       </div>
