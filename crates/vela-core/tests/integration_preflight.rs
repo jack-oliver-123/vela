@@ -1,7 +1,10 @@
 #![cfg(target_os = "linux")]
 
 use anyhow::Result;
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{Arc, Once},
+};
 use vela_core::{bridge::Endpoint, workspace::git, Core, PreflightWorkingTree};
 
 const VALID: &str = r#"version: 1
@@ -14,9 +17,18 @@ verify:
 "#;
 
 fn fixture(config: &str) -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, String)> {
-    if std::env::var_os("VELA_NATIVE_HELPER").is_none() {
-        std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
-    }
+    // Both tests share this integration-test process. Initialize before either
+    // fixture uses Git, and never restore the environment while either runs.
+    static GIT_FIXTURE_ENV: Once = Once::new();
+    GIT_FIXTURE_ENV.call_once(|| {
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_COUNT", "0");
+        std::env::remove_var("GIT_CONFIG_PARAMETERS");
+        if std::env::var_os("VELA_NATIVE_HELPER").is_none() {
+            std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
+        }
+    });
     let home = tempfile::tempdir()?;
     let repo = tempfile::tempdir()?;
     let root = repo.path();
