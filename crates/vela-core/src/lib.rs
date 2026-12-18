@@ -2276,6 +2276,9 @@ impl Core {
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "运行中的工作区不可变更");
         ensure!(task.slot.is_some(), "请先唤醒任务");
+        if task.managed {
+            self.check_worktree(&task)?;
+        }
         self.trusted(&task.repo)?;
         let last: Option<String> = self
             .db()?
@@ -2285,9 +2288,13 @@ impl Core {
                 |row| row.get(0),
             )
             .optional()?;
-        if restore {
-            ensure!(last.is_some(), "没有检查点");
-        }
+        let restore_from = if restore {
+            let last = last.context("没有检查点")?;
+            workspace::check_checkpoint_restore(&task.path, &last)?;
+            Some(last)
+        } else {
+            None
+        };
         let turn: i64 = self.db()?.query_row(
             "SELECT COUNT(*)+1 FROM checkpoints WHERE task_id=?",
             [key],
@@ -2308,8 +2315,8 @@ impl Core {
         tx.commit()?;
         drop(db);
         self.changed();
-        if restore {
-            workspace::checkpoint(&task.path, &last.context("缺少检查点")?, true)?;
+        if let Some(last) = restore_from {
+            workspace::checkpoint(&task.path, &last, true)?;
         }
         Ok(reference)
     }

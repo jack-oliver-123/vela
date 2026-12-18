@@ -1,0 +1,200 @@
+#![cfg(target_os = "linux")]
+
+use anyhow::Result;
+use std::{fs, sync::Arc};
+use vela_core::{workspace::git, Core};
+
+fn workspace() -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, String)> {
+    if std::env::var_os("VELA_NATIVE_HELPER").is_none() {
+        std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
+    }
+    let home = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    git(root, &["init", "-b", "main"])?;
+    git(root, &["config", "user.name", "Vela"])?;
+    git(root, &["config", "user.email", "vela@localhost"])?;
+    fs::write(root.join("tracked.txt"), "root\n")?;
+    fs::write(root.join(".gitignore"), "ignored/\n")?;
+    git(root, &["add", "tracked.txt", ".gitignore"])?;
+    git(root, &["commit", "-m", "initial"])?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(root)?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = core.create_with_engine(&repo_id, "checkpoint", true, Some("vela-builtin"))?;
+    Ok((home, repo, core, task))
+}
+
+#[test]
+fn checkpoint_restore_saves_previous_files_and_rejects_an_outdated_commit_preview() -> Result<()> {
+    let (_home, repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    let head = git_task(&["rev-parse", "HEAD"])?;
+    let tracked = task.path.join("tracked.txt");
+    let untracked = task.path.join("later.txt");
+    let ignored_dir = task.path.join("ignored");
+    fs::create_dir(&ignored_dir)?;
+    let ignored = ignored_dir.join("notes.txt");
+    fs::write(&tracked, "checkpoint\n")?;
+    let baseline = core.checkpoint(&id, false)?;
+    fs::write(&tracked, "new edits\n")?;
+    fs::write(&untracked, "untracked content\n")?;
+    fs::write(&ignored, "private local cache\n")?;
+
+    let safety = core.checkpoint(&id, true)?;
+    assert_ne!(baseline, safety);
+    assert_eq!(fs::read_to_string(&tracked)?, "checkpoint\n");
+    assert!(!untracked.exists(), "a restore applies the recorded tree");
+    assert_eq!(
+        git_task(&["show", &format!("{safety}:later.txt")])?,
+        "untracked content",
+        "the automatic safety checkpoint keeps recoverable untracked content"
+    );
+    assert_eq!(fs::read_to_string(&ignored)?, "private local cache\n");
+
+    core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "new edits\n");
+    assert_eq!(fs::read_to_string(&untracked)?, "untracked content\n");
+    assert_eq!(fs::read_to_string(&ignored)?, "private local cache\n");
+    assert_eq!(git_task(&["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(repo.path(), &["status", "--porcelain"])?, "");
+
+    let stale = core.preview_commit(&id)?;
+    assert!(stale.diff.contains("untracked content"));
+    fs::write(&tracked, "different content after preview\n")?;
+    let status = git_task(&["status", "--porcelain"])?;
+    let stale_error = core.commit(&stale, "must not commit").unwrap_err();
+    assert!(stale_error.to_string().contains("变更已更新"));
+    assert_eq!(git_task(&["rev-parse", "HEAD"])?, head);
+    assert_eq!(git_task(&["status", "--porcelain"])?, status);
+    assert_eq!(
+        fs::read_to_string(&tracked)?,
+        "different content after preview\n"
+    );
+    assert_eq!(fs::read_to_string(&untracked)?, "untracked content\n");
+
+    let current = core.preview_commit(&id)?;
+    let committed = core.commit(&current, "reviewed fixture commit")?;
+    assert_eq!(git_task(&["rev-parse", "HEAD"])?, committed);
+    assert_ne!(committed, head);
+    assert_eq!(
+        git_task(&["show", "HEAD:tracked.txt"])?,
+        "different content after preview"
+    );
+    assert_eq!(git_task(&["show", "HEAD:later.txt"])?, "untracked content");
+    assert_eq!(fs::read_to_string(&ignored)?, "private local cache\n");
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"])?, head);
+    Ok(())
+}
+
+#[test]
+fn detached_managed_worktree_cannot_be_restored() -> Result<()> {
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let file = task.path.join("tracked.txt");
+    fs::write(&file, "recorded\n")?;
+    core.checkpoint(&id, false)?;
+    git(&task.path, &["checkout", "--detach"])?;
+    fs::write(&file, "different branch edits\n")?;
+    let before = core.events(&id, 0)?.len();
+
+    let result = core.checkpoint(&id, true);
+    assert!(
+        result.is_err(),
+        "restore touched an unexpected branch: {result:?}"
+    );
+    assert_eq!(fs::read_to_string(&file)?, "different branch edits\n");
+    assert_eq!(core.events(&id, 0)?.len(), before);
+    Ok(())
+}
+
+#[test]
+fn restore_rejects_an_ignored_file_that_the_saved_tree_would_replace() -> Result<()> {
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let ignore_file = task.path.join(".gitignore");
+    let ignored_dir = task.path.join("ignored");
+    fs::create_dir(&ignored_dir)?;
+    let file = ignored_dir.join("local.txt");
+    fs::write(&ignore_file, "")?;
+    fs::write(&file, "old checkpoint data\n")?;
+    core.checkpoint(&id, false)?;
+
+    fs::write(&ignore_file, "ignored/\n")?;
+    fs::write(&file, "new ignored local data\n")?;
+    assert_eq!(
+        git(&task.path, &["check-ignore", "ignored/local.txt"])?,
+        "ignored/local.txt"
+    );
+    let before = core.events(&id, 0)?.len();
+    let error = core.checkpoint(&id, true).unwrap_err();
+    assert!(error.to_string().contains("ignored/local.txt"));
+    assert_eq!(fs::read_to_string(&file)?, "new ignored local data\n");
+    assert_eq!(fs::read_to_string(&ignore_file)?, "ignored/\n");
+    assert_eq!(
+        core.events(&id, 0)?.len(),
+        before,
+        "rejection must not move the latest checkpoint"
+    );
+    // Removing the obstacle leaves the original target available for retry.
+    fs::remove_file(&file)?;
+    core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&file)?, "old checkpoint data\n");
+    Ok(())
+}
+
+#[test]
+fn checkpoint_keeps_files_already_tracked_even_if_they_match_new_ignore_rules() -> Result<()> {
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    fs::write(task.path.join(".gitignore"), "tracked.txt\n")?;
+    fs::write(task.path.join("tracked.txt"), "new tracked data\n")?;
+    let reference = core.checkpoint(&id, false)?;
+    assert_eq!(
+        git(&task.path, &["show", &format!("{reference}:tracked.txt")])?,
+        "new tracked data"
+    );
+    Ok(())
+}
+
+#[test]
+fn post_commit_git_index_merge_never_discards_concurrent_staging() -> Result<()> {
+    for overlaps in [false, true] {
+        let (_home, _repo, core, id) = workspace()?;
+        let task = core.task(&id)?;
+        let git_task = |args: &[&str]| git(&task.path, args);
+        let head = git_task(&["rev-parse", "HEAD"])?;
+        fs::write(task.path.join("tracked.txt"), "reviewed content\n")?;
+        let preview = serde_json::to_value(core.preview_commit(&id)?)?;
+        let tree = preview["tree"].as_str().unwrap();
+        let candidate = git_task(&["commit-tree", tree, "-p", &head, "-m", "reviewed fixture"])?;
+
+        let file = if overlaps {
+            "tracked.txt"
+        } else {
+            "manual.txt"
+        };
+        fs::write(task.path.join(file), "concurrently staged content\n")?;
+        git_task(&["add", file])?;
+        // Simulate external staging between Vela's preview validation and
+        // post-commit index update, using only this disposable worktree.
+        git_task(&[
+            "update-ref",
+            &format!("refs/heads/{}", task.branch),
+            &candidate,
+            &head,
+        ])?;
+        let result = git_task(&["read-tree", "-i", "-m", &head, tree]);
+        assert_eq!(result.is_err(), overlaps, "{result:?}");
+        assert_eq!(
+            git_task(&["show", &format!(":{file}")])?,
+            "concurrently staged content"
+        );
+        assert_eq!(
+            fs::read_to_string(task.path.join(file))?,
+            "concurrently staged content\n"
+        );
+    }
+    Ok(())
+}

@@ -318,7 +318,7 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      if (!window.confirm('回退到最近检查点？当前未提交改动会被覆盖。')) return;
+                      if (!window.confirm('回退到最近检查点？当前未提交改动会被覆盖。可备份的改动会先另存为检查点。')) return;
                       await api.checkpoint(task.id, true);
                       await loadDiff();
                     })
