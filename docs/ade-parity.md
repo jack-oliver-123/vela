@@ -125,3 +125,9 @@
 
 - **B8：只读入口。** 显式检查当前任务与主工作区检出的目标分支，显示工作树状态、目标未包含的提交和 build/test 配置。源/目标 SHA 不同但目标已收录任务提交时不显示有独立提交；未信任、读错、过滤器/Git 链接未知和过时结果都不报就绪。没有输出原始配置或执行授权。
 - **边界与证据：** 32 条生产 React Chromium 无头交互（B8 为 IPC 替身）、80 Vitest、类型检查及生产构建、23 Rust Core 单测、9 项临时真实 Git 集成（含 B8 两项）通过。实际 Linux Git fixture 验了读取不改 refs、索引内容及时间戳、工作树、状态或事件，不启动 build/test；没有执行审批、rebase、远端操作或生产派发。当前 Windows WebView2、真实 ACP 和五工作树原生验收仍待隔离 runner。
+
+
+### 对齐目标与隔离 Windows ACP 准备
+
+- 以[本地 ADE 对齐目标](acceptance/ade-alignment-goal.md)和本账本跟踪可验收核心能力，不把本地无头证据、旧版 CI 或竞品全部功能混作完成。当前新增的[隔离 Windows ACP 入口](acceptance/windows-live-acp.md)默认只检查操作系统、已安装工具与显式适配器的文件元数据/SHA-256，不启动适配器或 probe。
+- 官方 PowerShell 7 在 Linux 成功解析；五个拒跑场景均非零退出，假适配器与工具哨兵未执行。Rust 验证平台/授权/哈希护栏；真实用例仍为 ignored，没有启动 adapter、网络模型或 Windows 测试。五工作树沿用既有隔离脚本，原生证据门槛不变。
