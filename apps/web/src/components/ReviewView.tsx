@@ -185,6 +185,7 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
   const loadDiff = useCallback(async () => {
     const isCurrent = diffRequest.current.begin();
     previewRequest.current.invalidate();
+    setPreview(null);
     setDiffReady(false);
     try {
       const nextDiff = await api.diff(task.id);
@@ -203,7 +204,6 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
   }, [task.id, onError, inlineScope]);
 
   useEffect(() => {
-    setPreview(null);
     loadDiff();
     const pendingDiff = diffRequest.current;
     const pendingPreview = previewRequest.current;
