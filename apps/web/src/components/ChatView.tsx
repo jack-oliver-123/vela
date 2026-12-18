@@ -39,6 +39,9 @@ interface ChatViewProps {
   onApplyHandoff: (placement: HandoffPlacement) => boolean;
   onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
   onStop: () => void;
+  lifecycleAvailable: boolean;
+  lifecycleError?: string;
+  onRefreshLifecycle?: () => void;
   onSleep: () => void;
   onWake: () => void;
   onArchive: () => void;
@@ -235,6 +238,9 @@ export function ChatView({
   onApplyHandoff,
   onSend,
   onStop,
+  lifecycleAvailable,
+  lifecycleError,
+  onRefreshLifecycle,
   onSleep,
   onWake,
   onArchive,
@@ -279,18 +285,17 @@ export function ChatView({
         <div className="flex items-center gap-1">
           <SessionHandoffDialog source={task} targets={handoffTargets} disabled={busy || !handoffAvailable}
             readTarget={readHandoffTarget} onApply={onApplyHandoff} />
-          {task.slot === null ? (
-            <Button variant="ghost" size="sm" onClick={onWake} title="唤醒任务">
+          {task.state === 'SLEEPING_DONE' && task.slot === null && (
+            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onWake} title="唤醒任务">
               <Sun size={14} strokeWidth={1.5} />
               唤醒
             </Button>
-          ) : (
-            !running && (
-              <Button variant="ghost" size="sm" onClick={onSleep} title="休眠任务">
-                <Moon size={14} strokeWidth={1.5} />
-                休眠
-              </Button>
-            )
+          )}
+          {task.state !== 'SLEEPING_DONE' && task.slot !== null && !running && (
+            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onSleep} title="休眠任务">
+              <Moon size={14} strokeWidth={1.5} />
+              休眠
+            </Button>
           )}
           <Button
             variant="ghost"
@@ -314,6 +319,12 @@ export function ChatView({
           </Button>
         </div>
       </header>
+      {lifecycleError && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
+          <p role="alert" className="min-w-0 flex-1 break-words">{lifecycleError}</p>
+          {onRefreshLifecycle && <Button size="sm" variant="ghost" onClick={onRefreshLifecycle}>重新读取任务</Button>}
+        </div>
+      )}
 
       <div
         ref={scrollRef}

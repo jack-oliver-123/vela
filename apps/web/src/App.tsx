@@ -56,6 +56,9 @@ export default function App() {
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const lifecycleFlight = useRef(false);
+  const [lifecycleError, setLifecycleError] = useState<{key: string; text: string; refresh: boolean} | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
@@ -81,7 +84,7 @@ export default function App() {
   transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (reportError = true) => {
     const request = ++snapshotRequest.current;
     try {
       const [environment, repositories, taskList, engineList, mcpList, templateList] =
@@ -114,10 +117,12 @@ export default function App() {
             'vela-builtin'),
       );
       setRefreshTick((value) => value + 1);
+      return !environment.disconnected;
     } catch (cause) {
       if (snapshotRequest.current !== request) return;
       setInboxStatus('unavailable');
-      setError(String(cause));
+      if (reportError) setError(String(cause));
+      return false;
     }
   }, []);
 
@@ -241,6 +246,35 @@ export default function App() {
     }
     : undefined;
   const targets = handoffAvailable && selectedTask ? sameProjectHandoffTargets(selectedTask, tasks) : [];
+
+  const lifecycleAvailable = !!inlineReviewScope && inboxStatus === 'ready' && !busy && !lifecycleBusy;
+  const currentLifecycleError = lifecycleError?.key === inlineReviewScope ? lifecycleError : null;
+
+  async function changeLifecycle(action: 'sleep' | 'wake' | 'refresh') {
+    const key = inlineReviewScope;
+    if (!key || !selectedTask || busy || lifecycleFlight.current) return;
+    if (action === 'refresh') {
+      if (!currentLifecycleError?.refresh) return;
+    } else if (!lifecycleAvailable) {
+      return;
+    }
+    lifecycleFlight.current = true;
+    setLifecycleBusy(true);
+    setLifecycleError(null);
+    try {
+      if (action === 'sleep') await api.sleep(selectedTask.id);
+      if (action === 'wake') await api.wake(selectedTask.id);
+      if (await refreshAll(false) === false) {
+        setLifecycleError({key, text:'暂时无法确认任务状态。请重新读取任务。', refresh:true});
+      }
+    } catch (cause) {
+      setLifecycleError({key, text: String(cause), refresh:false});
+    } finally {
+      lifecycleFlight.current = false;
+      setLifecycleBusy(false);
+    }
+  }
+
 
   const readHandoffTarget = (id: string) => {
     const task = targets.find((candidate) => candidate.id === id);
@@ -444,8 +478,11 @@ export default function App() {
                 );
               }}
               onStop={() => run(() => api.stop(selectedTask.id))}
-              onSleep={() => run(() => api.sleep(selectedTask.id))}
-              onWake={() => run(() => api.wake(selectedTask.id))}
+              lifecycleAvailable={lifecycleAvailable}
+              lifecycleError={currentLifecycleError?.text}
+              onRefreshLifecycle={currentLifecycleError?.refresh && !lifecycleBusy ? () => void changeLifecycle('refresh') : undefined}
+              onSleep={() => void changeLifecycle('sleep')}
+              onWake={() => void changeLifecycle('wake')}
               onArchive={() =>
                 run(
                   () => api.archive(selectedTask.id),
