@@ -2,6 +2,7 @@ import type { Approval, Event, TranscriptRow, TranscriptState } from './types';
 
 export function emptyTranscript(): TranscriptState {
   return {
+    task: null,
     cursor: 0,
     diffSeq: -1,
     approval: null,
@@ -78,8 +79,10 @@ export function applyEvents(
   task: string,
   events: Event[],
 ): TranscriptState {
+  if (state.task !== task) state = emptyTranscript();
   const next: TranscriptState = {
     ...state,
+    task,
     rows: [...state.rows],
     approval: state.approval ? { ...state.approval } : null,
   };
@@ -163,12 +166,14 @@ export function applyEvents(
           text: `无法确认追问是否送达，未自动重发：${str(data, 'text')} · ${str(data, 'reason')}`,
         });
         break;
-      case 'prompt.cancelled':
+      case 'prompt.cancelled': {
+        const details = [str(data, 'text'), str(data, 'reason')].filter(Boolean).join(' · ');
         next.rows.push({
           kind: 'system',
-          text: `排队消息未发送：${str(data, 'reason')}`,
+          text: details ? `排队消息未发送：${details}` : '排队消息未发送',
         });
         break;
+      }
       case 'kernel.interrupt': {
         next.pendingManualCompactTurn = null;
         const reason = str(data, 'reason').trim();

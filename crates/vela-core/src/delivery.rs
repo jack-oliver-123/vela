@@ -1,5 +1,6 @@
 use crate::{git, jobs, kernel, workspace, Core, Task};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
@@ -8,7 +9,142 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightWorkingTree {
+    Clean,
+    Dirty,
+    Unknown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightWorkingTreeReason {
+    FilterConfiguration,
+    Submodule,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationPreflight {
+    pub task: String,
+    pub worktree_branch: String,
+    pub target_branch: Option<String>,
+    pub working_tree: PreflightWorkingTree,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_tree_reason: Option<PreflightWorkingTreeReason>,
+    pub independent_commits: Option<bool>,
+    pub verification_configured: bool,
+    pub ready: bool,
+}
+
+fn integration_steps(config: &workspace::Config) -> Result<&[workspace::Step]> {
+    let steps = config
+        .verify
+        .get("integration")
+        .context("请配置 verify.integration 的 build、test 两步")?;
+    ensure!(
+        steps.len() == 2 && steps[0].name == "build" && steps[1].name == "test",
+        "集成区必须依次配置 build、test"
+    );
+    Ok(steps)
+}
+
+fn preflight_working_tree(
+    task: &Task,
+) -> Result<(PreflightWorkingTree, Option<PreflightWorkingTreeReason>)> {
+    let local = |args: &[&str]| workspace::git_local_readonly(&task.path, args);
+    // Git may consult clean/process filters when refreshing a file status,
+    // or run subprocesses for Git links. Do not run status in those cases.
+    let config_names = local(&["config", "--null", "--name-only", "--list"])?;
+    let entries = local(&["ls-files", "--stage", "-z"])?;
+    if config_names
+        .split_terminator('\0')
+        .any(|name| name.starts_with("filter."))
+    {
+        return Ok((
+            PreflightWorkingTree::Unknown,
+            Some(PreflightWorkingTreeReason::FilterConfiguration),
+        ));
+    }
+    if entries
+        .split_terminator('\0')
+        .any(|entry| entry.starts_with("160000 "))
+    {
+        return Ok((
+            PreflightWorkingTree::Unknown,
+            Some(PreflightWorkingTreeReason::Submodule),
+        ));
+    }
+    let status = local(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+    ])?;
+    let working_tree = if status.is_empty() {
+        PreflightWorkingTree::Clean
+    } else {
+        PreflightWorkingTree::Dirty
+    };
+    Ok((working_tree, None))
+}
+
 impl Core {
+    pub fn integration_preflight(&self, key: &str) -> Result<IntegrationPreflight> {
+        let _guard = self.workspace_lock()?;
+        let (task, config) = self
+            .commit_task_with_config(key)
+            .map_err(|_| anyhow!("无法确认任务可预检，请检查工作树状态和仓库信任。"))?;
+        let checked = || -> Result<IntegrationPreflight> {
+            let root = self.repo(&task.repo)?.root;
+            let source = |args: &[&str]| workspace::git_local_readonly(&task.path, args);
+            let local_target = |args: &[&str]| workspace::git_local_readonly(&root, args);
+            let branch = local_target(&["branch", "--show-current"])?;
+            let target_branch =
+                (!branch.is_empty() && !branch.starts_with('-') && branch != task.branch)
+                    .then_some(branch);
+            let head = source(&["rev-parse", "HEAD"])?;
+            let verification_configured = integration_steps(&config)
+                .is_ok_and(|steps| steps.iter().all(|step| !step.run.trim().is_empty()));
+            let (working_tree, working_tree_reason) = preflight_working_tree(&task)?;
+
+            let independent_commits = if let Some(branch) = &target_branch {
+                let target = local_target(&["rev-parse", "HEAD"])?;
+                let count = source(&["rev-list", "--count", &format!("{target}..{head}")])?
+                    .parse::<u64>()?;
+                ensure!(
+                    local_target(&["branch", "--show-current"])? == *branch
+                        && local_target(&["rev-parse", "HEAD"])? == target,
+                    "集成目标已改变"
+                );
+                Some(head != task.base && count > 0)
+            } else {
+                None
+            };
+            ensure!(
+                source(&["branch", "--show-current"])? == task.branch
+                    && source(&["rev-parse", "HEAD"])? == head,
+                "任务工作树已改变"
+            );
+            let ready = matches!(working_tree, PreflightWorkingTree::Clean)
+                && independent_commits == Some(true)
+                && verification_configured;
+            Ok(IntegrationPreflight {
+                task: task.id,
+                worktree_branch: task.branch,
+                target_branch,
+                working_tree,
+                working_tree_reason,
+                independent_commits,
+                verification_configured,
+                ready,
+            })
+        };
+        // Git/parse errors may include local paths or configuration contents.
+        checked().map_err(|_| anyhow!("暂无法读取本地集成条件。"))
+    }
+
     pub fn review_action(self: &Arc<Self>, key: &str, action: &str) -> Result<()> {
         ensure!(
             matches!(action, "review" | "integrate" | "deliver"),
@@ -202,14 +338,7 @@ impl Core {
         cancel: &mpsc::Receiver<()>,
     ) -> Result<String> {
         let config = self.trusted_config(&task.repo)?;
-        let steps = config
-            .verify
-            .get("integration")
-            .context("请配置 verify.integration 的 build、test 两步")?;
-        ensure!(
-            steps.len() == 2 && steps[0].name == "build" && steps[1].name == "test",
-            "集成区必须依次配置 build、test"
-        );
+        let steps = integration_steps(&config)?;
         let folder = workspace::safe_path(&self.home, "wt")?;
         let path = folder.join(&crate::id()[..8]);
         ensure!(!path.try_exists()?, "临时集成区已存在");

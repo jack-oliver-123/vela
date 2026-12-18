@@ -1,188 +1,404 @@
-import { motion } from 'motion/react';
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import {
-  CalendarDays, ChevronDown, ChevronRight, Monitor, Moon, PanelLeft, PanelLeftClose, Plus, Settings, SquarePen, Sun,
+  Clock3,
+  GitBranch,
+  Inbox,
+  Keyboard,
+  Monitor,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Settings,
+  Star,
 } from 'lucide-react';
-import logo from '../../../../docs/assets/vela-logo-512.png';
-import { StatusDot } from '../lib/status';
 import type { EnvironmentInfo, Repository, Task } from '../lib/types';
-import { cn, shortTime } from '../lib/utils';
+import { organizedTasks, organizerKey, readFavorites, toggleFavorite } from '../lib/sessionOrganizer';
+import { reviewBacklog } from '../lib/taskInbox';
+import { taskNavigation } from '../lib/taskNavigation';
+import { cn, relativeTime } from '../lib/utils';
+import { Badge } from './ui/badge';
 import { Button } from './ui/button';
+import { Input } from './ui/input';
 
 interface SidebarProps {
   env: EnvironmentInfo | null;
   repos: Repository[];
   tasks: Task[];
-  selectedRepoId: string | null;
   selectedTaskId: string | null;
   collapsed: boolean;
-  dark: boolean;
-  onTheme: () => void;
   onToggle: () => void;
-  onOpenProject: (repo: string) => void;
-  onOpenTask: (task: string) => void;
-  onAddRepo: () => void;
-  onNewSession: () => void;
+  onSelectTask: (id: string | null) => void;
   onOpenSettings: () => void;
   onOpenToday: () => void;
+  onOpenInbox?: () => void;
+  onOpenQuickSwitch?: () => void;
+  inboxCount?: number;
 }
 
-const WIDTH = 232;
+const stateMeta: Record<string, { label: string; variant: 'info' | 'warning' | 'secondary' | 'outline' }> = {
+  WORKING: { label: '运行中', variant: 'info' },
+  NEEDS_YOU: { label: '需要你', variant: 'warning' },
+  VERIFYING: { label: '验收中', variant: 'info' },
+  READY_FOR_REVIEW: { label: '待审查', variant: 'secondary' },
+  SLEEPING_DONE: { label: '已休眠', variant: 'outline' },
+};
 
-/** Shown in view headers while the sidebar is collapsed. */
-export function SidebarToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
-  if (!collapsed) return null;
+function TaskGroup({
+  title,
+  tasks,
+  repos,
+  selectedTaskId,
+  onSelectTask,
+  favorites,
+  onFavorite,
+}: {
+  title: string;
+  tasks: Task[];
+  repos: Repository[];
+  selectedTaskId: string | null;
+  onSelectTask: (id: string) => void;
+  favorites: readonly string[];
+  onFavorite?: (id: string) => void;
+}) {
+  if (tasks.length === 0) return null;
   return (
-    <Button variant="ghost" size="icon" className="size-7" onClick={onToggle} title="展开侧栏 (Ctrl+B)" aria-label="展开侧栏">
-      <PanelLeft size={15} />
-    </Button>
-  );
-}
-
-function Selection() {
-  return (
-    <motion.span
-      layoutId="sidebar-selection"
-      transition={{ type: 'spring', duration: 0.28, bounce: 0.12 }}
-      className="absolute inset-0 -z-10 rounded-[var(--radius-sm)] bg-active"
-    />
-  );
-}
-
-export function Sidebar({
-  env, repos, tasks, selectedRepoId, selectedTaskId, collapsed, dark, onTheme, onToggle,
-  onOpenProject, onOpenTask, onAddRepo, onNewSession, onOpenSettings, onOpenToday,
-}: SidebarProps) {
-  const [folded, setFolded] = useState<Set<string>>(() => new Set());
-  const Theme = dark ? Sun : Moon;
-  const environment = env?.environment ? `WSL · ${env.environment}` : 'Windows 本地';
-
-  const toggleFold = (id: string) =>
-    setFolded((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  return (
-    <motion.aside
-      aria-label="侧栏"
-      initial={false}
-      animate={{ width: collapsed ? 0 : WIDTH }}
-      className="shrink-0 overflow-hidden"
-      inert={collapsed || undefined}
-    >
-      <div className="flex h-full flex-col" style={{ width: WIDTH }}>
-        <div className="flex h-11 shrink-0 items-center gap-2 pl-4 pr-2">
-          <img src={logo} alt="" className="size-[18px] rounded-[5px]" />
-          <span className="flex-1 text-[13px] font-semibold tracking-[-0.01em]">Vela</span>
-          <Button variant="ghost" size="icon" className="size-7" onClick={onNewSession} title="新会话" aria-label="新会话">
-            <SquarePen size={15} />
-          </Button>
-          <Button variant="ghost" size="icon" className="size-7" onClick={onToggle} title="收起侧栏 (Ctrl+B)" aria-label="收起侧栏">
-            <PanelLeftClose size={15} />
-          </Button>
-        </div>
-
-        <button
-          onClick={onOpenSettings}
-          className="mx-2 mb-3 flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-          title="切换运行环境"
-        >
-          <Monitor size={13} />
-          <span className="truncate">{environment}</span>
-          {env?.disconnected ? (
-            <span className="ml-auto text-danger">已断开</span>
-          ) : (
-            <ChevronDown size={12} className="ml-auto text-faint" />
-          )}
-        </button>
-
-        <nav aria-label="项目" className="scrollbar-thin flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2">
-          {repos.map((repo) => {
-            const rows = tasks
-              .filter((task) => task.repo === repo.id)
-              .sort((a, b) => b.updated - a.updated);
-            const pending = rows.some((task) => task.state === 'NEEDS_YOU');
-            const open = !folded.has(repo.id);
-            const projectActive = selectedRepoId === repo.id && !selectedTaskId;
-            const Fold = open ? ChevronDown : ChevronRight;
-            return (
-              <section key={repo.id} className="mb-2">
-                <div className="group relative isolate flex h-8 items-center">
-                  {projectActive && <Selection />}
-                  <button
-                    onClick={() => toggleFold(repo.id)}
-                    aria-label={open ? `折叠 ${repo.name}` : `展开 ${repo.name}`}
-                    aria-expanded={open}
-                    className="grid size-6 shrink-0 place-items-center rounded-[var(--radius-xs)] text-faint hover:text-foreground"
-                  >
-                    <Fold size={13} />
-                  </button>
-                  <button
-                    onClick={() => onOpenProject(repo.id)}
-                    aria-current={projectActive || undefined}
-                    title={repo.root}
-                    className="flex h-full min-w-0 flex-1 items-center gap-2 pr-2 text-left text-[13px] font-semibold"
-                  >
-                    <span className="truncate">{repo.name}</span>
-                    {pending && !open && <span className="status-dot ml-auto bg-amber" aria-label="有待处理" />}
-                  </button>
-                </div>
-                {open && (
-                  <ul className="mt-0.5 flex flex-col">
-                    {rows.map((task) => {
-                      const active = selectedTaskId === task.id;
-                      return (
-                        <li key={task.id}>
-                          <button
-                            onClick={() => onOpenTask(task.id)}
-                            aria-current={active || undefined}
-                            title={task.title}
-                            className={cn(
-                              'row-press relative isolate flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] pl-6 pr-2 text-left text-[13px] hover:bg-muted',
-                              active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-                              task.state === 'SLEEPING_DONE' && !active && 'text-faint',
-                            )}
-                          >
-                            {active && <Selection />}
-                            <span className="grid w-1.5 shrink-0 place-items-center">
-                              <StatusDot state={task.state} />
-                            </span>
-                            <span className="min-w-0 flex-1 truncate">{task.title}</span>
-                            <span className="text-micro shrink-0 tabular-nums text-faint">{shortTime(task.updated)}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+    <div className="mb-4">
+      <div className="mb-1.5 px-2 text-[11px] font-medium tracking-wide text-muted-foreground">
+        {title}
+      </div>
+      <div className="space-y-0.5">
+        {tasks.map((task) => {
+          const meta = stateMeta[task.state] ?? { label: task.state, variant: 'outline' as const };
+          const repo = repos.find((item) => item.id === task.repo);
+          const starred = favorites.includes(task.id);
+          return (
+            <div key={task.id} className="group flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => onSelectTask(task.id)}
+                aria-current={selectedTaskId === task.id ? true : undefined}
+                className={cn(
+                  'flex min-w-0 flex-1 items-start gap-2 rounded-[var(--radius-sm)] px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary',
+                  selectedTaskId === task.id
+                    ? 'bg-[#efebe2] text-foreground'
+                    : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
                 )}
-              </section>
-            );
-          })}
-          <button
-            onClick={onAddRepo}
-            className="flex h-8 shrink-0 items-center gap-2 rounded-[var(--radius-sm)] px-1.5 text-[13px] text-faint hover:bg-muted hover:text-foreground"
-          >
-            <Plus size={14} />
-            添加项目
-          </button>
-        </nav>
+              >
+                <span
+                  className={cn(
+                    'mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full',
+                    task.state === 'WORKING'
+                      ? 'bg-info'
+                      : task.state === 'NEEDS_YOU'
+                        ? 'bg-amber'
+                        : task.state === 'SLEEPING_DONE'
+                          ? 'bg-border-strong'
+                          : 'bg-success',
+                  )}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-medium text-foreground">
+                    {task.title}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-muted-foreground">
+                    <span className="truncate">{repo?.name ?? task.repo}</span>
+                    <GitBranch size={10} strokeWidth={1.5} />
+                    <span className="truncate">{task.branch || 'local'}</span>
+                  </span>
+                </span>
+                <span className="flex shrink-0 flex-col items-end gap-1">
+                  <Badge variant={meta.variant} className="px-1.5 py-0 text-[10px]">
+                    {meta.label}
+                  </Badge>
+                  <span className="text-[10px] text-muted-foreground/80">
+                    {relativeTime(task.updated)}
+                  </span>
+                </span>
+              </button>
+              {onFavorite && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={cn('h-6 w-6 shrink-0 text-muted-foreground', !starred && 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100')}
+                  onClick={() => onFavorite(task.id)}
+                  aria-label={`${starred ? '取消收藏' : '收藏'}：${task.title}`}
+                  aria-pressed={starred}
+                  title={starred ? '取消收藏' : '收藏'}
+                >
+                  <Star size={13} fill={starred ? 'currentColor' : 'none'} />
+                </Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
-        <div className="flex h-12 shrink-0 items-center gap-0.5 border-t border-border px-2">
-          <Button variant="ghost" size="sm" className="gap-1.5 px-2 text-xs" onClick={onOpenToday}>
-            <CalendarDays size={14} />
+export function Sidebar(props: SidebarProps) {
+  const storageKey = organizerKey(props.env);
+  return <ScopedSidebar key={storageKey} storageKey={storageKey} {...props} />;
+}
+
+function ScopedSidebar({
+  env,
+  repos,
+  tasks,
+  selectedTaskId,
+  collapsed,
+  onToggle,
+  onSelectTask,
+  onOpenSettings,
+  onOpenToday,
+  onOpenInbox,
+  onOpenQuickSwitch,
+  inboxCount,
+  storageKey,
+}: SidebarProps & { storageKey: string | null }) {
+  const [byProject, setByProject] = useState(false);
+  const [favoriteState, setFavoriteState] = useState<{ ids: string[]; notice: string }>(() => {
+    try {
+      return { ids: storageKey ? readFavorites(window.localStorage, storageKey) : [], notice: '' };
+    } catch {
+      return { ids: [], notice: '无法读取当前环境的收藏。' };
+    }
+  });
+  const updateFavorite = storageKey && !env?.disconnected ? (taskId: string) => {
+    const ids = toggleFavorite(favoriteState.ids, taskId);
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(ids));
+      setFavoriteState({ ids, notice: '' });
+    } catch {
+      setFavoriteState({ ids, notice: '收藏暂未保存，关闭应用后可能丢失。' });
+    }
+  } : undefined;
+  const [query, setQuery] = useState('');
+  const [filterRepoId, setFilterRepoId] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const reviewHintId = useId();
+  const waiting = reviewBacklog(tasks, !!env && !env.disconnected && inboxCount !== undefined);
+  const reviewHint = waiting === null ? null : `有 ${waiting} 个会话待审查，可以先处理已有改动。`;
+
+
+  if (collapsed) {
+    return (
+      <aside className="flex w-14 shrink-0 flex-col items-center border-r border-border bg-subtle py-3">
+        <div className="mb-3 flex h-8 w-8 items-center justify-center rounded-[9px] bg-primary text-sm font-semibold text-primary-foreground">
+          V
+        </div>
+        <Button variant="ghost" size="icon" onClick={onToggle} title="展开侧栏">
+          <PanelLeftOpen size={17} strokeWidth={1.5} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="mt-2"
+          onClick={() => onSelectTask(null)}
+          title="新建会话"
+        >
+          <Plus size={17} strokeWidth={1.5} />
+        </Button>
+        {onOpenInbox && (
+          <>
+            <Button
+              variant="ghost" size="icon" onClick={onOpenInbox} aria-label="待办收件箱"
+              title={reviewHint ?? '待办收件箱'} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={16} strokeWidth={1.5} />
+            </Button>
+            {reviewHint && <span id={reviewHintId} className="sr-only">{reviewHint}</span>}
+          </>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="icon" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)" aria-label="快速切换">
+            <Keyboard size={16} strokeWidth={1.5} />
+          </Button>
+        )}
+        <div className="flex-1" />
+        <Button variant="ghost" size="icon" onClick={onOpenToday} title="今天">
+          <Clock3 size={16} strokeWidth={1.5} />
+        </Button>
+        <Button variant="ghost" size="icon" onClick={onOpenSettings} title="设置">
+          <Settings size={16} strokeWidth={1.5} />
+        </Button>
+      </aside>
+    );
+  }
+
+  const repoId = repos.some((repo) => repo.id === filterRepoId) ? filterRepoId : '';
+  const navigation = taskNavigation(tasks, repos, query, repoId);
+  const { count } = navigation;
+  const organized = organizedTasks(navigation, repos, favoriteState.ids, byProject);
+  const first = byProject
+    ? organized.urgent[0] ?? organized.favorite[0] ?? organized.projects[0]?.tasks[0]
+    : navigation.first;
+  const groupProps = { repos, selectedTaskId, onSelectTask, favorites: favoriteState.ids, onFavorite: updateFavorite };
+  const filtered = Boolean(query.trim() || repoId);
+
+  return (
+    <aside className="flex w-[272px] shrink-0 flex-col border-r border-border bg-subtle">
+      <div className="flex items-center gap-2 px-3 pb-2 pt-3">
+        <div className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-primary text-[13px] font-semibold text-primary-foreground">
+          V
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold tracking-tight">Vela</div>
+          <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+            <Monitor size={10} strokeWidth={1.5} />
+            <span className="truncate">
+              {env?.environment ? `WSL · ${env.environment}` : 'Windows 本地'}
+            </span>
+            <span
+              className={cn(
+                'ml-0.5 h-1.5 w-1.5 rounded-full',
+                env?.disconnected ? 'bg-danger' : 'bg-success',
+              )}
+            />
+          </div>
+        </div>
+        <Button variant="ghost" size="icon" onClick={onToggle} title="收起侧栏">
+          <PanelLeftClose size={16} strokeWidth={1.5} />
+        </Button>
+      </div>
+
+      <div className="px-3 pb-2">
+        <Button
+          variant="secondary"
+          className="h-8 w-full justify-start gap-2 text-[13px]"
+          onClick={() => onSelectTask(null)}
+        >
+          <Plus size={15} strokeWidth={1.5} />
+          新建会话
+        </Button>
+        {onOpenInbox && (
+          <>
+            <Button
+              variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2"
+              onClick={onOpenInbox} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={15} strokeWidth={1.5} />
+              待办收件箱
+              {inboxCount !== undefined && inboxCount > 0 && <Badge variant="secondary" className="ml-auto">{inboxCount}</Badge>}
+            </Button>
+            {reviewHint && <p id={reviewHintId} className="px-2 pb-1 text-xs text-muted-foreground">{reviewHint}</p>}
+          </>
+        )}
+        {onOpenQuickSwitch && (
+          <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)">
+            <Keyboard size={15} strokeWidth={1.5} />
+            快速切换
+          </Button>
+        )}
+      </div>
+
+      {tasks.length > 0 && (
+        <div className="space-y-1.5 px-3 pb-3">
+          <div className="relative">
+            <Search
+              size={14}
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              ref={searchRef}
+              type="search"
+              aria-label="搜索会话"
+              className="h-8 pl-8 text-[13px]"
+              placeholder="搜索会话、仓库或分支"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' && query.trim() && first) {
+                  event.preventDefault();
+                  onSelectTask(first.id);
+                } else if (event.key === 'Escape' && query) {
+                  event.preventDefault();
+                  setQuery('');
+                }
+              }}
+            />
+          </div>
+          <select
+            aria-label="会话分组"
+            className="h-8 w-full rounded-[var(--radius-sm)] border border-border bg-card px-2.5 text-[13px] text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+            value={byProject ? 'project' : 'status'}
+            onChange={(event) => setByProject(event.currentTarget.value === 'project')}
+          >
+            <option value="status">按状态</option>
+            <option value="project">按项目</option>
+          </select>
+          {favoriteState.notice && <p role="status" className="px-1 text-xs text-muted-foreground">{favoriteState.notice}</p>}
+          {repos.length > 1 && (
+            <select
+              aria-label="按仓库筛选会话"
+              className="h-8 w-full rounded-[var(--radius-sm)] border border-border bg-card px-2.5 text-[13px] text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+              value={repoId}
+              onChange={(event) => setFilterRepoId(event.currentTarget.value)}
+            >
+              <option value="">全部仓库</option>
+              {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+
+      <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <TaskGroup title="运行中" tasks={organized.running} {...groupProps} />
+        <TaskGroup title="需要你" tasks={organized.urgent} {...groupProps} />
+        <TaskGroup title="收藏" tasks={organized.favorite} {...groupProps} />
+        <TaskGroup title="最近" tasks={organized.remaining} {...groupProps} />
+        {organized.projects.map((project) => (
+          <TaskGroup key={project.id} title={project.title} tasks={project.tasks} {...groupProps} />
+        ))}
+        {filtered && tasks.length > 0 && count === 0 && (
+          <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+            <p role="status">没有匹配的会话</p>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-1"
+              onClick={() => {
+                setQuery('');
+                setFilterRepoId('');
+                searchRef.current?.focus();
+              }}
+            >
+              清除筛选
+            </Button>
+          </div>
+        )}
+        {tasks.length === 0 && (
+          <div className="px-2 py-8 text-center text-xs leading-relaxed text-muted-foreground">
+            还没有会话。
+            <br />
+            在主页接入仓库后开始。
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-border p-2">
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" size="sm" className="flex-1 justify-start" onClick={onOpenToday}>
+            <Clock3 size={14} strokeWidth={1.5} />
             今天
           </Button>
-          <Button variant="ghost" size="icon" className="ml-auto size-7" title={dark ? '浅色外观' : '深色外观'} aria-label={dark ? '浅色外观' : '深色外观'} onClick={onTheme}>
-            <Theme size={15} />
-          </Button>
-          <Button variant="ghost" size="icon" className="size-7" onClick={onOpenSettings} title="设置" aria-label="设置">
-            <Settings size={15} />
+          <Button
+            variant="ghost"
+            size="sm"
+            className="flex-1 justify-start"
+            onClick={onOpenSettings}
+          >
+            <Settings size={14} strokeWidth={1.5} />
+            设置
           </Button>
         </div>
+        <div className="mt-1 px-2 text-[10px] text-muted-foreground/75">
+          v{env?.version ?? '0.1.1008'}
+        </div>
       </div>
-    </motion.aside>
+    </aside>
   );
 }

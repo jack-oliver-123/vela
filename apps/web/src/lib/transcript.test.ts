@@ -84,12 +84,58 @@ describe('applyEvents', () => {
     expect(state.rows).toHaveLength(2);
   });
 
-  it('removes pending queued instructions once acknowledged', () => {
+  it('settles a queued prompt only once through real handoff and queued user receipt', () => {
+    const instruction = { queueId: 'q1', text: '稍后继续' };
+    const queued = applyEvents(emptyTranscript(), 't1', [event(1, 'prompt.queued', instruction)]);
+    expect(queued.rows).toEqual([{ kind: 'pending', id: 'q1', label: '已排队 · 稍后继续' }]);
+    const handoff = applyEvents(queued, 't1', [
+      { ...event(30, 'prompt.dispatching', instruction), task: 'other' },
+      event(2, 'prompt.dispatching', instruction),
+    ]);
+    expect(handoff.cursor).toBe(2);
+    expect(handoff.rows).toEqual([{ kind: 'pending', id: 'q1', label: '交接中 · 稍后继续' }]);
+    const receipt = event(3, 'message.delta', {
+      role: 'user', chunk: instruction.text, turnId: instruction.queueId,
+      queueId: instruction.queueId, queued: true,
+    });
+    const delivered = applyEvents(handoff, 't1', [receipt, receipt, event(2, 'prompt.dispatching', instruction)]);
+    expect(delivered.cursor).toBe(3);
+    expect(delivered.rows).toEqual([{ kind: 'user', text: '稍后继续' }]);
+  });
+
+  it('settles uncertain handoff and distinguishes cancelled queued messages without a user receipt', () => {
+    const unknown = { queueId: 'q1', text: '已交接的追问' };
+    const second = { queueId: 'q2', text: '追问第二条' };
+    const third = { queueId: 'q3', text: '追问第三条' };
+    const reason = '进程中断';
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'prompt.queued', unknown),
+      event(2, 'prompt.queued', second),
+      event(3, 'prompt.queued', third),
+      event(4, 'prompt.dispatching', unknown),
+      event(5, 'prompt.delivery_unknown', { ...unknown, reason }),
+      event(6, 'prompt.cancelled', { ...second, reason }),
+      event(7, 'prompt.cancelled', { ...third, reason }),
+      event(8, 'prompt.cancelled', { queueId: 'old', reason }),
+    ]);
+    expect(state.rows).toEqual([
+      { kind: 'system', text: '无法确认追问是否送达，未自动重发：已交接的追问 · 进程中断' },
+      { kind: 'system', text: '排队消息未发送：追问第二条 · 进程中断' },
+      { kind: 'system', text: '排队消息未发送：追问第三条 · 进程中断' },
+      { kind: 'system', text: '排队消息未发送：进程中断' },
+    ]);
+  });
+
+  it('keeps steering acknowledged separately from the queue protocol', () => {
     const state = applyEvents(emptyTranscript(), 't1', [
       event(1, 'prompt.queued', { queueId: 'q1', text: '稍后继续' }),
-      event(2, 'prompt.steered', { steerId: 'q1', text: '稍后继续' }),
+      event(2, 'prompt.steer_requested', { steerId: 's1', text: '先看这里' }),
+      event(3, 'prompt.steered', { steerId: 's1', text: '先看这里' }),
     ]);
-    expect(state.rows).toEqual([{ kind: 'user', text: '本轮插话 · 稍后继续' }]);
+    expect(state.rows).toEqual([
+      { kind: 'pending', id: 'q1', label: '已排队 · 稍后继续' },
+      { kind: 'user', text: '本轮插话 · 先看这里' },
+    ]);
   });
 });
 
@@ -101,5 +147,33 @@ describe('parseDiff', () => {
     expect(lines[2]).toMatchObject({ kind: '-', old: 1, new: null });
     expect(lines[3]).toMatchObject({ kind: '+', old: null, new: 1 });
     expect(lines[4]).toMatchObject({ kind: ' ', old: 2, new: 2 });
+  });
+});
+
+describe('task and approval isolation', () => {
+  const pending = applyEvents(emptyTranscript(), 't1', [
+    event(80, 'message.delta', { role: 'user', chunk: '旧消息' }),
+    event(81, 'permission.request', { reqId: 'r1', target: 'mcp:prompt_send:t1' }),
+  ]);
+
+  it('starts a fresh cursor even when a refresh interrupts the first fetch', () => {
+    const next = applyEvents(pending, 't2', [
+      { ...event(1, 'message.delta', { role: 'agent', chunk: '新回复' }), task: 't2' },
+      event(82, 'permission.request', { reqId: 'late' }),
+    ]);
+    expect(next.cursor).toBe(1);
+    expect(next.approval).toBeNull();
+    expect(next.rows).toEqual([{ kind: 'agent', text: '新回复' }]);
+    expect(applyEvents(pending, 't2', []).cursor).toBe(0);
+  });
+
+  it('dismisses only the matching request on denial', () => {
+    const stale = applyEvents(pending, 't1', [
+      event(82, 'permission.decision', { reqId: 'old', decision: 'deny' }),
+    ]);
+    expect(stale.approval?.request).toBe('r1');
+    expect(applyEvents(stale, 't1', [
+      event(83, 'permission.decision', { reqId: 'r1', decision: 'deny' }),
+    ]).approval).toBeNull();
   });
 });

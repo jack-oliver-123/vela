@@ -3,6 +3,7 @@ mod agent;
 mod archive;
 pub mod bridge;
 mod delivery;
+pub use delivery::{IntegrationPreflight, PreflightWorkingTree, PreflightWorkingTreeReason};
 mod evidence;
 mod jobs;
 pub mod kernel;
@@ -14,10 +15,17 @@ pub mod mcp_pipe;
 pub mod mcp_server;
 mod personal;
 mod queue;
+pub mod scheduler_model;
+pub mod scheduler_rehearsal;
+pub mod task_graph;
 #[cfg(windows)]
 mod terminal;
+#[cfg(any(windows, test))]
+mod terminal_frame;
 #[cfg(target_os = "linux")]
 use linux as terminal;
+#[cfg(windows)]
+pub use terminal_frame::TerminalFrame;
 pub mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -2030,11 +2038,39 @@ impl Core {
 
     fn create_with_engine_locked(
         &self,
+        guard: &MutexGuard<'_, ()>,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        self.create_at_branch_locked(guard, repo, title, managed, requested, None)
+    }
+
+    pub fn local_branch_refs(&self, repo: &str) -> Result<Vec<String>> {
+        workspace::local_branch_refs(&self.repo(repo)?.root)
+    }
+
+    pub fn create_at_branch(
+        &self,
+        repo: &str,
+        title: &str,
+        managed: bool,
+        requested: Option<&str>,
+        base_ref: &str,
+    ) -> Result<String> {
+        let guard = self.workspace_lock()?;
+        self.create_at_branch_locked(&guard, repo, title, managed, requested, Some(base_ref))
+    }
+
+    fn create_at_branch_locked(
+        &self,
         _guard: &MutexGuard<'_, ()>,
         repo: &str,
         title: &str,
         managed: bool,
         requested: Option<&str>,
+        base_ref: Option<&str>,
     ) -> Result<String> {
         ensure!(!title.trim().is_empty(), "任务标题不能为空");
         let engine = match requested {
@@ -2064,9 +2100,9 @@ impl Core {
         } else {
             Config::default()
         };
+        let base = workspace::worktree_base(&root, managed, base_ref)?;
         let (slot, ports) = self.allocate(&config)?;
         let key = id()[..8].to_owned();
-        let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let (path, branch, mode, exec) = if managed {
             let target = workspace::safe_path(&self.home, &format!("wt/{key}"))?;
             ensure!(
@@ -2203,18 +2239,22 @@ impl Core {
     }
 
     fn commit_task(&self, key: &str) -> Result<Task> {
+        self.commit_task_with_config(key).map(|(task, _)| task)
+    }
+
+    fn commit_task_with_config(&self, key: &str) -> Result<(Task, Config)> {
         let task = self.task(key)?;
         ensure!(
             task.slot.is_some() && !self.active()?.contains_key(key) && !task.terminal_open,
             "请先唤醒任务、停止执行并关闭终端"
         );
         self.check_worktree(&task)?;
-        self.trusted(&task.repo)?;
+        let config = self.trusted(&task.repo)?;
         ensure!(
             task.branch == format!("vela/task-{key}"),
             "只允许提交受管任务分支"
         );
-        Ok(task)
+        Ok((task, config))
     }
 
     pub fn preview_commit(&self, key: &str) -> Result<workspace::CommitPreview> {
@@ -2236,11 +2276,34 @@ impl Core {
         Ok(oid)
     }
 
+    fn check_checkpoint_worktree(&self, task: &Task) -> Result<()> {
+        if task.managed {
+            return self.check_worktree(task);
+        }
+        let root = self.repo(&task.repo)?.root;
+        ensure!(
+            task.path == root
+                && task
+                    .path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| { meta.is_dir() && !workspace::linked(&meta) })
+                && Path::new(&git(&task.path, &["rev-parse", "--show-toplevel"])?) == root,
+            "无法确认本地工作区归属"
+        );
+        ensure!(
+            !task.branch.is_empty()
+                && git(&task.path, &["branch", "--show-current"])? == task.branch,
+            "本地工作区分支已变更或处于游离状态"
+        );
+        Ok(())
+    }
+
     pub fn checkpoint(&self, key: &str, restore: bool) -> Result<String> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "运行中的工作区不可变更");
         ensure!(task.slot.is_some(), "请先唤醒任务");
+        self.check_checkpoint_worktree(&task)?;
         self.trusted(&task.repo)?;
         let last: Option<String> = self
             .db()?
@@ -2250,9 +2313,13 @@ impl Core {
                 |row| row.get(0),
             )
             .optional()?;
-        if restore {
-            ensure!(last.is_some(), "没有检查点");
-        }
+        let restore_from = if restore {
+            let last = last.context("没有检查点")?;
+            workspace::check_checkpoint_restore(&task.path, &last)?;
+            Some(last)
+        } else {
+            None
+        };
         let turn: i64 = self.db()?.query_row(
             "SELECT COUNT(*)+1 FROM checkpoints WHERE task_id=?",
             [key],
@@ -2273,8 +2340,9 @@ impl Core {
         tx.commit()?;
         drop(db);
         self.changed();
-        if restore {
-            workspace::checkpoint(&task.path, &last.context("缺少检查点")?, true)?;
+        if let Some(last) = restore_from {
+            self.check_checkpoint_worktree(&task)?;
+            workspace::checkpoint(&task.path, &last, true)?;
         }
         Ok(reference)
     }
@@ -2337,6 +2405,16 @@ impl Core {
             .get(key)
             .context("终端未打开")?
             .snapshot()
+    }
+
+    #[cfg(windows)]
+    pub fn terminal_frame(&self, key: &str) -> Result<Option<TerminalFrame>> {
+        self.terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+            .get(key)
+            .context("终端未打开")?
+            .frame()
     }
 
     #[cfg(windows)]

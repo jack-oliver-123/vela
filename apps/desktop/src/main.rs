@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod github_checks;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
@@ -79,6 +81,7 @@ struct EnvironmentInfo {
     home: String,
     environment: String,
     distros: Vec<String>,
+    distro_error: Option<String>,
     disconnected: bool,
     mcp_error: Option<String>,
     version: String,
@@ -97,13 +100,36 @@ where
 }
 
 #[tauri::command]
+fn vela_preview_task_graph(
+    nodes: Vec<vela_core::task_graph::TaskGraphNode>,
+) -> std::result::Result<vela_core::task_graph::TaskGraphPreview, String> {
+    vela_core::task_graph::preview_task_graph(&nodes).map_err(|error| error.to_string())
+}
+
+// Deliberately no AppHandle or AppState: this command cannot reach a workspace or production DB.
+#[tauri::command]
+async fn vela_preview_scheduler_recovery(
+    nodes: Vec<vela_core::task_graph::TaskGraphNode>,
+) -> std::result::Result<vela_core::scheduler_rehearsal::SchedulerRecoveryPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vela_core::scheduler_rehearsal::preview_scheduler_recovery(nodes)
+    })
+    .await
+    .map_err(|_| "无法完成离线演练".to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let state = app.state::<AppState>();
     let endpoint = state.endpoint();
     #[cfg(windows)]
-    let distros = vela_core::bridge::distributions().unwrap_or_default();
+    let (distros, distro_error) = match vela_core::bridge::distributions() {
+        Ok(names) => (names, None),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
     #[cfg(not(windows))]
-    let distros = Vec::new();
+    let (distros, distro_error) = (Vec::new(), None);
     EnvironmentInfo {
         home: state.home.to_string_lossy().to_string(),
         environment: state
@@ -112,6 +138,7 @@ fn vela_environment(app: AppHandle) -> EnvironmentInfo {
             .map(|value| value.clone())
             .unwrap_or_default(),
         distros,
+        distro_error,
         disconnected: endpoint.disconnected(),
         mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
         version: vela_core::VERSION.into(),
@@ -167,15 +194,28 @@ async fn vela_trust(app: AppHandle, repo: String, hash: String) -> std::result::
 }
 
 #[tauri::command]
+async fn vela_local_branch_refs(
+    app: AppHandle,
+    repo: String,
+) -> std::result::Result<Vec<String>, String> {
+    run(&app, move |endpoint| endpoint.local_branch_refs(&repo)).await
+}
+
+#[tauri::command]
 async fn vela_create_task(
     app: AppHandle,
     repo: String,
     title: String,
     managed: bool,
     engine: Option<String>,
+    base_ref: Option<String>,
 ) -> std::result::Result<String, String> {
     run(&app, move |endpoint| {
-        match engine.as_deref().filter(|value| !value.is_empty()) {
+        let engine = engine.as_deref().filter(|value| !value.is_empty());
+        if let Some(base_ref) = base_ref.as_deref() {
+            return endpoint.create_at_branch(&repo, &title, managed, engine, base_ref);
+        }
+        match engine {
             Some(engine) => endpoint.create_with_engine(&repo, &title, managed, Some(engine)),
             None => endpoint.create(&repo, &title, managed),
         }
@@ -314,6 +354,14 @@ async fn vela_repair(
     run_id: String,
 ) -> std::result::Result<(), String> {
     run(&app, move |endpoint| endpoint.repair(&task, &run_id)).await
+}
+
+#[tauri::command]
+async fn vela_integration_preflight(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<vela_core::IntegrationPreflight, String> {
+    run(&app, move |endpoint| endpoint.integration_preflight(&task)).await
 }
 
 #[tauri::command]
@@ -538,6 +586,14 @@ async fn vela_terminal_snapshot(
 }
 
 #[tauri::command]
+async fn vela_terminal_frame(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<Option<vela_core::TerminalFrame>, String> {
+    terminal_call(&app, move |core| core.terminal_frame(&task)).await
+}
+
+#[tauri::command]
 async fn vela_terminal_close(
     app: AppHandle,
     task: String,
@@ -724,6 +780,8 @@ fn main() {
             restore(app);
         }))
         .invoke_handler(tauri::generate_handler![
+            vela_preview_task_graph,
+            vela_preview_scheduler_recovery,
             vela_environment,
             vela_repositories,
             vela_tasks,
@@ -734,6 +792,7 @@ fn main() {
             vela_register,
             vela_preview,
             vela_trust,
+            vela_local_branch_refs,
             vela_create_task,
             vela_prompt,
             vela_steer,
@@ -745,6 +804,7 @@ fn main() {
             vela_decide,
             vela_events,
             vela_diff,
+            github_checks::vela_github_pr_checks,
             vela_preview_commit,
             vela_commit,
             vela_checkpoint,
@@ -752,6 +812,7 @@ fn main() {
             vela_evidence_index,
             vela_evidence,
             vela_repair,
+            vela_integration_preflight,
             vela_review_action,
             vela_today,
             vela_memory,
@@ -773,6 +834,7 @@ fn main() {
             vela_terminal_open,
             vela_terminal_write,
             vela_terminal_snapshot,
+            vela_terminal_frame,
             vela_terminal_close
         ])
         .setup(move |app| {

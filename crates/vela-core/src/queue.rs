@@ -82,3 +82,96 @@ pub(super) fn recover(db: &Connection, task: &str) -> Result<()> {
     }))?.collect::<rusqlite::Result<VecDeque<_>>>()?;
     FollowUps(pending).settle(db, task, "进程中断")
 }
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn reopens_queue_journal_without_resending_or_crossing_task_boundaries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue-test.sqlite");
+        let open = || -> Result<Connection> {
+            let db = Connection::open(&path)?;
+            db.execute_batch(include_str!("../sql/001_init.sql"))?;
+            Ok(db)
+        };
+        let cursor = {
+            let mut db = open()?;
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('repo','fixture','fixture','windows',0)",
+                [],
+            )?;
+            for task in ["alpha", "beta"] {
+                tx.execute(
+                    "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,state,created_at,updated_at)
+                     VALUES(?1,'repo','vela','local','readOnly','fixture',?1,'WORKING',0,0)",
+                    [task],
+                )?;
+                tx.execute(
+                    "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,'fixture',0)",
+                    [task],
+                )?;
+            }
+            for (task, id, kind, text) in [
+                ("alpha", "confirmed", "prompt.queued", "Alpha 已确认"),
+                ("alpha", "confirmed", "prompt.dispatching", "Alpha 已确认"),
+                ("alpha", "confirmed", "message.delta", "Alpha 已确认"),
+                ("alpha", "closed", "prompt.queued", "Alpha 之前已取消"),
+                ("alpha", "closed", "prompt.cancelled", "Alpha 之前已取消"),
+                ("alpha", "handoff", "prompt.queued", "Alpha 已交接"),
+                ("alpha", "shared", "prompt.queued", "Alpha 未派出"),
+                ("alpha", "handoff", "prompt.dispatching", "Alpha 已交接"),
+                ("beta", "shared", "prompt.queued", "Beta 已确认"),
+                ("beta", "shared", "prompt.dispatching", "Beta 已确认"),
+                ("beta", "shared", "message.delta", "Beta 已确认"),
+                ("beta", "handoff", "prompt.queued", "Beta 未派出"),
+            ] {
+                let data = match kind {
+                    "message.delta" => {
+                        json!({"queueId":id,"turnId":id,"role":"user","chunk":text,"queued":true})
+                    }
+                    "prompt.cancelled" => json!({"queueId":id,"text":text,"reason":"已停止"}),
+                    _ => json!({"queueId":id,"text":text}),
+                };
+                append(&tx, task, kind, data)?;
+            }
+            let cursor: i64 = tx.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
+            tx.commit()?;
+            cursor
+        };
+
+        // Execute the same queue recovery used at startup, with the production
+        // schema and a fresh connection on every pass, but no running Agent.
+        for _ in 0..2 {
+            let mut db = open()?;
+            let tx = db.transaction()?;
+            recover(&tx, "alpha")?;
+            tx.commit()?;
+            let alpha = Core::query_events(&db, "alpha", cursor, -1)?;
+            assert_eq!(alpha.len(), 2);
+            assert_eq!(alpha[0].kind, "prompt.delivery_unknown");
+            assert_eq!(
+                alpha[0].data,
+                json!({"queueId":"handoff","text":"Alpha 已交接","reason":"进程中断"})
+            );
+            assert_eq!(alpha[1].kind, "prompt.cancelled");
+            assert_eq!(
+                alpha[1].data,
+                json!({"queueId":"shared","text":"Alpha 未派出","reason":"进程中断"})
+            );
+            assert!(Core::query_events(&db, "beta", cursor, -1)?.is_empty());
+        }
+        let db = open()?;
+        recover(&db, "beta")?;
+        let beta = Core::query_events(&db, "beta", cursor, -1)?;
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].kind, "prompt.cancelled");
+        assert_eq!(
+            beta[0].data,
+            json!({"queueId":"handoff","text":"Beta 未派出","reason":"进程中断"})
+        );
+        Ok(())
+    }
+}
