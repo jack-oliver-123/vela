@@ -5,10 +5,12 @@ import { canLaunchSession } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
 import { TaskPlanDialog } from './TaskPlanDialog';
+import { TeamTaskGraphDialog } from './TeamTaskGraphDialog';
 import { Button } from './ui/button';
 import { Input, Textarea } from './ui/input';
 
 interface HomeViewProps {
+  graphStorageScope?: string;
   repos: Repository[];
   engines: Engine[];
   selectedRepoId: string | null;
@@ -24,6 +26,7 @@ interface HomeViewProps {
 }
 
 export function HomeView({
+  graphStorageScope,
   repos,
   engines,
   selectedRepoId,
@@ -263,6 +266,14 @@ export function HomeView({
                   <Plus size={14} /> 添加仓库
                 </Button>
                 <TaskPlanDialog draft={draft} applied={appliedPlan} disabled={busy} onApply={setAppliedPlan} />
+                {selectedRepoId && (
+                  <TeamTaskGraphDialog
+                    key={JSON.stringify([graphStorageScope, selectedRepoId])}
+                    storageScope={graphStorageScope}
+                    repoId={selectedRepoId}
+                    disabled={busy}
+                  />
+                )}
                 <Button
                   size="icon"
                   className="ml-auto rounded-full"
