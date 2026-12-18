@@ -44,6 +44,7 @@ async function main() {
     page.on('pageerror', (error) => errors.push(error.message));
     let liveTasks = [...tasks];
     let checkpointFixture = null;
+    const integrationPreflightReplies = [];
     let lifecycleReply = null;
     let lifecycleTaskRead = null;
     let alphaQueueEvents = null;
@@ -224,6 +225,18 @@ async function main() {
           if (++alphaDiffCalls > 1) return staleAlphaDiff.promise;
           return diff.replace('unique-change-1', 'alpha-diff');
         case 'vela_revision': return 1;
+        case 'vela_integration_preflight': {
+          assert.deepEqual(args,{task:'t4'});
+          const reply = integrationPreflightReplies.shift();
+          assert(reply,'no explicit integration preflight reply expected');
+          const result = () => {
+            if (reply.error) throw new Error(reply.error);
+            return reply.value;
+          };
+          if (!reply.wait) return result();
+          reply.wait.requested.resolve();
+          return reply.wait.release.promise.then(result);
+        }
         case 'vela_github_pr_checks':
           if (args.url === livePr) return {
             number:25,title:'Published fixture',state:'merged',head:'e9a5b72241a6c06cc8d03b6ed129b62e6a92681a',
@@ -333,6 +346,9 @@ async function main() {
             }
             if (cmd === 'vela_events' && args.task === 't1') {
               window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
+            }
+            if (cmd === 'vela_integration_preflight') {
+              window.velaIntegrationFixtureReplies = (window.velaIntegrationFixtureReplies || 0) + 1;
             }
             if (cmd === 'vela_preview_commit' && args.task === 't4') {
               window.velaCheckpointPreviewReplies = (window.velaCheckpointPreviewReplies || 0) + 1;
@@ -1597,6 +1613,107 @@ async function main() {
       assert.equal(operations().length,4);
       assert.deepEqual(calls.slice(checkpointStart).filter(([cmd]) => ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
       console.log('PASS Diff refresh revokes stale commits, checkpoint restore requires confirmation, and stale previews never cross tasks');
+    }
+    {
+      const preflightNetwork = [];
+      page.on('request',(request) => {
+        if (new URL(request.url()).origin !== origin) preflightNetwork.push(request.url());
+      });
+      const preflightStart = calls.length;
+      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
+      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
+      const check = reviewPanel.getByRole('button',{name:'检查本地集成条件',exact:true});
+      const readyText = reviewPanel.getByText('条件齐备，未执行集成。',{exact:true});
+      const notReadyText = reviewPanel.getByText('条件未齐备，未执行集成。',{exact:true});
+      const readError = reviewPanel.getByText('暂无法读取本地集成条件。',{exact:false});
+      const preflightCalls = () => calls.slice(preflightStart).filter(([cmd]) => cmd === 'vela_integration_preflight');
+      const barrier = () => ({requested:Promise.withResolvers(),release:Promise.withResolvers()});
+      const waitRequested = (gate) => Promise.race([
+        gate.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('explicit preflight IPC did not arrive'); }),
+      ]);
+      const readyResult = {
+        task:'t4',worktreeBranch:'vela/task-t4',targetBranch:'main',workingTree:'clean',
+        independentCommits:true,verificationConfigured:true,ready:true,
+      };
+      const unknownResult = {...readyResult,targetBranch:null,workingTree:'unknown',
+        independentCommits:null,verificationConfigured:false,ready:false};
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      await reviewPanel.getByText('本地集成预检',{exact:true}).waitFor();
+      await check.waitFor();
+      assert.deepEqual(preflightCalls(),[],'opening review must not contact Git preflight');
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      await reviewPanel.getByText('vela/task-t4',{exact:true}).waitFor();
+      await reviewPanel.getByText('main',{exact:true}).waitFor();
+
+      const unknown = barrier();
+      integrationPreflightReplies.push({value:unknownResult,wait:unknown});
+      await check.click();
+      await waitRequested(unknown);
+      assert.equal(await readyText.count(),0,'a new check must hide old readiness');
+      unknown.release.resolve();
+      await notReadyText.waitFor();
+      assert.equal(await readyText.count(),0);
+
+      integrationPreflightReplies.push({error:'fixture: local branch metadata unavailable'});
+      await check.click();
+      await readError.waitFor();
+      assert.equal(await readyText.count(),0);
+      assert.equal(await notReadyText.count(),0);
+
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      const changedDiff = barrier();
+      checkpointFixture.holdDiff = changedDiff;
+      await reviewPanel.getByTitle('刷新 Diff',{exact:true}).click();
+      await waitRequested(changedDiff);
+      assert.equal(await readyText.count(),0,'refreshing Diff invalidates a previously ready preflight');
+      changedDiff.release.resolve();
+
+      const late = barrier();
+      const replyCounter = await page.evaluate(() => window.velaIntegrationFixtureReplies || 0);
+      integrationPreflightReplies.push({error:'fixture: late t4 preflight failure',wait:late});
+      await check.click();
+      await waitRequested(late);
+      await targetHandoff.click();
+      await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+      await reviewTab.click();
+      late.release.resolve();
+      await page.waitForFunction((n) => window.velaIntegrationFixtureReplies > n,replyCounter);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await readError.count(),0);
+      assert.equal(await readyText.count(),0);
+      assert.equal(await page.getByText(/late t4 preflight failure/).count(),0);
+
+      await reviewSession.click();
+      await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await reviewTab.click();
+      integrationPreflightReplies.push({value:readyResult});
+      await check.click();
+      await readyText.waitFor();
+      environmentDisconnected = true;
+      await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => {
+        const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
+        return !control || control.disabled;
+      });
+      assert.equal(await readyText.count(),0,'a disconnected snapshot cannot present cached readiness');
+      assert.deepEqual(preflightCalls(),Array.from({length:6},() => ['vela_integration_preflight',{task:'t4'}]));
+      assert.deepEqual(preflightNetwork,[]);
+      const safeReads = new Set([
+        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
+        'vela_memory','vela_policies','vela_integration_preflight','vela_terminal_frame',
+        'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
+      ]);
+      assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
+        'preflight cannot request review, start integration, prompt an agent or send writes');
+      console.log('PASS local integration preflight is explicit and read-only, invalidates unknown or stale results, and scopes failures');
     }
     assert.deepEqual(errors, []);
   } finally {
