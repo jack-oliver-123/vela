@@ -3,14 +3,25 @@
 //! One entry per tool carries the model-facing declaration (name,
 //! description, input schema), the `risk` / `scope` marking consumed by
 //! the v0.1.1010 permission system, and the dispatch routing
-//! ([`ToolHandler`]). Adding a tool means adding one entry here plus its
-//! implementation body in the handler it routes to; `tools()`,
-//! `tools_for()` and `Turn::tool` all derive from this table, so the
-//! declaration and the dispatch cannot drift apart.
+//! ([`ToolHandler`]). `tools()`, `tools_for()` and the handler routing
+//! in `Turn::tool` all derive from this table.
+//!
+//! Guarantee level, stated precisely: declaration and handler-group
+//! routing cannot drift, because both come from the same entry. The
+//! implementation bodies inside the `File` / `Vela` groups still select
+//! by tool name (via the `file_tool` / `vela_tool_kind` classifiers in
+//! `kernel.rs`), so adding a tool is two edits: one entry here plus one
+//! classifier arm and body arm there. That second edit is enforced, not
+//! optional: a registered name with no inner arm fails the
+//! dispatch-coverage probe test in this module (and is rejected by
+//! `Turn::tool` at runtime instead of being misrouted), and a classifier
+//! variant with no body arm is a compile error because the body matches
+//! are exhaustive over the classifier enums.
 //!
 //! Marking only: nothing in this module gates execution. `risk` / `scope`
 //! are internal metadata and are deliberately kept out of the
-//! model-facing schema serialization (see `context_prefix`).
+//! model-facing schema serialization (see `context_prefix`) and out of
+//! `ToolSpec`'s own serialization.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +32,14 @@ use serde_json::{json, Value};
 /// conservative `Write`, so a `ToolSpec` deserialized from an older
 /// payload without the field is never mistaken for a read-only tool by
 /// the future permission system.
+///
+/// Warning for v0.1.1010: `Read` means "does not mutate", not "safe to
+/// auto-allow". The read-only `vela_*` tools disclose state across task
+/// boundaries (`vela_diff` reads any task's diff, `vela_approvals` lists
+/// every pending approval, `vela_events` / `vela_task` read any task),
+/// so auto-allowing on `Read` (or `Read` + [`ToolScope::Vela`]) alone
+/// would systematically widen access beyond the calling task. See
+/// [`ToolScope`] for the full boundary warning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolRisk {
@@ -29,12 +48,25 @@ pub enum ToolRisk {
     Write,
 }
 
-/// What a tool acts on: the task worktree, Vela itself, or an external
-/// system (MCP server).
+/// What a tool primarily acts on: the task worktree, Vela itself, or an
+/// external system (MCP server).
 ///
 /// Serialized lowercase (`"workspace"` / `"vela"` / `"external"`). The
 /// default is the conservative `External` for the same reason as
 /// [`ToolRisk`].
+///
+/// Warning for v0.1.1010: this is the tool's primary surface, **not** an
+/// effect or disclosure boundary, and it must not be consumed as one.
+/// The `vela_*` group is cross-task information disclosure despite its
+/// `Vela` scope: `vela_diff` reads any task's diff, `vela_approvals`
+/// lists all pending approvals across tasks, and `vela_events` /
+/// `vela_task` / `vela_tasks` read other tasks' state. Effects also
+/// cross the named surface: `vela_create` is scoped `Vela` but creates
+/// a worktree and branch in the workspace. A permission rule of the
+/// form "auto-allow `Read` / `Vela`" built on this marking alone would
+/// therefore auto-allow cross-task disclosure; 1010 must add its own
+/// per-tool or per-target checks (e.g. same-task vs other-task) before
+/// auto-allowing any `vela_*` tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolScope {
@@ -74,14 +106,21 @@ pub enum ToolAvailability {
 ///
 /// `risk` and `scope` default on deserialization so payloads written
 /// before v0.1.1009 (name / description / schema only) still parse.
+/// They are `skip_serializing`: the marking is internal policy metadata
+/// for v0.1.1010, read in-process from the registry or these fields, and
+/// must never leak into a serialized declaration sent to the model
+/// (where it would also churn the stable context prefix). No current
+/// consumer serializes `ToolSpec` expecting the marking back; a future
+/// one that needs it persisted must serialize it explicitly, not via
+/// this struct.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub schema: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub risk: ToolRisk,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub scope: ToolScope,
 }
 
@@ -416,9 +455,51 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.risk, ToolRisk::Write);
         assert_eq!(legacy.scope, ToolScope::External);
-        let current = serde_json::to_value(lookup("read_file").unwrap().spec(None)).unwrap();
-        assert_eq!(current["risk"], "read");
-        assert_eq!(current["scope"], "workspace");
+        // The marking itself never serializes with the declaration, so a
+        // ToolSpec serialized straight to the model cannot leak it (or
+        // churn the context prefix). It is still read in-process.
+        let spec = lookup("read_file").unwrap().spec(None);
+        assert_eq!(spec.risk, ToolRisk::Read);
+        assert_eq!(spec.scope, ToolScope::Workspace);
+        let current = serde_json::to_value(&spec).unwrap();
+        let keys: HashSet<&str> = current
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, HashSet::from(["name", "description", "schema"]));
+        // A payload that does carry the marking still parses it.
+        let marked: ToolSpec = serde_json::from_value(json!({
+            "name": "read_file",
+            "description": "d",
+            "schema": {"type": "object"},
+            "risk": "read",
+            "scope": "workspace"
+        }))
+        .unwrap();
+        assert_eq!(marked.risk, ToolRisk::Read);
+        assert_eq!(marked.scope, ToolScope::Workspace);
+    }
+
+    #[test]
+    fn every_registered_tool_is_dispatchable_through_its_handler() {
+        // Dispatch-coverage probe: resolve every declared name through
+        // registry lookup -> handler group -> inner match arm, with no
+        // side effects. A new File/Vela entry whose inner classifier arm
+        // was forgotten (or a new Write/Mcp entry with no body of its
+        // own) fails here instead of only erroring at runtime.
+        for entry in registry() {
+            assert!(
+                super::super::dispatch_probe(entry.name),
+                "{} is declared and routes to {:?} but has no inner dispatch arm",
+                entry.name,
+                entry.handler
+            );
+        }
+        assert!(!super::super::dispatch_probe("vela_prompt"));
+        assert!(!super::super::dispatch_probe("terminal_open"));
+        assert!(!super::super::dispatch_probe(""));
     }
 
     #[test]
