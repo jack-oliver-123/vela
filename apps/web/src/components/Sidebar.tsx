@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import {
   Clock3,
   GitBranch,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../lib/types';
 import { organizedTasks, organizerKey, readFavorites, toggleFavorite } from '../lib/sessionOrganizer';
+import { reviewBacklog } from '../lib/taskInbox';
 import { taskNavigation } from '../lib/taskNavigation';
 import { cn, relativeTime } from '../lib/utils';
 import { Badge } from './ui/badge';
@@ -176,6 +177,10 @@ function ScopedSidebar({
   const [query, setQuery] = useState('');
   const [filterRepoId, setFilterRepoId] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
+  const reviewHintId = useId();
+  const waiting = reviewBacklog(tasks, !!env && !env.disconnected && inboxCount !== undefined);
+  const reviewHint = waiting === null ? null : `有 ${waiting} 个会话待审查，可以先处理已有改动。`;
+
 
   if (collapsed) {
     return (
@@ -196,9 +201,15 @@ function ScopedSidebar({
           <Plus size={17} strokeWidth={1.5} />
         </Button>
         {onOpenInbox && (
-          <Button variant="ghost" size="icon" onClick={onOpenInbox} title="待办收件箱" aria-label="待办收件箱">
-            <Inbox size={16} strokeWidth={1.5} />
-          </Button>
+          <>
+            <Button
+              variant="ghost" size="icon" onClick={onOpenInbox} aria-label="待办收件箱"
+              title={reviewHint ?? '待办收件箱'} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={16} strokeWidth={1.5} />
+            </Button>
+            {reviewHint && <span id={reviewHintId} className="sr-only">{reviewHint}</span>}
+          </>
         )}
         {onOpenQuickSwitch && (
           <Button variant="ghost" size="icon" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)" aria-label="快速切换">
@@ -262,11 +273,17 @@ function ScopedSidebar({
           新建会话
         </Button>
         {onOpenInbox && (
-          <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2" onClick={onOpenInbox}>
-            <Inbox size={15} strokeWidth={1.5} />
-            待办收件箱
-            {inboxCount !== undefined && inboxCount > 0 && <Badge variant="secondary" className="ml-auto">{inboxCount}</Badge>}
-          </Button>
+          <>
+            <Button
+              variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2"
+              onClick={onOpenInbox} aria-describedby={reviewHint ? reviewHintId : undefined}
+            >
+              <Inbox size={15} strokeWidth={1.5} />
+              待办收件箱
+              {inboxCount !== undefined && inboxCount > 0 && <Badge variant="secondary" className="ml-auto">{inboxCount}</Badge>}
+            </Button>
+            {reviewHint && <p id={reviewHintId} className="px-2 pb-1 text-xs text-muted-foreground">{reviewHint}</p>}
+          </>
         )}
         {onOpenQuickSwitch && (
           <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2" onClick={onOpenQuickSwitch} aria-keyshortcuts="Control+K Meta+K" title="快速切换 (Ctrl/Cmd+K)">

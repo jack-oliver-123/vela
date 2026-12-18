@@ -93,6 +93,7 @@ async function main() {
       return result.preview;
     };
     let rejectTaskList = false;
+    let environmentDisconnected = false;
     let approvalDenied = false;
     let liveEngines = [...engines];
     let probeAttempts = 0;
@@ -117,7 +118,7 @@ async function main() {
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
       switch (cmd) {
-        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: false, version: 'fixture' };
+        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
         case 'vela_repositories': return repos;
         case 'vela_tasks':
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
@@ -874,6 +875,49 @@ async function main() {
     assert.equal(await composer.inputValue(),'保留目标草稿');
     assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
     console.log('PASS handoff scopes to an existing task, preserves its draft, supports explicit append/undo and never sends');
+    {
+      const backlogStart = calls.length;
+      const refresh = () => page.evaluate(() => window.velaRefreshFixture());
+      const savedTasks = liveTasks;
+      const nonReview = savedTasks.filter(({state}) => state !== 'READY_FOR_REVIEW');
+      const reviewTasks = [1, 2, 3, 4].map((id) =>
+        task('queue-' + id, 'a', 'READY_FOR_REVIEW', 'review/queue-' + id, '审查积压 ' + id));
+      const hint = sidebar.getByText('有 4 个会话待审查，可以先处理已有改动。',{exact:true});
+      liveTasks = [...nonReview, ...reviewTasks.slice(0,3)];
+      await refresh();
+      await sidebar.getByRole('button',{name:/^审查积压 3/}).waitFor();
+      assert.equal(await hint.count(),0);
+
+      liveTasks = [...nonReview, ...reviewTasks];
+      await refresh();
+      await hint.waitFor();
+      const hintId = await hint.getAttribute('id');
+      const inboxEntry = sidebar.getByRole('button',{name:/^待办收件箱/});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
+      await sidebar.getByRole('button',{name:'收起侧栏',exact:true}).click();
+      assert.equal(await inboxEntry.getAttribute('title'),'有 4 个会话待审查，可以先处理已有改动。');
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
+      await sidebar.getByRole('button',{name:'展开侧栏',exact:true}).click();
+
+      environmentDisconnected = true;
+      await refresh();
+      await hint.waitFor({state:'hidden'});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),null);
+      environmentDisconnected = false;
+      await refresh();
+      await hint.waitFor();
+      rejectTaskList = true;
+      await refresh();
+      await hint.waitFor({state:'hidden'});
+      assert.equal(await inboxEntry.getAttribute('aria-describedby'),null);
+      rejectTaskList = false;
+      liveTasks = savedTasks;
+      await refresh();
+      await sidebar.getByRole('button',{name:/^等待审查/}).waitFor();
+      assert(!calls.slice(backlogStart).some(([cmd]) =>
+        ['vela_create_task','vela_prompt','vela_decide','vela_review_action'].includes(cmd)));
+      console.log('PASS review backlog nudges only above three fresh review tasks, never acts, and hides on disconnect or failed refresh');
+    }
     {
       const portCallsStart = calls.length;
       const unexpectedNetwork = [];

@@ -10,6 +10,14 @@ export interface InboxEventState {
   request: string | null;
 }
 
+const REVIEW_SOFT_LIMIT = 3;
+
+export function reviewBacklog(tasks: readonly Pick<Task, 'state'>[], available: boolean): number | null {
+  if (!available) return null;
+  const count = tasks.filter(({ state }) => state === 'READY_FOR_REVIEW').length;
+  return count > REVIEW_SOFT_LIMIT ? count : null;
+}
+
 export function inboxTasks(tasks: readonly Task[]) {
   return tasks.filter(({ state }) => state === 'NEEDS_YOU' || state === 'READY_FOR_REVIEW')
     .sort((a, b) => Number(b.state === 'NEEDS_YOU') - Number(a.state === 'NEEDS_YOU') || b.updated - a.updated);

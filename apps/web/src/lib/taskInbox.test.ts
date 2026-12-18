@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyInboxEvents, inboxDestination, inboxKind, inboxTasks } from './taskInbox';
+import { applyInboxEvents, inboxDestination, inboxKind, inboxTasks, reviewBacklog } from './taskInbox';
 import type { Event, Task } from './types';
 
 const t = (id: string, state: string, updated = 0) => ({ id, state, updated }) as Task;
@@ -9,6 +9,14 @@ const state = (seq: number, nextState: string, reason: string) =>
   e(seq, 'task.state_changed', { nextState, reason });
 
 describe('task inbox', () => {
+  it('gently flags a known review backlog strictly above three, not approval or other states', () => {
+    const review = Array.from({ length: 4 }, (_, i) => t(`review-${i}`, 'READY_FOR_REVIEW'));
+    const other = [t('verify', 'VERIFYING'), t('attention', 'NEEDS_YOU'), t('sleep', 'SLEEPING_DONE')];
+    expect(reviewBacklog([...review.slice(0, 3), ...other], true)).toBeNull();
+    expect(reviewBacklog([...review, ...other], true)).toBe(4);
+    expect(reviewBacklog([...review, ...other], false)).toBeNull();
+  });
+
   it('surfaces only current action states, with attention ahead of review and newest first', () => {
     const tasks = [
       t('review', 'READY_FOR_REVIEW', 20),
