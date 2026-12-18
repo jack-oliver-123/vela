@@ -178,7 +178,11 @@ async function main() {
           return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
         case 'vela_terminal_snapshot': return 'legacy screen';
         case 'vela_events':
+          if (args.task === 'mru-failed') throw new Error('fixture: recent session transcript unavailable');
           if (args.cursor !== 0) return [];
+          if (args.task === 'mru-first' || args.task === 'mru-second') {
+            return [event(args.task, 1, 'transcript ' + args.task)];
+          }
           if (args.task === 't1') return [event('t1', 100, 'alpha-transcript')];
           if (args.task === 't2') {
             return ++betaEventCalls === 1 ? staleBetaEvents.promise : [
@@ -1130,6 +1134,86 @@ async function main() {
       assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
       assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
       console.log('PASS keyboard and pointer resize the review pane, preserve chat at minimum size, stack narrowly, and restore the chosen width');
+    }
+    {
+      const mruNetwork = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).origin !== origin) mruNetwork.push(request.url());
+      });
+      const mruCallStart = calls.length;
+      const firstMru = '最近测试 Alpha 首个';
+      const secondMru = '最近测试 Alpha 次个';
+      const failedMru = '最近测试 Beta 读取失败';
+      liveTasks = [
+        ...liveTasks,
+        task('mru-first','a','READY_FOR_REVIEW','mru/older',firstMru),
+        task('mru-second','a','READY_FOR_REVIEW','mru/newer',secondMru),
+        task('mru-failed','b','READY_FOR_REVIEW','mru/failed',failedMru),
+      ];
+      const sidebarSession = (title) => sidebar.getByRole('button',{name:new RegExp('^' + title)});
+      const refreshMru = () => page.evaluate(() => window.velaRefreshFixture());
+      await refreshMru();
+      await sidebarSession(firstMru).click();
+      await page.getByText('transcript mru-first',{exact:true}).waitFor();
+      await sidebarSession(secondMru).click();
+      await page.getByText('transcript mru-second',{exact:true}).waitFor();
+      await sidebarSession(failedMru).click();
+      await page.getByText(/fixture: recent session transcript unavailable/).waitFor();
+
+      const mruOptions = palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option');
+      const row = (title) => mruOptions.filter({has:page.getByText(title,{exact:true})});
+      const marked = (title) => row(title).getByText('最近打开',{exact:true});
+      const paletteOpen = async () => { await opener.click(); await palette.waitFor(); };
+      const paletteClose = async () => { await page.keyboard.press('Escape'); await palette.waitFor({state:'hidden'}); };
+      await paletteOpen();
+      await marked(firstMru).waitFor();
+      await marked(secondMru).waitFor();
+      assert.equal(await marked(failedMru).count(),0);
+      const ordered = await mruOptions.allTextContents();
+      const position = (title) => ordered.findIndex((text) => text.includes(title));
+      assert(position(secondMru) < position(firstMru),'most recent successful open must win within the regular group');
+      for (const title of ['验收待处理','修复登录 Alpha']) {
+        assert(position(title) >= 0 && position(title) < position(secondMru),'urgent and running tasks carry their existing priority');
+      }
+      await quick.fill('最近测试');
+      await row(secondMru).waitFor();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await quick.clear();
+      await marked(secondMru).waitFor();
+      const stateFilter = palette.getByRole('combobox',{name:'筛选会话状态'});
+      await stateFilter.selectOption('READY_FOR_REVIEW');
+      await row(secondMru).waitFor();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await stateFilter.selectOption('');
+      await marked(secondMru).waitFor();
+      await paletteClose();
+
+      rejectTaskList = true;
+      await refreshMru();
+      await page.getByText(/fixture: task list unavailable/).waitFor();
+      await paletteOpen();
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await paletteClose();
+
+      rejectTaskList = false;
+      activeEnvironment = 'Ubuntu';
+      liveTasks = liveTasks.filter((item) => item.id !== 'mru-first');
+      await refreshMru();
+      await sidebarSession(firstMru).waitFor({state:'hidden'});
+      await paletteOpen();
+      await row(secondMru).waitFor();
+      assert.equal(await row(firstMru).count(),0);
+      assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
+      await paletteClose();
+      assert.deepEqual(mruNetwork,[]);
+      const mruReads = new Set([
+        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
+        'vela_memory','vela_policies','vela_terminal_frame','vela_terminal_snapshot',
+        'plugin:event|listen','plugin:event|unlisten',
+      ]);
+      assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
+      console.log('PASS quick switch records only successfully opened sessions, preserves priority, hides recent badges when filtered or unavailable, and isolates environments');
     }
     assert.deepEqual(errors, []);
   } finally {
