@@ -69,6 +69,7 @@ async function main() {
     let terminalTask = null;
     let changeInlineFixture = false;
     let terminalFrame = 0;
+    let useLegacyTerminal = false;
     let createAttempts = 0;
     let failNextCreate = false;
     const slowOldEvidence = Promise.withResolvers();
@@ -132,9 +133,11 @@ async function main() {
         case 'vela_terminal_open': terminalTask = args.task; terminalFrame = 0; return 123;
         case 'vela_terminal_close': terminalTask = null; return true;
         case 'vela_terminal_write': return null;
-        case 'vela_terminal_snapshot':
+        case 'vela_terminal_frame':
+          if (useLegacyTerminal) throw 'Command vela_terminal_frame not found';
           if (++terminalFrame >= 2 && terminalFrame <= 4) throw new Error('fixture: temporary terminal snapshot error');
-          return terminalFrame === 1 ? 'frame one' : 'frame two';
+          return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
+        case 'vela_terminal_snapshot': return 'legacy screen';
         case 'vela_events':
           if (args.cursor !== 0) return [];
           if (args.task === 't1') return [event('t1', 100, 'alpha-transcript')];
@@ -496,10 +499,19 @@ async function main() {
     for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 9; i++) await delay(20);
     await paste('first\nsecond');
     await page.getByText('终端不会直接粘贴多行内容，请逐行粘贴。',{exact:true}).waitFor();
-    await page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true}).waitFor();
+    const styledFrame = page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true});
+    await styledFrame.waitFor();
+    assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).color),'rgb(12, 34, 56)');
+    assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).fontWeight),'700');
+    assert.equal(calls.filter(([cmd])=>cmd==='vela_terminal_snapshot').length,0,
+      'a real read error should remain visible, not be hidden by plain fallback');
     await page.getByRole('tab',{name:'验收',exact:true}).click();
     assert.equal(calls.filter(([cmd]) => cmd==='vela_terminal_close').length,0);
+    useLegacyTerminal = true;
     await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByTestId('terminal-snapshot').getByText('legacy screen',{exact:true}).waitFor();
+    assert(calls.some(([cmd])=>cmd==='vela_terminal_snapshot'));
+    console.log('PASS structured terminal color and fallback for an older shell, distinct from real frame errors');
     await page.getByRole('button',{name:'关闭终端',exact:true}).click();
     await page.getByRole('button',{name:'打开终端',exact:true}).waitFor();
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_open'),[['vela_terminal_open',{task:'t3',rows:30,cols:120}]]);
@@ -641,6 +653,19 @@ async function main() {
     await graph.getByText('已复制校验后的计划。',{exact:true}).waitFor();
     assert.match(clipboard,/接口验收/);
     assert.match(clipboard,/实现者/);
+    const openTransfer = () => graph.getByText('导入 / 导出 JSON',{exact:true}).click();
+    const transferInput = graph.getByRole('textbox',{name:'待导入的草稿 JSON',exact:true});
+    const transferPreview = graph.getByRole('button',{name:'预览导入',exact:true});
+    await openTransfer();
+    await graph.getByRole('button',{name:'导出草稿 JSON',exact:true}).click();
+    const transfer = JSON.parse(await graph.getByRole('textbox',{name:'导出的草稿 JSON',exact:true}).inputValue());
+    assert.equal(transfer.version,1);
+    assert.deepEqual(transfer.nodes[1].dependsOn,['task-1']);
+    await transferInput.fill('{broken');
+    await transferPreview.click();
+    await graph.getByRole('alert').getByText(/不是有效的 JSON/).waitFor();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    assert(await copyGraph.isEnabled());
 
     await graph.getByLabel('选择任务 1 的依赖').click();
     await graph.getByRole('checkbox',{name:'任务 1 依赖任务 2',exact:true}).check();
@@ -656,12 +681,64 @@ async function main() {
     await graph.getByLabel('选择任务 2 的依赖').click();
     assert(await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).isChecked());
     assert(await copyGraph.isDisabled());
+    await openTransfer();
+    const graphReadsBeforeImport = calls.filter(([name]) => name === 'vela_preview_task_graph').length;
+    transfer.nodes[1].title = '从其他工作区导入';
+    await transferInput.fill(JSON.stringify(transfer));
+    await transferPreview.click();
+    await graph.getByRole('region',{name:'导入预览',exact:true}).getByText('从其他工作区导入',{exact:false}).waitFor();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    await graph.getByRole('button',{name:'替换当前草稿',exact:true}).click();
+    assert.equal(await graphTitle(2).inputValue(),'从其他工作区导入');
+    assert(await copyGraph.isDisabled());
+    assert.equal(calls.filter(([name]) => name === 'vela_preview_task_graph').length,graphReadsBeforeImport);
+    await page.reload();
+    await openGraph();
+    assert.equal(await graphTitle(2).inputValue(),'接口验收');
+    console.log('PASS versioned graph JSON round trip, bad input leaves validation intact and explicit replacement does not auto-save or validate');
     environmentHome = 'C:/fixture/another-vela-home';
     await page.reload();
     await openGraph();
     assert.equal(await graphTitle(1).inputValue(),'');
     assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
     console.log('PASS team graph uses ' + (process.env.VELA_GRAPH_CHECKER?'real Rust':'IPC fixture') + ' to check order and cycles, ignores stale validation, isolates saved drafts and never launches tasks');
+    await page.keyboard.press('Escape');
+    await graph.waitFor({state:'hidden'});
+    const targetHandoff = sidebar.getByRole('button',{name:/^修复登录 Beta/});
+    const sourceHandoff = sidebar.getByRole('button',{name:/^等待审查/});
+    const composer = page.getByRole('textbox',{name:'消息草稿',exact:true});
+    await targetHandoff.click();
+    await composer.fill('保留目标草稿');
+    await sourceHandoff.click();
+    const handoff = page.getByRole('dialog',{name:'会话交接',exact:true});
+    const startHandoff = async () => {
+      await page.getByRole('button',{name:'交接',exact:true}).click();
+      const selector = handoff.getByRole('combobox',{name:'目标会话',exact:true});
+      assert.equal(await selector.locator('option[value="t1"]').count(),0);
+      await selector.selectOption('t2');
+      await handoff.getByRole('textbox',{name:'交接内容',exact:true}).fill('请检查测试覆盖，不执行其他操作。');
+      await handoff.getByRole('button',{name:'预览交接',exact:true}).click();
+      await handoff.getByLabel('交接预览',{exact:true}).waitFor();
+    };
+    await startHandoff();
+    await page.keyboard.press('Escape');
+    await handoff.waitFor({state:'hidden'});
+    await targetHandoff.click();
+    assert.equal(await composer.inputValue(),'保留目标草稿');
+    await sourceHandoff.click();
+    await startHandoff();
+    const applyHandoff = handoff.getByRole('button',{name:'放入目标草稿',exact:true});
+    assert(await applyHandoff.isDisabled());
+    await handoff.getByRole('checkbox',{name:'追加到现有草稿',exact:true}).check();
+    await applyHandoff.click();
+    await handoff.waitFor({state:'hidden'});
+    await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
+    assert.match(await composer.inputValue(),/^保留目标草稿[\s\S]*请检查测试覆盖，不执行其他操作。$/);
+    await page.getByText('已加入交接草稿，尚未发送。',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'撤销交接',exact:true}).click();
+    assert.equal(await composer.inputValue(),'保留目标草稿');
+    assert.equal(calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length,runCallsBeforeGraph);
+    console.log('PASS handoff scopes to an existing task, preserves its draft, supports explicit append/undo and never sends');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
