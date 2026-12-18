@@ -43,6 +43,8 @@ async function main() {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let liveTasks = [...tasks];
+    let alphaQueueEvents = null;
+    let holdAlphaQueueReply = null;
     let failPrompt = true;
     let clipboard = null;
     let environmentHome = 'C:/fixture/vela-home';
@@ -178,6 +180,16 @@ async function main() {
           return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
         case 'vela_terminal_snapshot': return 'legacy screen';
         case 'vela_events':
+          if (args.task === 't1' && alphaQueueEvents !== null) {
+            const rows = alphaQueueEvents.filter((item) => item.seq > args.cursor);
+            if (holdAlphaQueueReply) {
+              const held = holdAlphaQueueReply;
+              holdAlphaQueueReply = null;
+              held.requested.resolve();
+              return held.release.promise.then(() => rows);
+            }
+            return rows;
+          }
           if (args.task === 'mru-failed') throw new Error('fixture: recent session transcript unavailable');
           if (args.cursor !== 0) return [];
           if (args.task === 'mru-first' || args.task === 'mru-second') {
@@ -233,6 +245,7 @@ async function main() {
           liveTasks = [...liveTasks, task(id, args.repo, 'IDLE', 'main', args.title)];
           return id;
         }
+        case 'vela_queue': return null;
         case 'vela_prompt':
           if (failPrompt) { failPrompt = false; throw new Error('fixture: send failed'); }
           return null;
@@ -255,6 +268,9 @@ async function main() {
           } finally {
             if (cmd === 'vela_preview_scheduler_recovery') {
               window.velaRecoveryFixtureReplies = (window.velaRecoveryFixtureReplies || 0) + 1;
+            }
+            if (cmd === 'vela_events' && args.task === 't1') {
+              window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
             }
           }
         },
@@ -1224,6 +1240,89 @@ async function main() {
       ]);
       assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
       console.log('PASS quick switch records only successfully opened sessions, preserves priority, hides recent badges when filtered or unavailable, and isolates environments');
+    }
+    {
+      const alpha = sidebar.getByRole('button',{name:/^修复登录 Alpha/});
+      const queueButton = page.getByRole('button',{name:'排队',exact:true});
+      const alphaEvent = (kind,data) => alphaQueueEvents.push({task:'t1',seq:100+alphaQueueEvents.length,kind,data});
+      const refreshQueue = () => page.evaluate(() => window.velaRefreshFixture());
+      const exactText = (text) => page.getByText(text,{exact:true});
+      const beginQueueCalls = calls.length;
+      alphaQueueEvents = [event('t1', 100, 'alpha-transcript')];
+      await alpha.click();
+      await exactText('alpha-transcript').waitFor();
+      const clickQueue = async (text) => {
+        await composer.fill(text);
+        await queueButton.click();
+        await page.waitForFunction(() => document.querySelector('[aria-label="消息草稿"]')?.value === '');
+        assert.equal(await exactText(text).count(),0,'an accepted queue IPC is not proof of message delivery');
+      };
+      const delivered = '排队验收：成功送达';
+      await clickQueue(delivered);
+      alphaEvent('prompt.queued',{queueId:'q-delivered',text:delivered});
+      await refreshQueue();
+      await exactText('已排队 · '+delivered).waitFor();
+      assert.equal(await exactText(delivered).count(),0);
+      alphaEvent('prompt.dispatching',{queueId:'q-delivered',text:delivered});
+      await refreshQueue();
+      await exactText('交接中 · '+delivered).waitFor();
+      assert.equal(await exactText('已排队 · '+delivered).count(),0);
+      assert.equal(await exactText(delivered).count(),0);
+      alphaEvent('message.delta',{role:'user',chunk:delivered,turnId:'q-delivered',queueId:'q-delivered',queued:true});
+      await refreshQueue();
+      await exactText(delivered).waitFor();
+      assert.equal(await exactText('交接中 · '+delivered).count(),0);
+      assert.equal(await exactText(delivered).count(),1);
+
+      const unknown = '排队验收：送达未知';
+      await clickQueue(unknown);
+      alphaEvent('prompt.queued',{queueId:'q-unknown',text:unknown});
+      await refreshQueue();
+      await exactText('已排队 · '+unknown).waitFor();
+      alphaEvent('prompt.dispatching',{queueId:'q-unknown',text:unknown});
+      await refreshQueue();
+      await exactText('交接中 · '+unknown).waitFor();
+      alphaEvent('prompt.delivery_unknown',{queueId:'q-unknown',text:unknown,reason:'测试连接中断'});
+      await refreshQueue();
+      await exactText('无法确认追问是否送达，未自动重发：'+unknown+' · 测试连接中断').waitFor();
+      assert.equal(await exactText(unknown).count(),0);
+      assert.equal(await exactText('交接中 · '+unknown).count(),0);
+
+      const cancelled = '排队验收：已取消';
+      await clickQueue(cancelled);
+      alphaEvent('prompt.queued',{queueId:'q-cancelled',text:cancelled});
+      await refreshQueue();
+      await exactText('已排队 · '+cancelled).waitFor();
+      alphaEvent('prompt.cancelled',{queueId:'q-cancelled',text:cancelled,reason:'测试停止后取消'});
+      await refreshQueue();
+      await exactText('排队消息未发送：测试停止后取消').waitFor();
+      assert.equal(await exactText(cancelled).count(),0);
+      assert.equal(await exactText('已排队 · '+cancelled).count(),0);
+
+      const alphaReplies = await page.evaluate(() => window.velaAlphaEventReplies || 0);
+      const lateAlpha = {requested:Promise.withResolvers(),release:Promise.withResolvers()};
+      holdAlphaQueueReply = lateAlpha;
+      alphaEvent('message.delta',{role:'agent',chunk:'陈旧 Alpha 回包'});
+      await refreshQueue();
+      await Promise.race([lateAlpha.requested.promise,delay(5000,null,{ref:false}).then(() => {
+        throw new Error('Alpha did not request its late events');
+      })]);
+      await targetHandoff.click();
+      await exactText('beta-transcript').waitFor();
+      const currentBetaDraft = await composer.inputValue();
+      lateAlpha.release.resolve();
+      await page.waitForFunction((n) => window.velaAlphaEventReplies > n,alphaReplies);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await composer.inputValue(),currentBetaDraft);
+      assert.equal(await exactText('陈旧 Alpha 回包').count(),0);
+      assert.equal(await exactText(delivered).count(),0);
+      assert.equal(await exactText('排队消息未发送：测试停止后取消').count(),0);
+      assert.deepEqual(calls.slice(beginQueueCalls).filter(([cmd])=>['vela_prompt','vela_queue','vela_steer'].includes(cmd)),[
+        ['vela_queue',{task:'t1',text:delivered}],
+        ['vela_queue',{task:'t1',text:unknown}],
+        ['vela_queue',{task:'t1',text:cancelled}],
+      ]);
+      console.log('PASS queue uses explicit queue IPC only, distinguishes confirmed delivery, unknown and cancellation, and rejects late Alpha events in Beta');
     }
     assert.deepEqual(errors, []);
   } finally {
