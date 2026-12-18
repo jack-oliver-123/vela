@@ -1,19 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CheckCircle2,
   GitCommitHorizontal,
   History,
   Play,
   RefreshCw,
   TerminalSquare,
-  XCircle,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CommitPreview, EvidenceEntry, Task, TranscriptState } from '../lib/types';
+import type { CommitPreview, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
 import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
+import { VerifyHistory } from './VerifyHistory';
 import { DeliverySummary } from './DeliverySummary';
-import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
@@ -109,6 +107,7 @@ function DiffView({ diff }: { diff: string }) {
 
 export function ReviewView({ task, transcript, navigation, onChanged, onError }: ReviewViewProps) {
   const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
+  const [verifyRunId, setVerifyRunId] = useState('');
   const requestedTab = navigation?.tab;
   const navigationNonce = navigation?.nonce;
   useEffect(() => {
@@ -118,9 +117,6 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
   const [commitMessage, setCommitMessage] = useState('');
   const [preview, setPreview] = useState<CommitPreview | null>(null);
   const [busy, setBusy] = useState(false);
-  const [evidence, setEvidence] = useState<EvidenceEntry[]>([]);
-  const [evidenceText, setEvidenceText] = useState('');
-  const [evidenceKey, setEvidenceKey] = useState('');
   const [terminalOpen, setTerminalOpen] = useState(task.terminal_open);
   const [terminalText, setTerminalText] = useState('');
   const [terminalInput, setTerminalInput] = useState('');
@@ -141,9 +137,6 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
 
   useEffect(() => {
     setPreview(null);
-    setEvidence([]);
-    setEvidenceText('');
-    setEvidenceKey('');
     setTerminalOpen(task.terminal_open);
     loadDiff();
     const pendingDiff = diffRequest.current;
@@ -188,25 +181,6 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
   const verifyRows = transcript.rows.filter(
     (row): row is Extract<typeof row, { kind: 'verify' }> => row.kind === 'verify',
   );
-
-  const openEvidence = async (runId: string, step: number) => {
-    try {
-      const entries = await api.evidenceIndex(task.id, runId, step);
-      setEvidence(entries);
-      setEvidenceKey(`${runId}:${step}`);
-      setEvidenceText('');
-    } catch (error) {
-      onError(String(error));
-    }
-  };
-
-  const loadEvidence = async (entry: EvidenceEntry) => {
-    try {
-      setEvidenceText(await api.evidence(task.id, entry.run, entry.step, entry.name));
-    } catch (error) {
-      onError(String(error));
-    }
-  };
 
   return (
     <aside className="flex w-[440px] shrink-0 flex-col border-l border-border bg-background">
@@ -329,69 +303,7 @@ export function ReviewView({ task, transcript, navigation, onChanged, onError }:
                 完整验收
               </Button>
             </div>
-            <div className="scrollbar-thin min-h-0 flex-1 overflow-auto">
-              {verifyRows.length === 0 && (
-                <div className="py-8 text-center text-xs text-muted-foreground">还没有验收记录。</div>
-              )}
-              {verifyRows.map((row) => (
-                <div
-                  key={row.key}
-                  className="mb-2 rounded-[var(--radius-md)] border border-border bg-card p-2.5 text-xs"
-                >
-                  <div className="flex items-center gap-1.5">
-                    {row.status === 'running' ? (
-                      <RefreshCw size={12} className="animate-spin text-info" />
-                    ) : row.status === 'failed' ? (
-                      <XCircle size={12} className="text-danger" />
-                    ) : (
-                      <CheckCircle2 size={12} className="text-success" />
-                    )}
-                    <span className="font-medium">{row.name}</span>
-                    <Badge variant="outline">{row.tier}</Badge>
-                    <span className="ml-auto text-muted-foreground">
-                      {row.duration ? `${(row.duration / 1000).toFixed(1)}s` : ''}
-                    </span>
-                  </div>
-                  {row.log && (
-                    <pre className="scrollbar-thin mt-2 max-h-28 overflow-auto whitespace-pre-wrap font-mono text-[10.5px] text-muted-foreground">
-                      {row.log}
-                    </pre>
-                  )}
-                  {row.files.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="mt-1 h-6 px-1.5"
-                      onClick={() => openEvidence(row.run, row.step)}
-                    >
-                      查看 {row.files.length} 项证据
-                    </Button>
-                  )}
-                </div>
-              ))}
-              {evidenceKey && (
-                <div className="rounded-[var(--radius-md)] border border-border bg-subtle p-2.5">
-                  <div className="mb-1.5 text-xs font-medium">证据 · {evidenceKey}</div>
-                  <div className="flex flex-wrap gap-1">
-                    {evidence.map((entry) => (
-                      <button
-                        key={entry.name}
-                        type="button"
-                        onClick={() => loadEvidence(entry)}
-                        className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] hover:border-border-strong"
-                      >
-                        {entry.name}
-                      </button>
-                    ))}
-                  </div>
-                  {evidenceText && (
-                    <pre className="scrollbar-thin mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-card p-2 font-mono text-[10.5px]">
-                      {evidenceText}
-                    </pre>
-                  )}
-                </div>
-              )}
-            </div>
+            <VerifyHistory key={task.id} taskId={task.id} rows={verifyRows} selected={verifyRunId} onSelect={setVerifyRunId} />
           </TabsContent>
           <TabsContent value="terminal" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-3">
             <div className="flex items-center gap-2">
