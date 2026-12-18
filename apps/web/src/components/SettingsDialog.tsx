@@ -556,7 +556,7 @@ export function SettingsDialog({
 
           <TabsContent value="about" className="scrollbar-thin overflow-auto">
             <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
-              <div>版本：{env?.version ?? '0.1.1008'}</div>
+              <div>版本：{env?.version ?? '0.1.1009'}</div>
               <div className="mt-1 break-all font-mono text-muted-foreground">
                 数据目录：{env?.home}
               </div>
