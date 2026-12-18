@@ -638,6 +638,7 @@ async function main() {
     await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
     await comment.fill('再次调整');
     await save.click();
+    await dialog.getByText('审查草稿或消息已变化，请重新预览。',{exact:true}).waitFor();
     assert.equal(await reviewMessagePreview.count(),0,'editing feedback invalidates the prior preview');
     assert(await applyReviewMessage.count() === 0 || await applyReviewMessage.isDisabled());
     await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
@@ -649,8 +650,19 @@ async function main() {
     await dialog.waitFor({state:'hidden'});
     assert.match(await reviewComposer.inputValue(),/^原有审查消息草稿\n+行审查反馈\n\nfirst\.ts 新行 1\n  更新了建议$/);
     await page.getByText('已加入审查反馈，尚未发送。',{exact:true}).waitFor();
-    await page.getByRole('button',{name:'撤销审查附加',exact:true}).click();
+    const undoReview = page.getByRole('button',{name:'撤销审查附加',exact:true});
+    await undoReview.click();
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
+    await drafts.click();
+    await previewReviewMessage();
+    await dialog.getByRole('checkbox',{name:'追加到现有消息草稿',exact:true}).check();
+    await applyReviewMessage.click();
+    await dialog.waitFor({state:'hidden'});
+    await undoReview.waitFor();
+    await reviewComposer.fill('原有审查消息草稿：新的手动编辑');
+    await undoReview.waitFor({state:'hidden'});
+    assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿：新的手动编辑');
+    await reviewComposer.fill('原有审查消息草稿');
     await page.getByRole('button',{name:'预览提交',exact:true}).click();
     await page.getByPlaceholder('提交说明').waitFor();
     assert.equal(await drafts.count(),0);
