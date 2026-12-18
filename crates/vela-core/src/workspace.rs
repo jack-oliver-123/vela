@@ -380,6 +380,14 @@ fn batch_arg(value: &str) -> Result<String> {
 }
 
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+    git_impl(path, args, index, false)
+}
+
+pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
+    git_impl(path, args, None, true)
+}
+
+fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
     let mut child = job(path, "run")?;
     for key in [
         "GIT_DIR",
@@ -405,6 +413,12 @@ fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    if readonly {
+        child
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
     if let Some(index) = index {
         child
             .env("GIT_INDEX_FILE", index)

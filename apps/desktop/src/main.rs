@@ -352,6 +352,14 @@ async fn vela_repair(
 }
 
 #[tauri::command]
+async fn vela_integration_preflight(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<vela_core::IntegrationPreflight, String> {
+    run(&app, move |endpoint| endpoint.integration_preflight(&task)).await
+}
+
+#[tauri::command]
 async fn vela_review_action(
     app: AppHandle,
     task: String,
@@ -799,6 +807,7 @@ fn main() {
             vela_evidence_index,
             vela_evidence,
             vela_repair,
+            vela_integration_preflight,
             vela_review_action,
             vela_today,
             vela_memory,

@@ -11,6 +11,7 @@ import type { CommitPreview, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
 import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
 import { VerifyHistory } from './VerifyHistory';
+import { IntegrationPreflight } from './IntegrationPreflight';
 import { DeliverySummary } from './DeliverySummary';
 import { InlineReviewDrafts, type InlineReviewStart } from './InlineReviewDrafts';
 import { inlineDraftStore, inlineReviewRows, reviewAnchorLabel, type ReviewDraftPlacement, type ReviewRow } from '../lib/inlineReview';
@@ -174,6 +175,7 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
   const [diff, setDiff] = useState('');
   const [diffReady, setDiffReady] = useState(false);
   const [diffRevision, setDiffRevision] = useState(0);
+  const [preflightEpoch, invalidatePreflight] = useState(0);
   const acceptedWorkspaceDiff = useRef<string | null>(null);
   const [commitMessage, setCommitMessage] = useState('');
   const [preview, setPreview] = useState<CommitPreview | null>(null);
@@ -185,6 +187,7 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
   const loadDiff = useCallback(async () => {
     const isCurrent = diffRequest.current.begin();
     previewRequest.current.invalidate();
+    invalidatePreflight((epoch) => epoch + 1);
     setPreview(null);
     setDiffReady(false);
     try {
@@ -329,6 +332,8 @@ export function ReviewView({ task, transcript, portSource, inlineScope, reviewPl
               </div>
             )}
             <DeliverySummary key={task.id} task={task} verification={verifyRows} />
+            <IntegrationPreflight key={JSON.stringify([inlineScope, task.id, preflightEpoch, portSource])}
+              task={task.id} available={!!inlineScope && portSource !== 'unavailable'} />
             <DiffView
               key={`${task.id}:${preview ? "preview" : "working"}`}
               diff={preview?.diff ?? diff}

@@ -50,6 +50,7 @@ export const api = {
   evidence: (task: string, run: string, step: number, name: string) =>
     invoke<string>('vela_evidence', { task, runId: run, step, name }),
   repair: (task: string, run: string) => invoke<void>('vela_repair', { task, runId: run }),
+  integrationPreflight: (task: string) => invoke<unknown>('vela_integration_preflight', { task }),
   reviewAction: (task: string, action: string) =>
     invoke<void>('vela_review_action', { task, action }),
   today: () => invoke<string>('vela_today'),

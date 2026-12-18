@@ -3,6 +3,7 @@ mod agent;
 mod archive;
 pub mod bridge;
 mod delivery;
+pub use delivery::{IntegrationPreflight, PreflightWorkingTree};
 mod evidence;
 mod jobs;
 pub mod kernel;
@@ -2238,18 +2239,22 @@ impl Core {
     }
 
     fn commit_task(&self, key: &str) -> Result<Task> {
+        self.commit_task_with_config(key).map(|(task, _)| task)
+    }
+
+    fn commit_task_with_config(&self, key: &str) -> Result<(Task, Config)> {
         let task = self.task(key)?;
         ensure!(
             task.slot.is_some() && !self.active()?.contains_key(key) && !task.terminal_open,
             "请先唤醒任务、停止执行并关闭终端"
         );
         self.check_worktree(&task)?;
-        self.trusted(&task.repo)?;
+        let config = self.trusted(&task.repo)?;
         ensure!(
             task.branch == format!("vela/task-{key}"),
             "只允许提交受管任务分支"
         );
-        Ok(task)
+        Ok((task, config))
     }
 
     pub fn preview_commit(&self, key: &str) -> Result<workspace::CommitPreview> {
