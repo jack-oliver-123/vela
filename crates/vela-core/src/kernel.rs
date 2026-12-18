@@ -12,8 +12,11 @@ use std::{
 };
 
 mod model;
+pub mod registry;
 #[cfg(all(test, windows))]
 mod tests;
+
+pub use registry::{ToolEntry, ToolHandler, ToolRisk, ToolScope, ToolSpec};
 
 pub const ENGINE_ID: &str = "vela-builtin";
 pub const MODEL_COMMAND_ENV: &str = "VELA_KERNEL_MODEL_COMMAND";
@@ -107,67 +110,15 @@ pub struct Message {
     pub content: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    pub schema: Value,
-}
-
+/// Always-available tool declarations, derived from the unified
+/// registry (`kernel::registry`); conditional tools such as `mcp_call`
+/// are added by `tools_for`.
 pub fn tools() -> Vec<ToolSpec> {
-    let task = json!({"type":"string","minLength":1,"description":"Vela 任务 ID"});
-    vec![
-        ToolSpec {
-            name: "read_file".into(),
-            description: "读取任务工作区内的 UTF-8 文本文件。".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
-        },
-        ToolSpec {
-            name: "glob".into(),
-            description: "在任务工作区内按文件名模式查找文件。".into(),
-            schema: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
-        },
-        ToolSpec {
-            name: "grep".into(),
-            description: "在任务工作区内按字面量搜索文本。".into(),
-            schema: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
-        },
-        ToolSpec {
-            name: "write_file".into(),
-            description: "写入任务工作区内文件，执行前必须审批。".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
-        },
-        ToolSpec {
-            name: "vela_tasks".into(),
-            description: "只读列出 Vela 的受管任务摘要。需要工作树绝对路径时指定 includePaths。".into(),
-            schema: json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_task".into(),
-            description: "只读查询指定 Vela 任务的状态、引擎与工作树详情。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_events".into(),
-            description: "只读查询指定 Vela 任务在 cursor 之后的事件，使用 nextCursor 续读。".into(),
-            schema: json!({"type":"object","properties":{"task":task,"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_diff".into(),
-            description: "只读查询 Vela 任务的 Git 差异，超过 256 KiB 时标记 truncated。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"required":["task"],"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_approvals".into(),
-            description: "只读列出 Vela 待审请求，可按任务筛选。".into(),
-            schema: json!({"type":"object","properties":{"task":task},"additionalProperties":false}),
-        },
-        ToolSpec {
-            name: "vela_create".into(),
-            description: "写入 Vela，创建受管任务和独立工作树，不派发指令。默认使用当前仓库和内置引擎，可指定仓库 ID 和已验证的引擎 ID。".into(),
-            schema: json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":ENGINE_ID}},"required":["title"],"additionalProperties":false}),
-        },
-    ]
+    registry::registry()
+        .iter()
+        .filter(|entry| entry.availability == registry::ToolAvailability::Always)
+        .map(|entry| entry.spec(None))
+        .collect()
 }
 
 pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<ToolSpec>> {
@@ -176,16 +127,21 @@ pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<Too
         let mut servers = core.trusted(&repo.id)?.mcp_servers;
         servers.sort();
         if !servers.is_empty() {
-            tools.push(ToolSpec {
-                name: "mcp_call".into(),
-                description: "调用已启用的 MCP 工具，每次由 Vela 校验授权。".into(),
-                schema: json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]}),
-            });
+            let entry = registry::lookup("mcp_call").context("mcp_call 未注册")?;
+            tools.push(entry.spec(Some(&servers)));
         }
     }
     Ok(tools)
 }
 
+/// Stable cache prefix: system prompt, tool schemas sorted by name,
+/// then the repository `AGENTS.md` (AGENTS.md §3.4, LESSONS L-03).
+/// Sorting makes the output byte-identical regardless of the order
+/// tools were registered or passed in. The model-facing schema stays
+/// name / description / inputSchema only: `risk` / `scope` are internal
+/// marking for the v0.1.1010 permission system, and serializing them
+/// here would churn this prefix (and leak policy metadata to the
+/// model) for no model benefit.
 pub fn context_prefix(cwd: &Path, tools: &[ToolSpec]) -> Result<Vec<Message>> {
     let agents = read_agents(cwd)?;
     let mut tools = tools.to_vec();
@@ -298,20 +254,81 @@ pub(crate) fn protected(name: &str) -> bool {
         || name.ends_with(".pem")
 }
 
-pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
+/// Inner dispatch arms of the `File` handler group. `run_tool` matches
+/// exhaustively on this, so a variant without a body arm does not
+/// compile; a registry entry without a variant here fails the
+/// dispatch-coverage probe test in `registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileTool {
+    ReadFile,
+    Glob,
+    Grep,
+}
+
+fn file_tool(name: &str) -> Option<FileTool> {
     match name {
-        "read_file" => {
+        "read_file" => Some(FileTool::ReadFile),
+        "glob" => Some(FileTool::Glob),
+        "grep" => Some(FileTool::Grep),
+        _ => None,
+    }
+}
+
+/// Inner dispatch arms of the `Vela` handler group; same contract as
+/// [`FileTool`], for `Turn::vela_tool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VelaTool {
+    Tasks,
+    Task,
+    Events,
+    Diff,
+    Approvals,
+    Create,
+}
+
+fn vela_tool_kind(name: &str) -> Option<VelaTool> {
+    match name {
+        "vela_tasks" => Some(VelaTool::Tasks),
+        "vela_task" => Some(VelaTool::Task),
+        "vela_events" => Some(VelaTool::Events),
+        "vela_diff" => Some(VelaTool::Diff),
+        "vela_approvals" => Some(VelaTool::Approvals),
+        "vela_create" => Some(VelaTool::Create),
+        _ => None,
+    }
+}
+
+/// Side-effect-free dispatch probe: resolves `name` through the
+/// registry to its handler group and checks that an inner dispatch arm
+/// exists for it. `Write` / `Mcp` bodies implement exactly one tool
+/// each, so only that tool's name probes true; any other name routed
+/// there would be misrouted and must fail the probe instead.
+/// `Turn::tool` gates on this, so the probe cannot drift from real
+/// dispatch, and the registry test iterates it over every entry.
+fn dispatch_probe(name: &str) -> bool {
+    match registry::lookup(name).map(|entry| entry.handler) {
+        Some(registry::ToolHandler::File) => file_tool(name).is_some(),
+        Some(registry::ToolHandler::Vela) => vela_tool_kind(name).is_some(),
+        Some(registry::ToolHandler::Write) => name == "write_file",
+        Some(registry::ToolHandler::Mcp) => name == "mcp_call",
+        None => false,
+    }
+}
+
+pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
+    match file_tool(name) {
+        Some(FileTool::ReadFile) => {
             let path = args["path"].as_str().context("缺少 path")?;
             let path = safe_path(root, path)?;
             ensure!(path.metadata()?.len() <= 1_048_576, "文件过大");
             let text = fs::read_to_string(path)?;
             Ok(json!({"text":text.chars().take(100_000).collect::<String>()}))
         }
-        "glob" | "grep" => {
+        Some(kind @ (FileTool::Glob | FileTool::Grep)) => {
             let pattern = args["pattern"].as_str().unwrap_or_default();
             let query = args["query"].as_str().unwrap_or_default();
             ensure!(
-                if name == "glob" {
+                if kind == FileTool::Glob {
                     !pattern.is_empty() && !pattern.contains("..") && !pattern.starts_with('/')
                 } else {
                     !query.is_empty()
@@ -334,7 +351,7 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
                         if filename != "target" && filename != "node_modules" {
                             stack.push(path);
                         }
-                    } else if name == "glob" {
+                    } else if kind == FileTool::Glob {
                         if simple_match(pattern, &filename) {
                             files.push(path.strip_prefix(root)?.to_string_lossy().to_string());
                         }
@@ -353,7 +370,7 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
                     }
                 }
             }
-            if name == "glob" {
+            if kind == FileTool::Glob {
                 files.sort();
                 files.truncate(1000);
                 Ok(json!({"files":files}))
@@ -363,7 +380,7 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
                 Ok(json!({"matches":matches}))
             }
         }
-        _ => bail!("未知内置工具：{name}"),
+        None => bail!("未知内置工具：{name}"),
     }
 }
 
@@ -478,6 +495,35 @@ pub fn run_model_fixture() -> Result<()> {
             .all(|message| !message.content.contains("[动态上下文]")),
         "动态上下文污染稳定前缀"
     );
+    // One turn, ten vela_create calls: proves the per-turn bounded-call
+    // limit (8) does not cap task creation. The count is derived from
+    // the assistant tool calls already in the request, so each model
+    // invocation emits exactly the next create, then a final chunk.
+    if messages
+        .iter()
+        .any(|message| message.role == "user" && message.content.contains("批量创建十个"))
+    {
+        let created = messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant"
+                    && message.content.contains("\"name\":\"vela_create\"")
+            })
+            .count();
+        if created < 10 {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"vela_create","arguments":{"title":format!("批量任务 {}", created + 1)}})
+            );
+        } else {
+            println!("{}", json!({"type":"chunk","text":"十个任务已创建"}));
+        }
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
     match base {
         "异常" => {
             println!("invalid-json");
@@ -894,8 +940,9 @@ impl Turn<'_> {
                 let Some((name, args)) = reply.tool else {
                     return Ok(());
                 };
-                // Creation is governed by the user's request and available worktree slots.
-                if name != "vela_create" {
+                // Exemption is registry metadata (`vela_create`: creation is
+                // governed by the user's request and available worktree slots).
+                if registry::counts_toward_call_limit(&name) {
                     ensure!(bounded_calls < 8, "达到单轮工具调用上限");
                     bounded_calls += 1;
                 }
@@ -995,16 +1042,26 @@ impl Turn<'_> {
             "tool.call",
             json!({"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
         )?;
-        let result = match name {
-            "write_file" => self.write(&call, args),
-            name if name.starts_with("vela_") => self.vela_tool(name, args),
-            "mcp_call" => core.mcp_call(
-                self.task,
-                args["server"].as_str().context("缺少 MCP 服务")?,
-                args["tool"].as_str().context("缺少 MCP 工具")?,
-                &args["arguments"],
-            ),
-            _ => run_tool(self.cwd, name, args),
+        // Dispatch routing comes from the registry, not name matching:
+        // an unregistered tool fails loudly instead of falling through
+        // to a default handler. The probe also rejects a registered
+        // name with no inner arm in its handler group, so such an entry
+        // errors here instead of being misrouted to a sibling body.
+        let result = if !dispatch_probe(name) {
+            Err(anyhow::anyhow!("未知内置工具：{name}"))
+        } else {
+            match registry::lookup(name).map(|entry| entry.handler) {
+                Some(registry::ToolHandler::Write) => self.write(&call, args),
+                Some(registry::ToolHandler::Vela) => self.vela_tool(name, args),
+                Some(registry::ToolHandler::Mcp) => core.mcp_call(
+                    self.task,
+                    args["server"].as_str().context("缺少 MCP 服务")?,
+                    args["tool"].as_str().context("缺少 MCP 工具")?,
+                    &args["arguments"],
+                ),
+                Some(registry::ToolHandler::File) => run_tool(self.cwd, name, args),
+                None => Err(anyhow::anyhow!("未知内置工具：{name}")),
+            }
         };
         ensure!(
             core.active_turn(self.task).as_deref() == Some(self.turn),
@@ -1027,8 +1084,8 @@ impl Turn<'_> {
                 .filter(|s| !s.is_empty())
                 .context("缺少任务 ID")
         };
-        match name {
-            "vela_tasks" => {
+        match vela_tool_kind(name) {
+            Some(VelaTool::Tasks) => {
                 let include_paths = match args.get("includePaths") {
                     None => false,
                     Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
@@ -1051,8 +1108,8 @@ impl Turn<'_> {
                 }
                 Ok(json!({"tasks":tasks}))
             }
-            "vela_task" => Ok(json!(core.task(task()?)?)),
-            "vela_events" => {
+            Some(VelaTool::Task) => Ok(json!(core.task(task()?)?)),
+            Some(VelaTool::Events) => {
                 let cursor = match args.get("cursor") {
                     None => 0,
                     Some(value) => value
@@ -1073,7 +1130,7 @@ impl Turn<'_> {
                 let next = events.last().map_or(cursor, |event| event.seq);
                 Ok(json!({"events":events, "nextCursor":next}))
             }
-            "vela_diff" => {
+            Some(VelaTool::Diff) => {
                 const LIMIT: usize = 256 * 1024;
                 let mut diff = core.diff(task()?)?;
                 let truncated = diff.len() > LIMIT;
@@ -1082,7 +1139,7 @@ impl Turn<'_> {
                 }
                 Ok(json!({"diff":diff, "truncated":truncated}))
             }
-            "vela_approvals" => {
+            Some(VelaTool::Approvals) => {
                 let filter = args.get("task").map(|_| task()).transpose()?;
                 let approvals: Vec<_> = crate::pending_requests(&*core.db()?, filter)?
                     .into_iter()
@@ -1095,7 +1152,7 @@ impl Turn<'_> {
                     .collect();
                 Ok(json!({"approvals":approvals}))
             }
-            "vela_create" => {
+            Some(VelaTool::Create) => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Create {
@@ -1124,7 +1181,7 @@ impl Turn<'_> {
                 )?;
                 Ok(json!({"task":id, "repo":repo, "engine":engine}))
             }
-            _ => bail!("未知内置工具：{name}"),
+            None => bail!("未知内置工具：{name}"),
         }
     }
 

@@ -713,3 +713,40 @@ fn twenty_turn_usage_curve_and_status_keep_stable_prefix() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
+    // The fixture emits ten vela_create calls in a single turn; the
+    // bounded per-turn limit is 8, so all ten succeeding (with paired
+    // completed events) proves the registry exemption end to end.
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "批量")?;
+    core.prompt(&task, "批量创建十个")?;
+    wait_task(&core, &task);
+
+    let created: Vec<_> = core
+        .tasks()?
+        .into_iter()
+        .filter(|entry| entry.title.starts_with("批量任务 "))
+        .collect();
+    assert_eq!(created.len(), 10);
+    assert!(created.iter().all(|entry| entry.managed));
+
+    let events = core.events(&task, 0)?;
+    let calls = events
+        .iter()
+        .filter(|event| event.kind == "tool.call" && event.data["name"] == "vela_create")
+        .count();
+    let completed = events
+        .iter()
+        .filter(|event| event.kind == "tool.result" && event.data["status"] == "completed")
+        .count();
+    assert_eq!(calls, 10);
+    assert_eq!(completed, 10);
+    Ok(())
+}
