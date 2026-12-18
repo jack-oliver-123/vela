@@ -68,6 +68,8 @@
 
 ## Agent skills
 
+本项目采用 Matt Pocock 的 engineering skills 作为工程技能：grill、tdd、code-review、to-spec、to-tickets、triage 等流程按 `docs/agents/` 的配置执行。OpenSpec 作为规格依据（需求真相源）：`openspec/specs/` 与 `openspec/changes/`，每个版本一个 change，含 proposal/specs/design/tasks 四件套，design.md 须含复用调研。
+
 ### Issue tracker
 
 Issues live in GitHub Issues for jack-oliver-123/vela. See `docs/agents/issue-tracker.md`.
