@@ -3,7 +3,7 @@
 在**隔离 Windows VM 或 runner**中，从当前提交根目录运行。需 Windows Git、MSVC、Rust nightly 和已经缓存的 Cargo 依赖。测试不会联网下载、启动桌面、使用用户任务或外部 Agent。准备依赖可另行执行 `cargo +nightly fetch --locked`。
 
 ```powershell
-powershell.exe -NoProfile -File .\tools\test-windows-orchestration.ps1
+powershell.exe -NoProfile -File .\tools\test-windows-orchestration.ps1 -ConfirmIsolatedRunner
 ```
 
 可指定 `-TargetDir C:\vela-ci-cache` 复用编译产物；不要传入用户的 Vela 数据目录。脚本为本次执行分配临时 profile 和 Git 配置；验收用例再创建独立 Core 临时根与本地仓库，只连接本机回环端口。脚本强制使用本次构建的 Windows helper，执行失败、没有运行用例或缺少三个输出记录均失败。

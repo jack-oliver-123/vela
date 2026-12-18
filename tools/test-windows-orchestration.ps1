@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$TargetDir)
+param(
+    [switch]$ConfirmIsolatedRunner,
+    [string]$TargetDir
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -7,6 +10,10 @@ $ErrorActionPreference = 'Stop'
 # the Vela profile and Git repositories are temporary and never use real tasks.
 if ($env:OS -ne 'Windows_NT') {
     throw 'This acceptance test requires an isolated Windows runner.'
+}
+
+if (-not $ConfirmIsolatedRunner) {
+    throw 'Run only on an isolated Windows VM or runner; pass -ConfirmIsolatedRunner to acknowledge.'
 }
 
 $root = Split-Path -Parent $PSScriptRoot
