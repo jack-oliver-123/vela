@@ -1641,7 +1641,7 @@ async function main() {
       await reviewSession.click();
       await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
       await reviewTab.click();
-      await reviewPanel.getByText('本地集成预检',{exact:true}).waitFor();
+      await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).waitFor();
       await check.waitFor();
       assert.deepEqual(preflightCalls(),[],'opening review must not contact Git preflight');
       integrationPreflightReplies.push({value:readyResult});
