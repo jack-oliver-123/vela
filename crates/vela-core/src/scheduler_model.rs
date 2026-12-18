@@ -12,6 +12,12 @@ use std::collections::{HashMap, HashSet};
 pub const JOURNAL_VERSION: u8 = 1;
 const MAX_PARALLEL: usize = 16;
 const MAX_EVENTS: usize = 4096;
+// One recovery-only marker preserves compatibility with version-one journals
+// that already used the full event budget while a lease was running.
+const MAX_DURABLE_EVENTS: usize = MAX_EVENTS + 1;
+// At these caps, validated IDs/tokens keep even the largest event below 320
+// JSON bytes, and the bounded plan below 256 KiB. The recovery marker fits
+// under the same byte limit even if the incoming checkpoint used JSON padding.
 pub const MAX_JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,22 +161,24 @@ impl Scheduler {
             journal.schema_version == JOURNAL_VERSION,
             "不支持的调度日志版本"
         );
-        ensure!(journal.events.len() <= MAX_EVENTS, "调度日志事件过多");
+        ensure!(
+            journal.events.len() <= MAX_DURABLE_EVENTS,
+            "调度日志事件过多"
+        );
         let mut restored = Self::new(journal.plan, journal.max_parallel)?;
         for event in journal.events {
             // Durable history is canonical, unlike transient delivery which may duplicate.
             ensure!(event.seq == restored.next_seq(), "持久日志事件顺序无效");
-            restored.apply(event)?;
+            restored.apply_event(event, true)?;
         }
-        if restored
-            .nodes
-            .iter()
-            .any(|node| matches!(node.phase, Phase::Running(_)))
-        {
-            restored.apply(SchedulerEvent {
-                seq: restored.next_seq(),
-                change: Change::Restarted,
-            })?;
+        if restored.has_running_lease() {
+            restored.apply_event(
+                SchedulerEvent {
+                    seq: restored.next_seq(),
+                    change: Change::Restarted,
+                },
+                true,
+            )?;
         }
         Ok(restored)
     }
@@ -183,6 +191,9 @@ impl Scheduler {
 
     /// IDs that could be reserved next, ordered by the plan, bounded by available slots.
     pub fn ready_to_reserve(&self) -> Vec<&str> {
+        if self.journal.events.len() >= MAX_EVENTS {
+            return Vec::new();
+        }
         let slots = self.journal.max_parallel.saturating_sub(self.occupied());
         self.journal
             .plan
@@ -194,13 +205,22 @@ impl Scheduler {
     }
 
     pub fn apply(&mut self, event: SchedulerEvent) -> Result<Apply> {
+        self.apply_event(event, false)
+    }
+
+    fn apply_event(&mut self, event: SchedulerEvent, recovering: bool) -> Result<Apply> {
         let next = self.next_seq();
         if (1..next).contains(&event.seq) && self.journal.events[(event.seq - 1) as usize] == event
         {
             return Ok(Apply::Duplicate);
         }
         ensure!(event.seq == next, "调度事件过期或不连续");
-        ensure!(self.journal.events.len() < MAX_EVENTS, "调度日志事件过多");
+        let count = self.journal.events.len();
+        let recovery_marker = recovering
+            && count == MAX_EVENTS
+            && matches!(&event.change, Change::Restarted)
+            && self.has_running_lease();
+        ensure!(count < MAX_EVENTS || recovery_marker, "调度日志事件过多");
         match &event.change {
             Change::Reserve { lease } => {
                 let idx = self.node(&lease.node)?;
@@ -266,6 +286,12 @@ impl Scheduler {
         }
         self.journal.events.push(event);
         Ok(Apply::Applied)
+    }
+
+    fn has_running_lease(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.phase, Phase::Running(_)))
     }
 
     fn node(&self, id: &str) -> Result<usize> {
@@ -387,6 +413,59 @@ mod tests {
             .apply(SchedulerEvent { seq: next, change })
             .is_err());
         assert_eq!(scheduler.checkpoint().unwrap(), before);
+    }
+
+    #[test]
+    fn full_legacy_journal_restores_active_lease_once_without_authorizing_new_work() {
+        let mut scheduler = diamond(2);
+        for attempt in 1..=(MAX_EVENTS as u32 / 3) {
+            let lease = reserve(&mut scheduler, "seed", attempt);
+            finish(&mut scheduler, lease, Outcome::Failed);
+            apply(
+                &mut scheduler,
+                Change::Retry {
+                    node: "seed".into(),
+                },
+            );
+        }
+        let lease = reserve(&mut scheduler, "seed", MAX_EVENTS as u32 / 3 + 1);
+        assert_eq!(scheduler.journal.events.len(), MAX_EVENTS);
+        assert!(scheduler.ready_to_reserve().is_empty());
+        reject(&mut scheduler, Change::Restarted);
+        let legacy = scheduler.checkpoint().unwrap();
+        let mut restored = Scheduler::restore(&legacy).unwrap();
+        assert_eq!(restored.status("seed"), Some(Status::Unreconciled));
+        assert_eq!(restored.status("left"), Some(Status::Blocked));
+        assert_eq!(restored.status("independent"), Some(Status::Ready));
+        assert!(restored.ready_to_reserve().is_empty());
+        assert_eq!(restored.journal.events.len(), MAX_EVENTS + 1);
+        reject(
+            &mut restored,
+            Change::ReconcileFinished {
+                lease,
+                outcome: Outcome::Succeeded,
+            },
+        );
+
+        let durable = restored.checkpoint().unwrap();
+        assert_eq!(
+            Scheduler::restore(&durable).unwrap().checkpoint().unwrap(),
+            durable
+        );
+
+        let mut bad: Journal = serde_json::from_slice(&durable).unwrap();
+        bad.events.last_mut().unwrap().change = Change::Retry {
+            node: "seed".into(),
+        };
+        assert!(Scheduler::restore(&serde_json::to_vec(&bad).unwrap()).is_err());
+        bad.events.last_mut().unwrap().change = Change::Restarted;
+        bad.events[MAX_EVENTS - 1].change = Change::Restarted;
+        assert!(Scheduler::restore(&serde_json::to_vec(&bad).unwrap()).is_err());
+        bad.events.push(SchedulerEvent {
+            seq: MAX_EVENTS as u64 + 2,
+            change: Change::Restarted,
+        });
+        assert!(Scheduler::restore(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
 
     #[test]
