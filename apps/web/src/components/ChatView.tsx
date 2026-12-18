@@ -303,6 +303,7 @@ export function ChatView({
             size="sm"
             onClick={onToggleReview}
             title="审查面板"
+            aria-expanded={reviewOpen}
           >
             <PanelRight size={14} strokeWidth={1.5} />
             审查

@@ -941,6 +941,88 @@ async function main() {
         ['vela_terminal_open','vela_terminal_write','vela_create_task','vela_prompt','vela_decide'].includes(cmd)));
       console.log('PASS worktree allocation view copies scoped ports, clears stale and unavailable values, and never probes or starts a service');
     }
+    {
+      rejectTaskList = false;
+      activeEnvironment = '';
+      await page.evaluate(() => window.velaRefreshFixture());
+      const divider = page.getByRole('separator',{name:'审查区宽度',exact:true});
+      const width = async () => Number(await divider.getAttribute('aria-valuenow'));
+      const reviewTab = page.getByRole('tab',{name:'终端',exact:true});
+      await reviewTab.click();
+      const openCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_open').length;
+      const closeCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_close').length;
+      await page.getByRole('button',{name:'打开终端',exact:true}).click();
+      const terminalInput = page.getByRole('textbox',{name:'终端输入',exact:true});
+      const terminalBefore = await terminalInput.elementHandle();
+      await divider.waitFor();
+      assert.equal(await divider.getAttribute('tabindex'),'0');
+      const controlledId = await divider.getAttribute('aria-controls');
+      const panel = page.locator('[id=' + JSON.stringify(controlledId) + ']');
+      const chat = page.getByRole('heading',{name:'修复登录 Alpha',exact:true}).locator('xpath=ancestor::section[1]');
+      const actualWidth = async () => Math.round((await panel.boundingBox()).width);
+      const initial = await width();
+      assert.equal(await actualWidth(), initial);
+      await divider.focus();
+      await page.keyboard.press('ArrowLeft');
+      assert.equal(await width(), initial + 24);
+      await page.keyboard.press('ArrowRight');
+      assert.equal(await width(), initial);
+      await page.keyboard.press('Home');
+      assert.equal(await width(), 260);
+      await page.keyboard.press('End');
+      assert.equal(await width(), Number(await divider.getAttribute('aria-valuemax')));
+
+      // Pointer capture keeps dragging when the cursor leaves the thin handle.
+      await page.keyboard.press('Home');
+      const center = await divider.boundingBox();
+      const x = center.x + center.width / 2;
+      const y = center.y + center.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x - 128, y, {steps: 3});
+      await page.mouse.up();
+      const preferred = await width();
+      assert.equal(preferred, 388);
+      assert.equal(await actualWidth(), preferred);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+
+      await page.setViewportSize({width:840,height:900});
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+      assert((await chat.boundingBox()).width >= 280);
+      assert.equal(await actualWidth(), 264);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+      await divider.press('ArrowLeft'); // A no-op at the bound must preserve the wider preference.
+      await page.getByTitle('收起侧栏',{exact:true}).click();
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '388');
+      await page.getByTitle('展开侧栏',{exact:true}).click();
+      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+
+      // Below the desktop's minimum, keep both panes available by stacking.
+      await page.setViewportSize({width:700,height:900});
+      await divider.waitFor({state:'hidden'});
+      const chatBox = await chat.boundingBox();
+      const panelBox = await panel.boundingBox();
+      assert(chatBox.width >= 280 && chatBox.height > 0);
+      assert.equal(panelBox.x, chatBox.x);
+      assert(panelBox.y >= chatBox.y + chatBox.height - 1);
+      assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
+
+      await page.setViewportSize({width:1440,height:900});
+      await divider.waitFor();
+      assert.equal(await width(), preferred);
+      assert(await terminalBefore.evaluate((input) => input.isConnected));
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
+      const toggle = page.getByTitle('审查面板',{exact:true});
+      await toggle.click();
+      await divider.waitFor({state:'hidden'});
+      await toggle.click();
+      await divider.waitFor();
+      assert.equal(await width(), preferred);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
+      console.log('PASS keyboard and pointer resize the review pane, preserve chat at minimum size, stack narrowly, and restore the chosen width');
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

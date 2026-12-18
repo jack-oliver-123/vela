@@ -228,7 +228,7 @@ export function ReviewView({ task, transcript, portSource, navigation, onChanged
   );
 
   return (
-    <aside className="flex w-[440px] shrink-0 flex-col border-l border-border bg-background">
+    <aside className="flex min-w-0 flex-1 flex-col bg-background">
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
         <div className="flex h-12 shrink-0 items-center border-b border-border px-3">
           <TabsList>
@@ -238,7 +238,7 @@ export function ReviewView({ task, transcript, portSource, navigation, onChanged
           </TabsList>
         </div>
         <TabsContent value="review" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-muted-foreground">工作树改动</span>
               <Button variant="ghost" size="icon" className="ml-auto" onClick={loadDiff} title="刷新 Diff">
                 <RefreshCw size={13} strokeWidth={1.5} />
