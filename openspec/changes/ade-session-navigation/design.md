@@ -19,3 +19,7 @@ GitHub 检索词：`Orca workspace sidebar worktree jump palette`、`Vibe Kanban
 ## Validation boundary
 
 Vitest 覆盖过滤、分组优先顺序、无结果及失效仓库的历史会话。浏览器无头验收以真实 React 入口加 Tauri IPC 测试替身为界；不将其当作 Windows WebView2 前台实机验收。
+
+## 任务休眠与唤醒的显示
+
+会话标题栏只对可用的当前任务快照发出休眠或唤醒。未完成的请求不可重复提交；前端不先改任务状态。错误只显示在发起操作的工作树与会话下，不能在切换后的会话里出现。操作返回后重新读取核心快照；若读失败，则保留已知状态，提示状态未确认并允许只重读、不重发。未改变核心工作树归属、信任检查、端口或槽位分配规则；应用仓库测试不代替 Windows 原生进程、终端和外部 Agent 启动验证。
