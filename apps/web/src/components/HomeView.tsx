@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, FolderGit2, Plus, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import { canLaunchSession } from '../lib/sessionLaunch';
+import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
+import { TaskPlanDialog } from './TaskPlanDialog';
 import { Button } from './ui/button';
 import { Input, Textarea } from './ui/input';
 
@@ -37,6 +39,7 @@ export function HomeView({
 }: HomeViewProps) {
   const [path, setPath] = useState('');
   const [draft, setDraft] = useState('');
+  const [appliedPlan, setAppliedPlan] = useState<TaskPlan | null>(null);
   const [managed, setManaged] = useState(true);
   const [branchList, setBranchList] = useState<{ repo: string; refs: string[]; error: boolean } | null>(null);
   const [branch, setBranch] = useState('');
@@ -66,13 +69,18 @@ export function HomeView({
   const baseRef = managed && localBranches?.refs.includes(branch) ? branch : undefined;
 
   const selectedEngine = engines.find((engine) => engine.id === selectedEngineId);
-  const canSubmit = canLaunchSession(draft, trusted, selectedEngine?.status, busy);
+  const plannedPrompt = appliedPlan ? buildTaskPlanPrompt(appliedPlan) : null;
+  const outgoing = plannedPrompt ?? draft;
+  const canSubmit = canLaunchSession(outgoing, trusted, selectedEngine?.status, busy);
 
   const submit = async () => {
     if (!canSubmit || submitting.current) return;
     submitting.current = true;
     try {
-      if (await onCreate(draft.trim(), managed, baseRef)) setDraft('');
+      if (await onCreate(outgoing.trim(), managed, baseRef)) {
+        setDraft('');
+        setAppliedPlan(null);
+      }
     } finally {
       submitting.current = false;
     }
@@ -164,7 +172,19 @@ export function HomeView({
             )}
 
             <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2.5 shadow-[0_10px_34px_-18px_rgba(40,35,25,0.3)]">
-              <Textarea
+              {plannedPrompt ? (
+                <div className="px-2.5 py-2">
+                  <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>已应用计划，尚未开始</span>
+                    <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setAppliedPlan(null)}>
+                      移除计划
+                    </Button>
+                  </div>
+                  <pre aria-label="待发送的任务计划" className="mt-1 max-h-52 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">
+                    {plannedPrompt}
+                  </pre>
+                </div>
+              ) : <Textarea
                 value={draft}
                 readOnly={busy}
                 onChange={(event) => setDraft(event.target.value)}
@@ -177,7 +197,7 @@ export function HomeView({
                 aria-label="任务描述"
                 placeholder="描述你想完成的任务"
                 className="min-h-[112px] border-0 bg-transparent px-2.5 py-2 text-[14px] focus:ring-0"
-              />
+              />}
               <div className="flex flex-wrap items-center gap-2 px-1 pb-1 pt-1">
                 <select
                   aria-label="项目"
@@ -242,6 +262,7 @@ export function HomeView({
                 <Button variant="ghost" size="sm" onClick={() => setAddingRepo(true)} disabled={busy}>
                   <Plus size={14} /> 添加仓库
                 </Button>
+                <TaskPlanDialog draft={draft} applied={appliedPlan} disabled={busy} onApply={setAppliedPlan} />
                 <Button
                   size="icon"
                   className="ml-auto rounded-full"
