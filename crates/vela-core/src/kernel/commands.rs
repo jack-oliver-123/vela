@@ -322,31 +322,35 @@ mod tests {
         let repo_id = "repo-commands";
         let task = "task-commands";
         let root = repo.path().to_string_lossy().into_owned();
-        core.db()?.execute(
-            "INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at)
+        core.db()?
+            .execute(
+                "INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at)
              VALUES(?1,'repo',?2,?3,'HEAD',0)",
-            (
-                repo_id,
-                &root,
-                if cfg!(windows) { "windows" } else { "wsl" },
-            ),
-        )
-        .context("seed repository")?;
-        core.db()?.execute(
-            "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,
+                (
+                    repo_id,
+                    &root,
+                    if cfg!(windows) { "windows" } else { "wsl" },
+                ),
+            )
+            .context("seed repository")?;
+        core.db()?
+            .execute(
+                "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,
              branch_name,base_ref,worktree_path,owns_worktree,slot,ports_json,state,
              created_at,updated_at)
              VALUES(?1,?2,'vela','local','workspaceWrite',?3,'命令','main','HEAD',?4,
              0,0,'{}','READY_FOR_REVIEW',0,0)",
-            (task, repo_id, crate::kernel::ENGINE_ID, &root),
-        )
-        .context("seed task")?;
-        core.db()?.execute(
-            "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES(?1,?2,?3,0)",
-            (format!("session-{task}"), task, crate::kernel::ENGINE_ID),
-        )
-        .context("seed session")?;
-        core.trust(repo_id, &core.preview(repo_id)?.0).context("trust")?;
+                (task, repo_id, crate::kernel::ENGINE_ID, &root),
+            )
+            .context("seed task")?;
+        core.db()?
+            .execute(
+                "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES(?1,?2,?3,0)",
+                (format!("session-{task}"), task, crate::kernel::ENGINE_ID),
+            )
+            .context("seed session")?;
+        core.trust(repo_id, &core.preview(repo_id)?.0)
+            .context("trust")?;
         core.set_memory(task, true).context("set_memory")?;
         core.save_memory(task, false, "", "个人甲\n个人乙\n")?;
         core.save_memory(task, true, "", "项目丙\n")?;

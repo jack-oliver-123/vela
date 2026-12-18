@@ -115,10 +115,9 @@ pub(super) fn tool_durations(db: &Connection, task_id: &str) -> Result<Value> {
            AND CAST(json_extract(payload_json,'$.durationMs') AS INTEGER) > 0
          ORDER BY seq DESC LIMIT ?2",
     )?;
-    let rows = stmt.query_map(
-        rusqlite::params![task_id, DURATION_SAMPLE_CAP + 1],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let rows = stmt.query_map(rusqlite::params![task_id, DURATION_SAMPLE_CAP + 1], |row| {
+        row.get::<_, i64>(0)
+    })?;
     let mut samples = rows
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
@@ -257,15 +256,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.txt");
         fs::write(&path, "a".repeat(100_000)).unwrap();
-        let result = super::super::run_tool(dir.path(), "read_file", &json!({"path": "big.txt"}))
-            .unwrap();
+        let result =
+            super::super::run_tool(dir.path(), "read_file", &json!({"path": "big.txt"})).unwrap();
         assert_eq!(result["text"].as_str().unwrap().chars().count(), 100_000);
         assert_eq!(result["truncated"], false);
         assert!(!result_truncated(Some(&result)));
 
         fs::write(&path, "a".repeat(100_001)).unwrap();
-        let result = super::super::run_tool(dir.path(), "read_file", &json!({"path": "big.txt"}))
-            .unwrap();
+        let result =
+            super::super::run_tool(dir.path(), "read_file", &json!({"path": "big.txt"})).unwrap();
         assert_eq!(result["text"].as_str().unwrap().chars().count(), 100_000);
         assert_eq!(result["truncated"], true);
         assert!(result_truncated(Some(&result)));

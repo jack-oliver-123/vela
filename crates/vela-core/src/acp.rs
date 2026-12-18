@@ -898,7 +898,9 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                         // First sighting is a non-terminal update: start
                         // timing here so the terminal update still gets a
                         // real (if slightly short) duration.
-                        tool_started.entry(call_id.to_string()).or_insert_with(Instant::now);
+                        tool_started
+                            .entry(call_id.to_string())
+                            .or_insert_with(Instant::now);
                     }
                 }
                 _ => {}

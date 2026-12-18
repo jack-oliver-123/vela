@@ -12,8 +12,7 @@
 use anyhow::{ensure, Result};
 use std::{
     collections::HashSet,
-    fs,
-    thread,
+    fs, thread,
     time::{Duration, Instant},
 };
 use vela_core::{
@@ -52,11 +51,7 @@ fn ten_vela_create_calls_in_one_turn_all_succeed() -> Result<()> {
         if current.state == "READY_FOR_REVIEW" {
             break;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "任务未完成：{}",
-            current.state
-        );
+        ensure!(Instant::now() < deadline, "任务未完成：{}", current.state);
         thread::sleep(Duration::from_millis(20));
     }
 
