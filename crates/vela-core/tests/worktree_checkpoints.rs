@@ -4,7 +4,9 @@ use anyhow::Result;
 use std::{fs, sync::Arc};
 use vela_core::{workspace::git, Core};
 
-fn workspace() -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, String)> {
+fn workspace_for(
+    managed: bool,
+) -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, String)> {
     if std::env::var_os("VELA_NATIVE_HELPER").is_none() {
         std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
     }
@@ -21,8 +23,57 @@ fn workspace() -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, Strin
     let core = Core::open(home.path().into())?;
     let repo_id = core.register(root)?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
-    let task = core.create_with_engine(&repo_id, "checkpoint", true, Some("vela-builtin"))?;
+    let task = core.create_with_engine(&repo_id, "checkpoint", managed, Some("vela-builtin"))?;
     Ok((home, repo, core, task))
+}
+
+fn workspace() -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Core>, String)> {
+    workspace_for(true)
+}
+
+#[test]
+fn local_checkpoint_rejects_other_or_detached_head_without_touching_files_or_index() -> Result<()> {
+    let (_home, repo, core, id) = workspace_for(false)?;
+    let root = repo.path();
+    assert!(!core.task(&id)?.managed);
+    assert_eq!(core.task(&id)?.branch, "main");
+    let file = root.join("tracked.txt");
+    fs::write(&file, "checkpoint\n")?;
+    let target = core.checkpoint(&id, false)?;
+    git(root, &["restore", "tracked.txt"])?;
+    git(root, &["switch", "-c", "other"])?;
+    for detached in [false, true] {
+        if detached {
+            git(root, &["reset", "--hard", "HEAD"])?;
+            git(root, &["switch", "--detach"])?;
+        }
+        fs::write(&file, "staged on different HEAD\n")?;
+        git(root, &["add", "tracked.txt"])?;
+        fs::write(&file, "unstaged on different HEAD\n")?;
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        let before = core.events(&id, 0)?.len();
+        let refs = git(root, &["for-each-ref", "refs/vela/checkpoints/"])?;
+        let result = core.checkpoint(&id, true);
+        assert!(
+            result.is_err(),
+            "unexpected restore on a different HEAD: {result:?}"
+        );
+        assert_eq!(fs::read_to_string(&file)?, "unstaged on different HEAD\n");
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(
+            git(root, &["for-each-ref", "refs/vela/checkpoints/"])?,
+            refs
+        );
+        assert_eq!(core.events(&id, 0)?.len(), before);
+    }
+    git(root, &["reset", "--hard", "HEAD"])?;
+    git(root, &["switch", "main"])?;
+    let safety = core.checkpoint(&id, true)?;
+    assert_ne!(target, safety);
+    assert_eq!(fs::read_to_string(file)?, "checkpoint\n");
+    Ok(())
 }
 
 #[test]

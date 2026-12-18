@@ -2276,14 +2276,34 @@ impl Core {
         Ok(oid)
     }
 
+    fn check_checkpoint_worktree(&self, task: &Task) -> Result<()> {
+        if task.managed {
+            return self.check_worktree(task);
+        }
+        let root = self.repo(&task.repo)?.root;
+        ensure!(
+            task.path == root
+                && task
+                    .path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| { meta.is_dir() && !workspace::linked(&meta) })
+                && Path::new(&git(&task.path, &["rev-parse", "--show-toplevel"])?) == root,
+            "无法确认本地工作区归属"
+        );
+        ensure!(
+            !task.branch.is_empty()
+                && git(&task.path, &["branch", "--show-current"])? == task.branch,
+            "本地工作区分支已变更或处于游离状态"
+        );
+        Ok(())
+    }
+
     pub fn checkpoint(&self, key: &str, restore: bool) -> Result<String> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "运行中的工作区不可变更");
         ensure!(task.slot.is_some(), "请先唤醒任务");
-        if task.managed {
-            self.check_worktree(&task)?;
-        }
+        self.check_checkpoint_worktree(&task)?;
         self.trusted(&task.repo)?;
         let last: Option<String> = self
             .db()?
@@ -2321,6 +2341,7 @@ impl Core {
         drop(db);
         self.changed();
         if let Some(last) = restore_from {
+            self.check_checkpoint_worktree(&task)?;
             workspace::checkpoint(&task.path, &last, true)?;
         }
         Ok(reference)
