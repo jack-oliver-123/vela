@@ -524,8 +524,7 @@ pub fn run_model_fixture() -> Result<()> {
         let created = messages
             .iter()
             .filter(|message| {
-                message.role == "assistant"
-                    && message.content.contains("\"name\":\"vela_create\"")
+                message.role == "assistant" && message.content.contains("\"name\":\"vela_create\"")
             })
             .count();
         if created < 10 {
@@ -932,8 +931,14 @@ impl Turn<'_> {
                 "agents" => commands::agents(&core.engines()?),
                 "memory" => commands::memory(
                     core.memory_enabled(task)?,
-                    (&core.memory_location(task, false)?, &core.memory(task, false)?),
-                    (&core.memory_location(task, true)?, &core.memory(task, true)?),
+                    (
+                        &core.memory_location(task, false)?,
+                        &core.memory(task, false)?,
+                    ),
+                    (
+                        &core.memory_location(task, true)?,
+                        &core.memory(task, true)?,
+                    ),
                 ),
                 _ => bail!("未知命令：{command}"),
             };

@@ -332,17 +332,72 @@ mod tests {
     /// table is the expectation the registry is checked against; adding
     /// a tool without updating it fails `registry_matches_expected_table`.
     const EXPECTED: [(&str, ToolRisk, ToolScope, ToolHandler); 11] = [
-        ("read_file", ToolRisk::Read, ToolScope::Workspace, ToolHandler::File),
-        ("glob", ToolRisk::Read, ToolScope::Workspace, ToolHandler::File),
-        ("grep", ToolRisk::Read, ToolScope::Workspace, ToolHandler::File),
-        ("write_file", ToolRisk::Write, ToolScope::Workspace, ToolHandler::Write),
-        ("vela_tasks", ToolRisk::Read, ToolScope::Vela, ToolHandler::Vela),
-        ("vela_task", ToolRisk::Read, ToolScope::Vela, ToolHandler::Vela),
-        ("vela_events", ToolRisk::Read, ToolScope::Vela, ToolHandler::Vela),
-        ("vela_diff", ToolRisk::Read, ToolScope::Vela, ToolHandler::Vela),
-        ("vela_approvals", ToolRisk::Read, ToolScope::Vela, ToolHandler::Vela),
-        ("vela_create", ToolRisk::Write, ToolScope::Vela, ToolHandler::Vela),
-        ("mcp_call", ToolRisk::Write, ToolScope::External, ToolHandler::Mcp),
+        (
+            "read_file",
+            ToolRisk::Read,
+            ToolScope::Workspace,
+            ToolHandler::File,
+        ),
+        (
+            "glob",
+            ToolRisk::Read,
+            ToolScope::Workspace,
+            ToolHandler::File,
+        ),
+        (
+            "grep",
+            ToolRisk::Read,
+            ToolScope::Workspace,
+            ToolHandler::File,
+        ),
+        (
+            "write_file",
+            ToolRisk::Write,
+            ToolScope::Workspace,
+            ToolHandler::Write,
+        ),
+        (
+            "vela_tasks",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "vela_task",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "vela_events",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "vela_diff",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "vela_approvals",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "vela_create",
+            ToolRisk::Write,
+            ToolScope::Vela,
+            ToolHandler::Vela,
+        ),
+        (
+            "mcp_call",
+            ToolRisk::Write,
+            ToolScope::External,
+            ToolHandler::Mcp,
+        ),
     ];
 
     #[test]
@@ -506,9 +561,8 @@ mod tests {
     fn context_prefix_is_byte_identical_and_order_independent() {
         let root = tempfile::tempdir().unwrap();
         let specs = super::super::tools();
-        let first =
-            serde_json::to_vec(&super::super::context_prefix(root.path(), &specs).unwrap())
-                .unwrap();
+        let first = serde_json::to_vec(&super::super::context_prefix(root.path(), &specs).unwrap())
+            .unwrap();
         let second =
             serde_json::to_vec(&super::super::context_prefix(root.path(), &specs).unwrap())
                 .unwrap();
@@ -525,7 +579,10 @@ mod tests {
         let shuffled_bytes =
             serde_json::to_vec(&super::super::context_prefix(root.path(), &shuffled).unwrap())
                 .unwrap();
-        assert_eq!(first, shuffled_bytes, "context_prefix depends on input order");
+        assert_eq!(
+            first, shuffled_bytes,
+            "context_prefix depends on input order"
+        );
     }
 
     #[test]
