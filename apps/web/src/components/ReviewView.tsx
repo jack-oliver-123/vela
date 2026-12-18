@@ -12,6 +12,7 @@ import { api } from '../lib/api';
 import type { CommitPreview, EvidenceEntry, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
 import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
+import { DeliverySummary } from './DeliverySummary';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -20,6 +21,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 interface ReviewViewProps {
   task: Task;
   transcript: TranscriptState;
+  navigation?: { tab: 'review' | 'verify'; nonce: number };
   onChanged: () => void;
   onError: (message: string) => void;
 }
@@ -105,8 +107,13 @@ function DiffView({ diff }: { diff: string }) {
   );
 }
 
-export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewProps) {
-  const [tab, setTab] = useState('review');
+export function ReviewView({ task, transcript, navigation, onChanged, onError }: ReviewViewProps) {
+  const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
+  const requestedTab = navigation?.tab;
+  const navigationNonce = navigation?.nonce;
+  useEffect(() => {
+    if (requestedTab) setTab(requestedTab);
+  }, [requestedTab, navigationNonce]);
   const [diff, setDiff] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
   const [preview, setPreview] = useState<CommitPreview | null>(null);
@@ -300,6 +307,7 @@ export function ReviewView({ task, transcript, onChanged, onError }: ReviewViewP
                 </Button>
               </div>
             )}
+            <DeliverySummary key={task.id} task={task} verification={verifyRows} />
             <DiffView key={`${task.id}:${preview ? "preview" : "working"}`} diff={preview?.diff ?? diff} />
           </TabsContent>
           <TabsContent value="verify" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
