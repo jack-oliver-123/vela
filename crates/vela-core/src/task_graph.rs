@@ -8,13 +8,13 @@ const MAX_ID_BYTES: usize = 64;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_ROLE_CHARS: usize = 64;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskGraphNode {
-    id: String,
+    pub(crate) id: String,
     title: String,
     role: String,
-    depends_on: Vec<String>,
+    pub(crate) depends_on: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
