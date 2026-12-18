@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowUp, FolderGit2, Plus, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import { canLaunchSession } from '../lib/sessionLaunch';
@@ -40,6 +40,7 @@ export function HomeView({
   onTrust,
   onCreate,
 }: HomeViewProps) {
+  const worktreeScopeId = useId();
   const [path, setPath] = useState('');
   const [draft, setDraft] = useState('');
   const [appliedPlan, setAppliedPlan] = useState<TaskPlan | null>(null);
@@ -249,6 +250,7 @@ export function HomeView({
                 {managed && trusted && (
                   <select
                     aria-label="基准分支"
+                    aria-describedby={worktreeScopeId}
                     disabled={busy || !localBranches}
                     value={baseRef ?? ''}
                     onChange={(event) => setBranch(event.target.value)}
@@ -286,11 +288,11 @@ export function HomeView({
                 </Button>
               </div>
             </div>
-            <div className="mt-3 text-center text-[11px] text-muted-foreground/80">
+            <div id={worktreeScopeId} className="mt-3 text-center text-[11px] text-muted-foreground/80">
               {selectedEngine && selectedEngine.status !== 'verified'
                 ? selectedEngine.reason || '请在设置中验证 Agent。'
                 : managed
-                  ? (localBranches?.error ? '无法读取本地分支；仍可从当前检出开始。' : '在独立工作树中运行，不切换项目原有分支。')
+                  ? (localBranches?.error ? '无法读取本地分支；仍可从当前检出开始。' : '基准分支只决定隔离工作树从哪里开始，不改变交付目标。')
                   : '使用项目现有目录；修改会出现在当前检出中。'}
             </div>
           </>
