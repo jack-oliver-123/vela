@@ -662,6 +662,9 @@ async function main() {
     const runCallsBeforeGraph = calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length;
     await page.getByRole('button',{name:'新建会话',exact:true}).click();
     const openGraph = () => page.getByRole('button',{name:'团队依赖计划',exact:true}).click();
+    const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
+    const originalProject = await projectSelector.inputValue();
+    const otherProject = originalProject === 'a' ? 'b' : 'a';
     await openGraph();
     const graph = page.getByRole('dialog',{name:'团队依赖计划',exact:true});
     const graphTitle = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 标题',exact:true});
@@ -739,9 +742,6 @@ async function main() {
     await recoveryRegion.getByText('整理发布说明：可安排',{exact:true}).waitFor();
     await recoveryRegion.getByText('恢复后可安排（模拟）：整理发布说明',{exact:true}).waitFor();
     await recoveryRegion.getByText(/不会启动 Agent 或真实任务/).waitFor();
-    const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
-    const originalProject = await projectSelector.inputValue();
-    const otherProject = originalProject === 'a' ? 'b' : 'a';
     const replyAfterSwitch = await beginDelayedRehearsal();
     await graph.getByRole('button',{name:'保存本地草稿',exact:true}).click();
     await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
