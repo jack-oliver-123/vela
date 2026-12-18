@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
 import { launchSession, previewForRepository } from './lib/sessionLaunch';
+import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { applyEvents, emptyTranscript } from './lib/transcript';
 import type {
   Engine,
@@ -18,6 +19,7 @@ import { HomeView } from './components/HomeView';
 import { ReviewView } from './components/ReviewView';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
+import { TaskInbox } from './components/TaskInbox';
 import { Button } from './components/ui/button';
 import {
   Dialog,
@@ -50,18 +52,23 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [todayOpen, setTodayOpen] = useState(false);
   const [todayText, setTodayText] = useState('');
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxStatus, setInboxStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+  const [reviewNavigation, setReviewNavigation] = useState<{ taskId: string; tab: 'review' | 'verify'; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
+  const snapshotRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
 
   transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
 
   const refreshAll = useCallback(async () => {
+    const request = ++snapshotRequest.current;
     try {
       const [environment, repositories, taskList, engineList, mcpList, templateList] =
         await Promise.all([
@@ -72,7 +79,9 @@ export default function App() {
           api.mcpServers(),
           api.mcpTemplates(),
         ]);
+      if (snapshotRequest.current !== request) return;
       setEnv(environment);
+      setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
       setTasks(taskList);
       setEngines(engineList);
@@ -92,6 +101,8 @@ export default function App() {
       );
       setRefreshTick((value) => value + 1);
     } catch (cause) {
+      if (snapshotRequest.current !== request) return;
+      setInboxStatus('unavailable');
       setError(String(cause));
     }
   }, []);
@@ -248,16 +259,44 @@ export default function App() {
       setTodayOpen(true);
     });
 
+  const reloadInbox = () => {
+    setInboxStatus('loading');
+    void refreshAll();
+  };
+
+  const openFromInbox = (taskId: string, destination: InboxDestination) => {
+    setInboxOpen(false);
+    setSelectedTaskId(taskId);
+    if (destination !== 'conversation') {
+      setReviewOpen(true);
+      setReviewNavigation((previous) => ({
+        taskId, tab: destination, nonce: (previous?.nonce ?? 0) + 1,
+      }));
+    } else {
+      setReviewNavigation(null);
+    }
+  };
+
+  // These optional interfaces are provided by the independent organizer and delivery branches.
+  const sidebarInboxProps = {
+    inboxCount: inboxStatus === 'ready' ? inboxTasks(tasks).length : undefined,
+    onOpenInbox: () => { setInboxOpen(true); reloadInbox(); },
+  };
+  const reviewInboxProps = {
+    navigation: reviewNavigation?.taskId === selectedTaskId ? reviewNavigation ?? undefined : undefined,
+  };
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-background text-foreground">
       <Sidebar
+        {...sidebarInboxProps}
         env={env}
         repos={repos}
         tasks={tasks}
         selectedTaskId={selectedTaskId}
         collapsed={sidebarCollapsed}
         onToggle={() => setSidebarCollapsed((value) => !value)}
-        onSelectTask={(id) => setSelectedTaskId(id)}
+        onSelectTask={(id) => { setReviewNavigation(null); setSelectedTaskId(id); }}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenToday={openToday}
       />
@@ -303,6 +342,7 @@ export default function App() {
           </div>
           {reviewOpen && (
             <ReviewView
+              {...reviewInboxProps}
               key={selectedTask.id}
               task={selectedTask}
               transcript={transcript}
@@ -346,6 +386,18 @@ export default function App() {
           refreshAll();
         }}
         onError={setError}
+      />
+
+      <TaskInbox
+        open={inboxOpen}
+        onOpenChange={setInboxOpen}
+        tasks={tasks}
+        repos={repos}
+        status={inboxStatus}
+        scope={JSON.stringify([env?.home, env?.environment])}
+        revision={refreshTick}
+        onNavigate={openFromInbox}
+        onRetry={reloadInbox}
       />
 
       <Dialog open={todayOpen} onOpenChange={setTodayOpen}>
