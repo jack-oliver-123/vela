@@ -99,6 +99,13 @@ where
 }
 
 #[tauri::command]
+fn vela_preview_task_graph(
+    nodes: Vec<vela_core::task_graph::TaskGraphNode>,
+) -> std::result::Result<vela_core::task_graph::TaskGraphPreview, String> {
+    vela_core::task_graph::preview_task_graph(&nodes).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let state = app.state::<AppState>();
     let endpoint = state.endpoint();
@@ -739,6 +746,7 @@ fn main() {
             restore(app);
         }))
         .invoke_handler(tauri::generate_handler![
+            vela_preview_task_graph,
             vela_environment,
             vela_repositories,
             vela_tasks,
