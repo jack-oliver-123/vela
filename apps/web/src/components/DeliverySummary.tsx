@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { deliverySummary } from '../lib/delivery-summary';
 import type { Task, TranscriptRow } from '../lib/types';
 import { Button } from './ui/button';
+import { GitHubChecks } from './GitHubChecks';
 
 type VerifyRow = Extract<TranscriptRow, { kind: 'verify' }>;
 
@@ -32,6 +33,7 @@ export function DeliverySummary({ task, verification }: { task: Task; verificati
   const summary = diff === null ? null : deliverySummary(task, diff, verification);
   return (
     <div className="shrink-0 space-y-2">
+      <GitHubChecks />
       <Button size="sm" variant="ghost" disabled={busy} onClick={generate}>
         {busy ? '正在读取改动…' : summary === null ? '生成 PR 交付摘要' : '刷新 PR 交付摘要'}
       </Button>
