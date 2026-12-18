@@ -13,6 +13,7 @@ use std::{
 
 pub mod commands;
 mod model;
+mod observability;
 pub mod registry;
 #[cfg(all(test, windows))]
 mod tests;
@@ -323,7 +324,10 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
             let path = safe_path(root, path)?;
             ensure!(path.metadata()?.len() <= 1_048_576, "文件过大");
             let text = fs::read_to_string(path)?;
-            Ok(json!({"text":text.chars().take(100_000).collect::<String>()}))
+            // Result-level truncation is reported by the tool itself;
+            // exactly 100_000 chars is complete, not truncated.
+            let truncated = text.chars().count() > 100_000;
+            Ok(json!({"text":text.chars().take(100_000).collect::<String>(),"truncated":truncated}))
         }
         Some(kind @ (FileTool::Glob | FileTool::Grep)) => {
             let pattern = args["pattern"].as_str().unwrap_or_default();
@@ -338,6 +342,10 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
             );
             let mut files = Vec::new();
             let mut matches = Vec::new();
+            // Set when grep stops scanning a file at the 2000-line limit
+            // before EOF: further matches are possible, so the result
+            // lost content. Exactly 2000 lines is scanned in full.
+            let mut scan_truncated = false;
             let mut stack = vec![root.to_path_buf()];
             while let Some(dir) = stack.pop() {
                 for entry in fs::read_dir(dir)? {
@@ -360,25 +368,34 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
                         let Ok(text) = String::from_utf8(fs::read(&path)?) else {
                             continue;
                         };
-                        let hits = text
-                            .lines()
-                            .take(2000)
-                            .filter(|line| line.contains(query))
-                            .count();
+                        let mut hits = 0;
+                        for (index, line) in text.lines().enumerate() {
+                            if index >= 2000 {
+                                scan_truncated = true;
+                                break;
+                            }
+                            if line.contains(query) {
+                                hits += 1;
+                            }
+                        }
                         if hits > 0 {
                             matches.push(json!({"path":path.strip_prefix(root)?.to_string_lossy(),"hits":hits}));
                         }
                     }
                 }
             }
+            // Result-level truncation is reported by the tool itself;
+            // exactly 1000 entries is complete, not truncated.
             if kind == FileTool::Glob {
                 files.sort();
+                let truncated = files.len() > 1000;
                 files.truncate(1000);
-                Ok(json!({"files":files}))
+                Ok(json!({"files":files,"truncated":truncated}))
             } else {
                 matches.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+                let truncated = scan_truncated || matches.len() > 1000;
                 matches.truncate(1000);
-                Ok(json!({"matches":matches}))
+                Ok(json!({"matches":matches,"truncated":truncated}))
             }
         }
         None => bail!("未知内置工具：{name}"),
@@ -896,7 +913,8 @@ impl Turn<'_> {
             let content = match command {
                 "status" => {
                     let series = core.kernel_usage_series(task)?;
-                    json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series)})
+                    let tool_durations = observability::tool_durations(&*core.db()?, task)?;
+                    json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series),"toolDurations":tool_durations})
                 }
                 "compact" => {
                     core.event(
@@ -1092,11 +1110,17 @@ impl Turn<'_> {
             core.active_turn(self.task).as_deref() == Some(self.turn),
             "工具轮次已结束"
         );
-        let preview = match &result {
-            Ok(value) => value.to_string().chars().take(1000).collect::<String>(),
-            Err(error) => error.to_string(),
+        // `argsPreview` on tool.call is a single target scalar (path/task/
+        // title), never truncated, so it needs no truncated flag.
+        // `truncated` is result-level only (the result the model received
+        // lost content); `previewTruncated` covers only the event's
+        // `outputPreview` being cut. See kernel::observability.
+        let (preview, preview_truncated) = match &result {
+            Ok(value) => observability::output_preview(value),
+            Err(error) => (error.to_string(), false),
         };
-        core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview}))?;
+        let truncated = observability::result_truncated(result.as_ref().ok());
+        core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
         result
     }
 
