@@ -89,6 +89,15 @@
 - [Linux 核心](https://github.com/jack-oliver-123/vela/actions/runs/50246971060/job/154972837058) 通过 10 项单元测试和 5 项集成测试，真实账号 ACP 测试跳过。
 - 临时分支专用 CI 完成 10.4 MB ZIP 打包、SHA256 校验、解压、文件清单检查、原生冒烟与 Vela.exe 诊断。未上传或发布 ZIP，验收用 CI 步骤仅存在于临时分支。
 
+### 合入主线 2da8d83 后的验收
+
+[42a66ce 的 6 项 CI 检查](https://github.com/jack-oliver-123/vela/actions/runs/50255935816) 全部通过。以下数据适用于合并后的应用代码。
+
+- 前端 88 项单测通过。[Chromium 无头验收](https://github.com/jack-oliver-123/vela/actions/runs/50255935816/job/155002492116) 通过 32 个场景。仓库配置仅在首页读取。覆盖审批按钮键盘操作、终端输入法、按环境隔离的草稿和审查区布局。桌面 IPC 使用测试接口，规划和恢复演练调用实际 Rust 程序。
+- Linux 测试 43 项通过，3 项跳过。[Windows Server 2025](https://github.com/jack-oliver-123/vela/actions/runs/50255935816/job/155003874818) 核心库常规测试 103 项通过，3 项默认跳过。另行运行的真实 Playwright MCP 与 [WSL2 桥接](https://github.com/jack-oliver-123/vela/actions/runs/50255935816/job/155003874842) 均通过。真实账号 ACP 与 Serena 未验收。
+- 临时分支在 Windows 上生成并校验 10.6 MB 的 Preview.3 ZIP，通过摘要、解压和包内诊断检查。ZIP 未上传或发布。
+- [9064823 的独立五工作树验收](https://github.com/jack-oliver-123/vela/actions/runs/50257709213) 通过。相对 42a66ce 仅改了隔离测试脚本，清理 Git 环境变量时移除键，避免空路径。验证五个工作树、槽位、端口各自独立，停止一个任务后其余四个继续响应，休眠和唤醒后可归档、复用槽位并释放目录与端口。
+
 ### Windows 11 x64 复验清单
 
 使用独立测试账号或已退出其他 Vela 实例的测试环境。按 [README](../../../README.md) 构建前端和 Windows release 程序，运行 Windows 测试。将同一提交构建的 Linux 核心放在 `target/wsl/vela-wsl`。在仓库根目录执行以下 PowerShell 命令，每一步成功后再继续。

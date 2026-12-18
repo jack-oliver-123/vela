@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: preview3-bridge-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,19 +31,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p vela-core
-      - name: Build the Linux core for the candidate
-        if: github.event_name == 'workflow_dispatch'
-        run: cargo build --release --locked -p vela-core --bin vela-wsl
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: linux-core
-          path: target/release/vela-wsl
-          if-no-files-found: error
-          retention-days: 1
       - name: Prepare isolated Ubuntu filesystem for WSL2
         if: github.event_name == 'workflow_dispatch'
         run: |
+          cargo build --release --locked -p vela-core --bin vela-wsl
           docker run --name vela-smoke ubuntu:24.04 bash -ec '
             apt-get update
             apt-get install -y --no-install-recommends git
@@ -96,7 +87,6 @@ jobs:
           VELA_PLAYWRIGHT_MODULE="$tools/node_modules/playwright" node apps/web/tests/ade-browser.cjs
 
   native-windows:
-    needs: native-linux
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -137,33 +127,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test desktop, core and Job helper against release binaries
         run: cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
-      - uses: actions/download-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: linux-core
-          path: target/wsl
-      - name: Package Preview 3 and test the extracted ZIP
-        if: github.event_name == 'workflow_dispatch'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $label = '0.1.1008-native-preview.3'
-          cargo +nightly run --locked -p xtask -- build-portable --label $label
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $zip = "release/vela-$label-win-x64.zip"
-          $expected = ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA256 mismatch' }
-          $folder = Join-Path $env:RUNNER_TEMP 'preview3'
-          Expand-Archive -Path $zip -DestinationPath $folder
-          foreach ($file in 'Vela.exe','vela-native.exe','vela-mcp.exe','vela-wsl') {
-            if (!(Test-Path "$folder/$file" -PathType Leaf)) { throw "Missing $file" }
-          }
-          if (Test-Path "$folder/node.exe") { throw 'Unexpected runtime' }
-          cargo +nightly run --locked -p xtask -- smoke-native-preview $folder
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'preview3-doctor'
-          $process = Start-Process "$folder/Vela.exe" -ArgumentList '--doctor-json' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw 'Packaged desktop doctor failed' }
       - name: Smoke test the optional browser MCP server
         if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 6
