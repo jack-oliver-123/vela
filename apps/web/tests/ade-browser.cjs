@@ -43,6 +43,8 @@ async function main() {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let liveTasks = [...tasks];
+    let lifecycleReply = null;
+    let lifecycleTaskRead = null;
     let alphaQueueEvents = null;
     let holdAlphaQueueReply = null;
     let failPrompt = true;
@@ -122,9 +124,29 @@ async function main() {
       switch (cmd) {
         case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
         case 'vela_repositories': return repos;
-        case 'vela_tasks':
+        case 'vela_tasks': {
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
-          return liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask}));
+          const snapshot = liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask}));
+          if (!lifecycleTaskRead) return snapshot;
+          const pending = lifecycleTaskRead;
+          lifecycleTaskRead = null;
+          pending.requested.resolve();
+          return pending.release.promise.then(() => snapshot);
+        }
+        case 'vela_sleep':
+        case 'vela_wake': {
+          assert(lifecycleReply,'unexpected extra lifecycle command');
+          const pending = lifecycleReply;
+          lifecycleReply = null;
+          assert.equal(cmd,pending.command);
+          assert.deepEqual(args,{task:'t4'});
+          pending.requested.resolve();
+          return pending.release.promise.then(({error,state,slot}) => {
+            if (error) throw new Error(error);
+            liveTasks = liveTasks.map((item) => item.id === args.task ? {...item,state,slot} : item);
+            return null;
+          });
+        }
         case 'vela_engines': return liveEngines;
         case 'vela_add_engine':
           liveEngines = [...liveEngines, {...args, id:'saved-engine',status:'unverified',protocol:null,version:null,digest:'',reason:''}];
@@ -271,6 +293,9 @@ async function main() {
             }
             if (cmd === 'vela_events' && args.task === 't1') {
               window.velaAlphaEventReplies = (window.velaAlphaEventReplies || 0) + 1;
+            }
+            if (cmd === 'vela_sleep' || cmd === 'vela_wake') {
+              window.velaLifecycleReplies = (window.velaLifecycleReplies || 0) + 1;
             }
           }
         },
@@ -1323,6 +1348,100 @@ async function main() {
         ['vela_queue',{task:'t1',text:cancelled}],
       ]);
       console.log('PASS queue uses explicit queue IPC only, distinguishes confirmed delivery, unknown and cancellation, and rejects late Alpha events in Beta');
+    }
+    {
+      const lifecycleStart = calls.length;
+      const lifecycleReads = () => calls.slice(lifecycleStart).filter(([cmd]) => ['vela_sleep','vela_wake'].includes(cmd));
+      const preciseSnapshot = (state,slot) => liveTasks = liveTasks.map((item) =>
+        item.id === 't4' ? {...item,state,slot} : item);
+      const scopedChat = (title) => page.getByRole('heading',{name:title,exact:true}).locator('xpath=ancestor::section[1]');
+      const reviewChat = scopedChat('等待审查');
+      const betaChat = scopedChat('修复登录 Beta');
+      const badge = (scope,label) => scope.locator('header').getByText(label,{exact:true});
+      const sleep = reviewChat.getByTitle('休眠任务',{exact:true});
+      const wake = reviewChat.getByTitle('唤醒任务',{exact:true});
+      const waitForRequest = (pending) => Promise.race([
+        pending.requested.promise,
+        delay(5000,null,{ref:false}).then(() => { throw new Error('lifecycle IPC did not arrive'); }),
+      ]);
+      const beginLifecycle = async (command,control) => {
+        const request = {command,requested:Promise.withResolvers(),release:Promise.withResolvers()};
+        lifecycleReply = request;
+        const replies = await page.evaluate(() => window.velaLifecycleReplies || 0);
+        await control.click();
+        await waitForRequest(request);
+        assert(await control.isDisabled(),'lifecycle action must be disabled while awaiting its response');
+        const afterFirst = lifecycleReads().length;
+        await control.evaluate((button) => button.click());
+        assert.equal(lifecycleReads().length,afterFirst,'a disabled control cannot queue a duplicate command');
+        return async (result) => {
+          request.release.resolve(result);
+          await page.waitForFunction((n) => window.velaLifecycleReplies > n,replies);
+          await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        };
+      };
+      const completeAndHoldSnapshot = async (resolve,result) => {
+        const read = {requested:Promise.withResolvers(),release:Promise.withResolvers()};
+        lifecycleTaskRead = read;
+        await resolve(result);
+        await waitForRequest(read);
+        return () => read.release.resolve();
+      };
+      preciseSnapshot('READY_FOR_REVIEW',4);
+      await page.evaluate(() => window.velaRefreshFixture());
+      await reviewSession.click();
+      await badge(reviewChat,'待审查').waitFor();
+      await sleep.waitFor();
+
+      const sleepRejected = 'fixture: 休眠拒绝：仍有工作区进程';
+      let resolve = await beginLifecycle('vela_sleep',sleep);
+      assert(await badge(reviewChat,'待审查').isVisible());
+      assert.equal(await wake.count(),0);
+      await resolve({error:sleepRejected});
+      await reviewChat.getByRole('alert').filter({hasText:sleepRejected}).waitFor();
+      assert(await sleep.isEnabled());
+      assert(await badge(reviewChat,'待审查').isVisible());
+
+      resolve = await beginLifecycle('vela_sleep',sleep);
+      const releaseSleepSnapshot = await completeAndHoldSnapshot(resolve,{state:'SLEEPING_DONE',slot:null});
+      assert(await badge(reviewChat,'待审查').isVisible(),'IPC success must wait for the refreshed state');
+      assert.equal(await wake.count(),0);
+      releaseSleepSnapshot();
+      await badge(reviewChat,'已休眠').waitFor();
+      await wake.waitFor();
+      assert.equal(await reviewChat.getByText(sleepRejected,{exact:false}).count(),0);
+
+      const wakeRejected = 'fixture: 唤醒拒绝：没有可用槽位';
+      resolve = await beginLifecycle('vela_wake',wake);
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      await resolve({error:wakeRejected});
+      await reviewChat.getByRole('alert').filter({hasText:wakeRejected}).waitFor();
+      assert(await wake.isEnabled());
+      assert(await badge(reviewChat,'已休眠').isVisible());
+
+      resolve = await beginLifecycle('vela_wake',wake);
+      const releaseWakeSnapshot = await completeAndHoldSnapshot(resolve,{state:'READY_FOR_REVIEW',slot:4});
+      assert(await badge(reviewChat,'已休眠').isVisible());
+      assert.equal(await sleep.count(),0);
+      releaseWakeSnapshot();
+      await badge(reviewChat,'待审查').waitFor();
+      await sleep.waitFor();
+
+      resolve = await beginLifecycle('vela_sleep',sleep);
+      await targetHandoff.click();
+      await badge(betaChat,'需要你').waitFor();
+      const lateFailure = 'fixture: 迟到休眠失败';
+      await resolve({error:lateFailure});
+      assert(await badge(betaChat,'需要你').isVisible());
+      assert.equal(await page.getByText(lateFailure,{exact:false}).count(),0);
+      assert.equal(await betaChat.getByRole('alert').filter({hasText:wakeRejected}).count(),0);
+      assert.deepEqual(lifecycleReads(),[
+        ['vela_sleep',{task:'t4'}],['vela_sleep',{task:'t4'}],
+        ['vela_wake',{task:'t4'}],['vela_wake',{task:'t4'}],['vela_sleep',{task:'t4'}],
+      ]);
+      assert.deepEqual(calls.slice(lifecycleStart).filter(([cmd]) =>
+        ['vela_prompt','vela_queue','vela_steer','vela_create_task'].includes(cmd)),[]);
+      console.log('PASS sleep and wake wait for refreshed state, preserve state on refusal, suppress duplicates, and isolate late operation errors');
     }
     assert.deepEqual(errors, []);
   } finally {
