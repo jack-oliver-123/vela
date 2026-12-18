@@ -595,7 +595,7 @@ async function main() {
     const reviewReads = new Set([
       'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
       'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies',
-      'plugin:event|listen','plugin:event|unlisten',
+      'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
     ]);
     const reviewCallsBefore = calls.length;
     const reviewComposer = page.getByRole('textbox',{name:'消息草稿',exact:true});
