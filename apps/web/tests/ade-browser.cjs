@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const { readFile } = require('node:fs/promises');
+const evidenceImages = require('../src/lib/evidence-preview.fixtures.json');
+const historicalArtifacts = ['old.txt','safe.html',...Object.keys(evidenceImages).map((ext) => 'fixture.' + ext),'bad.png'];
 const { chromium } = require(process.env.VELA_PLAYWRIGHT_MODULE || 'playwright');
 
 const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id });
@@ -46,6 +48,15 @@ async function main() {
     let approvalDenied = false;
     let liveEngines = [...engines];
     let probeAttempts = 0;
+    let terminalTask = null;
+    let changeInlineFixture = false;
+    let terminalFrame = 0;
+    let createAttempts = 0;
+    let failNextCreate = false;
+    const slowOldEvidence = Promise.withResolvers();
+    let holdOldEvidence = true;
+    const livePr = 'https://github.com/jack-oliver-123/vela/pull/25';
+    const emptyPr = 'https://github.com/jack-oliver-123/vela/pull/26';
     let alphaDiffCalls = 0;
     let betaEventCalls = 0;
     let betaDiffRace = false;
@@ -61,7 +72,7 @@ async function main() {
         case 'vela_repositories': return repos;
         case 'vela_tasks':
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
-          return liveTasks;
+          return liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask}));
         case 'vela_engines': return liveEngines;
         case 'vela_add_engine':
           liveEngines = [...liveEngines, {...args, id:'saved-engine',status:'unverified',protocol:null,version:null,digest:'',reason:''}];
@@ -77,7 +88,10 @@ async function main() {
         case 'vela_memory': return '';
         case 'vela_policies': return [];
         case 'vela_preview': return ['hash-' + args.repo, '{}'];
+        case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
+        case 'vela_preview_commit': return {task:args.task,diff,head:'a'.repeat(40),tree:'b'.repeat(40)};
         case 'vela_diff':
+          if (args.task==='t4' && changeInlineFixture) return diff.replace('unique-change-1','refreshed-unique');
           if (args.task === 't2' && betaDiffRace) {
             return ++betaRaceCalls === 1 ? staleBetaDiff.promise : diff.replace('unique-change-1', 'latest-diff');
           }
@@ -85,6 +99,21 @@ async function main() {
           if (++alphaDiffCalls > 1) return staleAlphaDiff.promise;
           return diff.replace('unique-change-1', 'alpha-diff');
         case 'vela_revision': return 1;
+        case 'vela_github_pr_checks':
+          if (args.url === livePr) return {
+            number:25,title:'Published fixture',state:'merged',head:'e9a5b72241a6c06cc8d03b6ed129b62e6a92681a',
+            checks:[{name:'native-windows',state:'success'}],truncated:false,
+          };
+          if (args.url === emptyPr) return {
+            number:26,title:'Awaiting checks',state:'open',head:'a'.repeat(40),checks:[],truncated:false,
+          };
+          throw '未找到公开记录；请确认链接和仓库可见性。';
+        case 'vela_terminal_open': terminalTask = args.task; terminalFrame = 0; return 123;
+        case 'vela_terminal_close': terminalTask = null; return true;
+        case 'vela_terminal_write': return null;
+        case 'vela_terminal_snapshot':
+          if (++terminalFrame >= 2 && terminalFrame <= 4) throw new Error('fixture: temporary terminal snapshot error');
+          return terminalFrame === 1 ? 'frame one' : 'frame two';
         case 'vela_events':
           if (args.cursor !== 0) return [];
           if (args.task === 't1') return [event('t1', 100, 'alpha-transcript')];
@@ -98,22 +127,45 @@ async function main() {
             ];
           }
           if (args.task === 't3') return [
-            {task:'t3', seq:1, kind:'verify.result', data:{runId:'v1',stepIndex:0,stepName:'Fixture failing test',status:'failed'}},
-            {task:'t3', seq:2, kind:'task.state_changed', data:{nextState:'NEEDS_YOU',reason:'验收失败'}},
+            {task:'t3',seq:1,kind:'verify.result',data:{runId:'old',stepIndex:0,stepName:'Historical result',status:'passed',artifactPaths:historicalArtifacts}},
+            {task:'t3',seq:2,kind:'verify.result',data:{runId:'v1',stepIndex:0,stepName:'Fixture failing test',status:'timeout'}},
+            {task:'t3',seq:3,kind:'verify.result',data:{runId:'v1',stepIndex:1,stepName:'Fixture missing file',status:'passed',artifactPaths:['missing.txt']}},
+            {task:'t3',seq:4,kind:'task.state_changed',data:{nextState:'NEEDS_YOU',reason:'验收失败'}},
           ];
           if (args.task === 't5') return [
             {task:'t5',seq:1,kind:'permission.request',data:{reqId:'second-approval',target:'approval-fixture-file',ruleName:'fixture',reason:'fixture only'}},
             {task:'t5',seq:2,kind:'task.state_changed',data:{nextState:'NEEDS_YOU',reason:'等待批准'}},
           ];
           return [];
+        case 'vela_evidence_index': {
+          const names = args.runId === 'old' ? historicalArtifacts : ['missing.txt'];
+          const entries = names.map((name) => ({
+            run:args.runId,step:args.step,name,size:1,
+            kind:name.endsWith('.txt')?'log':name.endsWith('.html')?'report':'image',
+          }));
+          if (args.runId === 'old' && holdOldEvidence) {
+            holdOldEvidence = false;
+            return slowOldEvidence.promise.then(() => entries);
+          }
+          return entries;
+        }
+        case 'vela_evidence':
+          if (args.name === 'missing.txt') throw '已登记文件不存在';
+          if (args.name === 'bad.png') return Buffer.from([137,80,78,71,13,10,26,10,1]).toString('base64');
+          if (args.name === 'old.txt') return Buffer.from('historical-file-body 中文','utf8').toString('base64');
+          if (args.name === 'safe.html') return Buffer.from('<script>window.evidenceFixtureExecuted=true</script>').toString('base64');
+          return evidenceImages[args.name.split('.').at(-1)];
         case 'vela_mcp_servers':
         case 'vela_mcp_templates': return [];
         case 'plugin:event|listen': return args.handler;
         case 'plugin:event|unlisten': return null;
         case 'vela_decide': approvalDenied = true; return null;
-        case 'vela_create_task':
-          liveTasks = [...liveTasks, task('created', args.repo, 'IDLE', 'main', args.title)];
-          return 'created';
+        case 'vela_create_task': {
+          if (failNextCreate) { failNextCreate = false; throw '创建暂时失败'; }
+          const id = ++createAttempts === 1 ? 'created' : 'created-' + createAttempts;
+          liveTasks = [...liveTasks, task(id, args.repo, 'IDLE', 'main', args.title)];
+          return id;
+        }
         case 'vela_prompt':
           if (failPrompt) { failPrompt = false; throw new Error('fixture: send failed'); }
           return null;
@@ -264,6 +316,41 @@ async function main() {
     await page.getByRole('heading', {name:'验收待处理'}).waitFor();
     assert.equal(await page.getByRole('tab', {name:'验收',exact:true}).getAttribute('aria-selected'), 'true');
     await page.getByText('Fixture failing test', {exact:true}).first().waitFor();
+    const verification = page.getByRole('tabpanel',{name:'验收',exact:true});
+    const runSelect = verification.getByRole('combobox',{name:'验收轮次',exact:true});
+    await runSelect.waitFor();
+    await verification.getByText('超时',{exact:true}).waitFor();
+    assert.equal(await verification.getByText('Historical result',{exact:true}).count(),0);
+    assert.equal(await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).count(),1);
+    assert.equal(calls.filter(([cmd]) => cmd.startsWith('vela_evidence')).length,0);
+    await runSelect.selectOption('old');
+    await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
+    for (let i=0; i<60 && !calls.some(([cmd,args]) => cmd==='vela_evidence_index' && args.runId==='old'); i++) await delay(20);
+    await runSelect.selectOption('');
+    slowOldEvidence.resolve();
+    await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).click();
+    const evidence = verification.getByRole('region',{name:'验收证据',exact:true});
+    await evidence.getByRole('button',{name:'missing.txt',exact:true}).click();
+    await evidence.getByRole('alert').getByText(/已登记文件不存在/).waitFor();
+    assert.equal(await evidence.getByRole('button',{name:'old.txt',exact:true}).count(),0);
+    await runSelect.selectOption('old');
+    await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
+    await evidence.getByRole('button',{name:'old.txt',exact:true}).click();
+    await evidence.getByText('historical-file-body 中文',{exact:true}).waitFor();
+    for (const ext of Object.keys(evidenceImages)) {
+      const name = 'fixture.' + ext;
+      await evidence.getByRole('button',{name,exact:true}).click();
+      await evidence.getByRole('img',{name,exact:true}).waitFor();
+      await page.waitForFunction((alt)=>Array.from(document.images).some(
+        (img)=>img.alt===alt && img.complete && img.naturalWidth===2),name);
+    }
+    await evidence.getByRole('button',{name:'safe.html',exact:true}).click();
+    await evidence.getByText('<script>window.evidenceFixtureExecuted=true</script>',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.evidenceFixtureExecuted),undefined);
+    await evidence.getByRole('button',{name:'bad.png',exact:true}).click();
+    await evidence.getByText('图片无法解码。',{exact:true}).waitFor();
+    console.log('PASS real base64 payload decodes UTF-8 and five raster formats, keeps HTML inert and reports a corrupt image');
+    console.log('PASS Verify history separates runs, ignores delayed results and reports missing files without querying empty steps');
 
     await openInbox();
     await inbox.getByRole('button', {name:/等待审查.*待审查/}).click();
@@ -309,6 +396,194 @@ async function main() {
     assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_probe_engine'), Array(2).fill(['vela_probe_engine',{id:'saved-engine'}]));
     assert.equal(calls.filter(([cmd]) => cmd === 'vela_add_engine').length, 1);
     console.log('PASS ACP configuration preserves exact Windows argv, and retry probes the existing engine');
+    const palette = page.getByRole('dialog',{name:'快速切换'});
+    await settings.getByRole('tab',{name:'引擎'}).focus();
+    await page.keyboard.press('Control+k');
+    assert.equal(await palette.count(), 0);
+    await page.keyboard.press('Escape');
+    await settings.waitFor({state:'hidden'});
+
+    const approvalButton = page.getByRole('button',{name:'拒绝',exact:true});
+    await approvalButton.focus();
+    await page.keyboard.press('Control+k');
+    assert.equal(await palette.count(), 0);
+
+    const opener = sidebar.getByRole('button',{name:'快速切换',exact:true});
+    await opener.focus();
+    await page.keyboard.press('Control+k');
+    await palette.waitFor();
+    const quick = palette.getByRole('combobox',{name:'查找会话或操作'});
+    assert(await quick.evaluate((input) => document.activeElement === input));
+    await quick.fill('auth');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Beta')), true);
+    await quick.press('ArrowDown');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Alpha')), true);
+    await palette.getByRole('combobox',{name:'筛选会话状态'}).selectOption('NEEDS_YOU');
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option').count(), 1);
+    await quick.focus();
+    await quick.dispatchEvent('keydown',{key:'Enter',bubbles:true,isComposing:true});
+    assert(await palette.isVisible());
+    await quick.press('Escape');
+    await palette.waitFor({state:'hidden'});
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '快速切换');
+
+    await opener.click();
+    await quick.fill('Alpha verify');
+    await quick.press('Enter');
+    await palette.waitFor({state:'hidden'});
+    await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_decide').length, 1);
+    console.log('PASS quick switch global shortcut, state filtering, focus return, IME protection and task routing');
+    await page.getByRole('tab',{name:'审查',exact:true}).click();
+    await page.getByText('GitHub PR / CI',{exact:true}).click();
+    const prInput = page.getByRole('textbox',{name:'GitHub PR 链接'});
+    await prInput.fill(livePr);
+    assert.equal(calls.filter(([cmd]) => cmd === 'vela_github_pr_checks').length, 0);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByLabel('GitHub 查询结果').getByText('native-windows · 通过',{exact:true}).waitFor();
+    await prInput.fill(emptyPr);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByText('暂无 CI 检查',{exact:true}).waitFor();
+    const missingPr = livePr.replace('/25','/999');
+    await prInput.fill(missingPr);
+    await page.getByRole('button',{name:'查询 PR / CI',exact:true}).click();
+    await page.getByText('未找到公开记录；请确认链接和仓库可见性。',{exact:true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_github_pr_checks').map(([, args]) => args),
+      [{url:livePr},{url:emptyPr},{url:missingPr}]);
+    console.log('PASS explicit read-only GitHub PR/CI action distinguishes results, empty checks and failure');
+
+    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByRole('button',{name:'打开终端',exact:true}).click();
+    const terminal = page.getByRole('textbox',{name:'终端输入'});
+    await terminal.waitFor();
+    await page.getByRole('status').filter({hasText:'fixture: temporary terminal snapshot error'}).waitFor();
+    await terminal.focus();
+    await page.keyboard.type('echo');
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Enter');
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Input.imeSetComposition',{text:'测',selectionStart:1,selectionEnd:1});
+    await cdp.send('Input.insertText',{text:'测试'});
+    await cdp.detach();
+    const paste = (text) => terminal.evaluate((el, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain',value);
+      el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    },text);
+    await paste(' single line');
+    for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 9; i++) await delay(20);
+    await paste('first\nsecond');
+    await page.getByText('终端不会直接粘贴多行内容，请逐行粘贴。',{exact:true}).waitFor();
+    await page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true}).waitFor();
+    await page.getByRole('tab',{name:'验收',exact:true}).click();
+    assert.equal(calls.filter(([cmd]) => cmd==='vela_terminal_close').length,0);
+    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByRole('button',{name:'关闭终端',exact:true}).click();
+    await page.getByRole('button',{name:'打开终端',exact:true}).waitFor();
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_open'),[['vela_terminal_open',{task:'t3',rows:30,cols:120}]]);
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_write').map(([,x])=>x.data),
+      ['e','c','h','o','\x1b[A','\x03','\r','测试',' single line']);
+    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_close'),[['vela_terminal_close',{task:'t3',reason:'用户关闭'}]]);
+    console.log('PASS terminal forwards realtime input and IME exactly once, recovers snapshots, and explicitly closes');
+    {
+      await page.getByRole('button',{name:'新建会话',exact:true}).click();
+      const basis = page.getByRole('combobox',{name:'基准分支'});
+      await basis.selectOption('refs/heads/release');
+      await page.getByRole('textbox',{name:'任务描述',exact:true}).fill('从发布分支开始');
+      await page.getByRole('button',{name:'开始会话',exact:true}).click();
+      await page.getByRole('heading',{name:'从发布分支开始',exact:true}).waitFor();
+      assert.equal(calls.filter(([cmd]) => cmd === 'vela_local_branch_refs').length >= 1, true);
+      const [, basePayload] = calls.filter(([cmd]) => cmd === 'vela_create_task').at(-1);
+      assert.equal(basePayload.baseRef, 'refs/heads/release');
+      assert.equal(basePayload.managed, true);
+      console.log('PASS explicit local Git base reaches managed-task IPC unchanged');
+    }
+    const reviewSession = sidebar.getByRole('button',{name:/^等待审查/});
+    await reviewSession.click();
+    await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
+    const dialog = page.getByRole('dialog',{name:'行审查草稿'});
+    const comment = dialog.getByRole('textbox',{name:'审查评论'});
+    const save = dialog.getByRole('button',{name:'保存评论',exact:true});
+    const drafts = page.getByRole('button',{name:/^审查草稿/});
+    const closeDrafts = async () => { await page.keyboard.press('Escape'); await dialog.waitFor({state:'hidden'}); };
+    await page.getByRole('button',{name:'评论 first.ts 旧行 1',exact:true}).waitFor();
+    await page.getByRole('button',{name:'评论 first.ts 新行 1',exact:true}).click();
+    await comment.fill('第一行建议');
+    await save.click();
+    await dialog.getByText('已保存草稿。').waitFor();
+    await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
+    await comment.fill('更新了建议');
+    await save.click();
+    await dialog.getByRole('button',{name:'复制审查反馈',exact:true}).click();
+    await dialog.getByText('已复制审查反馈。').waitFor();
+    assert.equal(clipboard, 'first.ts 新行 1\n  更新了建议');
+    assert(!clipboard.includes('unique-change-1'));
+    await closeDrafts();
+    await page.getByRole('button',{name:'预览提交',exact:true}).click();
+    await page.getByPlaceholder('提交说明').waitFor();
+    assert.equal(await drafts.count(),0);
+    await page.getByRole('button',{name:'取消',exact:true}).click();
+    await drafts.waitFor();
+
+    await sidebar.getByRole('button',{name:/^验收待处理/}).click();
+    await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
+    await drafts.click();
+    await dialog.getByText('还没有草稿。可从差异中的某一行开始。').waitFor();
+    await closeDrafts();
+    await reviewSession.click();
+    await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+    changeInlineFixture = true;
+    await page.getByTitle('刷新 Diff').click();
+    await page.getByText('+refreshed-unique',{exact:true}).waitFor();
+    await drafts.click();
+    await dialog.getByText('锚点已过期',{exact:true}).waitFor();
+    assert(await dialog.getByRole('button',{name:'复制审查反馈',exact:true}).isDisabled());
+    await dialog.getByRole('button',{name:'删除评论',exact:true}).click();
+    await dialog.getByText('已删除草稿。').waitFor();
+    console.log('PASS inline working diff review draft, edit, clipboard, task and preview isolation, stale anchor and delete');
+    await closeDrafts();
+    await page.getByRole('button',{name:'新建会话',exact:true}).click();
+    const normalDraft = page.getByRole('textbox',{name:'任务描述',exact:true});
+    await normalDraft.fill('原草稿');
+    await page.getByRole('combobox',{name:'基准分支'}).selectOption('refs/heads/release');
+    const priorStarts = calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).length;
+    const planStarts = () => calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).slice(priorStarts);
+    await page.getByRole('button',{name:'制定计划'}).click();
+    await page.getByRole('textbox',{name:'执行步骤'}).fill('未应用草稿');
+    await page.getByRole('textbox',{name:'执行步骤'}).press('Enter');
+    await page.keyboard.press('Escape');
+    assert.equal(await normalDraft.inputValue(),'原草稿');
+    assert.deepEqual(planStarts(),[]);
+    const expectedPlan = '修复导出\n\n执行步骤：\n1. 检查报错\n2. 跑测试\n\n验收条件：\n- CSV 可下载';
+    const editPlan = async () => {
+      await page.getByRole('button',{name:'制定计划'}).click();
+      await page.getByRole('textbox',{name:'任务目标'}).fill('修复导出');
+      await page.getByRole('textbox',{name:'执行步骤'}).fill('检查报错\n跑测试');
+      await page.getByRole('textbox',{name:'验收条件'}).fill('CSV 可下载');
+      await page.getByRole('button',{name:'审阅计划'}).click();
+      assert.equal(await page.getByLabel('完整计划消息').textContent(),expectedPlan);
+      await page.getByRole('button',{name:'应用计划'}).click();
+      await page.getByText('已应用计划，尚未开始').waitFor();
+    };
+    await editPlan();
+    assert.deepEqual(planStarts(),[]);
+    await page.getByRole('button',{name:'移除计划'}).click();
+    assert.equal(await normalDraft.inputValue(),'原草稿');
+    await editPlan();
+    failNextCreate = true;
+    await page.getByRole('button',{name:'开始会话',exact:true}).click();
+    await page.getByText('创建暂时失败',{exact:false}).waitFor();
+    assert.equal(await page.getByLabel('待发送的任务计划').textContent(),expectedPlan);
+    assert.equal(planStarts().length,1);
+    await page.getByRole('button',{name:'开始会话',exact:true}).click();
+    await page.getByRole('heading',{name:/^修复导出/}).waitFor();
+    const applied = planStarts();
+    assert.equal(applied.length,3);
+    assert.equal(applied[1][1].baseRef,'refs/heads/release');
+    assert.equal(applied[2][0],'vela_prompt');
+    assert.equal(applied[2][1].text,expectedPlan);
+    console.log('PASS plan review and cancel send nothing, creation failure preserves it, explicit launch sends exactly what was reviewed');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

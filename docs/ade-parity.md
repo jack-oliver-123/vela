@@ -63,3 +63,12 @@
 | A11 任务终端输入 | `972865f`；Chromium 模拟 IPC 验了逐键、方向键、Ctrl+C、中文组合输入不重复、拒绝多行粘贴、读错误恢复及退出面板不杀任务终端。 | Windows 原生输入法、真实 ConPTY/PowerShell、颜色、完整滚屏与动态尺寸未验或未做。 |
 | B7 公共 PR/CI | `2cb872f`；独立 Rust 假传输测试、Windows 目标模块编译、生产前端 Chromium 模拟 IPC 通过；打开面板未联系远端，用户明确点击才查询。 | Windows Tauri 中的系统 curl/真实 GitHub 未运行；未做私有仓库授权、GitLab、自动查询或远端写操作。 |
 | B4 历史验收轮次与证据 | `87a99f1`；生产前端 Chromium 模拟 IPC 验了手选旧轮不被新轮替换、空产物零查询、真实缺失错误透出和旧请求晚到不串。跳过/取消不会显示通过。 | 只恢复历史定位与证据读取，不含完整图片画廊、缩略图/大文件传输或真实 Windows 产物生成。 |
+
+### 本地集成验收（同日）
+
+- **A2：部分补齐。** 手写任务目标、步骤和验收条件，审阅完整消息后只应用本地草稿；另行点击「开始会话」才调用创建和发送。取消不派发，失败保留计划，不等于自动规划、拆分或调度。
+- **A13：已实现并验收。** 真实 Git 临时仓库验证不同基准、信任、错误引用、默认 HEAD，以及原分支和脏文件不变。当前 Linux 容器缺少原 supervisor 用到的 proc 项，测试用只转发 Git 的替身；不据此勾选生产 supervisor、Windows 或真实 WSL。
+- **B2：部分补齐。** 工作树 Diff 的行内草稿能增删改及显式复制；按旧/新行、相对路径锚定，Diff 改变后停用旧锚点。不自动发送给 Agent、不写 GitHub PR 评论。
+- **B4：本地无头已验。** 历史轮次隔离，空产物不查，缺件明确报错；以核心的 Base64 返回契约验了 UTF-8、真实 PNG/JPEG/GIF/BMP/WebP、损坏图和惰性 HTML。Windows WebView2 尚未执行。
+- **B7：真实公共数据契约已核对。** 使用相同解析代码、Linux 测试传输读取 [Vela PR #25](https://github.com/jack-oliver-123/vela/pull/25)，按其 head 得到 5 个 check/status 记录；完整 Windows 应用的原生传输尚未实连。
+- **整体验收**：48 项 Vitest、18 条生产前端 Chromium 交互、类型检查、生产构建、Rust 格式及仓库文档断链检查通过。GitHub Actions 未触发；真实外部 Agent、Windows ConPTY/系统键位与 WSL 等保留在未验栏。
