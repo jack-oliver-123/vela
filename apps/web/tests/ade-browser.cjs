@@ -681,9 +681,10 @@ async function main() {
     await graph.getByRole('checkbox',{name:'任务 2 依赖任务 1',exact:true}).check();
     assert(await copyGraph.isDisabled());
     const recovery = graph.getByRole('button',{name:'演练调度恢复',exact:true});
-    const recoveryHeading = graph.getByRole('heading',{name:'离线调度恢复演练',exact:true});
+    const recoveryRegion = graph.getByRole('region',{name:'离线调度恢复演练',exact:true});
+    const recovered = recoveryRegion.getByText(/^模拟中断：/);
     assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true,'unverified drafts cannot rehearse');
-    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovered.count(),0);
     const graphReadOnlyStart = calls.length;
 
     holdGraphReply = true;
@@ -713,7 +714,7 @@ async function main() {
     const replyAfterEdit = await beginDelayedRehearsal();
     await graphRole(1).fill('实现者（改稿）');
     await replyAfterEdit();
-    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovered.count(),0);
     assert.equal(await recovery.count() === 0 || await recovery.isDisabled(),true);
     await graphRole(1).fill('实现者');
     await validateGraph.click();
@@ -722,11 +723,15 @@ async function main() {
     failedRecovery = true;
     await recovery.click();
     await graph.getByRole('alert').filter({hasText:/演练测试：恢复失败/}).waitFor();
-    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovered.count(),0);
     await recovery.click();
-    await recoveryHeading.waitFor();
-    await graph.getByText('待对账（模拟）',{exact:true}).waitFor();
-    await graph.getByText(/不会启动 Agent 或真实任务/).waitFor();
+    await recoveryRegion.getByRole('heading',{name:'离线调度恢复演练',exact:true}).waitFor();
+    await recoveryRegion.getByText('模拟中断：实现仓库接口',{exact:true}).waitFor();
+    await recoveryRegion.getByText('实现仓库接口：运行中（模拟） → 待对账（模拟）',{exact:true}).waitFor();
+    await recoveryRegion.getByText('接口验收：等待依赖 → 已阻塞',{exact:true}).waitFor();
+    await recoveryRegion.getByText('整理发布说明：可安排',{exact:true}).waitFor();
+    await recoveryRegion.getByText('恢复后可安排（模拟）：整理发布说明',{exact:true}).waitFor();
+    await recoveryRegion.getByText(/不会启动 Agent 或真实任务/).waitFor();
     const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
     const originalProject = await projectSelector.inputValue();
     const otherProject = originalProject === 'a' ? 'b' : 'a';
@@ -738,14 +743,14 @@ async function main() {
     await projectSelector.selectOption(otherProject);
     await openGraph();
     await replyAfterSwitch();
-    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovered.count(),0);
     assert.equal(await graphTitle(1).inputValue(),'');
     await page.keyboard.press('Escape');
     await graph.waitFor({state:'hidden'});
     await projectSelector.selectOption(originalProject);
     await openGraph();
     assert.equal(await graphTitle(1).inputValue(),'实现仓库接口');
-    assert.equal(await recoveryHeading.count(),0);
+    assert.equal(await recovered.count(),0);
     await validateGraph.click();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     const readOnlyCommands = new Set([
