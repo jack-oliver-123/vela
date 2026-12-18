@@ -592,8 +592,12 @@ async function main() {
     const reviewSession = sidebar.getByRole('button',{name:/^等待审查/});
     await reviewSession.click();
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
-    const reviewMutations = /^(vela_(prompt|create_task|commit|review_action|decide|push|submit)|.*delivery)/;
-    const reviewMutationsBefore = calls.filter(([name]) => reviewMutations.test(name)).length;
+    const reviewReads = new Set([
+      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
+      'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies',
+      'plugin:event|listen','plugin:event|unlisten',
+    ]);
+    const reviewCallsBefore = calls.length;
     const reviewComposer = page.getByRole('textbox',{name:'消息草稿',exact:true});
     await reviewComposer.fill('原有审查消息草稿');
     const dialog = page.getByRole('dialog',{name:'行审查草稿'});
@@ -678,7 +682,8 @@ async function main() {
     await sidebar.getByRole('button',{name:/^验收待处理/}).click();
     await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
     assert.equal(await reviewComposer.inputValue(),'另一任务的原稿');
-    assert.equal(calls.filter(([name]) => reviewMutations.test(name)).length,reviewMutationsBefore);
+    assert.deepEqual(calls.slice(reviewCallsBefore).filter(([name]) => !reviewReads.has(name)),[],
+      'staging review feedback must not prompt/queue/steer an Agent or trigger any delivery mutation');
     console.log('PASS inline review message requires a current preview and explicit append, cancels/undoes safely, isolates composers and never sends');
     await page.getByRole('button',{name:'新建会话',exact:true}).click();
     const normalDraft = page.getByRole('textbox',{name:'任务描述',exact:true});
