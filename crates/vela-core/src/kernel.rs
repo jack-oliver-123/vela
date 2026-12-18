@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod commands;
 mod model;
 #[cfg(all(test, windows))]
 mod tests;
@@ -838,16 +839,31 @@ impl Turn<'_> {
         let answer = if local == Some("mcp") {
             self.local_mcp(text, &repo.id)?
         } else if let Some(command) = local {
-            let content = if command == "status" {
-                let series = core.kernel_usage_series(task)?;
-                json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series)})
-            } else {
-                core.event(
-                    task,
-                    "kernel.compacted",
-                    json!({"turnId":turn,"mode":"truncate","summary":Value::Null,"removed":history_len,"preserved":prefix_len,"historyRetainedOnDisk":true,"reason":"manual"}),
-                )?;
-                json!({"preserved":prefix_len,"removedMessages":history_len,"historyRetainedOnDisk":true})
+            let content = match command {
+                "status" => {
+                    let series = core.kernel_usage_series(task)?;
+                    json!({"engine":ENGINE_ID,"tools":tools.len(),"contextMessages":messages.len(),"estimatedInputTokens":budget.input,"usage":usage_summary(&series)})
+                }
+                "compact" => {
+                    core.event(
+                        task,
+                        "kernel.compacted",
+                        json!({"turnId":turn,"mode":"truncate","summary":Value::Null,"removed":history_len,"preserved":prefix_len,"historyRetainedOnDisk":true,"reason":"manual"}),
+                    )?;
+                    json!({"preserved":prefix_len,"removedMessages":history_len,"historyRetainedOnDisk":true})
+                }
+                "skills" => commands::skills(&core.home.join("skills"))?,
+                "hooks" => {
+                    let (config, hash) = crate::workspace::load(&repo.root)?;
+                    commands::hooks(&config.hooks, repo.trusted.as_deref() == Some(&hash))
+                }
+                "agents" => commands::agents(&core.engines()?),
+                "memory" => commands::memory(
+                    core.memory_enabled(task)?,
+                    !core.memory(task, false)?.trim().is_empty(),
+                    !core.memory(task, true)?.trim().is_empty(),
+                ),
+                _ => bail!("未知命令：{command}"),
             };
             format!("{command} {content}")
         } else if let Some(model) = model {
@@ -1318,14 +1334,5 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 pub fn command(text: &str) -> Option<&'static str> {
-    let trimmed = text.trim();
-    if trimmed == "/status" {
-        Some("status")
-    } else if trimmed == "/compact" {
-        Some("compact")
-    } else if trimmed == "/mcp" || trimmed.starts_with("/mcp ") {
-        Some("mcp")
-    } else {
-        None
-    }
+    commands::command(text)
 }
