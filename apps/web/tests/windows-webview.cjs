@@ -31,14 +31,15 @@ async function main() {
     env: {
       ...process.env,
       VELA_HOME: home,
+      TAURI_WEBVIEW_AUTOMATION: 'true',
       WEBVIEW2_USER_DATA_FOLDER: path.join(home, 'webview'),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1',
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222 --force-renderer-accessibility --disable-gpu',
     },
   });
   let browser, page;
   try {
     const endpoint = 'http://127.0.0.1:9222';
-    const deadline = Date.now() + 45000;
+    const deadline = Date.now() + 25000;
     while (Date.now() < deadline) {
       assert.equal(app.exitCode, null, 'Vela exited before WebView2 was ready');
       const response = await fetch(endpoint + '/json/list', { signal: AbortSignal.timeout(1500) })
@@ -46,11 +47,19 @@ async function main() {
       if (response?.ok && (await response.json()).some(t => t.type === 'page')) break;
       await delay(250);
     }
-    browser = await chromium.connectOverCDP(endpoint, { timeout: 10000 });
-    page = browser.contexts()[0].pages()[0];
-    page.on('pageerror', error => console.error(error.message));
-    page.setDefaultTimeout(15000);
-    await exercise(page, home);
+    try {
+      browser = await chromium.connectOverCDP(endpoint, { timeout: 10000 });
+    } catch (error) {
+      console.warn('Using Windows UI Automation:', error.message);
+      execFileSync('pwsh', ['-NoProfile', '-File', 'tools/test-webview-accessibility.ps1',
+        '-AppPid', String(app.pid), '-ProfileDir', home], { stdio: 'inherit', timeout: 90000 });
+    }
+    if (browser) {
+      page = browser.contexts()[0].pages()[0];
+      page.on('pageerror', error => console.error(error.message));
+      page.setDefaultTimeout(15000);
+      await exercise(page, home);
+    }
   } catch (error) {
     if (page) {
       console.error('WebView2 URL', page.url());
@@ -62,7 +71,7 @@ async function main() {
     if (app.exitCode === null) execFileSync('taskkill', ['/PID', String(app.pid), '/T', '/F']);
   }
   appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-    'PASS WebView2 settings, isolated profile and ACP/MCP diagnostics\n');
+    `PASS WebView2 settings, isolated profile and ACP/MCP diagnostics (${browser ? 'Playwright' : 'UI Automation'})\n`);
 }
 
 main().catch(error => {
