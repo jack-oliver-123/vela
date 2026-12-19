@@ -2517,12 +2517,18 @@ mod tests {
     pub(super) fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            // Child stdout would split libtest's per-test status lines in CI.
+            let output = Command::new("git")
                 .current_dir(dir.path())
                 .args(args)
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         git(&["config", "user.name", "Vela"]);
