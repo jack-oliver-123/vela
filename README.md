@@ -51,3 +51,10 @@ cargo +nightly run --locked -p xtask -- build-portable --label 0.1.1008-native-p
 ## 外部 Agent
 
 内置 `vela-builtin` 使用本地工具和归一化事件流；外部 ACP/MCP Agent 属于可选扩展，可能自行依赖 Node、Python 或其他运行时，但 Vela 自身不打包这些运行时。外部适配器必须通过探针与审批覆盖检查后才能创建任务。
+
+### 便携包发布指针
+
+需要同时读取目录、ZIP 与校验文件时，先读一次
+`release/vela-<label>-win-x64.current.json`，再在其 `directory` 指向的
+release 子目录读取三个同代产物。发布仅替换这一份指针，旧代不自动删除；
+现有平铺路径保留给旧脚本，不能当成跨三路径原子快照。指针切换不等同断电持久性保证。

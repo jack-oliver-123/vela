@@ -499,6 +499,54 @@ fn promote_portable_outputs(pending: &Path, release: &Path, names: &[&str]) -> R
     Ok(())
 }
 
+// Keep previous generations available to readers that captured an older pointer.
+fn snapshot_portable_generation(pending: &Path, release: &Path) -> Result<tempfile::TempDir> {
+    let generation = tempfile::Builder::new()
+        .prefix(".vela-generation-")
+        .tempdir_in(release)?;
+    let mut files = Vec::new();
+    collect_files(pending, pending, &mut files)?;
+    for file in files {
+        let destination = generation.path().join(&file);
+        fs::create_dir_all(destination.parent().context("generation file parent")?)?;
+        fs::copy(pending.join(&file), destination)?;
+    }
+    Ok(generation)
+}
+
+fn publish_portable_pointer(
+    generation: tempfile::TempDir,
+    release: &Path,
+    name: &str,
+) -> Result<()> {
+    use std::io::Write;
+    let path = generation
+        .path()
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("generation basename")?;
+    let mut pointer = tempfile::NamedTempFile::new_in(release)?;
+    serde_json::to_writer(
+        &mut pointer,
+        &serde_json::json!({"version": 1, "directory": path, "folder": name,
+                           "zip": format!("{name}.zip"), "checksum": format!("{name}.zip.sha256")}),
+    )?;
+    pointer.flush()?;
+    pointer.as_file().sync_all()?;
+    // Retain the generation even if the final rename fails. In particular,
+    // no destructor can remove it after the pointer has become visible.
+    let retained = generation.keep();
+    pointer
+        .persist(release.join(format!("{name}.current.json")))
+        .with_context(|| {
+            format!(
+                "publish generation pointer; complete generation retained at {}",
+                retained.display()
+            )
+        })?;
+    Ok(())
+}
+
 fn build_portable(args: Vec<String>) -> Result<()> {
     let root = workspace_root()?;
     let version = workspace_version()?;
@@ -657,11 +705,13 @@ fn build_portable(args: Vec<String>) -> Result<()> {
         zip.with_extension("zip.sha256"),
         format!("{}  {name}.zip\n", sha256(&zip)?),
     )?;
+    let generation = snapshot_portable_generation(pending.path(), &release_dir)?;
     promote_portable_outputs(
         pending.path(),
         &release_dir,
         &[&name, &format!("{name}.zip"), &format!("{name}.zip.sha256")],
     )?;
+    publish_portable_pointer(generation, &release_dir, &name)?;
     let stage = release_dir.join(&name);
     let zip = release_dir.join(format!("{name}.zip"));
     println!("folder: {}", stage.display());
@@ -730,6 +780,39 @@ mod tests {
 #[cfg(test)]
 mod portable_promotion_tests {
     use super::*;
+
+    #[test]
+    fn pointer_switches_generations_without_invalidating_old_readers() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = tempfile::tempdir_in(release.path())?;
+        let name = "fixture";
+        let pointer = release.path().join("fixture.current.json");
+        for text in ["old", "new"] {
+            fs::write(pending.path().join("fixture.zip"), text)?;
+            let generation = snapshot_portable_generation(pending.path(), release.path())?;
+            if text == "new" {
+                assert_eq!(current_zip(release.path(), &pointer)?, "old");
+            }
+            publish_portable_pointer(generation, release.path(), name)?;
+            assert_eq!(current_zip(release.path(), &pointer)?, text);
+            if text == "old" {
+                fs::copy(&pointer, release.path().join("old-pointer.json"))?;
+            }
+        }
+        assert_eq!(
+            current_zip(release.path(), &release.path().join("old-pointer.json"))?,
+            "old"
+        );
+        assert_eq!(current_zip(release.path(), &pointer)?, "new");
+        Ok(())
+    }
+
+    fn current_zip(release: &Path, pointer: &Path) -> Result<String> {
+        let data: Value = serde_json::from_slice(&fs::read(pointer)?)?;
+        let dir = data["directory"].as_str().context("directory")?;
+        let zip = data["zip"].as_str().context("zip")?;
+        Ok(fs::read_to_string(release.join(dir).join(zip))?)
+    }
 
     #[test]
     fn preserves_complete_previous_generation_on_failed_promotion() -> Result<()> {
