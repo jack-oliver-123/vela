@@ -138,19 +138,27 @@ jobs:
             Tee-Object -FilePath $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check-windows-smoke.py $log
-      - name: Install WebView2 test drivers
-        timeout-minutes: 10
-        run: |
-          & (Join-Path $env:EDGEWEBDRIVER msedgedriver.exe) --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip install selenium==4.34.2
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +nightly install tauri-driver --version '=2.2.0' --locked
       - name: Exercise settings and diagnostics in the release WebView2
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        timeout-minutes: 3
-        run: python tools/test-windows-webview.py
+        timeout-minutes: 5
+        run: |
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'WebView2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $signature = Get-AuthenticodeSignature $installer
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+              throw 'Invalid WebView2 installer signature'
+            }
+            $setup = Start-Process $installer -ArgumentList '/silent','/install' -Wait -PassThru
+            if ($setup.ExitCode) { throw "WebView2 setup failed: $($setup.ExitCode)" }
+          }
+          $tools = Join-Path $env:RUNNER_TEMP 'vela-webview'
+          npm install --prefix $tools --ignore-scripts --no-audit --no-fund playwright@1.59.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:VELA_PLAYWRIGHT_MODULE = Join-Path $tools 'node_modules/playwright'
+          node apps/web/tests/windows-webview.cjs
       - name: Save Windows smoke evidence
         if: always()
         uses: actions/upload-artifact@v4
