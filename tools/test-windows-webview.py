@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from urllib.error import URLError
+from http.client import HTTPException
 from urllib.request import urlopen
 
 from selenium import webdriver
@@ -51,18 +51,21 @@ def main():
         env={**os.environ, "VELA_HOME": str(home)},
     )
     try:
-        for _ in range(60):
+        deadline = time.monotonic() + 45
+        last_error = None
+        while time.monotonic() < deadline:
             if server.poll() is not None:
                 raise RuntimeError("tauri-driver exited before session creation")
             try:
-                with urlopen(SERVER + "/status", timeout=1) as response:
+                with urlopen(SERVER + "/status", timeout=5) as response:
                     if json.load(response)["value"]["ready"]:
                         break
-            except URLError:
-                pass
+            except (OSError, HTTPException) as error:
+                # EdgeDriver may still be starting after the proxy accepts connections.
+                last_error = error
             time.sleep(0.25)
         else:
-            raise TimeoutError("WebDriver did not become ready")
+            raise TimeoutError("WebDriver did not become ready") from last_error
         with webdriver.Remote(command_executor=SERVER, options=options) as driver:
             try:
                 exercise(driver, home)
