@@ -122,8 +122,19 @@ async function main() {
     const staleBetaEvents = Promise.withResolvers();
     const event = (task, seq, chunk) => ({task, seq, kind: 'message.delta', data: {role: 'agent', chunk}});
     let transcriptCount = 0;
+    let splitInboxVerification = false;
+    const secondInboxPage = Promise.withResolvers();
+    const inboxContinuationRequested = Promise.withResolvers();
     async function invokeFixture(cmd, args) {
       if (cmd === 'vela_transcript_page') {
+        if (splitInboxVerification && args.task === 't3') {
+          const events = await invokeFixture('vela_events', {task:'t3', cursor:0});
+          if (args.cursor === 0) return {events:events.slice(0, 3), hasMore:true};
+          assert.equal(args.cursor, 3);
+          inboxContinuationRequested.resolve();
+          await secondInboxPage.promise;
+          return {events:events.slice(3), hasMore:false};
+        }
         if (process.env.VELA_TRANSCRIPT_PAGE_TEST && args.task === 't2') {
           transcriptCount++;
           if (transcriptCount === 1) return {events:[{task:'t2',seq:10,kind:'permission.request',data:{reqId:'old',target:'fixture',rule:'fixture',reason:'old',session:false}}],hasMore:true};
@@ -516,9 +527,17 @@ async function main() {
     console.log('PASS project grouping retains urgent sessions and favorites persist across reload');
 
     const openInbox = () => sidebar.getByRole('button', {name:/待办收件箱/}).click();
+    splitInboxVerification = true;
     await openInbox();
     const inbox = page.getByRole('dialog', {name:'待办收件箱'});
+    await Promise.race([
+      inboxContinuationRequested.promise,
+      delay(5000, null, {ref:false}).then(() => { throw new Error('inbox did not request its continuation page'); }),
+    ]);
+    assert.equal(await inbox.getByRole('button', {name:/验收待处理.*验收失败/}).count(), 0);
+    secondInboxPage.resolve();
     await inbox.getByRole('button', {name:/验收待处理.*验收失败/}).click();
+    splitInboxVerification = false;
     await inbox.waitFor({state:'hidden'});
     await page.getByRole('heading', {name:'验收待处理'}).waitFor();
     assert.equal(await page.getByRole('tab', {name:'验收',exact:true}).getAttribute('aria-selected'), 'true');

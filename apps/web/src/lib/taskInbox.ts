@@ -46,6 +46,24 @@ export function applyInboxEvents(
   return next;
 }
 
+export async function readInboxPages(
+  taskId: string,
+  previous: InboxEventState | undefined,
+  read: (cursor: number) => Promise<{ events: Event[]; hasMore: boolean }>,
+  stopped: () => boolean,
+): Promise<InboxEventState | null> {
+  let detail = previous;
+  while (!stopped()) {
+    const cursor = detail?.cursor ?? 0;
+    const page = await read(cursor);
+    if (stopped()) return null;
+    detail = applyInboxEvents(taskId, page.events, detail);
+    if (!page.hasMore) return detail;
+    if (detail.cursor <= cursor) throw new Error('待办事件页未推进');
+  }
+  return null;
+}
+
 export function inboxKind(task: Pick<Task, 'state'>, detail?: InboxEventState): InboxKind | null {
   if (task.state === 'READY_FOR_REVIEW') return 'review';
   if (task.state !== 'NEEDS_YOU') return null;

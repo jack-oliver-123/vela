@@ -2,7 +2,7 @@ import { ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import {
-  applyInboxEvents, inboxDestination, inboxKind, inboxTasks,
+  inboxDestination, inboxKind, inboxTasks, readInboxPages,
   type InboxDestination, type InboxEventState, type InboxKind,
 } from '../lib/taskInbox';
 import type { Repository, Task } from '../lib/types';
@@ -53,10 +53,12 @@ export function TaskInbox({
         while (!stopped && next < attention.length) {
           const task = attention[next++];
           try {
-            const previous = prior.get(task.id);
-            const response = await api.events(task.id, previous?.cursor ?? 0);
-            if (stopped) return;
-            const detail = applyInboxEvents(task.id, response, previous);
+            // Do not publish an approval or Verify destination from a partial
+            // history: later pages can settle it.
+            const detail = await readInboxPages(
+              task.id, prior.get(task.id), (cursor) => api.transcriptPage(task.id, cursor), () => stopped,
+            );
+            if (!detail || stopped) return;
             details.set(task.id, detail);
             byId.set(task.id, detail);
           } catch {

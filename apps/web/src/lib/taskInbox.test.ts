@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyInboxEvents, inboxDestination, inboxKind, inboxTasks, reviewBacklog } from './taskInbox';
+import { applyInboxEvents, inboxDestination, inboxKind, inboxTasks, readInboxPages, reviewBacklog } from './taskInbox';
 import type { Event, Task } from './types';
 
 const t = (id: string, state: string, updated = 0) => ({ id, state, updated }) as Task;
@@ -69,4 +69,29 @@ describe('task inbox', () => {
     expect(next).toEqual({ cursor: 3, request: 'req', state: 'NEEDS_YOU', reason: '等待批准' });
     expect(inboxKind({ state: 'WORKING' }, next)).toBeNull();
   });
+});
+
+it('folds inbox event pages in order without exposing superseded approval state', async () => {
+  const cursors: number[] = [];
+  const pages = [
+    {events: [state(1, 'NEEDS_YOU', '等待批准'), e(2, 'permission.request', {reqId:'old'})], hasMore: true},
+    {events: [e(3, 'permission.decision', {reqId:'old'}), state(4, 'NEEDS_YOU', '验收失败')], hasMore: false},
+  ];
+  const detail = await readInboxPages('task', undefined, async (cursor) => {
+    cursors.push(cursor);
+    return pages.shift()!;
+  }, () => false);
+  expect(cursors).toEqual([0, 2]);
+  expect(detail?.request).toBeNull();
+  expect(inboxKind(t('task', 'NEEDS_YOU'), detail ?? undefined)).toBe('verifyFailed');
+});
+
+it('does not loop on an unchanged cursor or consume a cancelled response', async () => {
+  await expect(readInboxPages('task', undefined, async () => ({events: [], hasMore: true}), () => false))
+    .rejects.toThrow('未推进');
+  let stopped = false;
+  expect(await readInboxPages('task', undefined, async () => {
+    stopped = true;
+    return { events: [state(1, 'NEEDS_YOU', '验收失败')], hasMore: true };
+  }, () => stopped)).toBeNull();
 });

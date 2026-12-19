@@ -199,6 +199,10 @@ macro_rules! operations {
                     let ($($arg,)*): ($($owned,)*) = serde_json::from_value(args)?;
                     Ok(serde_json::to_value(core.$method($($arg $(.$convert())?),*)?)?)
                 })*
+                "events" => {
+                    let (task, cursor): (String, i64) = serde_json::from_value(args)?;
+                    Ok(serde_json::to_value(legacy_events(core, &task, cursor)?)?)
+                }
                 "revision" => Ok(json!(core.revision())),
                 "templates" => Ok(json!(core.mcp_templates())),
                 "verify" => {
@@ -226,7 +230,6 @@ operations! {
     engines() -> Vec<Engine>;
     mcp_servers() -> Vec<McpServer>;
     transcript_page(task: &str => String; borrow, cursor: i64 => i64) -> crate::TranscriptPage;
-    events(task: &str => String; borrow, cursor: i64 => i64) -> Vec<Event>;
     register(path: &Path => PathBuf; borrow) -> String;
     preview(repo: &str => String; borrow) -> (String, String);
     trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
@@ -269,6 +272,15 @@ operations! {
 }
 
 impl Endpoint {
+    // The original endpoint retains its return shape for small histories.
+    // Large callers must use the existing transcript_page contract.
+    pub fn events(&self, task: &str, cursor: i64) -> Result<Vec<Event>> {
+        match self {
+            Self::Local(core) => legacy_events(core, task, cursor),
+            Self::Wsl(remote) => remote.call("events", json!([task, cursor])),
+        }
+    }
+
     pub fn disconnected(&self) -> bool {
         match self {
             Self::Local(_) => false,
@@ -308,6 +320,12 @@ impl Endpoint {
             Self::Wsl(_) => bail!("WSL 不支持 Windows ConPTY"),
         }
     }
+}
+
+fn legacy_events(core: &Core, task: &str, cursor: i64) -> Result<Vec<Event>> {
+    let page = core.transcript_page(task, cursor)?;
+    ensure!(!page.has_more, "会话事件过多，请使用分页读取");
+    Ok(page.events)
 }
 
 fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
@@ -471,5 +489,39 @@ mod operation_timeouts {
         assert!(response_timeout("probe_mcp") > Duration::from_secs(150));
         assert_eq!(response_timeout("revision"), Duration::from_secs(65));
         assert_eq!(HANDSHAKE, Duration::from_secs(8));
+    }
+}
+
+#[cfg(test)]
+mod paged_reader_regression {
+    use super::*;
+
+    #[test]
+    fn legacy_reads_reject_long_history_without_truncating_and_pages_resume() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let core = Core::open(home.path().to_owned())?;
+        {
+            let db = core.db()?;
+            db.execute_batch(
+                "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('repo','fixture','fixture','windows',0);
+                 INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,state,created_at,updated_at)
+                    VALUES('task','repo','vela','local','readOnly','fixture','test','WORKING',0,0);
+                 INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','fixture',0);"
+            )?;
+            for index in 0..201 {
+                crate::append(&db, "task", "message.delta", json!({"index":index}))?;
+            }
+        }
+        let legacy = dispatch(&core, json!(["events", ["task", 0]])).unwrap_err();
+        assert!(legacy.to_string().contains("请使用分页读取"));
+        let first: crate::TranscriptPage =
+            serde_json::from_value(dispatch(&core, json!(["transcript_page", ["task", 0]]))?)?;
+        assert_eq!(first.events.len(), 200);
+        assert!(first.has_more);
+        let cursor = first.events.last().unwrap().seq;
+        let suffix = dispatch(&core, json!(["events", ["task", cursor]]))?;
+        assert_eq!(suffix.as_array().unwrap().len(), 1);
+        assert_eq!(suffix[0]["data"]["index"], 200);
+        Ok(())
     }
 }
