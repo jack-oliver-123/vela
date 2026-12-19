@@ -2,24 +2,13 @@ name: Windows worktree acceptance
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/windows-worktree-acceptance.yml
-      - tools/test-windows-orchestration.ps1
-      - crates/vela-core/tests/windows_orchestration_acceptance.rs
-      - crates/vela-core/tests/fixtures/orchestration-listener.ps1
-      - crates/vela-core/src/workspace.rs
-      - crates/vela-core/src/terminal.rs
-      - crates/vela-core/src/jobs.rs
-      - crates/vela-core/src/lib.rs
-      - crates/vela-native/src/**
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: isolated-worktrees-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,5 +35,5 @@ jobs:
         with:
           name: windows-worktree-acceptance-log
           path: ${{ runner.temp }}/vela-worktree-acceptance.log
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 3
