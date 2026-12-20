@@ -1106,7 +1106,14 @@ async function main() {
       putPorts('t1', {slot:1, ports:{WEB_PORT:49321, invalid:65536}});
       putPorts('t2', {slot:2, ports:{WEB_PORT:49322}});
       await refreshPorts();
-      await openAlpha();
+      await openInbox();
+      await inbox.getByRole('button', { name: '工作树', exact: true }).click();
+      const alphaTree = inbox.getByRole('button', { name: /修复登录 Alpha.*C:\/fixture\/t1.*WEB_PORT 49321/ });
+      await alphaTree.waitFor();
+      assert.equal(await inbox.getByRole('button', { name: /修复登录 Beta.*WEB_PORT 49322/ }).count(), 1);
+      assert.equal(await inbox.getByText(/65536/).count(), 0);
+      await alphaTree.click();
+      await page.getByRole('heading', { name: '修复登录 Alpha' }).waitFor();
       await openPorts();
       const oldAddress = page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49321',exact:true});
       await oldAddress.waitFor();

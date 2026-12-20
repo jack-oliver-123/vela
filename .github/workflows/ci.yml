@@ -159,6 +159,16 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:VELA_PLAYWRIGHT_MODULE = Join-Path $tools 'node_modules/playwright'
           node apps/web/tests/windows-webview.cjs
+      - name: Exercise three managed worktrees in Windows Mission Control
+        timeout-minutes: 5
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'mission-control.log'
+          cargo +nightly test --release --locked -p vela-core --lib tests::mission_control_isolates_three_worktrees -- --ignored --exact --nocapture |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Path $log -SimpleMatch 'PASS: Mission Control verified three worktrees')) { throw 'Missing Mission Control evidence' }
       - name: Save Windows smoke evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -166,6 +176,7 @@ jobs:
           name: windows-smoke-${{ github.sha }}
           path: |
             ${{ runner.temp }}/windows-tests.log
+            ${{ runner.temp }}/mission-control.log
             ${{ runner.temp }}/webview-failure.png
           if-no-files-found: error
           retention-days: 3

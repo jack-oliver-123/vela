@@ -1,5 +1,7 @@
 import { ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { stateLabels } from '../lib/taskStateLabels';
+import { workspacePortRows } from '../lib/workspacePorts';
 import { api } from '../lib/api';
 import {
   applyInboxEvents, inboxDestination, inboxKind, inboxTasks,
@@ -33,6 +35,8 @@ export function TaskInbox({
   onNavigate: (taskId: string, destination: InboxDestination) => void;
   onRetry: () => void;
 }) {
+  const [worktrees, setWorktrees] = useState(false);
+  const managed = tasks.filter(task => task.managed);
   const [snapshot, setSnapshot] = useState<DetailSnapshot | null>(null);
   const cache = useRef({ scope: '', byId: new Map<string, InboxEventState>() });
   const pending = useMemo(() => inboxTasks(tasks), [tasks]);
@@ -79,6 +83,7 @@ export function TaskInbox({
       <DialogContent
         className="w-[min(92vw,520px)]"
         onOpenAutoFocus={() => {
+          setWorktrees(false);
           trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
           navigated.current = false;
         }}
@@ -92,7 +97,13 @@ export function TaskInbox({
       >
         <DialogHeader>
           <DialogTitle>待办收件箱</DialogTitle>
-          <DialogDescription>当前环境中待处理或待审查的会话。</DialogDescription>
+          <DialogDescription>{worktrees ? '显示已分配的端口，不代表服务正在运行。' : '当前环境中待处理或待审查的会话。'}</DialogDescription>
+          <div className="flex gap-1 pt-1">
+            <Button size="sm" variant={worktrees ? 'ghost' : 'secondary'} aria-pressed={!worktrees}
+              onClick={() => setWorktrees(false)}>待办</Button>
+            <Button size="sm" variant={worktrees ? 'secondary' : 'ghost'} aria-pressed={worktrees}
+              onClick={() => setWorktrees(true)}>工作树</Button>
+          </div>
         </DialogHeader>
         {status === 'loading' ? (
           <p role="status" className="py-4 text-sm text-muted-foreground">正在读取任务…</p>
@@ -101,6 +112,30 @@ export function TaskInbox({
             <span>暂时无法读取待办。</span>
             <Button variant="secondary" size="sm" onClick={onRetry}>重试</Button>
           </div>
+        ) : worktrees ? (
+          <ul className="scrollbar-thin max-h-[60vh] min-h-0 overflow-auto">
+            {!managed.length && <li className="py-4 text-sm text-muted-foreground">当前没有受管工作树。</li>}
+            {managed.map(task => {
+              const ports = workspacePortRows(task, false).map(row => row.name + ' ' + row.value).join(' · ');
+              const state = stateLabels[task.state]?.label ?? task.state;
+              return (
+                <li key={task.id} className="border-b border-border last:border-0">
+                  <button type="button" className="w-full rounded-md px-2 py-2.5 text-left hover:bg-subtle"
+                    onClick={() => {
+                      navigated.current = true;
+                      onNavigate(task.id, 'conversation');
+                    }}>
+                    <span className="flex justify-between gap-2 text-sm">
+                      <span className="truncate font-medium">{task.title}</span>
+                      <span className="shrink-0 text-muted-foreground">{state}</span>
+                    </span>
+                    <span className="block break-all font-mono text-xs text-muted-foreground">{task.path}</span>
+                    <span className="block break-all text-xs">{ports || '未分配端口'}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         ) : pending.length === 0 ? (
           <p role="status" className="py-4 text-sm text-muted-foreground">当前没有待处理的会话。</p>
         ) : (

@@ -3076,6 +3076,84 @@ verify:
     }
 
     #[test]
+    #[ignore = "requires isolated Windows desktop and release WebView2"]
+    fn mission_control_isolates_three_worktrees() -> Result<()> {
+        ensure!(std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            "version: 1\nisolation:\n  ports:\n    WEB_PORT: { base: 25413 }\n",
+        )?;
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+        let mut tasks = Vec::new();
+        for title in ["Alpha", "Beta", "Gamma"] {
+            let id = core.create_with_engine(&repo_id, title, true, Some("mock-acp"))?;
+            let task = core.task(&id)?;
+            ensure!(task.managed && task.slot.is_some() && task.ports.contains_key("WEB_PORT"));
+            ensure!(tasks.iter().all(|other: &Task| other.ports != task.ports
+                && other.path != task.path
+                && other.slot != task.slot));
+            tasks.push(task);
+        }
+        drop(core);
+        let manifest = home.path().join("mission.json");
+        fs::write(&manifest, serde_json::to_vec(&tasks)?)?;
+        let mut app = Command::new(workspace::desktop()?)
+            .env("VELA_HOME", home.path())
+            .env("WEBVIEW2_USER_DATA_FOLDER", home.path().join("webview"))
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--force-renderer-accessibility --disable-gpu",
+            )
+            .spawn()?;
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-File"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tools/test-webview-accessibility.ps1"),
+            )
+            .arg("-AppPid")
+            .arg(app.id().to_string())
+            .arg("-Mission")
+            .arg(manifest)
+            .status();
+        app.kill()?;
+        app.wait()?;
+        ensure!(result?.success(), "Windows Mission Control failed");
+        let core = Core::open(home.path().into())?;
+        let mut requests = std::collections::HashSet::new();
+        for (i, task) in tasks.iter().enumerate() {
+            let events = core.events(&task.id, 0)?;
+            let select = |kind: &str| events.iter().filter(|e| e.kind == kind).collect::<Vec<_>>();
+            let request = select("permission.request");
+            let decision = select("permission.decision");
+            ensure!(request.len() == 1 && decision.len() == 1);
+            let id = request[0].data["reqId"]
+                .as_str()
+                .context("missing request")?;
+            ensure!(requests.insert(id.to_owned()) && decision[0].data["reqId"] == id);
+            ensure!(decision[0].data["decision"] == if i == 0 { "allow_once" } else { "deny" });
+            ensure!((decision[0].data["note"] == "已停止") == (i == 2));
+            let released = core.task(&task.id)?;
+            ensure!(
+                released.state == "SLEEPING_DONE"
+                    && released.slot.is_none()
+                    && released.ports.is_empty()
+            );
+            core.archive(&task.id)?;
+            ensure!(!task.path.exists());
+        }
+        ensure!(core.tasks()?.is_empty());
+        println!(
+            "PASS: Mission Control verified three worktrees, approvals, cancellation and cleanup"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits() {
         use std::{collections::HashSet, net::TcpListener};
 
