@@ -1262,6 +1262,9 @@ impl Turn<'_> {
             self.core.active_turn(self.task).as_deref() == Some(self.turn),
             "写入轮次已结束"
         );
+        let current = self.core.task(self.task)?;
+        ensure!(current.path == self.cwd, "审批后任务目录已变化");
+        self.core.check_managed_task_directory(&current)?;
         let target = safe_path(self.cwd, &path)?;
         let mut temporary =
             tempfile::NamedTempFile::new_in(target.parent().context("目标目录不存在")?)?;
