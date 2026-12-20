@@ -34,3 +34,14 @@ PR #26 的隔离 Windows 首跑（50239328040 / 154947856417）在建仓时
 路径以单个参数传递；原隔离 runner 的 Git 配置和禁用 hooks 设置均保留。
 Linux 上用真实 Git 跑相同 Rust 初始化函数，已验证 main 分支和未生成
 模板 hooks；Windows 与五工作树并行仍待重跑。
+
+## 无模型 Windows CI
+
+[主 CI](../../.github/workflows/ci.yml) 在面向 main 的 PR、main 推送和手动运行时要求以下两项通过。无需配置模型账号或密钥，工作流不会调用真实 ACP 验收脚本。
+
+- `windows-worktrees` 调用[独立工作流](../../.github/workflows/windows-worktree-acceptance.yml)，继续要求三个真实进程、端口和回收记录。可单独手动重跑。日志位于 `windows-worktree-acceptance-log`。
+- `native-windows` 运行完整 release 测试套件，并由[检查脚本](../../tools/check-windows-smoke.py)核对八个关键用例。删除、忽略、改名或过滤掉任一用例都会失败。ACP 使用本次构建的桌面程序 `--acp-fixture` 验证拒绝、单次允许、Diff 和临时 Git 提交。另含 ConPTY、任务隔离、取消审批、恢复与调度模型测试。
+
+[桌面冒烟](../../apps/web/tests/windows-webview.cjs) 在同一台临时 Windows runner 上启动 release 程序，通过仅监听本机的调试端口用 Playwright 连接 WebView2。连接不可用时改用 Windows UI Automation 操作同一窗口，摘要记录实际路径。检查设置中显示的临时数据目录，运行环境体检，核对 ACP/MCP 空配置并关闭对话框。运行时不可用或页面未就绪会使检查失败。查看任务摘要及 `windows-smoke-<SHA>` 中的测试日志和交互失败截图。两类工件均保留三天。
+
+这些记录不覆盖外部模型、生产图派发、终端画面渲染、托盘或全局快捷键。

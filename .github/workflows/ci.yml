@@ -86,11 +86,16 @@ jobs:
           "$tools/node_modules/.bin/playwright" install --with-deps chromium --only-shell
           VELA_PLAYWRIGHT_MODULE="$tools/node_modules/playwright" node apps/web/tests/ade-browser.cjs
 
+  windows-worktrees:
+    uses: ./.github/workflows/windows-worktree-acceptance.yml
+
   native-windows:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Rust nightly
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -126,7 +131,44 @@ jobs:
           .\target\release\vela-desktop.exe --doctor-json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test desktop, core and Job helper against release binaries
-        run: cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'
+          cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/check-windows-smoke.py $log
+      - name: Exercise settings and diagnostics in the release WebView2
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        timeout-minutes: 5
+        run: |
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'WebView2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $signature = Get-AuthenticodeSignature $installer
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+              throw 'Invalid WebView2 installer signature'
+            }
+            $setup = Start-Process $installer -ArgumentList '/silent','/install' -Wait -PassThru
+            if ($setup.ExitCode) { throw "WebView2 setup failed: $($setup.ExitCode)" }
+          }
+          $tools = Join-Path $env:RUNNER_TEMP 'vela-webview'
+          npm install --prefix $tools --ignore-scripts --no-audit --no-fund playwright@1.59.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:VELA_PLAYWRIGHT_MODULE = Join-Path $tools 'node_modules/playwright'
+          node apps/web/tests/windows-webview.cjs
+      - name: Save Windows smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/windows-tests.log
+            ${{ runner.temp }}/webview-failure.png
+          if-no-files-found: error
+          retention-days: 3
       - name: Smoke test the optional browser MCP server
         if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 6
@@ -168,19 +210,20 @@ jobs:
 
   checks:
     if: always()
-    needs: [docs-links, native-linux, native-windows, ade-headless, wsl-smoke]
+    needs: [docs-links, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       DOCS_LINKS: ${{ needs.docs-links.result }}
       NATIVE_LINUX: ${{ needs.native-linux.result }}
+      WINDOWS_WORKTREES: ${{ needs.windows-worktrees.result }}
       NATIVE_WINDOWS: ${{ needs.native-windows.result }}
       ADE_HEADLESS: ${{ needs.ade-headless.result }}
       WSL_SMOKE: ${{ needs.wsl-smoke.result }}
     steps:
       - name: Verify required jobs
         run: |
-          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$ADE_HEADLESS"; do
+          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$WINDOWS_WORKTREES" "$ADE_HEADLESS"; do
             if [ "$result" != "success" ]; then
               echo "Required job failed: $result"
               exit 1
