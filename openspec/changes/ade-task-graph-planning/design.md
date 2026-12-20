@@ -38,3 +38,7 @@
 GitHub 检索 `task orchestration`、`scheduler` 和 `AutomationElement FindAll`。核对 [Orca 的任务展示](https://github.com/stablyai/orca/blob/3eea833cede2344f775626b6222ae404e7fb0a8a/src/shared/orchestration/orchestration-task-display.ts) 与 [Microsoft Terminal 的 UIA 测试](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/host/ft_uia/AccessibilityTests.cs)。前者依赖独立运行时，后者针对控制台，均不引入代码或依赖。复用 Vela 收件箱、当前环境任务快照、端口过滤与已有 Windows UI Automation 脚本。
 
 只通过已有会话操作审批和停止。验收从临时 Core 创建三个工作树并关闭，启动本次构建的桌面程序，以 UIA 核对每行的标题、完整路径与端口并操作会话。关闭程序后重新打开同一数据库，按任务检查请求和决定、停止原因、槽位及端口，再归档并检查工作树确已删除。模拟 Agent 不调用模型。
+
+## 调度日志容量
+
+就绪预览和实际保留同时检查日志余量。每个运行中或待核对的尝试预留一个结果事件，另预留一个共享重启标记。新尝试消耗保留与结果两个事件，显式重试还需要一次重试事件。旧版日志按原规则回放，避免升级后无法读取已满记录。日志空间不足时停止新增工作，仍允许结算既有尝试。
