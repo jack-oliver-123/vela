@@ -3568,9 +3568,13 @@ verify:
             json!({"turnId":"first","role":"user","chunk":"写入"}),
         )
         .unwrap();
+        // Production builds kernel work from task.path; the approved-write
+        // check compares against it, and repo.path() may differ in form on
+        // Windows (git toplevel vs tempdir), so mirror production here.
+        let cwd = core.task(&task).unwrap().path;
         core.start_locked(
             &task,
-            Box::new(kernel::KernelWork::fixture("写入", repo.path()).unwrap()),
+            Box::new(kernel::KernelWork::fixture("写入", &cwd).unwrap()),
             "first".into(),
         )
         .unwrap();
