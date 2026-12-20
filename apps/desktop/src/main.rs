@@ -312,6 +312,56 @@ async fn vela_checkpoint(
 }
 
 #[tauri::command]
+async fn vela_verification_batch(
+    app: AppHandle,
+    action: BatchAction,
+) -> std::result::Result<Option<vela_core::verification_batch::VerificationBatch>, String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    run_local_batch(endpoint, action)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum BatchAction {
+    Read,
+    Start {
+        nodes: Vec<vela_core::task_graph::TaskGraphNode>,
+        parallel: usize,
+    },
+    Retry {
+        run: String,
+        revision: u64,
+        node: String,
+    },
+}
+
+async fn run_local_batch(
+    endpoint: Arc<Endpoint>,
+    action: BatchAction,
+) -> Result<Option<vela_core::verification_batch::VerificationBatch>> {
+    let Endpoint::Local(core) = endpoint.as_ref() else {
+        anyhow::bail!("批量验收仅支持本地工作树");
+    };
+    let core = core.clone();
+    tauri::async_runtime::spawn_blocking(move || match action {
+        BatchAction::Read => core.verification_batch(),
+        BatchAction::Start { nodes, parallel } => {
+            core.run_verification_batch(nodes, parallel).map(Some)
+        }
+        BatchAction::Retry {
+            run,
+            revision,
+            node,
+        } => core
+            .retry_verification_batch(&run, revision, node)
+            .map(Some),
+    })
+    .await?
+}
+
+#[tauri::command]
 async fn vela_verify(
     app: AppHandle,
     task: String,
@@ -809,6 +859,7 @@ fn main() {
             vela_commit,
             vela_checkpoint,
             vela_verify,
+            vela_verification_batch,
             vela_evidence_index,
             vela_evidence,
             vela_repair,

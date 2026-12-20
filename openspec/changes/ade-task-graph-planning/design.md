@@ -32,3 +32,13 @@
 校验后的团队依赖草稿可显式调用 `vela_preview_scheduler_recovery`。该命令复用现有 Rust 调度模型、依赖校验及 SQLite，不引入另一个图或执行系统。模型固定演练并发上限 2，在原始计划顺序中为第一个就绪步骤建立一次模拟保留；事务提交到新建的临时数据库后关闭并以只读方式重开。只有演练状态和模拟可安排的步骤会返给 UI，不返回令牌或路径。界面明确标记模拟；修改草稿、关闭面板或切换项目会失效旧演练响应。
 
 演练不接收数据库路径、历史日志、对账回执、执行器或环境标识。它不打开应用数据库，不创建任务、Agent 或 Git 工作树，不接受任何会话审批。临时数据库随此调用清除；这里证明的是 SQLite 重开后的模拟待对账状态及依赖阻塞，不是应用崩溃后的真实外部任务恢复。生产派发门槛不变。
+
+## 工作树总览与前台验收
+
+GitHub 检索 `task orchestration`、`scheduler` 和 `AutomationElement FindAll`。核对 [Orca 的任务展示](https://github.com/stablyai/orca/blob/3eea833cede2344f775626b6222ae404e7fb0a8a/src/shared/orchestration/orchestration-task-display.ts) 与 [Microsoft Terminal 的 UIA 测试](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/host/ft_uia/AccessibilityTests.cs)。前者依赖独立运行时，后者针对控制台，均不引入代码或依赖。复用 Vela 收件箱、当前环境任务快照、端口过滤与已有 Windows UI Automation 脚本。
+
+只通过已有会话操作审批和停止。验收从临时 Core 创建三个工作树并关闭，启动本次构建的桌面程序，以 UIA 核对每行的标题、完整路径与端口并操作会话。关闭程序后重新打开同一数据库，按任务检查请求和决定、停止原因、槽位及端口，再归档并检查工作树确已删除。模拟 Agent 不调用模型。
+
+## 调度日志容量
+
+就绪预览和实际保留同时检查日志余量。每个运行中或待核对的尝试预留一个结果事件，另预留一个共享重启标记。新尝试消耗保留与结果两个事件，显式重试还需要一次重试事件。旧版日志按原规则回放，避免升级后无法读取已满记录。日志空间不足时停止新增工作，仍允许结算既有尝试。

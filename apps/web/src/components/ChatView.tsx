@@ -1,3 +1,4 @@
+import { stateLabels } from '../lib/taskStateLabels';
 import { approvalShortcut } from '../lib/approval';
 import { useEffect, useRef } from 'react';
 import {
@@ -49,14 +50,6 @@ interface ChatViewProps {
   onDecide: (request: string, choice: string) => void;
   onToggleReview: () => void;
 }
-
-const stateLabels: Record<string, { label: string; variant: 'info' | 'warning' | 'secondary' | 'outline' | 'success' }> = {
-  WORKING: { label: '运行中', variant: 'info' },
-  NEEDS_YOU: { label: '需要你', variant: 'warning' },
-  VERIFYING: { label: '验收中', variant: 'info' },
-  READY_FOR_REVIEW: { label: '待审查', variant: 'secondary' },
-  SLEEPING_DONE: { label: '已休眠', variant: 'outline' },
-};
 
 function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
   const failed = row.status === 'failed' || (row.exit !== null && row.exit !== 0);
@@ -240,7 +233,8 @@ export function ChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
-  const running = task.state === 'WORKING' || task.state === 'VERIFYING';
+  const running = task.state === 'WORKING' || task.state === 'VERIFYING'
+    || (task.state === 'NEEDS_YOU' && transcript.task === task.id && !!transcript.approval);
 
   useEffect(() => {
     const element = scrollRef.current;

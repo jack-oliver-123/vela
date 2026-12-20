@@ -276,7 +276,7 @@ function ScopedSidebar({
           <>
             <Button
               variant="ghost" size="sm" className="mt-1 w-full justify-start gap-2"
-              onClick={onOpenInbox} aria-describedby={reviewHint ? reviewHintId : undefined}
+              onClick={onOpenInbox} aria-label="待办收件箱" aria-describedby={reviewHint ? reviewHintId : undefined}
             >
               <Inbox size={15} strokeWidth={1.5} />
               待办收件箱

@@ -22,6 +22,7 @@ pub mod task_graph;
 mod terminal;
 #[cfg(any(windows, test))]
 mod terminal_frame;
+pub mod verification_batch;
 #[cfg(target_os = "linux")]
 use linux as terminal;
 #[cfg(windows)]
@@ -242,6 +243,7 @@ pub struct Core {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
+    verification_batch: Mutex<()>,
 }
 
 fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
@@ -324,11 +326,16 @@ impl Core {
             terminals: Mutex::default(),
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
+            verification_batch: Mutex::new(()),
         });
         core.recover_archives()?;
         let mut db = core.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM session_grants", [])?;
+        tx.execute(
+            "UPDATE verification_batch SET phase='interrupted' WHERE phase='running'",
+            [],
+        )?;
         let interrupted = tx
             .prepare("SELECT id,engine_id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
@@ -3073,6 +3080,84 @@ verify:
             .unwrap()
             .iter()
             .any(|event| event.data.to_string().contains("must-not-run")));
+    }
+
+    #[test]
+    #[ignore = "requires isolated Windows desktop and release WebView2"]
+    fn mission_control_isolates_three_worktrees() -> Result<()> {
+        ensure!(std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            "version: 1\nisolation:\n  ports:\n    WEB_PORT: { base: 25413 }\n",
+        )?;
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+        let mut tasks = Vec::new();
+        for title in ["Alpha", "Beta", "Gamma"] {
+            let id = core.create_with_engine(&repo_id, title, true, Some("mock-acp"))?;
+            let task = core.task(&id)?;
+            ensure!(task.managed && task.slot.is_some() && task.ports.contains_key("WEB_PORT"));
+            ensure!(tasks.iter().all(|other: &Task| other.ports != task.ports
+                && other.path != task.path
+                && other.slot != task.slot));
+            tasks.push(task);
+        }
+        drop(core);
+        let manifest = home.path().join("mission.json");
+        fs::write(&manifest, serde_json::to_vec(&tasks)?)?;
+        let mut app = Command::new(workspace::desktop()?)
+            .env("VELA_HOME", home.path())
+            .env("WEBVIEW2_USER_DATA_FOLDER", home.path().join("webview"))
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--force-renderer-accessibility --disable-gpu",
+            )
+            .spawn()?;
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-File"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tools/test-webview-accessibility.ps1"),
+            )
+            .arg("-AppPid")
+            .arg(app.id().to_string())
+            .arg("-Mission")
+            .arg(manifest)
+            .status();
+        app.kill()?;
+        app.wait()?;
+        ensure!(result?.success(), "Windows Mission Control failed");
+        let core = Core::open(home.path().into())?;
+        let mut requests = std::collections::HashSet::new();
+        for (i, task) in tasks.iter().enumerate() {
+            let events = core.events(&task.id, 0)?;
+            let select = |kind: &str| events.iter().filter(|e| e.kind == kind).collect::<Vec<_>>();
+            let request = select("permission.request");
+            let decision = select("permission.decision");
+            ensure!(request.len() == 1 && decision.len() == 1);
+            let id = request[0].data["reqId"]
+                .as_str()
+                .context("missing request")?;
+            ensure!(requests.insert(id.to_owned()) && decision[0].data["reqId"] == id);
+            ensure!(decision[0].data["decision"] == if i == 0 { "allow_once" } else { "deny" });
+            ensure!((decision[0].data["note"] == "已停止") == (i == 2));
+            let released = core.task(&task.id)?;
+            ensure!(
+                released.state == "SLEEPING_DONE"
+                    && released.slot.is_none()
+                    && released.ports.is_empty()
+            );
+            core.archive(&task.id)?;
+            ensure!(!task.path.exists());
+        }
+        ensure!(core.tasks()?.is_empty());
+        println!(
+            "PASS: Mission Control verified three worktrees, approvals, cancellation and cleanup"
+        );
+        Ok(())
     }
 
     #[test]

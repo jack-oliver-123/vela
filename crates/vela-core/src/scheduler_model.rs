@@ -5,7 +5,7 @@
 //! Lease tokens are unique only within this journal. A production adapter would also need a
 //! persisted run namespace, transactional writes, and trustworthy receipts for external effects.
 use crate::task_graph::{preview_task_graph, TaskGraphNode};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -155,6 +155,31 @@ impl Scheduler {
     /// If reservations were active, the resulting journal includes a restart boundary;
     /// a future adapter must persist it before accepting additional work.
     pub fn restore(bytes: &[u8]) -> Result<Self> {
+        let mut restored = Self::read_checkpoint(bytes)?;
+        if restored.has_running_lease() {
+            restored.apply_event(
+                SchedulerEvent {
+                    seq: restored.next_seq(),
+                    change: Change::Restarted,
+                },
+                true,
+            )?;
+        }
+        Ok(restored)
+    }
+
+    pub(crate) fn plan(&self) -> &[TaskGraphNode] {
+        &self.journal.plan
+    }
+
+    pub(crate) fn next_attempt(&self, node: &str) -> Result<u32> {
+        self.nodes[self.node(node)?]
+            .attempt
+            .checked_add(1)
+            .context("尝试编号超限")
+    }
+
+    pub(crate) fn read_checkpoint(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= MAX_JOURNAL_BYTES, "调度日志超出大小上限");
         let journal: Journal = serde_json::from_slice(bytes)?;
         ensure!(
@@ -171,15 +196,6 @@ impl Scheduler {
             ensure!(event.seq == restored.next_seq(), "持久日志事件顺序无效");
             restored.apply_event(event, true)?;
         }
-        if restored.has_running_lease() {
-            restored.apply_event(
-                SchedulerEvent {
-                    seq: restored.next_seq(),
-                    change: Change::Restarted,
-                },
-                true,
-            )?;
-        }
         Ok(restored)
     }
 
@@ -189,12 +205,17 @@ impl Scheduler {
             .map(|&position| self.statuses()[position])
     }
 
-    /// IDs that could be reserved next, ordered by the plan, bounded by available slots.
+    // Each outstanding attempt needs one result. New attempts need two events
+    // (reserve and result), plus one shared restart marker for all running work.
+    fn admission_slots(&self) -> usize {
+        let occupied = self.occupied();
+        let remaining = MAX_EVENTS.saturating_sub(self.journal.events.len() + occupied + 1);
+        (remaining / 2).min(self.journal.max_parallel.saturating_sub(occupied))
+    }
+
+    /// IDs that could be reserved next, bounded by execution and journal capacity.
     pub fn ready_to_reserve(&self) -> Vec<&str> {
-        if self.journal.events.len() >= MAX_EVENTS {
-            return Vec::new();
-        }
-        let slots = self.journal.max_parallel.saturating_sub(self.occupied());
+        let slots = self.admission_slots();
         self.journal
             .plan
             .iter()
@@ -239,6 +260,11 @@ impl Scheduler {
                         && !self.used_tokens.contains(&lease.token),
                     "关联令牌无效或已使用"
                 );
+                // Existing v1 histories may predate the admission rules.
+                ensure!(
+                    recovering || self.admission_slots() > 0,
+                    "调度日志剩余空间不足"
+                );
                 let state = &mut self.nodes[idx];
                 state.attempt = lease.attempt;
                 state.phase = Phase::Running(lease.clone());
@@ -262,9 +288,14 @@ impl Scheduler {
                     matches!(self.nodes[idx].phase, Phase::Failed),
                     "仅失败步骤可以显式重试"
                 );
+                ensure!(
+                    recovering || count + self.occupied() + 4 <= MAX_EVENTS,
+                    "调度日志不足以重试并记录结果"
+                );
                 self.nodes[idx].phase = Phase::Pending;
             }
             Change::Restarted => {
+                ensure!(recovering || self.has_running_lease(), "无需记录重复重启");
                 for state in &mut self.nodes {
                     if let Phase::Running(lease) = &state.phase {
                         state.phase = Phase::Unreconciled(lease.clone());
@@ -415,10 +446,9 @@ mod tests {
         assert_eq!(scheduler.checkpoint().unwrap(), before);
     }
 
-    #[test]
-    fn full_legacy_journal_restores_active_lease_once_without_authorizing_new_work() {
+    fn near_limit() -> Scheduler {
         let mut scheduler = diamond(2);
-        for attempt in 1..=(MAX_EVENTS as u32 / 3) {
+        for attempt in 1..(MAX_EVENTS as u32 / 3) {
             let lease = reserve(&mut scheduler, "seed", attempt);
             finish(&mut scheduler, lease, Outcome::Failed);
             apply(
@@ -428,7 +458,73 @@ mod tests {
                 },
             );
         }
-        let lease = reserve(&mut scheduler, "seed", MAX_EVENTS as u32 / 3 + 1);
+        scheduler
+    }
+
+    #[test]
+    fn admission_retains_space_for_restart_and_settlement() {
+        let mut scheduler = near_limit();
+        assert_eq!(scheduler.ready_to_reserve(), ["seed"]);
+        let lease = reserve(&mut scheduler, "seed", MAX_EVENTS as u32 / 3);
+        assert!(scheduler.ready_to_reserve().is_empty());
+        reject(
+            &mut scheduler,
+            Change::Reserve {
+                lease: Lease {
+                    node: "independent".into(),
+                    attempt: 1,
+                    token: "other".into(),
+                },
+            },
+        );
+        let mut restored = Scheduler::restore(&scheduler.checkpoint().unwrap()).unwrap();
+        reject(&mut restored, Change::Restarted);
+        apply(
+            &mut restored,
+            Change::ReconcileFinished {
+                lease,
+                outcome: Outcome::Failed,
+            },
+        );
+        reject(
+            &mut restored,
+            Change::Retry {
+                node: "seed".into(),
+            },
+        );
+        assert_eq!(restored.status("seed"), Some(Status::Failed));
+        assert!(restored.ready_to_reserve().is_empty());
+    }
+
+    #[test]
+    fn full_legacy_journal_restores_active_lease_once_without_authorizing_new_work() {
+        let mut scheduler = near_limit();
+        let previous = reserve(&mut scheduler, "seed", MAX_EVENTS as u32 / 3);
+        finish(&mut scheduler, previous, Outcome::Failed);
+        let lease = Lease {
+            node: "seed".into(),
+            attempt: MAX_EVENTS as u32 / 3 + 1,
+            token: "legacy".into(),
+        };
+        // Replay the two events an older writer could still append.
+        for change in [
+            Change::Retry {
+                node: "seed".into(),
+            },
+            Change::Reserve {
+                lease: lease.clone(),
+            },
+        ] {
+            scheduler
+                .apply_event(
+                    SchedulerEvent {
+                        seq: scheduler.next_seq(),
+                        change,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
         assert_eq!(scheduler.journal.events.len(), MAX_EVENTS);
         assert!(scheduler.ready_to_reserve().is_empty());
         reject(&mut scheduler, Change::Restarted);

@@ -1,9 +1,14 @@
 # Verify the same controls through Windows UI Automation when CDP is unavailable.
-param([int]$AppPid, [string]$ProfileDir)
+param([int]$AppPid, [string]$ProfileDir, [string]$Mission)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a hosted runner' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $AppPid
+$deadline = [datetime]::UtcNow.AddSeconds(30)
+while (!$process.MainWindowHandle -and [datetime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    $process.Refresh()
+}
 Write-Host "Vela window: $($process.MainWindowTitle), responding: $($process.Responding)"
 Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Select-Object Id, ProcessName
 $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
@@ -14,17 +19,29 @@ function Get-VelaElements {
 }
 
 function Invoke-VelaControl([string]$Label) {
-    $deadline = [datetime]::UtcNow.AddSeconds(10)
+    Write-Host "Looking for control: $Label"
+    $deadline = [datetime]::UtcNow.AddSeconds(15)
     do {
         foreach ($item in Get-VelaElements) {
-            if ($item.Current.Name -ne $Label) { continue }
+            if (!$item.Current.IsEnabled -or $item.Current.Name -ne $Label) { continue }
             $pattern = $null
-            if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-                $pattern.Invoke()
+            if ($item.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { continue }
+            if ($Label -eq '工作树' -and $item.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                if ($pattern.Current.ToggleState -eq 'Off') { $pattern.Toggle() }
                 return
             }
             if ($item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
                 $pattern.Select()
+                return
+            }
+            if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                try {
+                    $pattern.Invoke()
+                } catch {
+                    # UIA can lose the element as React removes it. Never replay a
+                    # click. Each caller must observe the expected next state.
+                    Write-Warning "UIA lost $Label during invoke: $_"
+                }
                 return
             }
         }
@@ -41,6 +58,57 @@ function Wait-VelaText([string]$Text, [bool]$Present) {
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $deadline)
     throw "Unexpected visibility of $Text"
+}
+
+if ($Mission) {
+    $tasks = @(Get-Content -Raw -LiteralPath $Mission | ConvertFrom-Json)
+    if ($tasks.Count -ne 3) { throw 'Expected three managed worktrees' }
+    $null = Wait-VelaText '新建会话' $true
+    $null = Wait-VelaText '待办收件箱' $true
+    Start-Sleep -Milliseconds 750
+    function Open-Worktree($Task) {
+        Write-Host "Opening $($Task.title)"
+        Invoke-VelaControl '待办收件箱'
+        $null = Wait-VelaText '当前环境中待处理' $true
+        Invoke-VelaControl '工作树'
+        $null = Wait-VelaText '显示已分配的端口' $true
+        $deadline = [datetime]::UtcNow.AddSeconds(12)
+        do {
+            foreach ($item in Get-VelaElements) {
+                $name = $item.Current.Name
+                if ($item.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                    $name.StartsWith($Task.title) -and $name.Contains($Task.path) -and
+                    $name.Contains("WEB_PORT $($Task.ports.WEB_PORT)")) {
+                    Invoke-VelaControl $name
+                    $null = Wait-VelaText '显示已分配的端口' $false
+                    return
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $deadline)
+        throw "No matching worktree and port for $($Task.title)"
+    }
+    foreach ($task in $tasks) {
+        Open-Worktree $task
+        $null = Wait-VelaText '消息草稿' $true
+        $edit = Get-VelaElements | Where-Object { $_.Current.Name -eq '消息草稿' } | Select-Object -First 1
+        $edit.SetFocus()
+        $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue("写文件 $($task.title)")
+        Invoke-VelaControl '发送'
+        $null = Wait-VelaText '需要你的批准' $true
+        Write-Host "Waiting for approval on $($task.title)"
+    }
+    $choices = @('允许一次','拒绝','停止')
+    foreach ($i in 2,0,1) {
+        Open-Worktree $tasks[$i]
+        $null = Wait-VelaText "写文件 $($tasks[$i].title)" $true
+        Invoke-VelaControl $choices[$i]
+        $null = Wait-VelaText '需要你的批准' $false
+        $null = Wait-VelaText '休眠' $true
+        Invoke-VelaControl '休眠'
+        $null = Wait-VelaText '唤醒' $true
+    }
+    exit 0
 }
 
 Invoke-VelaControl '设置'

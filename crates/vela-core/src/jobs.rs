@@ -102,13 +102,41 @@ pub(crate) fn run(
 }
 
 pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
+    verify_attempt(core, key, tier, crate::id(), None).map(drop)
+}
+
+pub(crate) fn verify_attempt(
+    core: Arc<Core>,
+    key: String,
+    tier: String,
+    run_id: String,
+    batch: Option<(&str, &str)>,
+) -> Result<bool> {
     let guard = core.workspace_lock()?;
     let task = core.task(&key)?;
     ensure!(task.slot.is_some(), "请先唤醒任务");
     if task.managed {
         core.check_worktree(&task)?;
     }
-    let mut config = core.trusted_config(&task.repo)?;
+    if let Some((repo, _)) = batch {
+        ensure!(task.managed && task.repo == repo, "工作树归属已变化");
+
+        ensure!(!task.terminal_open, "请先关闭任务终端");
+    }
+    let load_config = || -> Result<workspace::Config> {
+        if let Some((repo, expected)) = batch {
+            let entry = core.repo(repo)?;
+            let (config, hash) = workspace::load(&entry.root)?;
+            ensure!(
+                entry.trusted.as_deref() == Some(expected) && hash == expected,
+                "批次配置已变化"
+            );
+            Ok(config)
+        } else {
+            core.trusted_config(&task.repo)
+        }
+    };
+    let mut config = load_config()?;
     let mut steps = config.verify.remove(&tier).context("未配置验收步骤")?;
     ensure!(!steps.is_empty(), "未配置验收步骤");
     let changed = if steps.iter().any(|step| !step.when.is_empty()) {
@@ -137,12 +165,12 @@ pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
     steps.extend(post);
     let (cancel, cancelled) = mpsc::channel();
     let (_done, stopped) = mpsc::channel();
-    let run_id = crate::id();
     core.start_locked(&key, Box::new(Cancel(cancel, stopped)), run_id.clone())?;
     let result = (|| -> Result<bool> {
         core.state(&key, "VERIFYING", "开始验收")?;
         drop(guard);
         let mut passed = true;
+        let mut checked = false;
         for (index, step) in steps.iter().enumerate() {
             if cancelled.try_recv().is_ok() {
                 return Ok(false);
@@ -194,7 +222,7 @@ pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
                     );
                     core.state(&key, "VERIFYING", "钩子审批通过")?;
                 }
-                let latest = core.trusted_config(&task.repo)?;
+                let latest = load_config()?;
                 ensure!(latest.hooks == config.hooks, "钩子已变更，停止本轮验收");
                 ensure!(
                     core.active()?
@@ -235,6 +263,7 @@ pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
                     if status == "cancelled" {
                         return Ok(false);
                     }
+                    checked |= !is_hook && status == "passed";
                     if status != "passed" && !step.optional {
                         passed = false;
                     }
@@ -244,6 +273,9 @@ pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
                     return Err(error);
                 }
             }
+        }
+        if batch.is_some() && passed && !checked {
+            anyhow::bail!("没有实际通过的验收步骤");
         }
         Ok(passed)
     })();
@@ -255,8 +287,10 @@ pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
         } else {
             core.state(&key, "NEEDS_YOU", "验收失败")?;
         }
+    } else {
+        return result.map(|_| false);
     }
-    result.map(|_| ())
+    result
 }
 
 fn step_command(
