@@ -107,6 +107,7 @@ async function main() {
     let changeInlineFixture = false;
     let terminalFrame = 0;
     let useLegacyTerminal = false;
+    let batch = null;
     let createAttempts = 0;
     let failNextCreate = false;
     const slowOldEvidence = Promise.withResolvers();
@@ -125,6 +126,19 @@ async function main() {
       calls.push([cmd, args]);
       switch (cmd) {
         case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
+        case 'vela_verification_batch': {
+          const action = args.action;
+          if (action.kind === 'read') return batch;
+          if (action.kind === 'start') {
+            assert.equal(action.parallel, 2);
+            assert.deepEqual(action.nodes.map(n => [n.id, n.dependsOn]), [['batch-a', []], ['batch-b', ['batch-a']]]);
+            batch = {runId:'run',revision:3,phase:'settled',steps:[['batch-a','failed'],['batch-b','blocked']]};
+          } else {
+            assert.deepEqual(action, {kind:'retry',run:'run',revision:3,node:'batch-a'});
+            batch = {runId:'run',revision:8,phase:'settled',steps:[['batch-a','succeeded'],['batch-b','succeeded']]};
+          }
+          return batch;
+        }
         case 'vela_repositories': return repos;
         case 'vela_tasks': {
           if (rejectTaskList) throw new Error('fixture: task list unavailable');
@@ -1164,6 +1178,23 @@ async function main() {
       rejectTaskList = false;
       activeEnvironment = '';
       await page.evaluate(() => window.velaRefreshFixture());
+      const previousTasks = liveTasks;
+      liveTasks = [...liveTasks, ...['a','b'].map((name,slot) =>
+        ({...task('batch-' + name, 'a', 'READY_FOR_REVIEW', 'batch/' + name, 'Batch ' + name), slot}))];
+      await openInbox();
+      await inbox.getByRole('button',{name:'批量验收', exact:true}).click();
+      await inbox.getByRole('checkbox',{name:/Batch a/}).check();
+      await inbox.getByRole('checkbox',{name:/Batch b/}).check();
+      await inbox.getByLabel('Batch b 的前置任务').selectOption('batch-a');
+      assert.equal(batch, null);
+      await inbox.getByRole('button',{name:'开始验收'}).click();
+      await inbox.getByText('已阻塞',{exact:true}).waitFor();
+      await inbox.getByRole('button',{name:'重试',exact:true}).click();
+      await inbox.getByText('通过',{exact:true}).nth(1).waitFor();
+      await inbox.getByRole('button',{name:'关闭',exact:true}).click();
+      liveTasks = previousTasks;
+      await page.evaluate(() => window.velaRefreshFixture());
+      console.log('PASS managed batch starts explicitly with dependencies and retries the exact failed step');
       const divider = page.getByRole('separator',{name:'审查区宽度',exact:true});
       const width = async () => Number(await divider.getAttribute('aria-valuenow'));
       const reviewTab = page.getByRole('tab',{name:'终端',exact:true});

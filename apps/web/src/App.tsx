@@ -562,6 +562,7 @@ export default function App() {
 
       <TaskInbox
         open={inboxOpen}
+        local={!!env && !env.environment && !env.disconnected}
         onOpenChange={setInboxOpen}
         tasks={tasks}
         repos={repos}

@@ -5,7 +5,7 @@
 //! Lease tokens are unique only within this journal. A production adapter would also need a
 //! persisted run namespace, transactional writes, and trustworthy receipts for external effects.
 use crate::task_graph::{preview_task_graph, TaskGraphNode};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -155,6 +155,31 @@ impl Scheduler {
     /// If reservations were active, the resulting journal includes a restart boundary;
     /// a future adapter must persist it before accepting additional work.
     pub fn restore(bytes: &[u8]) -> Result<Self> {
+        let mut restored = Self::read_checkpoint(bytes)?;
+        if restored.has_running_lease() {
+            restored.apply_event(
+                SchedulerEvent {
+                    seq: restored.next_seq(),
+                    change: Change::Restarted,
+                },
+                true,
+            )?;
+        }
+        Ok(restored)
+    }
+
+    pub(crate) fn plan(&self) -> &[TaskGraphNode] {
+        &self.journal.plan
+    }
+
+    pub(crate) fn next_attempt(&self, node: &str) -> Result<u32> {
+        self.nodes[self.node(node)?]
+            .attempt
+            .checked_add(1)
+            .context("尝试编号超限")
+    }
+
+    pub(crate) fn read_checkpoint(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= MAX_JOURNAL_BYTES, "调度日志超出大小上限");
         let journal: Journal = serde_json::from_slice(bytes)?;
         ensure!(
@@ -170,15 +195,6 @@ impl Scheduler {
             // Durable history is canonical, unlike transient delivery which may duplicate.
             ensure!(event.seq == restored.next_seq(), "持久日志事件顺序无效");
             restored.apply_event(event, true)?;
-        }
-        if restored.has_running_lease() {
-            restored.apply_event(
-                SchedulerEvent {
-                    seq: restored.next_seq(),
-                    change: Change::Restarted,
-                },
-                true,
-            )?;
         }
         Ok(restored)
     }

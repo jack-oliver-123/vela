@@ -1,3 +1,4 @@
+import { VerificationBatch } from './VerificationBatch';
 import { ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { stateLabels } from '../lib/taskStateLabels';
@@ -23,9 +24,10 @@ const labels: Record<InboxKind, string> = {
 };
 
 export function TaskInbox({
-  open, onOpenChange, tasks, repos, status, scope, revision, onNavigate, onRetry,
+  open, onOpenChange, tasks, repos, status, scope, revision, onNavigate, onRetry, local,
 }: {
   open: boolean;
+  local: boolean;
   onOpenChange: (open: boolean) => void;
   tasks: Task[];
   repos: Repository[];
@@ -35,7 +37,9 @@ export function TaskInbox({
   onNavigate: (taskId: string, destination: InboxDestination) => void;
   onRetry: () => void;
 }) {
-  const [worktrees, setWorktrees] = useState(false);
+  const [view, setView] = useState<'pending' | 'trees' | 'batch'>('pending');
+  const worktrees = view === 'trees';
+  const batch = local && view === 'batch';
   const managed = tasks.filter(task => task.managed);
   const [snapshot, setSnapshot] = useState<DetailSnapshot | null>(null);
   const cache = useRef({ scope: '', byId: new Map<string, InboxEventState>() });
@@ -83,7 +87,7 @@ export function TaskInbox({
       <DialogContent
         className="w-[min(92vw,520px)]"
         onOpenAutoFocus={() => {
-          setWorktrees(false);
+          setView('pending');
           trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
           navigated.current = false;
         }}
@@ -97,12 +101,14 @@ export function TaskInbox({
       >
         <DialogHeader>
           <DialogTitle>待办收件箱</DialogTitle>
-          <DialogDescription>{worktrees ? '显示已分配的端口，不代表服务正在运行。' : '当前环境中待处理或待审查的会话。'}</DialogDescription>
+          <DialogDescription>{batch ? '本地工作树的快速验收。' : worktrees ? '显示已分配的端口，不代表服务正在运行。' : '当前环境中待处理或待审查的会话。'}</DialogDescription>
           <div className="flex gap-1 pt-1">
-            <Button size="sm" variant={worktrees ? 'ghost' : 'secondary'} aria-pressed={!worktrees}
-              onClick={() => setWorktrees(false)}>待办</Button>
+            <Button size="sm" variant={worktrees || batch ? 'ghost' : 'secondary'} aria-pressed={!worktrees && !batch}
+              onClick={() => setView('pending')}>待办</Button>
             <Button size="sm" variant={worktrees ? 'secondary' : 'ghost'} aria-pressed={worktrees}
-              onClick={() => setWorktrees(true)}>工作树</Button>
+              onClick={() => setView('trees')}>工作树</Button>
+            {local && <Button size="sm" variant={batch ? 'secondary' : 'ghost'} aria-pressed={batch}
+              onClick={() => setView('batch')}>批量验收</Button>}
           </div>
         </DialogHeader>
         {status === 'loading' ? (
@@ -112,6 +118,9 @@ export function TaskInbox({
             <span>暂时无法读取待办。</span>
             <Button variant="secondary" size="sm" onClick={onRetry}>重试</Button>
           </div>
+        ) : batch ? (
+          <VerificationBatch key={scope} tasks={managed} repos={repos} revision={revision}
+            navigate={id => { navigated.current = true; onNavigate(id, 'conversation'); }} />
         ) : worktrees ? (
           <ul className="scrollbar-thin max-h-[60vh] min-h-0 overflow-auto">
             {!managed.length && <li className="py-4 text-sm text-muted-foreground">当前没有受管工作树。</li>}

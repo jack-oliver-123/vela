@@ -140,3 +140,13 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   estimated_cost_usd  REAL NOT NULL DEFAULT 0,
   created_at          INTEGER NOT NULL
 );
+
+-- Only the latest batch is actionable. Per-task attempt events retain history.
+CREATE TABLE IF NOT EXISTS verification_batch (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  run_id TEXT NOT NULL,
+  repo_id TEXT NOT NULL,
+  config_hash TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('running','settled','interrupted')),
+  journal BLOB NOT NULL
+);

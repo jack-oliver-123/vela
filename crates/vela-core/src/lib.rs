@@ -22,6 +22,7 @@ pub mod task_graph;
 mod terminal;
 #[cfg(any(windows, test))]
 mod terminal_frame;
+pub mod verification_batch;
 #[cfg(target_os = "linux")]
 use linux as terminal;
 #[cfg(windows)]
@@ -242,6 +243,7 @@ pub struct Core {
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
+    verification_batch: Mutex<()>,
 }
 
 fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
@@ -324,11 +326,16 @@ impl Core {
             terminals: Mutex::default(),
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
+            verification_batch: Mutex::new(()),
         });
         core.recover_archives()?;
         let mut db = core.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM session_grants", [])?;
+        tx.execute(
+            "UPDATE verification_batch SET phase='interrupted' WHERE phase='running'",
+            [],
+        )?;
         let interrupted = tx
             .prepare("SELECT id,engine_id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
