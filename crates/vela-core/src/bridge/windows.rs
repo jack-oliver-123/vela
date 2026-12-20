@@ -90,14 +90,7 @@ fn missing_core(code: Option<i32>, stderr: &[u8], custom: bool) -> bool {
         && String::from_utf8_lossy(stderr).contains("./.local/bin/vela-wsl")
 }
 
-const INSTALL: &str = r#"set -eu
-dir="$HOME/.local/bin"
-mkdir -p "$dir"
-tmp=$(mktemp "$dir/.vela-wsl.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
-install -m755 ./vela-wsl "$tmp"
-ln -T "$tmp" "$dir/vela-wsl"
-"#;
+const INSTALL: &str = include_str!("install-wsl-core.sh");
 
 pub fn install_core(distro: &str) -> Result<()> {
     ensure!(
