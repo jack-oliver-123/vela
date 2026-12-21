@@ -210,8 +210,7 @@ fn percent_decode(value: &str) -> Result<String> {
 /// `.git/config` where a poisoned build script could read them.
 fn check_release_workflow() -> Result<()> {
     let path = workspace_root()?.join(".github/workflows/release.yml");
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))?;
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     check_release_workflow_text(&text)
 }
 
@@ -260,9 +259,7 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
                 bail!("release.yml publish job must not run build tooling");
             }
         } else if body.iter().any(|line| {
-            line.contains("GH_TOKEN")
-                || line.contains("github.token")
-                || line.contains("secrets.")
+            line.contains("GH_TOKEN") || line.contains("github.token") || line.contains("secrets.")
         }) {
             bail!("release.yml job {name} must not receive a GitHub token");
         }
