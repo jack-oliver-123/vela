@@ -5,6 +5,7 @@ import { api } from './lib/api';
 import { launchSession } from './lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from './lib/configPreview';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, type RefreshOutcome } from './lib/operationSync';
+import { OperationGate } from './lib/operationFlight';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { retainedTaskSelection } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
@@ -62,6 +63,9 @@ export default function App() {
   const [error, setError] = useState('');
   const [syncError, setSyncError] = useState('');
   const [busy, setBusy] = useState(false);
+  // 同步防重入门：busy state 的禁用要等重渲染，连点时以此为准（issue #90）。
+  const [operationGate] = useState(() => new OperationGate());
+  const [lockedApprovals, setLockedApprovals] = useState<ReadonlySet<string>>(new Set());
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const lifecycleFlight = useRef(false);
   const [lifecycleError, setLifecycleError] = useState<{key: string; text: string; refresh: boolean} | null>(null);
@@ -265,7 +269,7 @@ export default function App() {
 
   async function changeLifecycle(action: 'sleep' | 'wake' | 'refresh') {
     const key = inlineReviewScope;
-    if (!key || !selectedTask || busy || lifecycleFlight.current) return;
+    if (!key || !selectedTask || operationGate.busy || lifecycleFlight.current) return;
     if (action === 'refresh') {
       if (!currentLifecycleError?.refresh) return;
     } else if (!lifecycleAvailable) {
@@ -305,8 +309,12 @@ export default function App() {
     return true;
   };
 
+  // 单飞：已有操作（或休眠/唤醒）在飞时并发调用直接被拒绝并返回 false，
+  // 不排队、不重发；只有占用通道的操作才能在 finally 清掉 busy，
+  // 不会出现先结束者提前解锁、另一操作仍在飞的情况（issue #90）。
   const run = useCallback(
     async (action: () => Promise<void>, after?: () => void) => {
+      if (lifecycleFlight.current || !operationGate.tryBegin()) return false;
       setBusy(true);
       try {
         const outcome = await runOperationThenRefresh(action, after, () => refreshAll(false));
@@ -322,14 +330,15 @@ export default function App() {
         // 此后再出现的提示属于更新的操作，旧请求的完成事件不得清掉它。
         return true;
       } finally {
+        operationGate.end();
         setBusy(false);
       }
     },
-    [refreshAll],
+    [operationGate, refreshAll],
   );
 
   const retrySyncRefresh = useCallback(async () => {
-    if (busy) return;
+    if (lifecycleFlight.current || !operationGate.tryBegin()) return;
     setBusy(true);
     try {
       const outcome = await retryRefreshOnly(() => refreshAll(false));
@@ -340,9 +349,28 @@ export default function App() {
       }
       // superseded：保留提示，更新请求的成功刷新会清除它。
     } finally {
+      operationGate.end();
       setBusy(false);
     }
-  }, [busy, refreshAll]);
+  }, [operationGate, refreshAll]);
+
+  // 审批决定发出即锁定该 request：成功后即使刷新未确认、旧卡仍在，
+  // 也不得再发第二次决定；失败或调用被拒（返回 false）时解锁允许重试。
+  const lockApproval = useCallback((request: string) => {
+    if (!operationGate.tryLockApproval(request)) return false;
+    setLockedApprovals(operationGate.lockedApprovalRequests());
+    return true;
+  }, [operationGate]);
+  const unlockApproval = useCallback((request: string) => {
+    operationGate.unlockApproval(request);
+    setLockedApprovals(operationGate.lockedApprovalRequests());
+  }, [operationGate]);
+  const decideApproval = useCallback((request: string, choice: string) => {
+    if (!lockApproval(request)) return;
+    void run(() => api.decide(request, choice)).then((sent) => {
+      if (!sent) unlockApproval(request);
+    });
+  }, [lockApproval, run, unlockApproval]);
 
   const register = (path: string) =>
     run(async () => {
@@ -487,7 +515,8 @@ export default function App() {
               key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
-              busy={busy}
+              busy={busy || lifecycleBusy}
+              approvalLocked={!!transcript.approval && lockedApprovals.has(transcript.approval.request)}
               reviewOpen={reviewOpen}
               text={composer.text}
               draftAvailable={draftAvailable}
@@ -497,7 +526,11 @@ export default function App() {
               approvalReply={!!composer.approvalReply}
               onChangeText={(text, reply) => composeKey ? sessionDrafts.set(composeKey, text, reply) : 0}
               onApprovalText={(turn, request, text) => {
-                if (!composeKey || busy) return;
+                if (!composeKey || busy || lifecycleBusy) return;
+                if (lockedApprovals.has(request)) {
+                  setError('审批已失效');
+                  return;
+                }
                 const current = sessionDrafts.read(composeKey);
                 const snapshot = transcriptRef.current;
                 const card = snapshot?.state.approval;
@@ -508,10 +541,16 @@ export default function App() {
                   setError('审批已失效');
                   return;
                 }
+                if (!lockApproval(request)) {
+                  setError('审批已失效');
+                  return;
+                }
                 void run(
                   () => api.decideBuiltinChat(selectedTask.id, turn, request, text),
                   () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
-                );
+                ).then((sent) => {
+                  if (!sent) unlockApproval(request);
+                });
               }}
               onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
               onUndoReview={() => { if (composeKey && draftAvailable) sessionDrafts.undoReview(composeKey); }}
@@ -544,9 +583,7 @@ export default function App() {
                   () => navigateSession(null),
                 )
               }
-              onDecide={(request, choice) =>
-                run(() => api.decide(request, choice))
-              }
+              onDecide={decideApproval}
               onToggleReview={() => setReviewOpen((value) => !value)}
             />
           </div>}
