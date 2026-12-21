@@ -1,6 +1,6 @@
 ## Why
 
-左侧自研 AgentHarness（`vela-builtin`）的工具面已经从 4 个文件工具长到 10 个常驻工具（4 个文件工具 + 1007 轨道 I 的 6 个 `vela_*`），受信任仓库还会条件追加 `mcp_call`，共 11 个。但声明与分发仍是两处维护：`tools()` / `tools_for()` 硬编码声明清单，`Turn::tool` 再用 `match` 按名字分发，新增工具漏改一处就会出现「模型看得见却调不动」或「能调却没声明」。同时每个工具没有结构化的风险与范围标记，1010 的权限系统无从下手；内置命令只有 `/status` `/compact` `/mcp` 三个 if-else 分支，`/skills` `/hooks` `/agents` `/memory` 无处查询各自状态；`tool.result` 虽有 `durationMs`，但结果是否被截断不可见、耗时也没有分位数汇总。按 [ROADMAP.md](../../../ROADMAP.md) 与 [docs/roadmap/v0.1.1009.md](../../../docs/roadmap/v0.1.1009.md)，`v0.1.1009` 把工具系统收口为**可注册、可描述、可观测**的一套框架，为 1010–1014 铺结构化输入。
+左侧自研 AgentHarness（`vela-builtin`）的工具面已经从 4 个文件工具长到 10 个常驻工具（4 个文件工具 + 1007 轨道 I 的 6 个 `vela_*`），受信任仓库还会条件追加 `mcp_call`，共 11 个。但声明与分发仍是两处维护：`tools()` / `tools_for()` 硬编码声明清单，`Turn::tool` 再用 `match` 按名字分发，新增工具漏改一处就会出现「模型看得见却调不动」或「能调却没声明」。同时每个工具没有结构化的风险与范围标记，1010 的权限系统无从下手；内置命令只有 `/status` `/compact` `/mcp` 三个 if-else 分支，`/skills` `/hooks` `/agents` `/memory` 无处查询各自状态；`tool.result` 虽有 `durationMs`，但结果是否被截断不可见、耗时也没有分位数汇总。按 [ROADMAP.md](../../../../ROADMAP.md) 与 [docs/roadmap/v0.1.1009.md](../../../../docs/roadmap/v0.1.1009.md)，`v0.1.1009` 把工具系统收口为**可注册、可描述、可观测**的一套框架，为 1010–1014 铺结构化输入。
 
 ## What Changes
 
