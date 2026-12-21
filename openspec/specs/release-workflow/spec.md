@@ -29,11 +29,20 @@
 - **WHEN** 构建 job 中被投毒的依赖或构建脚本读取 `.git/config`
 - **THEN** 其中不存在持久化的 GitHub token
 
+### Requirement: 所有标签统一空 profile 烟雾
+
+发布工作流对打包产物的烟雾 SHALL 对所有标签走同一条空 profile 断言（`xtask smoke-native-preview`：隔离 `VELA_HOME` 下运行 `vela-native.exe doctor`，断言空 profile 的预期失败行与退出码 1，且不初始化用户 profile），MUST NOT 按标签名分支，也 MUST NOT 在全新 runner 上裸跑 `vela-native.exe doctor` 并要求退出码 0——空 profile 下 ACP/MCP/登录检查必然失败，裸跑会使非 native-preview 标签（含正式版）在打包完成后必挂、无法发布。
+
+#### Scenario: 正式版标签发布
+
+- **WHEN** 推送不带 `native-preview` 的正式版标签触发发布工作流
+- **THEN** 打包产物与 preview 标签走同一空 profile 烟雾断言，通过后继续上传与发布，不因空 profile 的预期检查失败而中断
+
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
-- **WHEN** 有人把顶层权限改回 `contents: write` 或去掉某处 `persist-credentials: false`
+- **WHEN** 有人把顶层权限改回 `contents: write`、去掉某处 `persist-credentials: false`，或把烟雾改回按标签分支/裸跑 doctor
 - **THEN** CI 的 release workflow permissions 检查失败
