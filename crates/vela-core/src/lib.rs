@@ -187,18 +187,18 @@ pub enum PromptDispatchResult {
 }
 
 impl Approval {
-    fn request(&self, db: &Connection) -> Result<()> {
+    fn request(&self, db: &Connection, kernel: Option<(&str, &str)>) -> Result<()> {
         let options = if self.session {
             vec!["allow_once", "allow_session", "deny"]
         } else {
             vec!["allow_once", "deny"]
         };
-        append(
-            db,
-            &self.task,
-            "permission.request",
-            json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options}),
-        )?;
+        let mut data = json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options});
+        if let Some((turn, call)) = kernel {
+            data["turnId"] = json!(turn);
+            data["callId"] = json!(call);
+        }
+        append(db, &self.task, "permission.request", data)?;
         transition(db, &self.task, "NEEDS_YOU", "等待批准")
     }
 }
@@ -206,6 +206,15 @@ impl Approval {
 struct Pending {
     info: Approval,
     reply: oneshot::Sender<String>,
+    kernel_call: Option<String>,
+    requested_at: std::time::Instant,
+}
+
+#[derive(Clone, Copy)]
+enum DecisionSource<'a> {
+    Gui,
+    BuiltinChat { task: &'a str, turn: &'a str },
+    Timeout { task: &'a str, turn: &'a str },
 }
 
 #[derive(Default)]
@@ -1333,8 +1342,20 @@ impl Core {
                 &tx,
                 task,
                 "permission.decision",
-                json!({"reqId":pending.info.request,"decision":"deny","decidedBy":"user","note":reason}),
+                json!({"reqId":pending.info.request,"decision":"deny","decidedBy":"user","note":reason,"rule":pending.info.rule,"reason":reason}),
             )?;
+            if let Some(call) = &pending.kernel_call {
+                append(
+                    &tx,
+                    task,
+                    "tool.result",
+                    json!({
+                        "turnId":entry_turn, "callId":call, "status":"failed",
+                        "durationMs":pending.requested_at.elapsed().as_millis() as u64,
+                        "outputPreview":reason, "truncated":false, "previewTruncated":false
+                    }),
+                )?;
+            }
         }
         entry.queued.settle(&tx, task, reason)?;
         if engine == kernel::ENGINE_ID {
@@ -1424,6 +1445,17 @@ impl Core {
         request: &str,
         target: &str,
     ) -> Result<oneshot::Receiver<String>> {
+        self.request_approval_inner(task, turn, request, target, None)
+    }
+
+    fn request_approval_inner(
+        &self,
+        task: &str,
+        turn: Option<&str>,
+        request: &str,
+        target: &str,
+        kernel_call: Option<&str>,
+    ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
             "审批目标无效"
@@ -1487,15 +1519,40 @@ impl Core {
                 rule,
                 reason,
             };
-            info.request(&tx)?;
+            info.request(&tx, turn.zip(kernel_call))?;
             tx.commit()?;
-            entry.pending = Some(Pending { info, reply });
+            entry.pending = Some(Pending {
+                info,
+                reply,
+                kernel_call: kernel_call.map(str::to_owned),
+                requested_at: std::time::Instant::now(),
+            });
         }
         self.changed();
         Ok(answer)
     }
 
     pub fn decide(&self, request: &str, choice: &str) -> Result<()> {
+        self.decide_from(request, choice, DecisionSource::Gui)
+    }
+
+    pub fn decide_builtin_chat(
+        &self,
+        task: &str,
+        turn: &str,
+        request: &str,
+        text: &str,
+    ) -> Result<()> {
+        let choice = match text.trim() {
+            "允许这一次" => "allow_once",
+            "会话允许" => "allow_session",
+            "拒绝" => "deny",
+            _ => bail!("无效审批指令"),
+        };
+        self.decide_from(request, choice, DecisionSource::BuiltinChat { task, turn })
+    }
+
+    fn decide_from(&self, request: &str, choice: &str, source: DecisionSource<'_>) -> Result<()> {
         ensure!(
             matches!(choice, "allow_once" | "allow_session" | "deny"),
             "无效审批选项"
@@ -1503,18 +1560,47 @@ impl Core {
         let mut choice = choice;
         let pending = {
             let mut active = self.active()?;
-            let (task, entry) = active
-                .iter_mut()
-                .find(|(_, entry)| {
-                    entry
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.info.request == request)
-                })
-                .context("审批已失效")?;
+            let Some((task, entry)) = active.iter_mut().find(|(_, entry)| {
+                entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.info.request == request)
+            }) else {
+                if matches!(source, DecisionSource::Timeout { .. }) {
+                    // A click or cancellation already consumed this request.
+                    return Ok(());
+                }
+                bail!("审批已失效");
+            };
+            let pending = entry.pending.as_ref().context("审批已失效")?;
+            if let DecisionSource::BuiltinChat {
+                task: expected,
+                turn,
+            }
+            | DecisionSource::Timeout {
+                task: expected,
+                turn,
+            } = source
+            {
+                ensure!(
+                    task == expected
+                        && entry.turn == turn
+                        && entry.idle_state.is_none()
+                        && pending.kernel_call.is_some(),
+                    "审批已失效"
+                );
+            }
+            let decided_by = match source {
+                DecisionSource::Gui => "user",
+                DecisionSource::BuiltinChat { .. } => "builtin_harness_user",
+                DecisionSource::Timeout { .. } => {
+                    ensure!(choice == "deny", "无效审批选项");
+                    "timeout"
+                }
+            };
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let info = &entry.pending.as_ref().context("审批已失效")?.info;
+            let info = &pending.info;
             let policy = matching_policy(&tx, &info.target)?;
             if let Some((rule, _, reason)) = policy
                 .as_ref()
@@ -1545,12 +1631,16 @@ impl Core {
                         json!({"sessionId":format!("session-{task}"),"target":info.target}),
                     )?;
                 }
-                append(
-                    &tx,
-                    task,
-                    "permission.decision",
-                    json!({"reqId":request,"decision":choice,"decidedBy":"user"}),
-                )?;
+                let mut data = json!({"reqId":request,"decision":choice,"decidedBy":decided_by});
+                if choice == "deny" {
+                    data["rule"] = json!(info.rule);
+                    data["reason"] = json!(if matches!(source, DecisionSource::Timeout { .. }) {
+                        "审批超时"
+                    } else {
+                        "用户拒绝"
+                    });
+                }
+                append(&tx, task, "permission.decision", data)?;
             }
             let remove = match entry.idle_state.as_deref() {
                 Some(previous) if choice == "deny" => {
@@ -1665,7 +1755,7 @@ impl Core {
             reason: reason.clone(),
             session,
         };
-        info.request(&tx)?;
+        info.request(&tx, None)?;
         let (reply, mut answer) = oneshot::channel();
         let core = Arc::downgrade(self);
         let key = task.to_owned();
@@ -1699,7 +1789,12 @@ impl Core {
             Active {
                 turn: req_id.clone(),
                 idle_state: Some(idle_state),
-                pending: Some(Pending { info, reply }),
+                pending: Some(Pending {
+                    info,
+                    reply,
+                    kernel_call: None,
+                    requested_at: std::time::Instant::now(),
+                }),
                 ..Default::default()
             },
         );
@@ -3185,6 +3280,225 @@ verify:
     }
 
     #[test]
+    #[ignore = "requires isolated Windows desktop and release WebView2"]
+    fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
+        ensure!(std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        let (hash, _) = core.preview(&repo_id)?;
+        core.trust(&repo_id, &hash)?;
+        let deny = core.set_policy("kernel:vela_create:%禁止创建%", "Deny", "禁止建任务")?;
+        let policies_before = core.policies()?;
+        let actor = core.create_with_engine(&repo_id, "审批验收", true, Some(kernel::ENGINE_ID))?;
+        let other =
+            core.create_with_engine(&repo_id, "跨任务目标", true, Some(kernel::ENGINE_ID))?;
+        core.state(&actor, "READY_FOR_REVIEW", "准备审批验收")?;
+        core.state(&other, "READY_FOR_REVIEW", "准备跨任务读取")?;
+        let actor_path = core.task(&actor)?.path;
+        drop(core);
+        let evidence = std::env::var_os("VELA_APPROVAL_EVIDENCE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.path().join("evidence"));
+        fs::create_dir_all(&evidence)?;
+        let desktop = workspace::desktop()?;
+        let mut app = Command::new(&desktop)
+            .env("VELA_HOME", home.path())
+            .env("WEBVIEW2_USER_DATA_FOLDER", home.path().join("webview"))
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--force-renderer-accessibility --disable-gpu",
+            )
+            .env(kernel::MODEL_COMMAND_ENV, &desktop)
+            .env(kernel::MODEL_ARGS_ENV, r#"["--model-fixture","中文 参数"]"#)
+            .spawn()?;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/test-webview-accessibility.ps1");
+        let pwsh_available = Command::new("pwsh")
+            .args(["-NoProfile", "-Command", "exit 0"])
+            .status()
+            .is_ok();
+        let script_dir = if pwsh_available {
+            None
+        } else {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("uia.ps1");
+            fs::write(&path, format!("\u{feff}{}", fs::read_to_string(&script)?))?;
+            Some((dir, path))
+        };
+        let mut command = if let Some((_, path)) = &script_dir {
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(path);
+            command
+        } else {
+            let mut command = Command::new("pwsh");
+            command.args(["-NoProfile", "-File"]).arg(&script);
+            command
+        };
+        let result = command
+            .arg("-AppPid")
+            .arg(app.id().to_string())
+            .arg("-ApprovalTask")
+            .arg("审批验收")
+            .arg("-OtherTask")
+            .arg(&other)
+            .arg("-EvidenceDir")
+            .arg(&evidence)
+            .status();
+        app.kill()?;
+        app.wait()?;
+        ensure!(
+            result?.success(),
+            "Windows desktop approval acceptance failed"
+        );
+        let core = Core::open(home.path().into())?;
+        let events = core.events(&actor, 0)?;
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "tool.call")
+            .collect();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .collect();
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "permission.request")
+            .collect();
+        let decisions: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "permission.decision")
+            .collect();
+        ensure!(
+            calls.len() == 5 && results.len() == 5,
+            "工具调用与结果未成对"
+        );
+        ensure!(
+            requests.len() == 4 && decisions.len() == 5,
+            "审批请求或裁决数量不符"
+        );
+        for call in &calls {
+            let call_id = call.data["callId"].as_str().context("缺少调用编号")?;
+            ensure!(call.data["turnId"].is_string());
+            ensure!(results
+                .iter()
+                .any(|result| result.data["callId"] == call_id));
+        }
+        for request in &requests {
+            let req_id = request.data["reqId"].as_str().context("缺少审批编号")?;
+            let call_id = request.data["callId"]
+                .as_str()
+                .context("审批缺少调用编号")?;
+            ensure!(req_id == format!("kernel-{call_id}"));
+            ensure!(request.data["turnId"].is_string());
+            ensure!(decisions
+                .iter()
+                .any(|decision| decision.data["reqId"] == req_id));
+        }
+        let targets: Vec<&str> = requests
+            .iter()
+            .filter_map(|request| request.data["target"].as_str())
+            .collect();
+        ensure!(targets.contains(&"kernel:write_file:approval.txt"));
+        ensure!(targets.contains(&"kernel:write_file:approval-denied.txt"));
+        ensure!(targets.iter().any(|target| {
+            target.starts_with("kernel:vela_create:") && target.contains("审批创建任务")
+        }));
+        let cross_target = format!("kernel:vela_task:task:{other}");
+        ensure!(targets.contains(&cross_target.as_str()));
+        ensure!(
+            decisions
+                .iter()
+                .filter(
+                    |decision| decision.data["decidedBy"] == "builtin_harness_user"
+                        && decision.data["decision"] == "allow_once"
+                )
+                .count()
+                == 3
+        );
+        let user_deny = decisions
+            .iter()
+            .find(|decision| decision.data["decidedBy"] == "user")
+            .context("缺少按钮拒绝裁决")?;
+        ensure!(user_deny.data["decision"] == "deny");
+        ensure!(user_deny.data["rule"] == "NATIVE_APPROVAL");
+        ensure!(user_deny.data["reason"] == "用户拒绝");
+        let policy_deny = decisions
+            .iter()
+            .find(|decision| decision.data["decidedBy"] == "operator_policy")
+            .context("缺少规则拒绝裁决")?;
+        ensure!(policy_deny.data["decision"] == "deny");
+        ensure!(policy_deny.data["rule"] == deny);
+        ensure!(policy_deny.data["reason"] == "禁止建任务");
+        let denied_results: Vec<_> = results
+            .iter()
+            .filter(|result| result.data["status"] == "failed")
+            .collect();
+        ensure!(denied_results.len() == 2);
+        let rule_message = format!("审批拒绝：{deny} · 禁止建任务");
+        ensure!(denied_results
+            .iter()
+            .any(|result| result.data["outputPreview"] == rule_message));
+        ensure!(denied_results
+            .iter()
+            .any(|result| result.data["outputPreview"] == "审批拒绝：NATIVE_APPROVAL · 用户拒绝"));
+        ensure!(events.iter().any(|event| {
+            event.kind == "kernel.interrupt"
+                && event.data["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("禁止建任务"))
+        }));
+        let tasks = core.tasks()?;
+        ensure!(tasks.len() == 3, "应只新增一个获准任务");
+        ensure!(tasks
+            .iter()
+            .any(|task| task.title == "审批创建任务" && task.managed));
+        ensure!(!tasks.iter().any(|task| task.title == "禁止创建任务"));
+        ensure!(fs::read_to_string(actor_path.join("approval.txt"))? == "已批准");
+        ensure!(!actor_path.join("approval-denied.txt").exists());
+        ensure!(core.task(&actor)?.state == "READY_FOR_REVIEW");
+        ensure!(core.task(&other)?.state == "READY_FOR_REVIEW");
+        ensure!(core.active()?.is_empty());
+        ensure!(core.policies()? == policies_before);
+        let grants: i64 =
+            core.db()?
+                .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))?;
+        ensure!(grants == 0);
+        for name in [
+            "approval-write-card",
+            "approval-write-allowed",
+            "approval-write-deny-card",
+            "approval-write-denied",
+            "approval-create-card",
+            "approval-create-allowed",
+            "approval-cross-task-card",
+            "approval-cross-task-allowed",
+            "approval-rule-denied",
+        ] {
+            ensure!(
+                evidence.join(format!("{name}.png")).is_file(),
+                "缺少截图 {name}"
+            );
+        }
+        fs::write(
+            evidence.join("approval-events.json"),
+            serde_json::to_vec_pretty(&json!({
+                "task": actor,
+                "other": other,
+                "events": events,
+                "policies": policies_before,
+            }))?,
+        )?;
+        println!(
+            "PASS: Windows desktop approval gates verified creation, cross-task read, write, text approval, button denial and rule denial"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn five_managed_tasks_isolate_approvals_ports_checkpoints_and_stop_audits() {
         use std::{collections::HashSet, net::TcpListener};
 
@@ -4026,14 +4340,13 @@ verify:
             .unwrap();
         let file = core.task(&task).unwrap().path.join("kernel.txt");
         core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
-        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
-        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        let request = wait_event_after(&core, &task, 0, "permission.request");
         core.decide(request.data["reqId"].as_str().unwrap(), "deny")
             .unwrap();
         wait(&core, &task);
         assert!(!file.exists());
-        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
         let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 kernel.txt 内容: hello").unwrap();
         let request = wait_event_after(&core, &task, cursor, "permission.request");
         core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
             .unwrap();
@@ -4258,6 +4571,14 @@ verify:
             .unwrap();
         let target = "edit:notes_1%";
         let answer = core.request_approval(&task, None, "first", target).unwrap();
+        let first = core
+            .events(&task, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.data["reqId"] == "first")
+            .unwrap();
+        assert_eq!(first.data["ruleName"], "NATIVE_APPROVAL");
+        assert!(first.data.get("turnId").is_none() && first.data.get("callId").is_none());
         core.decide("first", "allow_session").unwrap();
         assert_eq!(answer.blocking_recv().unwrap(), "allow_session");
         assert!(core
@@ -4270,6 +4591,7 @@ verify:
             assert_eq!(answer.blocking_recv().unwrap(), "deny");
         }
         let rule = core.set_policy("edit:%", "Ask", "逐次确认").unwrap();
+        core.set_policy("%", "Allow", "普通操作").unwrap();
         let answer = core.request_approval(&task, None, "ask", target).unwrap();
         let request = core
             .events(&task, 0)
@@ -4280,7 +4602,6 @@ verify:
         assert_eq!(request.data["ruleName"], rule);
         assert_eq!(request.data["reason"], "逐次确认");
         core.set_policy("edit:%", "Deny", "禁止编辑").unwrap();
-        core.set_policy("%", "Allow", "普通操作").unwrap();
         core.decide("ask", "allow_once").unwrap();
         assert_eq!(answer.blocking_recv().unwrap(), "deny");
         assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");

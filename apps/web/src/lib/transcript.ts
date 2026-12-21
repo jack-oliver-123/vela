@@ -1,4 +1,4 @@
-import type { Approval, Event, TranscriptRow, TranscriptState } from './types';
+import type { Event, TranscriptRow, TranscriptState } from './types';
 
 export function emptyTranscript(): TranscriptState {
   return {
@@ -84,7 +84,6 @@ export function applyEvents(
     ...state,
     task,
     rows: [...state.rows],
-    approval: state.approval ? { ...state.approval } : null,
   };
   for (const event of events) {
     if (event.task !== task || event.seq <= next.cursor) continue;
@@ -102,9 +101,13 @@ export function applyEvents(
     }
 
     if (event.kind === 'permission.request') {
+      const turnId = str(data, 'turnId');
+      const callId = str(data, 'callId');
       next.approval = {
         task,
         request: str(data, 'reqId'),
+        ...(turnId.trim() && { turnId }),
+        ...(callId.trim() && { callId }),
         target: str(data, 'target'),
         rule: str(data, 'ruleName'),
         reason: str(data, 'reason'),

@@ -1,5 +1,12 @@
 # Verify the same controls through Windows UI Automation when CDP is unavailable.
-param([int]$AppPid, [string]$ProfileDir, [string]$Mission)
+param(
+    [int]$AppPid,
+    [string]$ProfileDir,
+    [string]$Mission,
+    [string]$ApprovalTask,
+    [string]$OtherTask,
+    [string]$EvidenceDir
+)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a hosted runner' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -58,6 +65,162 @@ function Wait-VelaText([string]$Text, [bool]$Present) {
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $deadline)
     throw "Unexpected visibility of $Text"
+}
+
+if ($ApprovalTask) {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class VelaWindowCapture {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+}
+"@
+    function Get-VelaButtonControls {
+        Get-VelaElements | Where-Object {
+            $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button
+        }
+    }
+    function Get-VelaButtons {
+        Get-VelaButtonControls | Where-Object { $_.Current.IsEnabled }
+    }
+    function Wait-VelaButton([string]$Label, [bool]$Present = $true) {
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        do {
+            $found = @(Get-VelaButtons | Where-Object { $_.Current.Name -eq $Label }).Count -gt 0
+            if ($found -eq $Present) { return }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $deadline)
+        throw "Unexpected button visibility: $Label (expected $Present)"
+    }
+    function Invoke-VelaButtonContaining([string]$Text) {
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        do {
+            foreach ($item in Get-VelaButtons) {
+                if ($item.Current.Name -like "*$Text*") {
+                    $pattern = $null
+                    if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                        try { $pattern.Invoke() } catch { Write-Warning "UIA lost $Text during invoke: $_" }
+                        return
+                    }
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $deadline)
+        throw "Missing button containing: $Text"
+    }
+    function Set-VelaValue([string]$Label, [string]$Value) {
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        do {
+            $item = Get-VelaElements | Where-Object { $_.Current.Name -eq $Label } | Select-Object -First 1
+            if ($item) {
+                $pattern = $null
+                if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                    $pattern.SetValue($Value)
+                    return
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $deadline)
+        throw "Missing value control: $Label"
+    }
+    function Wait-VelaIdle {
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        do {
+            $names = @(Get-VelaButtonControls | ForEach-Object { $_.Current.Name })
+            if (($names -contains '发送') -and ($names -notcontains '插话') -and ($names -notcontains '排队')) { return }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $deadline)
+        throw 'Vela did not return to idle'
+    }
+    function Send-VelaPrompt([string]$Text) {
+        Wait-VelaIdle
+        Set-VelaValue '消息草稿' $Text
+        Wait-VelaButton '发送'
+        Invoke-VelaControl '发送'
+    }
+    function Wait-VelaCard([bool]$Present) {
+        Wait-VelaText '需要你的批准' $Present
+    }
+    function Approve-VelaWithText {
+        Set-VelaValue '消息草稿' '允许这一次'
+        Wait-VelaButton '允许这一次'
+        Invoke-VelaControl '允许这一次'
+        Wait-VelaCard $false
+        Wait-VelaIdle
+    }
+    function Save-VelaScreenshot([string]$Name) {
+        if (!$EvidenceDir) { return }
+        New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+        $process.Refresh()
+        $hwnd = $process.MainWindowHandle
+        $rect = New-Object VelaWindowCapture+RECT
+        if (![VelaWindowCapture]::GetWindowRect($hwnd, [ref]$rect)) { throw 'GetWindowRect failed' }
+        $width = $rect.Right - $rect.Left
+        $height = $rect.Bottom - $rect.Top
+        if ($width -le 0 -or $height -le 0) { throw 'Invalid Vela window bounds' }
+        $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+            $path = Join-Path $EvidenceDir "$Name.png"
+            $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            Write-Host "Saved approval evidence: $path"
+        } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+        }
+    }
+
+    $null = Wait-VelaText '新建会话' $true
+    Invoke-VelaButtonContaining $ApprovalTask
+    $null = Wait-VelaText '消息草稿' $true
+    Wait-VelaIdle
+
+    Send-VelaPrompt '审批写入'
+    Wait-VelaCard $true
+    $null = Wait-VelaText 'kernel:write_file:approval.txt' $true
+    $null = Wait-VelaText 'NATIVE_APPROVAL' $true
+    $null = Wait-VelaText '需要确认后继续。' $true
+    Save-VelaScreenshot 'approval-write-card'
+    Approve-VelaWithText
+    Save-VelaScreenshot 'approval-write-allowed'
+
+    Send-VelaPrompt '审批写入拒绝'
+    Wait-VelaCard $true
+    $null = Wait-VelaText 'kernel:write_file:approval-denied.txt' $true
+    Save-VelaScreenshot 'approval-write-deny-card'
+    Invoke-VelaControl '拒绝'
+    Wait-VelaCard $false
+    $null = Wait-VelaText '用户拒绝' $true
+    Wait-VelaIdle
+    Save-VelaScreenshot 'approval-write-denied'
+
+    Send-VelaPrompt '审批创建'
+    Wait-VelaCard $true
+    $null = Wait-VelaText '创建任务：审批创建任务' $true
+    $null = Wait-VelaText '引擎：vela-builtin' $true
+    Save-VelaScreenshot 'approval-create-card'
+    Approve-VelaWithText
+    $null = Wait-VelaText '审批创建任务' $true
+    Save-VelaScreenshot 'approval-create-allowed'
+
+    Send-VelaPrompt "审批跨任务读取 $OtherTask"
+    Wait-VelaCard $true
+    $null = Wait-VelaText "kernel:vela_task:task:$OtherTask" $true
+    Save-VelaScreenshot 'approval-cross-task-card'
+    Approve-VelaWithText
+    Save-VelaScreenshot 'approval-cross-task-allowed'
+
+    Send-VelaPrompt '审批创建拒绝'
+    $null = Wait-VelaText '禁止建任务' $true
+    Wait-VelaIdle
+    Save-VelaScreenshot 'approval-rule-denied'
+    Write-Host 'PASS: Windows desktop approval gates verified creation, cross-task read, write, text approval, button denial and rule denial'
+    exit 0
 }
 
 if ($Mission) {

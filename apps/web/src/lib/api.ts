@@ -37,6 +37,8 @@ export const api = {
   archive: (task: string) => invoke<void>('vela_archive', { task }),
   decide: (request: string, choice: string) =>
     invoke<void>('vela_decide', { request, choice }),
+  decideBuiltinChat: (task: string, turn: string, request: string, text: string) =>
+    invoke<void>('vela_decide_builtin_chat', { task, turn, request, text }),
   events: (task: string, cursor: number) => invoke<Event[]>('vela_events', { task, cursor }),
   diff: (task: string) => invoke<string>('vela_diff', { task }),
   previewCommit: (task: string) => invoke<CommitPreview>('vela_preview_commit', { task }),

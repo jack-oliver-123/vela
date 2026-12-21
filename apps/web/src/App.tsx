@@ -461,7 +461,26 @@ export default function App() {
               draftAvailable={draftAvailable}
               undoHandoffAvailable={composer.beforeHandoff !== undefined}
               undoReviewAvailable={composer.beforeReview !== undefined}
-              onChangeText={(text) => { if (composeKey && draftAvailable) sessionDrafts.set(composeKey, text); }}
+              draftRevision={composer.revision}
+              approvalReply={!!composer.approvalReply}
+              onChangeText={(text, reply) => composeKey ? sessionDrafts.set(composeKey, text, reply) : 0}
+              onApprovalText={(turn, request, text) => {
+                if (!composeKey || busy) return;
+                const current = sessionDrafts.read(composeKey);
+                const snapshot = transcriptRef.current;
+                const card = snapshot?.state.approval;
+                if (selectedTask.engine !== 'vela-builtin' || snapshot?.taskKey !== transcriptTaskKey ||
+                    snapshot?.state.task !== selectedTask.id || card?.task !== selectedTask.id ||
+                    card.turnId !== turn || card.request !== request || !card.callId ||
+                    !current.approvalReply || current.text !== text || current.revision !== composer.revision) {
+                  setError('审批已失效');
+                  return;
+                }
+                void run(
+                  () => api.decideBuiltinChat(selectedTask.id, turn, request, text),
+                  () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
+                );
+              }}
               onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
               onUndoReview={() => { if (composeKey && draftAvailable) sessionDrafts.undoReview(composeKey); }}
               handoffAvailable={handoffAvailable}

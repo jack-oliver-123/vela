@@ -168,6 +168,7 @@ operations! {
     queue(task: &str => String; borrow, text: &str => String; borrow) -> ();
     stop(task: &str => String; borrow) -> ();
     decide(request: &str => String; borrow, choice: &str => String; borrow) -> ();
+    decide_builtin_chat(task: &str => String; borrow, turn: &str => String; borrow, request: &str => String; borrow, text: &str => String; borrow) -> ();
     diff(task: &str => String; borrow) -> String;
     preview_commit(task: &str => String; borrow) -> CommitPreview;
     commit(preview: &CommitPreview => CommitPreview; borrow, message: &str => String; borrow) -> String;
@@ -324,6 +325,57 @@ mod tests {
         };
         dispatch(&core, json!(["decide", [req_id, "deny"]]))?;
         assert_eq!(core.task(&task)?.state, "READY_FOR_REVIEW");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builtin_chat_approval_round_trips_local_and_remote_arguments() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let repo = crate::tests::repo();
+        let core = Core::open(home.path().into())?;
+        let task = core.create_with_engine(
+            &core.register(repo.path())?,
+            "桥接",
+            false,
+            Some(crate::kernel::ENGINE_ID),
+        )?;
+        let turn = crate::id();
+        core.active()?.insert(
+            task.clone(),
+            crate::Active {
+                turn: turn.clone(),
+                ..Default::default()
+            },
+        );
+        let local = Endpoint::Local(core.clone());
+        for (call, text, expected) in [
+            ("local", "允许这一次", "allow_once"),
+            ("remote", "拒绝", "deny"),
+        ] {
+            let request = format!("kernel-{call}");
+            let answer = core.request_approval_inner(
+                &task,
+                Some(&turn),
+                &request,
+                "kernel:write_file:test",
+                Some(call),
+            )?;
+            if call == "local" {
+                local.decide_builtin_chat(&task, &turn, &request, text)?;
+            } else {
+                assert!(dispatch(
+                    &core,
+                    json!(["decide_builtin_chat", [task, turn, request, text, "user"]])
+                )
+                .is_err());
+                dispatch(
+                    &core,
+                    json!(["decide_builtin_chat", [task, turn, request, text]]),
+                )?;
+            }
+            assert_eq!(answer.blocking_recv()?, expected);
+        }
         Ok(())
     }
 

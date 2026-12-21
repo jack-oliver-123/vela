@@ -101,6 +101,7 @@ async function main() {
     let rejectTaskList = false;
     let environmentDisconnected = false;
     let approvalDenied = false;
+    let decideKernel;
     let liveEngines = [...engines];
     let probeAttempts = 0;
     let terminalTask = null;
@@ -327,7 +328,11 @@ async function main() {
         case 'vela_mcp_templates': return [];
         case 'plugin:event|listen': return args.handler;
         case 'plugin:event|unlisten': return null;
-        case 'vela_decide': approvalDenied = true; return null;
+        case 'vela_decide':
+          if (decideKernel) return decideKernel(args);
+          approvalDenied = true;
+          return null;
+        case 'vela_decide_builtin_chat': return decideKernel(args);
         case 'vela_create_task': {
           if (failNextCreate) { failNextCreate = false; throw '创建暂时失败'; }
           const id = ++createAttempts === 1 ? 'created' : 'created-' + createAttempts;
@@ -1768,6 +1773,166 @@ async function main() {
       assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
         'preflight cannot request review, start integration, prompt an agent or send writes');
       console.log('PASS local integration preflight is explicit and read-only, invalidates unknown or stale results, and scopes failures');
+    }
+    {
+      const alpha = sidebar.getByRole('button',{name:/^修复登录 Alpha/});
+      const other = sidebar.getByRole('button',{name:/^等待审批/});
+      const card = page.getByRole('group',{name:'需要你的批准',exact:true});
+      const button = (name) => page.getByRole('button',{name,exact:true});
+      const refresh = () => page.evaluate(() => window.velaRefreshFixture());
+      const capture = async (name) => {
+        if (process.env.VELA_APPROVAL_SCREENSHOTS) {
+          await page.screenshot({path:path.join(process.env.VELA_APPROVAL_SCREENSHOTS, name+'.png')});
+        }
+      };
+      const begin = calls.length;
+      const decisions = () => calls.slice(begin).filter(([cmd]) =>
+        ['vela_prompt','vela_queue','vela_steer','vela_decide','vela_decide_builtin_chat'].includes(cmd));
+      const chat = (id,text) => ['vela_decide_builtin_chat',{task:'t1',turn:'turn-'+id,request:'kernel-'+id,text}];
+      const gui = (id,choice) => ['vela_decide',{request:'kernel-'+id,choice}];
+      alphaQueueEvents = [event('t1',100,'请创建一个任务。')];
+      const emit = (kind,data) => alphaQueueEvents.push({task:'t1',seq:100+alphaQueueEvents.length,kind,data});
+      const ask = (id,session=true) => {
+        const ids = {turnId:'turn-'+id,callId:id};
+        emit('tool.call',{...ids,summaryLabel:'vela_create'});
+        emit('permission.request',{...ids,reqId:'kernel-'+id,ruleName:'NATIVE_APPROVAL',
+          reason:'请确认创建任务 '+id,allowSessionOption:session,
+          target:'kernel:vela_create:'+JSON.stringify(['repo:a','vela-builtin','修复："登录"'])});
+      };
+      const denial = '审批拒绝：NATIVE_APPROVAL · 用户拒绝';
+      decideKernel = ({request,text,choice}) => {
+        if (request === 'kernel-expired') throw new Error('审批已失效');
+        const id = request.slice('kernel-'.length);
+        const ids = {turnId:'turn-'+id,callId:id};
+        emit('permission.decision',{reqId:request});
+        const denied = text==='拒绝' || choice==='deny';
+        emit('tool.result',{...ids,status:denied?'failed':'completed',durationMs:12,
+          outputPreview:denied?denial:'hidden-success-output'});
+        if (denied) {
+          emit('kernel.interrupt',{kind:'model_error',reason:denial});
+          emit('message.delta',{role:'system',chunk:denial});
+          liveTasks = liveTasks.map((item) => item.id==='t1'?{...item,state:'READY_FOR_REVIEW'}:item);
+        }
+        return null;
+      };
+      const waitCard = (id) => card.getByText('请确认创建任务 '+id,{exact:true}).waitFor();
+      const next = async (id,session) => {
+        liveTasks = liveTasks.map((item) => item.id==='t1'?{...item,state:'NEEDS_YOU'}:item);
+        ask(id,session);
+        await refresh();
+        await waitCard(id);
+      };
+      const cleared = async () => {
+        await card.waitFor({state:'hidden'});
+        await page.waitForFunction(() => document.querySelector('[aria-label="消息草稿"]')?.value === '');
+      };
+      ask('once',false);
+      await alpha.click();
+      await waitCard('once');
+      assert.match(await card.innerText(),/创建任务：修复："登录"\s+仓库：repo:a\s+引擎：vela-builtin/);
+      for (const text of ['不允许这一次','“拒绝”']) {
+        await composer.fill(text);
+        await button('排队').click();
+        await page.waitForFunction(() => document.querySelector('[aria-label="消息草稿"]')?.value === '');
+      }
+      const expected = ['不允许这一次','“拒绝”'].map((text) => ['vela_queue',{task:'t1',text}]);
+      await composer.fill('会话允许');
+      await composer.press('Enter');
+      await page.getByText('此操作不允许会话授权',{exact:true}).waitFor();
+      assert.equal(await composer.inputValue(),'会话允许');
+      await composer.fill('允许这一次');
+      await composer.dispatchEvent('keydown',{key:'Enter',isComposing:true});
+      await composer.press('Shift+Enter');
+      assert.equal(await composer.inputValue(),'允许这一次\n');
+      assert.deepEqual(decisions(),expected);
+      await button('允许这一次').waitFor();
+      assert(await button('停止').isEnabled());
+      assert.equal(await button('排队').count(),0);
+      assert.equal(await button('插话').count(),0);
+      await capture('approval-create');
+      await composer.press('Enter');
+      await cleared();
+      expected.push(chat('once','允许这一次\n'));
+      assert.deepEqual(decisions(),expected);
+
+      await next('session');
+      await composer.fill('会话允许');
+      await button('会话允许').click();
+      await cleared();
+      expected.push(chat('session','会话允许'));
+      await next('old');
+      await composer.fill('允许这一次');
+      decideKernel({request:'kernel-old'});
+      await next('changed');
+      const expired = page.getByRole('alert').filter({hasText:'审批已失效'});
+      await expired.waitFor();
+      await composer.press('Enter');
+      await composer.fill('会话允许');
+      await button('会话允许').waitFor();
+      await other.click();
+      await card.getByText('approval-fixture-file',{exact:true}).waitFor();
+      await composer.fill('允许这一次');
+      await button('排队').waitFor();
+      assert.equal(await button('允许这一次').count(),0,'legacy approval remains button-only');
+      await alpha.click();
+      await waitCard('changed');
+      await expired.waitFor();
+      await composer.press('Enter');
+      assert.equal(await composer.inputValue(),'会话允许');
+
+      await composer.fill('允许这一次');
+      await other.click();
+      await card.getByText('approval-fixture-file',{exact:true}).waitFor();
+      await button('交接').click();
+      await handoff.getByRole('combobox',{name:'目标会话'}).selectOption('t1');
+      await handoff.getByRole('textbox',{name:'交接内容'}).fill('请继续检查');
+      await handoff.getByRole('button',{name:'预览交接'}).click();
+      await handoff.getByRole('checkbox',{name:'追加到现有草稿'}).check();
+      await applyHandoff.click();
+      await waitCard('changed');
+      assert.equal(await composer.inputValue(),'允许这一次\n\n请继续检查');
+      await button('撤销交接').click();
+      await expired.waitFor();
+      await composer.press('Enter');
+      assert.deepEqual(decisions(),expected);
+
+      await composer.fill('');
+      await card.press('Enter');
+      await cleared();
+      expected.push(gui('changed','allow_once'));
+      await next('escape');
+      await card.press('Escape');
+      await cleared();
+      expected.push(gui('escape','deny'));
+      await next('expired');
+      await composer.fill('拒绝');
+      await composer.press('Enter');
+      await page.getByText(/审批已失效/).waitFor();
+      assert.equal(await composer.inputValue(),'拒绝');
+      expected.push(chat('expired','拒绝'));
+      emit('permission.decision',{reqId:'kernel-expired'});
+      emit('tool.result',{turnId:'turn-expired',callId:'expired',status:'failed',durationMs:12,
+        outputPreview:'审批已失效'});
+      await next('deny');
+      await expired.waitFor();
+      await composer.fill('');
+      await composer.fill('拒绝');
+      await composer.press('Enter');
+      await cleared();
+      expected.push(chat('deny','拒绝'));
+      await targetHandoff.click();
+      await page.getByText('beta-transcript',{exact:true}).waitFor();
+      await alpha.click();
+      const reason = page.getByText(denial,{exact:false});
+      await reason.last().waitFor();
+      await button('发送').waitFor();
+      assert.equal(await reason.count(),2,'one reason per GUI and chat denial');
+      assert.equal(await page.getByText(/vela_create.*运行中/).count(),0);
+      assert.equal(await page.getByText('hidden-success-output').count(),0);
+      assert.equal(await card.count(),0);
+      assert.deepEqual(decisions(),expected);
+      await capture('approval-denied-replay');
+      console.log('PASS bound builtin replies, stale drafts, GUI shortcuts, IME, denial replay and exact IPC separation');
     }
     assert.deepEqual(errors, []);
   } finally {

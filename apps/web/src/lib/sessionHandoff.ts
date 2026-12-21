@@ -26,6 +26,8 @@ interface SessionDraft {
   text: string;
   beforeHandoff?: string;
   beforeReview?: string;
+  // A remounted composer must not send an expired approval reply as a message.
+  approvalReply?: boolean;
 }
 
 const emptyDraft: SessionDraft = { revision: 0, text: '' };
@@ -47,18 +49,20 @@ export class SessionDraftStore {
     return key ? this.entries.get(key) ?? emptyDraft : emptyDraft;
   }
 
-  private replace(key: string, text: string, undo?: { kind: 'handoff' | 'review'; previous: string }) {
+  private replace(key: string, text: string, undo?: { kind: 'handoff' | 'review'; previous: string }, approvalReply = false) {
     this.entries.set(key, {
       text,
       revision: ++this.version,
+      approvalReply,
       beforeHandoff: undo?.kind === 'handoff' ? undo.previous : undefined,
       beforeReview: undo?.kind === 'review' ? undo.previous : undefined,
     });
     for (const listener of this.listeners) listener();
   }
 
-  set(key: string, text: string) {
-    if (text !== this.read(key).text) this.replace(key, text);
+  set(key: string, text: string, approvalReply = false) {
+    if (text !== this.read(key).text) this.replace(key, text, undefined, approvalReply);
+    return this.read(key).revision;
   }
 
   clearIfUnchanged(key: string, expected: number) {
@@ -78,21 +82,21 @@ export class SessionDraftStore {
     const text = handoffContent(input);
     if (previous.revision !== expected || !text || (previous.text !== '' && !append)) return false;
     const placed = previous.text === '' ? text : `${previous.text}\n\n${text}`;
-    this.replace(key, placed, {kind, previous: previous.text});
+    this.replace(key, placed, {kind, previous: previous.text}, previous.approvalReply);
     return true;
   }
 
   undoReview(key: string): boolean {
     const entry = this.read(key);
     if (entry.beforeReview === undefined) return false;
-    this.replace(key, entry.beforeReview);
+    this.replace(key, entry.beforeReview, undefined, entry.approvalReply);
     return true;
   }
 
   undoHandoff(key: string): boolean {
     const entry = this.read(key);
     if (entry.beforeHandoff === undefined) return false;
-    this.replace(key, entry.beforeHandoff);
+    this.replace(key, entry.beforeHandoff, undefined, entry.approvalReply);
     return true;
   }
 }
