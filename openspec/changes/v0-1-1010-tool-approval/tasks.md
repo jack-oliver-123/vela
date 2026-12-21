@@ -35,5 +35,5 @@
 - [x] 5.1 Windows 11 x64 执行 `cargo +nightly build --release --locked -p vela-native`，再执行 `cargo +nightly test --release --locked -p vela-core --lib -- kernel::tests approval grant operator_deny builtin_chat bridge::tests --test-threads=1` 和 `cargo +nightly check --locked -p vela-desktop`。
 - [x] 5.2 Linux/WSL 执行 `cargo +nightly test --release --locked -p vela-core --test kernel_vela_create_limit -- --test-threads=1`，单独记录结果。
 - [x] 5.3 执行 `pnpm --dir apps/web test src/lib/approval.test.ts src/lib/transcript.test.ts src/lib/taskInbox.test.ts` 与 `pnpm --dir apps/web build`；配置 VELA_PLAYWRIGHT_MODULE，必要时设 VELA_CHROMIUM_EXECUTABLE，执行 `node apps/web/tests/ade-browser.cjs`。
-- [ ] 5.4 在 Windows CI 用已信任临时 Git 仓库、真实 Tauri WebView2 桌面与确定性模型 fixture，执行审批端到端验收：触发创建、跨任务读、写入和规则拒绝，核对卡片、文字批准、按钮拒绝、规则原因及无残留运行态，并上传截图与事件证据。不得用浏览器 IPC fixture 代替真实桌面；不要求真实模型或本地手动验收。
+- [x] 5.4 在 Windows CI 用已信任临时 Git 仓库、真实 Tauri WebView2 桌面与确定性模型 fixture，执行审批端到端验收：触发创建、跨任务读、写入和规则拒绝，核对卡片、文字批准、按钮拒绝、规则原因及无残留运行态，并上传截图与事件证据。不得用浏览器 IPC fixture 代替真实桌面；不要求真实模型或本地手动验收。
 - [x] 5.5 归档前复核 1009 同步顺序，消除仅标记条款冲突；按实际证据更新验收状态，运行 `openspec validate v0-1-1010-tool-approval --strict`。
