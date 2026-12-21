@@ -28,7 +28,9 @@ fn ignored_local_entries(path: &Path) -> Result<Vec<String>> {
 fn filter_ignored_entries(path: &Path, listed: &str) -> Result<Vec<String>> {
     let mut entries = Vec::new();
     for entry in listed.split_terminator('\0') {
-        let full = path.join(entry);
+        // A trailing slash would make symlink_metadata follow a link to its
+        // target instead of reporting the link itself.
+        let full = path.join(entry.trim_end_matches('/'));
         match full.symlink_metadata() {
             Ok(meta) if workspace::linked(&meta) => continue,
             Ok(_) => {}
