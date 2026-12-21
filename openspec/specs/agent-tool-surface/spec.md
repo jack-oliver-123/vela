@@ -64,3 +64,22 @@ Vela SHALL 提供 `vela-mcp` stdio MCP Server 二进制，默认关闭且仅由�
 - **WHEN** 外部 Agent 调用 `tasks_list`
 - **THEN** 返回任务中的 `accepting_prompts` 与 `terminal_open` 为 `null`，不是 `false`
 
+
+### Requirement: prompt_send 审计先行与幂等去重
+
+启用 `--allow-write` 时，`prompt_send` SHALL 在派发或建立待审之前先写入 `intent` 审计行，执行后收口更新同一行至最终决定；intent 写入失败 MUST NOT 派发。收口失败时 intent 行 MUST 保留，调用方 MUST 被告知结果未知。`prompt_send` SHALL 接受可选 `idempotencyKey`（不传时服务端生成并在结果中返回）；管道服务端 SHALL 对同键同内容去重并回放首次结果，同键不同内容 MUST 拒绝复用。请求写出后客户端超时 MUST 报告结果未知而非失败，并提示以同一幂等键重试确认。
+
+#### Scenario: intent 审计失败不派发
+
+- **WHEN** `prompt_send` 的 intent 审计写入失败
+- **THEN** 返回审计错误，指令未派发、未建立待审
+
+#### Scenario: 超时后同键重试不重复派发
+
+- **WHEN** 客户端等待响应超时后以同一 `idempotencyKey` 和相同内容重试
+- **THEN** 返回首次结果，不重复派发同一指令
+
+#### Scenario: 幂等键复用到不同内容
+
+- **WHEN** 同一 `idempotencyKey` 被用于不同的任务或指令内容
+- **THEN** 拒绝该调用，不派发
