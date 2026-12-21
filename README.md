@@ -46,7 +46,7 @@ cargo +nightly run --locked -p xtask -- build-portable --label 0.1.1010-native-p
 .\release\vela-0.1.1010-native-preview.1-win-x64\Vela.exe
 ```
 
-完整双端包需要先在 WSL2 构建 Linux 核心 `vela-wsl` 并放到 `target/wsl/vela-wsl`；只构建 Windows 包可追加 `--win-only`。发布流程见 [Release workflow](.github/workflows/release.yml)。
+`build-portable` 会先运行 `pnpm --dir apps/web build` 重新构建前端（需已安装 pnpm 与前端依赖），构建失败即中止，不会静默嵌入陈旧的 `apps/web/dist`。完整双端包需要先在 WSL2 构建 Linux 核心 `vela-wsl` 并放到 `target/wsl/vela-wsl`；只构建 Windows 包可追加 `--win-only`。发布流程见 [Release workflow](.github/workflows/release.yml)。
 
 ## 外部 Agent
 

@@ -596,6 +596,11 @@ fn build_portable(args: Vec<String>) -> Result<()> {
         bail!("Version label does not match Cargo.toml version {version}");
     }
 
+    // Tauri embeds apps/web/dist at cargo build time; beforeBuildCommand only
+    // runs under the Tauri CLI, so build the frontend here or a stale dist
+    // would be packaged silently under the new label.
+    build_web_ui(&root)?;
+
     run_cargo(
         &root,
         &[
@@ -723,6 +728,46 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn build_web_ui(root: &Path) -> Result<()> {
+    // pnpm ships as a .cmd shim under npm/corepack on Windows and as a plain
+    // executable from the standalone installer; try both before giving up.
+    let candidates: &[&str] = if cfg!(windows) {
+        &["pnpm.cmd", "pnpm"]
+    } else {
+        &["pnpm"]
+    };
+    let mut last_error = None;
+    for candidate in candidates {
+        match Command::new(candidate)
+            .args(["--dir", "apps/web", "build"])
+            .current_dir(root)
+            .status()
+        {
+            Ok(status) if status.success() => return ensure_web_dist(root).map(|_| ()),
+            Ok(_) => bail!(
+                "pnpm --dir apps/web build failed; fix the frontend build (missing dependencies? run `pnpm --dir apps/web install --frozen-lockfile`) and retry"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error).context("run pnpm --dir apps/web build"),
+        }
+    }
+    Err(last_error.expect("at least one pnpm candidate"))
+        .context("pnpm not found; install pnpm to build the web UI before packaging")
+}
+
+fn ensure_web_dist(root: &Path) -> Result<PathBuf> {
+    let index = root.join("apps/web/dist/index.html");
+    if !index.is_file() {
+        bail!(
+            "frontend build did not produce {}; refusing to package a missing or stale UI",
+            index.display()
+        );
+    }
+    Ok(index)
+}
+
 fn run_cargo(root: &Path, args: &[&str]) -> Result<()> {
     let status = Command::new("cargo")
         .args(args)
@@ -766,6 +811,18 @@ mod tests {
     fn slugify_matches_markdown_heading_rules() {
         assert_eq!(slugify("Hello, **World**"), "hello-world");
         assert_eq!(slugify("`Code` 标题"), "code-标题");
+    }
+
+    #[test]
+    fn ensure_web_dist_requires_built_index() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(ensure_web_dist(root.path()).is_err());
+        let dist = root.path().join("apps/web/dist");
+        fs::create_dir_all(&dist)?;
+        assert!(ensure_web_dist(root.path()).is_err());
+        fs::write(dist.join("index.html"), "<html></html>")?;
+        assert_eq!(ensure_web_dist(root.path())?, dist.join("index.html"));
+        Ok(())
     }
 
     #[test]
