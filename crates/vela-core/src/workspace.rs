@@ -626,16 +626,15 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     let mut protected_files = Vec::new();
     while let Some(code) = fields.next() {
         let first = fields.next().context("Diff 文件清单不完整")?;
-        let (display, paths): (String, Vec<&str>) =
-            if code.starts_with(['R', 'C']) {
-                let second = fields.next().context("Diff 文件清单不完整")?;
-                (
-                    format!("{} \u{2192} {}", display_path(first), display_path(second)),
-                    vec![first, second],
-                )
-            } else {
-                (display_path(first), vec![first])
-            };
+        let (display, paths): (String, Vec<&str>) = if code.starts_with(['R', 'C']) {
+            let second = fields.next().context("Diff 文件清单不完整")?;
+            (
+                format!("{} \u{2192} {}", display_path(first), display_path(second)),
+                vec![first, second],
+            )
+        } else {
+            (display_path(first), vec![first])
+        };
         for name in paths {
             if name.split('/').any(crate::kernel::protected) {
                 protected_files.push(display_path(name));
