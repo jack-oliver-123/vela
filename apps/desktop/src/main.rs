@@ -19,11 +19,63 @@ use vela_core::{
     McpTemplate, Repository, Task,
 };
 
+/// 当前环境的名字、endpoint 与代次必须作为一个整体捕获/替换：
+/// 分开加锁时，切换瞬间读到的名字与数据可能来自不同环境（issue #93）。
+struct CurrentEnvironment<T> {
+    name: String,
+    endpoint: Arc<T>,
+    generation: u64,
+}
+
+struct EnvironmentSlot<T> {
+    current: Mutex<CurrentEnvironment<T>>,
+}
+
+impl<T> EnvironmentSlot<T> {
+    fn new(name: String, endpoint: Arc<T>) -> Self {
+        Self {
+            current: Mutex::new(CurrentEnvironment {
+                name,
+                endpoint,
+                generation: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CurrentEnvironment<T>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 原子捕获 (名字, endpoint, 代次)：三者必然属于同一次切换。
+    fn capture(&self) -> (String, Arc<T>, u64) {
+        let current = self.lock();
+        (
+            current.name.clone(),
+            current.endpoint.clone(),
+            current.generation,
+        )
+    }
+
+    fn endpoint(&self) -> Arc<T> {
+        self.lock().endpoint.clone()
+    }
+
+    /// 原子替换名字与 endpoint 并递增代次，返回新 endpoint。
+    fn swap(&self, name: String, endpoint: Arc<T>) -> Arc<T> {
+        let mut current = self.lock();
+        current.name = name;
+        current.endpoint = endpoint.clone();
+        current.generation += 1;
+        endpoint
+    }
+}
+
 struct AppState {
     home: PathBuf,
     local: Arc<Core>,
-    endpoint: Mutex<Arc<Endpoint>>,
-    environment: Mutex<String>,
+    environment: EnvironmentSlot<Endpoint>,
     #[cfg(windows)]
     mcp_pipe: Mutex<Option<vela_core::mcp_pipe::Server>>,
     mcp_error: Mutex<Option<String>>,
@@ -44,8 +96,7 @@ impl AppState {
         Ok(Self {
             home,
             local,
-            endpoint: Mutex::new(endpoint),
-            environment: Mutex::new(String::new()),
+            environment: EnvironmentSlot::new(String::new(), endpoint),
             #[cfg(windows)]
             mcp_pipe: Mutex::new(mcp_pipe),
             mcp_error: Mutex::new(mcp_error),
@@ -53,25 +104,19 @@ impl AppState {
     }
 
     fn endpoint(&self) -> Arc<Endpoint> {
-        self.endpoint
-            .lock()
-            .map(|value| value.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+        self.environment.endpoint()
     }
 
     fn swap(&self, name: String, endpoint: Arc<Endpoint>) {
-        if let Ok(mut current) = self.endpoint.lock() {
-            *current = endpoint.clone();
-        }
-        if let Ok(mut environment) = self.environment.lock() {
-            *environment = name;
-        }
+        let endpoint = self.environment.swap(name, endpoint);
         #[cfg(windows)]
         if let Ok(pipe) = self.mcp_pipe.lock() {
             if let Some(server) = pipe.as_ref() {
                 server.switch(endpoint);
             }
         }
+        #[cfg(not(windows))]
+        drop(endpoint);
     }
 }
 
@@ -80,11 +125,26 @@ impl AppState {
 struct EnvironmentInfo {
     home: String,
     environment: String,
+    /// 每次环境切换递增；与同一次快照内的数据必然同代（issue #93）。
+    generation: u64,
     distros: Vec<String>,
     distro_error: Option<String>,
     disconnected: bool,
     mcp_error: Option<String>,
     version: String,
+}
+
+/// 单次刷新快照：环境信息与全部列表来自同一次原子捕获的 endpoint，
+/// 切换发生在查询期间时整份快照仍属于捕获时的环境（issue #93）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    environment: EnvironmentInfo,
+    repositories: Vec<Repository>,
+    tasks: Vec<Task>,
+    engines: Vec<Engine>,
+    mcp_servers: Vec<McpServer>,
+    mcp_templates: Vec<McpTemplate>,
 }
 
 async fn run<T, F>(app: &AppHandle, f: F) -> std::result::Result<T, String>
@@ -119,10 +179,12 @@ async fn vela_preview_scheduler_recovery(
     .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn vela_environment(app: AppHandle) -> EnvironmentInfo {
-    let state = app.state::<AppState>();
-    let endpoint = state.endpoint();
+fn environment_info(
+    state: &AppState,
+    name: String,
+    endpoint: &Endpoint,
+    generation: u64,
+) -> EnvironmentInfo {
     #[cfg(windows)]
     let (distros, distro_error) = match vela_core::bridge::distributions() {
         Ok(names) => (names, None),
@@ -132,17 +194,43 @@ fn vela_environment(app: AppHandle) -> EnvironmentInfo {
     let (distros, distro_error) = (Vec::new(), None);
     EnvironmentInfo {
         home: state.home.to_string_lossy().to_string(),
-        environment: state
-            .environment
-            .lock()
-            .map(|value| value.clone())
-            .unwrap_or_default(),
+        environment: name,
+        generation,
         distros,
         distro_error,
         disconnected: endpoint.disconnected(),
         mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
         version: vela_core::VERSION.into(),
     }
+}
+
+#[tauri::command]
+fn vela_environment(app: AppHandle) -> EnvironmentInfo {
+    let state = app.state::<AppState>();
+    let (name, endpoint, generation) = state.environment.capture();
+    environment_info(&state, name, &endpoint, generation)
+}
+
+#[tauri::command]
+async fn vela_snapshot(app: AppHandle) -> std::result::Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    // 先原子捕获再查询：名字、代次与全部列表同属一个环境，
+    // 查询期间发生切换也不会拼出跨环境混合快照。
+    let (name, endpoint, generation) = state.environment.capture();
+    let environment = environment_info(&state, name, &endpoint, generation);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Snapshot> {
+        Ok(Snapshot {
+            environment,
+            repositories: endpoint.repositories()?,
+            tasks: endpoint.tasks()?,
+            engines: endpoint.engines()?,
+            mcp_servers: endpoint.mcp_servers()?,
+            mcp_templates: endpoint.mcp_templates()?,
+        })
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -847,6 +935,7 @@ fn main() {
             vela_preview_task_graph,
             vela_preview_scheduler_recovery,
             vela_environment,
+            vela_snapshot,
             vela_repositories,
             vela_tasks,
             vela_engines,
@@ -916,5 +1005,55 @@ fn main() {
     if let Err(error) = result {
         eprintln!("Vela 无法启动：{error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod environment_slot_tests {
+    use super::EnvironmentSlot;
+    use std::sync::Arc;
+
+    #[test]
+    fn capture_keeps_name_endpoint_and_generation_from_one_swap() {
+        let slot = EnvironmentSlot::new("local".into(), Arc::new(0_u64));
+        let (name, endpoint, generation) = slot.capture();
+        assert_eq!((name.as_str(), *endpoint, generation), ("local", 0, 0));
+
+        slot.swap("Ubuntu".into(), Arc::new(1_u64));
+        // 切换前捕获的快照仍是旧环境整体，不被新名字污染。
+        assert_eq!((name.as_str(), *endpoint, generation), ("local", 0, 0));
+        let (name, endpoint, generation) = slot.capture();
+        assert_eq!((name.as_str(), *endpoint, generation), ("Ubuntu", 1, 1));
+
+        slot.swap(String::new(), Arc::new(2_u64));
+        let (name, endpoint, generation) = slot.capture();
+        assert_eq!((name.as_str(), *endpoint, generation), ("", 2, 2));
+    }
+
+    #[test]
+    fn concurrent_swaps_never_mix_name_and_endpoint() {
+        // 名字编码 endpoint 值：任何一次捕获里两者不一致即为跨环境混合。
+        let slot = Arc::new(EnvironmentSlot::new("env-0".into(), Arc::new(0_u64)));
+        let writer = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                for value in 1..=1000_u64 {
+                    slot.swap(format!("env-{value}"), Arc::new(value));
+                }
+            })
+        };
+        let mut last_generation = 0;
+        while !writer.is_finished() {
+            let (name, endpoint, generation) = slot.capture();
+            assert_eq!(name, format!("env-{endpoint}"));
+            assert!(generation >= last_generation);
+            last_generation = generation;
+        }
+        writer.join().unwrap();
+        let (name, endpoint, generation) = slot.capture();
+        assert_eq!(
+            (name.as_str(), *endpoint, generation),
+            ("env-1000", 1000, 1000)
+        );
     }
 }

@@ -126,7 +126,7 @@ async function main() {
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
       switch (cmd) {
-        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
+        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
         case 'vela_verification_batch': {
           const action = args.action;
           if (action.kind === 'read') return batch;
@@ -139,6 +139,25 @@ async function main() {
             batch = {runId:'run',revision:8,phase:'settled',steps:[['batch-a','succeeded'],['batch-b','succeeded']]};
           }
           return batch;
+        }
+        case 'vela_snapshot': {
+          if (rejectTaskList) throw new Error('fixture: task list unavailable');
+          const snapshot = {
+            environment: { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' },
+            repositories: repos,
+            tasks: liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask})),
+            engines: liveEngines,
+            mcpServers: [],
+            mcpTemplates: [],
+          };
+          if (!lifecycleTaskRead) return snapshot;
+          const pending = lifecycleTaskRead;
+          lifecycleTaskRead = null;
+          pending.requested.resolve();
+          return pending.release.promise.then(({error} = {}) => {
+            if (error) throw new Error(error);
+            return snapshot;
+          });
         }
         case 'vela_repositories': return repos;
         case 'vela_tasks': {
@@ -716,7 +735,7 @@ async function main() {
     await reviewSession.click();
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
     const reviewReads = new Set([
-      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
+      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
       'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
     ]);
@@ -963,7 +982,7 @@ async function main() {
     await validateGraph.click();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     const readOnlyCommands = new Set([
-      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
+      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
       'vela_memory','vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
     ]);
@@ -1360,7 +1379,7 @@ async function main() {
       await paletteClose();
       assert.deepEqual(mruNetwork,[]);
       const mruReads = new Set([
-        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
         'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
         'vela_memory','vela_policies','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
@@ -1765,7 +1784,7 @@ async function main() {
       assert.deepEqual(preflightCalls(),Array.from({length:6},() => ['vela_integration_preflight',{task:'t4'}]));
       assert.deepEqual(preflightNetwork,[]);
       const safeReads = new Set([
-        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
         'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
         'vela_memory','vela_policies','vela_integration_preflight','vela_terminal_frame',
         'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',

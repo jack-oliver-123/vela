@@ -101,15 +101,14 @@ export default function App() {
     const supersededOutcome = (): RefreshOutcome =>
       refreshedRequest.current > request ? { status: 'refreshed' } : { status: 'superseded' };
     try {
-      const [environment, repositories, taskList, engineList, mcpList, templateList] =
-        await Promise.all([
-          api.environment(),
-          api.repositories(),
-          api.tasks(),
-          api.engines(),
-          api.mcpServers(),
-          api.mcpTemplates(),
-        ]);
+      const {
+        environment,
+        repositories,
+        tasks: taskList,
+        engines: engineList,
+        mcpServers: mcpList,
+        mcpTemplates: templateList,
+      } = await api.snapshot();
       if (snapshotRequest.current !== request) return supersededOutcome();
       setEnv(environment);
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
