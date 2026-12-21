@@ -61,6 +61,16 @@ export interface Event {
   data: Record<string, unknown>;
 }
 
+/** 审批内容详情：事件里只有元数据，preview 经桌面命令单独取（issue #95）。 */
+export interface ApprovalDetail {
+  kind?: string;
+  preview?: string;
+  previewTruncated?: boolean;
+  bytes?: number;
+  sha256?: string;
+  sensitive?: boolean;
+}
+
 export interface Approval {
   task: string;
   turnId?: string;
@@ -70,6 +80,7 @@ export interface Approval {
   rule: string;
   reason: string;
   session: boolean;
+  detail?: ApprovalDetail;
 }
 
 export interface CommitPreview {

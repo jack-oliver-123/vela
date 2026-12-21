@@ -103,6 +103,9 @@ export function applyEvents(
     if (event.kind === 'permission.request') {
       const turnId = str(data, 'turnId');
       const callId = str(data, 'callId');
+      const detail = data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
+        ? (data.detail as Record<string, unknown>)
+        : null;
       next.approval = {
         task,
         request: str(data, 'reqId'),
@@ -112,6 +115,15 @@ export function applyEvents(
         rule: str(data, 'ruleName'),
         reason: str(data, 'reason'),
         session: bool(data, 'allowSessionOption'),
+        ...(detail && {
+          detail: {
+            kind: str(detail, 'kind') || undefined,
+            previewTruncated: bool(detail, 'previewTruncated'),
+            bytes: typeof detail.bytes === 'number' ? detail.bytes : undefined,
+            sha256: str(detail, 'sha256') || undefined,
+            sensitive: bool(detail, 'sensitive'),
+          },
+        }),
       };
     } else if (
       event.kind === 'permission.decision' &&

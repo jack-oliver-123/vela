@@ -1,5 +1,5 @@
 import { stateLabels } from '../lib/taskStateLabels';
-import { approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
+import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -29,6 +29,8 @@ interface ChatViewProps {
   busy: boolean;
   /** 当前审批 request 的决定已发出，审批卡锁定防重复决定（issue #90）。 */
   approvalLocked: boolean;
+  /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
+  approvalPreview?: { request: string; preview: string } | null;
   reviewOpen: boolean;
   text: string;
   draftAvailable: boolean;
@@ -135,6 +137,16 @@ function ApprovalCard({
       </div>
       <div className="mt-2 whitespace-pre-wrap break-all font-mono text-xs text-foreground">{approvalTarget(approval.target)}</div>
       <div className="mt-1 break-words text-xs leading-relaxed text-foreground">{approval.reason}</div>
+      {approval.detail?.preview !== undefined && (
+        <pre className="scrollbar-thin mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-background/60 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
+          {approval.detail.preview || '（空内容）'}
+        </pre>
+      )}
+      {approvalDetailMeta(approval.detail, approval.session) && (
+        <div className="mt-1.5 text-[11px] text-muted-foreground">
+          {approvalDetailMeta(approval.detail, approval.session)}
+        </div>
+      )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={disabled} onClick={() => onDecide(approval.request, 'allow_once')}>
           允许一次
@@ -220,6 +232,7 @@ export function ChatView({
   transcript,
   busy,
   approvalLocked,
+  approvalPreview,
   reviewOpen,
   text,
   draftAvailable,
@@ -358,7 +371,13 @@ export function ChatView({
             <RowView key={index} row={row} />
           ))}
           {transcript.approval && (
-            <ApprovalCard approval={transcript.approval} disabled={busy || approvalLocked} onDecide={onDecide} />
+            <ApprovalCard
+              approval={approvalPreview?.request === transcript.approval.request
+                ? { ...transcript.approval, detail: { ...transcript.approval.detail, preview: approvalPreview.preview } }
+                : transcript.approval}
+              disabled={busy || approvalLocked}
+              onDecide={onDecide}
+            />
           )}
         </div>
       </div>

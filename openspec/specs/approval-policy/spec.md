@@ -139,3 +139,17 @@ Policy Evaluator SHALL 支持四级档位与规则矩阵，审批卡 MUST 提供
 
 - **WHEN** 策略列表首次加载或刷新失败
 - **THEN** 界面显示刷新失败与重新加载入口，保留上次已知列表（如有），不显示「还没有全局策略」
+
+### Requirement: 内容型审批展示内容且会话授权绑定内容
+
+`write_file` 与 MCP `prompt_send` 的审批 SHALL 向用户展示待批准内容的预览（可截断）、字节数与 SHA-256；预览只驻内存并经桌面命令提供，事件与待审查询只记哈希、大小等元数据，未批准内容 MUST NOT 落入事件库。`write_file` 的会话授权 SHALL 绑定内容哈希，同路径换内容 MUST 重新审批；敏感路径（`AGENTS.md`、`CLAUDE.md`、`.vela.yaml`、`.vela/`、`.github/` 下文件）与 `prompt_send` MUST NOT 提供会话授权，旧版按裸目标落的授权 MUST NOT 让其免审。用户显式配置的全局 Allow 策略仍按策略放行。
+
+#### Scenario: 同路径换内容重新审批
+
+- **WHEN** 用户对某路径某份内容选择会话允许，随后同路径写入不同内容
+- **THEN** 再次出现审批卡并展示新内容预览，不自动放行
+
+#### Scenario: 敏感路径与外部指令每次确认
+
+- **WHEN** 写入 `AGENTS.md`、`.vela/hooks/*`、`.github/workflows/*`，或外部工具再次 `prompt_send`
+- **THEN** 审批卡不提供会话允许，尝试会话授权被拒绝且待审项保留

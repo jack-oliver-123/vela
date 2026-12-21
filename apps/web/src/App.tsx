@@ -252,6 +252,33 @@ export default function App() {
     ? transcriptSnapshot.state
     : emptyTaskTranscript;
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+
+  // 审批内容预览只驻内存：卡片出现后单独取，取不到（旧 WSL 核心等）
+  // 就只显示事件里的哈希/大小元数据（issue #95）。
+  const [approvalPreview, setApprovalPreview] = useState<{ request: string; preview: string } | null>(null);
+  const pendingApprovalRequest = transcript.approval?.request;
+  useEffect(() => {
+    if (!selectedTaskId || !pendingApprovalRequest) {
+      setApprovalPreview(null);
+      return;
+    }
+    let cancelled = false;
+    api.pendingApproval(selectedTaskId)
+      .then((pending) => {
+        if (cancelled) return;
+        setApprovalPreview(
+          pending?.request === pendingApprovalRequest && pending.detail?.preview !== undefined
+            ? { request: pending.request, preview: pending.detail.preview }
+            : null,
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setApprovalPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, pendingApprovalRequest, refreshTick]);
   const rememberScope = inboxStatus === 'ready' ? draftScope : null;
   const recentProject = selectedTask?.repo ?? selectedRepoId;
   const recentIds = useMemo(() => recentSessionsFor(recentTrail, rememberScope, recentProject, tasks),
@@ -547,6 +574,7 @@ export default function App() {
               transcript={transcript}
               busy={busy || lifecycleBusy}
               approvalLocked={!!transcript.approval && lockedApprovals.has(transcript.approval.request)}
+              approvalPreview={approvalPreview}
               reviewOpen={reviewOpen}
               text={composer.text}
               draftAvailable={draftAvailable}

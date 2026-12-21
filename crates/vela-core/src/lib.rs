@@ -164,6 +164,24 @@ pub struct Approval {
     pub rule: String,
     pub reason: String,
     pub session: bool,
+    /// 内容详情（预览/哈希/大小）：只驻内存并经桌面命令给 GUI，
+    /// 落事件时去掉 preview，避免未批准内容进事件库（issue #95）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+/// 审批内容详情：预览截断、完整内容 SHA-256 与字节数。
+pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool) -> Value {
+    const PREVIEW_CHARS: usize = 2000;
+    let preview: String = content.chars().take(PREVIEW_CHARS).collect();
+    json!({
+        "kind": kind,
+        "preview": preview,
+        "previewTruncated": content.chars().count() > PREVIEW_CHARS,
+        "bytes": content.len(),
+        "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+        "sensitive": sensitive,
+    })
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -187,6 +205,19 @@ pub enum PromptDispatchResult {
 }
 
 impl Approval {
+    /// 会话授权键：带内容哈希时绑定到这一份内容，同目标换内容重新审批；
+    /// 旧版按裸 target 落的授权因此不再命中（issue #95）。
+    fn grant_target(&self) -> String {
+        match self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["sha256"].as_str())
+        {
+            Some(hash) => format!("{}#sha256:{hash}", self.target),
+            None => self.target.clone(),
+        }
+    }
+
     fn request(&self, db: &Connection, kernel: Option<(&str, &str)>) -> Result<()> {
         let options = if self.session {
             vec!["allow_once", "allow_session", "deny"]
@@ -194,6 +225,14 @@ impl Approval {
             vec!["allow_once", "deny"]
         };
         let mut data = json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options});
+        if let Some(detail) = &self.detail {
+            // 事件只记元数据（哈希/大小/敏感标记），预览不落库。
+            let mut meta = detail.clone();
+            if let Some(object) = meta.as_object_mut() {
+                object.remove("preview");
+            }
+            data["detail"] = meta;
+        }
         if let Some((turn, call)) = kernel {
             data["turnId"] = json!(turn);
             data["callId"] = json!(call);
@@ -258,6 +297,18 @@ pub struct Core {
 fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
     db.execute("INSERT INTO events(task_id,session_id,kind,payload_json,created_at) VALUES(?1,'session-'||?1,?2,?3,?4)",params![task,kind,data.to_string(),now()])?;
     Ok(())
+}
+
+/// 待审项对外摘要：detail 只带事件里的元数据，缺失时不输出该字段。
+pub(crate) fn approval_summary(task: &str, data: &Value) -> Value {
+    let mut summary = json!({
+        "task":task, "reqId":data["reqId"], "target":data["target"],
+        "ruleName":data["ruleName"], "reason":data["reason"]
+    });
+    if !data["detail"].is_null() {
+        summary["detail"] = data["detail"].clone();
+    }
+    summary
 }
 
 // Request IDs may be reused after a decision. Match within a task and only
@@ -1445,9 +1496,19 @@ impl Core {
         request: &str,
         target: &str,
     ) -> Result<oneshot::Receiver<String>> {
-        self.request_approval_inner(task, turn, request, target, None)
+        self.request_approval_inner(task, turn, request, target, None, None, true)
     }
 
+    /// 当前待审项（含内容预览），供桌面审批卡展示；无待审返回 None。
+    pub fn pending_approval(&self, task: &str) -> Result<Option<Approval>> {
+        Ok(self
+            .active()?
+            .get(task)
+            .and_then(|entry| entry.pending.as_ref())
+            .map(|pending| pending.info.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn request_approval_inner(
         &self,
         task: &str,
@@ -1455,6 +1516,8 @@ impl Core {
         request: &str,
         target: &str,
         kernel_call: Option<&str>,
+        detail: Option<Value>,
+        session_allowed: bool,
     ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
@@ -1477,7 +1540,14 @@ impl Core {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let policy = matching_policy(&tx, target)?;
-            let granted = policy.is_none() && session_granted(&tx, task, target)?;
+            // 不允许会话授权的操作（敏感路径等）不查授权表，
+            // 旧版裸 target 授权也不能让它免审（issue #95）。
+            let grant_target = match detail.as_ref().and_then(|detail| detail["sha256"].as_str()) {
+                Some(hash) => format!("{target}#sha256:{hash}"),
+                None => target.to_owned(),
+            };
+            let granted =
+                session_allowed && policy.is_none() && session_granted(&tx, task, &grant_target)?;
             let (rule, decision, reason) = policy.unwrap_or_else(|| {
                 (
                     "NATIVE_APPROVAL".into(),
@@ -1501,7 +1571,7 @@ impl Core {
                         &tx,
                         task,
                         "permission.decision",
-                        json!({"reqId":request,"decision":choice,"decidedBy":"session_grant","rule":target}),
+                        json!({"reqId":request,"decision":choice,"decidedBy":"session_grant","rule":grant_target}),
                     )?;
                 } else {
                     policy_decision(&tx, task, request, choice, &rule, &reason)?;
@@ -1515,9 +1585,10 @@ impl Core {
                 task: task.into(),
                 request: request.into(),
                 target: target.into(),
-                session: rule == "NATIVE_APPROVAL",
+                session: session_allowed && rule == "NATIVE_APPROVAL",
                 rule,
                 reason,
+                detail,
             };
             info.request(&tx, turn.zip(kernel_call))?;
             tx.commit()?;
@@ -1620,15 +1691,16 @@ impl Core {
             } else {
                 if choice == "allow_session" {
                     ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
+                    let grant_target = info.grant_target();
                     tx.execute(
                         "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
-                        params![id(), task, info.target, now()],
+                        params![id(), task, grant_target, now()],
                     )?;
                     append(
                         &tx,
                         task,
                         "session_grant.created",
-                        json!({"sessionId":format!("session-{task}"),"target":info.target}),
+                        json!({"sessionId":format!("session-{task}"),"target":grant_target}),
                     )?;
                 }
                 let mut data = json!({"reqId":request,"decision":choice,"decidedBy":decided_by});
@@ -1727,8 +1799,9 @@ impl Core {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let policy = matching_policy(&tx, &target)?;
-        let session = policy.is_none();
-        let granted = session && session_granted(&tx, task, &target)?;
+        // 外部指令每次都要人工确认：不提供会话授权，旧版授权也不再免审，
+        // 否则一次批准就变成任意文本直达派发的通道（issue #95）。
+        // 用户显式配置的全局 Allow 策略仍按策略放行。
         let (rule, decision, reason) = policy.unwrap_or_else(|| {
             (
                 "MCP_PROMPT_APPROVAL".into(),
@@ -1739,7 +1812,7 @@ impl Core {
         if decision == "Deny" {
             return Ok(PromptDispatchResult::Denied { rule, reason });
         }
-        if granted || decision == "Allow" {
+        if decision == "Allow" {
             tx.commit()?;
             drop(db);
             drop(active);
@@ -1753,7 +1826,8 @@ impl Core {
             target,
             rule: rule.clone(),
             reason: reason.clone(),
-            session,
+            session: false,
+            detail: Some(content_approval_detail("prompt", text, false)),
         };
         info.request(&tx, None)?;
         let (reply, mut answer) = oneshot::channel();
@@ -2741,14 +2815,32 @@ mod tests {
         assert_eq!(rule, "MCP_PROMPT_APPROVAL");
         assert!(!reason.is_empty());
         assert_eq!(core.task(task)?.state, "NEEDS_YOU");
-        let event = wait_event(core, task, "permission.request");
+        let event = core
+            .events(task, 0)?
+            .into_iter()
+            .rev()
+            .find(|event| event.kind == "permission.request")
+            .context("缺少审批事件")?;
         assert_eq!(event.data["target"], format!("mcp:prompt_send:{task}"));
         assert!(event.data.get("text").is_none());
+        // 指令文本只驻内存供审批卡展示，事件只带哈希/大小（issue #95）。
+        assert_eq!(event.data["allowSessionOption"], false);
+        assert_eq!(event.data["detail"]["kind"], "prompt");
+        assert_eq!(event.data["detail"]["bytes"], text.len());
+        assert!(event.data["detail"].get("preview").is_none());
+        assert!(!event.data.to_string().contains(text));
+        let pending = core.pending_approval(task)?.context("缺少待审项")?;
+        assert_eq!(pending.request, req_id);
+        assert!(!pending.session);
+        assert_eq!(
+            pending.detail.as_ref().unwrap()["preview"].as_str(),
+            Some(text)
+        );
         Ok(req_id)
     }
 
     #[test]
-    fn mcp_first_prompt_approval_and_grants_respect_global_policies() -> Result<()> {
+    fn mcp_prompt_always_asks_and_respects_global_policies() -> Result<()> {
         let home = tempfile::tempdir()?;
         let repo = repo();
         let core = Core::open(home.path().into())?;
@@ -2756,34 +2848,31 @@ mod tests {
         assert_eq!(core.task(&task)?.state, "WORKING");
         assert!(!core.active()?.contains_key(&task));
         let policies = core.policies()?;
-        for choice in ["allow_once", "allow_session"] {
-            let request = mcp_request(&core, &task, choice)?;
+        // 旧版裸 target 会话授权不能让外部指令免审（issue #95）。
+        let target = format!("mcp:prompt_send:{task}");
+        core.db()?.execute(
+            "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
+            params![id(), task, target, now()],
+        )?;
+        for text in ["第一条外部指令", "第二条外部指令"] {
+            let request = mcp_request(&core, &task, text)?;
             let cursor = core.events(&task, 0)?.last().unwrap().seq;
             assert!(core.prompt_from_mcp(&task, "不可重复").is_err());
             assert!(core.events(&task, cursor)?.is_empty());
             {
                 let _guard = core.workspace_lock()?;
-                core.decide(&request, choice)?;
+                // 不提供会话授权，尝试会话允许被拒且待审项保留。
+                assert!(core.decide(&request, "allow_session").is_err());
+                core.decide(&request, "allow_once")?;
                 assert!(core.active()?[&task].work.is_none());
                 assert!(core.active_turn(&task).is_none());
                 assert!(core.request_approval(&task, None, "other", "test").is_err());
             }
             let event = wait_event_after(&core, &task, cursor, "message.delta");
-            assert_eq!(event.data["chunk"], choice);
+            assert_eq!(event.data["chunk"], text);
             wait(&core, &task);
             assert_eq!(core.policies()?, policies);
         }
-        let target = format!("mcp:prompt_send:{task}");
-        assert!(session_granted(&*core.db()?, &task, &target)?);
-        let PromptDispatchResult::Dispatched { turn } = core.prompt_from_mcp(&task, "免审批")?
-        else {
-            bail!("应直接派发")
-        };
-        wait(&core, &task);
-        assert!(core
-            .events(&task, 0)?
-            .iter()
-            .any(|event| { event.data["turnId"] == turn && event.data["chunk"] == "免审批" }));
         core.set_policy(&target, "Allow", "允许")?;
         let deny = core.set_policy("mcp:%", "Deny", "禁止派发")?;
         let cursor = core.events(&task, 0)?.last().unwrap().seq;
@@ -2830,7 +2919,7 @@ mod tests {
                         "stop" => core.stop(&task)?,
                         _ => {
                             let policy = core.set_policy("mcp:%", "Deny", "重查")?;
-                            core.decide(&request, "allow_session")?;
+                            core.decide(&request, "allow_once")?;
                             core.remove_policy(&policy)?;
                         }
                     }
@@ -4421,6 +4510,36 @@ verify:
             .unwrap()
             .iter()
             .any(|event| event.kind == "permission.request"));
+        // 会话授权绑定内容哈希：同路径换内容重新审批（issue #95）。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 kernel.txt 内容: changed")
+            .unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        assert_eq!(request.data["detail"]["kind"], "write_file");
+        assert!(request.data["detail"].get("preview").is_none());
+        let pending = core.pending_approval(&task).unwrap().unwrap();
+        assert_eq!(
+            pending.detail.as_ref().unwrap()["preview"].as_str(),
+            Some("changed")
+        );
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        // 敏感路径不提供会话授权，每次单独确认（issue #95）。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 AGENTS.md 内容: injected")
+            .unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        assert_eq!(request.data["allowSessionOption"], false);
+        assert_eq!(request.data["detail"]["sensitive"], true);
+        assert!(core
+            .decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .is_err());
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        assert!(!core.task(&task).unwrap().path.join("AGENTS.md").exists());
     }
 
     #[test]

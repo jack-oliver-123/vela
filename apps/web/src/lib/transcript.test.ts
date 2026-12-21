@@ -187,6 +187,21 @@ describe('parseDiff', () => {
   });
 });
 
+it('keeps approval content metadata from the request event', () => {
+  const state = applyEvents(emptyTranscript(), 't1', [
+    event(1, 'permission.request', {
+      reqId: 'r1',
+      target: 'kernel:write_file:AGENTS.md',
+      allowSessionOption: false,
+      detail: { kind: 'write_file', bytes: 8, sha256: 'abc', sensitive: true, previewTruncated: false },
+    }),
+  ]);
+  expect(state.approval?.session).toBe(false);
+  expect(state.approval?.detail).toEqual({
+    kind: 'write_file', bytes: 8, sha256: 'abc', sensitive: true, previewTruncated: false,
+  });
+});
+
 describe('task and approval isolation', () => {
   const pending = applyEvents(emptyTranscript(), 't1', [
     event(80, 'message.delta', { role: 'user', chunk: '旧消息' }),

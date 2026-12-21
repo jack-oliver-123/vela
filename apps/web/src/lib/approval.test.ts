@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { approvalShortcut, approvalTarget, approvalTextChoice } from './approval';
+import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from './approval';
+
+it('summarizes approval content detail without inventing a session grant', () => {
+  const detail = { bytes: 12, sha256: 'abcdef0123456789', previewTruncated: true };
+  expect(approvalDetailMeta(detail, true))
+    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断 · 会话授权只绑定这一份内容');
+  expect(approvalDetailMeta(detail, false))
+    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断');
+  expect(approvalDetailMeta({ sensitive: true }, false)).toBe('敏感路径，每次写入都要单独确认');
+  expect(approvalDetailMeta(undefined, true)).toBeNull();
+});
 
 it('only accepts whole approval commands', () => {
   expect(approvalTextChoice(' \n允许这一次\t')).toBe('allow_once');

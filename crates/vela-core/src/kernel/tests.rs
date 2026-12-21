@@ -1598,3 +1598,26 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
     assert_eq!(ids.len(), 10);
     Ok(())
 }
+
+#[test]
+fn sensitive_write_paths_cover_instructions_hooks_and_ci() {
+    for path in [
+        "AGENTS.md",
+        "docs/CLAUDE.md",
+        ".vela.yaml",
+        ".vela/hooks/pre.sh",
+        "sub/.vela/hooks/pre.sh",
+        ".github/workflows/ci.yml",
+        ".GITHUB\\workflows\\ci.yml",
+    ] {
+        assert!(sensitive_write_path(path), "{path}");
+    }
+    for path in [
+        "src/main.rs",
+        "docs/agents.md.bak",
+        "github/workflows/ci.yml",
+        "vela/hooks.txt",
+    ] {
+        assert!(!sensitive_write_path(path), "{path}");
+    }
+}

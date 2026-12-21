@@ -347,6 +347,7 @@ async function main() {
         case 'vela_mcp_templates': return [];
         case 'plugin:event|listen': return args.handler;
         case 'plugin:event|unlisten': return null;
+        case 'vela_pending_approval': return null;
         case 'vela_decide':
           if (decideKernel) return decideKernel(args);
           approvalDenied = true;
@@ -736,7 +737,7 @@ async function main() {
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
     const reviewReads = new Set([
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
-      'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies',
+      'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies','vela_pending_approval',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
     ]);
     const reviewCallsBefore = calls.length;

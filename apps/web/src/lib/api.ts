@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  Approval,
   CommitPreview,
   Engine,
   Event,
@@ -29,6 +30,7 @@ export const api = {
   sleep: (task: string) => invoke<void>('vela_sleep', { task }),
   wake: (task: string) => invoke<void>('vela_wake', { task }),
   archive: (task: string) => invoke<void>('vela_archive', { task }),
+  pendingApproval: (task: string) => invoke<Approval | null>('vela_pending_approval', { task }),
   decide: (request: string, choice: string) =>
     invoke<void>('vela_decide', { request, choice }),
   decideBuiltinChat: (task: string, turn: string, request: string, text: string) =>

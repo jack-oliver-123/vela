@@ -312,7 +312,7 @@ fn verify_repair_evidence_and_hook_approval() -> Result<()> {
 }
 
 #[test]
-fn mcp_prompt_denial_and_session_grant_use_normalized_events() -> Result<()> {
+fn mcp_prompt_denial_and_repeat_approval_use_normalized_events() -> Result<()> {
     use serde_json::json;
     use vela_core::{mcp_server, Event, PromptDispatchResult};
     std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
@@ -352,28 +352,25 @@ fn mcp_prompt_denial_and_session_grant_use_normalized_events() -> Result<()> {
     };
     let policies = core.policies()?;
     let mut cursor = 0;
+    // 外部指令每次都要确认，不提供会话授权（issue #95）。
     for (text, choice) in [
         ("拒绝内容", "deny"),
-        ("你好", "allow_session"),
-        ("再次问好", ""),
+        ("你好", "allow_once"),
+        ("再次问好", "allow_once"),
     ] {
         let result = core.prompt_from_mcp(&task, text)?;
-        if choice.is_empty() {
-            assert!(matches!(result, PromptDispatchResult::Dispatched { .. }));
-        } else {
-            let PromptDispatchResult::PendingApproval { req_id, .. } = result else {
-                anyhow::bail!("缺少 MCP 审批")
-            };
-            assert_eq!(core.task(&task)?.state, "NEEDS_YOU");
-            let pending = core.events(&task, cursor)?;
-            assert!(pending.iter().any(|e| e.kind == "permission.request"
-                && e.data["reqId"] == req_id
-                && e.data["allowSessionOption"] == true));
-            assert!(!pending.iter().any(|e| e.kind == "message.delta"));
-            let approvals = query("approvals_list", json!({"task": task}))?;
-            assert_eq!(approvals["approvals"][0]["reqId"], req_id);
-            core.decide(&req_id, choice)?;
-        }
+        let PromptDispatchResult::PendingApproval { req_id, .. } = result else {
+            anyhow::bail!("缺少 MCP 审批")
+        };
+        assert_eq!(core.task(&task)?.state, "NEEDS_YOU");
+        let pending = core.events(&task, cursor)?;
+        assert!(pending.iter().any(|e| e.kind == "permission.request"
+            && e.data["reqId"] == req_id
+            && e.data["allowSessionOption"] == false));
+        assert!(!pending.iter().any(|e| e.kind == "message.delta"));
+        let approvals = query("approvals_list", json!({"task": task}))?;
+        assert_eq!(approvals["approvals"][0]["reqId"], req_id);
+        core.decide(&req_id, choice)?;
         wait(|| Ok(core.task(&task)?.state == "READY_FOR_REVIEW"))?;
         let page = query("events_query", json!({"task":task, "cursor":cursor}))?;
         let events: Vec<Event> = serde_json::from_value(page["events"].clone())?;
@@ -390,9 +387,6 @@ fn mcp_prompt_denial_and_session_grant_use_normalized_events() -> Result<()> {
             assert!(events.iter().any(|e| e.kind == "message.delta"
                 && e.data["role"] == "agent"
                 && e.data["chunk"] == format!("收到：{text}")));
-        }
-        if choice.is_empty() {
-            assert!(!events.iter().any(|e| e.kind == "permission.request"));
         }
         cursor = page["nextCursor"].as_i64().context("缺少事件游标")?;
         assert_eq!(cursor, events.last().context("缺少事件")?.seq);
