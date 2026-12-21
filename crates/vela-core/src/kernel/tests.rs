@@ -7,6 +7,7 @@ fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
     let id = core.register(repo.path())?;
     core.trust(&id, &core.preview(&id)?.0)?;
     let task = core.create_with_engine(&id, "对话", false, Some(ENGINE_ID))?;
+    let cwd = core.task(&task)?.path;
     let turn = crate::id();
     core.active()?.insert(
         task.clone(),
@@ -19,7 +20,7 @@ fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
         core: &core,
         task: &task,
         turn: &turn,
-        cwd: repo.path(),
+        cwd: &cwd,
     })
 }
 
