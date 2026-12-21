@@ -6,6 +6,7 @@ import { launchSession } from './lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from './lib/configPreview';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, type RefreshOutcome } from './lib/operationSync';
 import { OperationGate } from './lib/operationFlight';
+import { RevisionPollWatch } from './lib/connectionWatch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { retainedTaskSelection } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
@@ -85,6 +86,9 @@ export default function App() {
 
   const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
+  // refreshAll 自己产生的错误文案：后续刷新成功时只清掉这一条，
+  // 不误清操作等其他来源刚产生的错误（issue #94）。
+  const refreshErrorRef = useRef('');
   const snapshotRequest = useRef(0);
   const refreshedRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
@@ -135,11 +139,20 @@ export default function App() {
       if (environment.disconnected) return { status: 'failed' };
       refreshedRequest.current = request;
       setSyncError('');
+      const staleRefreshError = refreshErrorRef.current;
+      if (staleRefreshError) {
+        refreshErrorRef.current = '';
+        setError((current) => (current === staleRefreshError ? '' : current));
+      }
       return { status: 'refreshed' };
     } catch (cause) {
       if (snapshotRequest.current !== request) return supersededOutcome();
       setInboxStatus('unavailable');
-      if (reportError) setError(String(cause));
+      if (reportError) {
+        const message = String(cause);
+        refreshErrorRef.current = message;
+        setError(message);
+      }
       return { status: 'failed', cause };
     }
   }, []);
@@ -147,23 +160,41 @@ export default function App() {
   useEffect(() => {
     refreshAll();
     let dispose: (() => void) | null = null;
+    let cancelled = false;
     listen<number>('vela://changed', () => {
       refreshAll();
-    }).then((unlisten) => {
-      dispose = unlisten;
-    });
+    })
+      .then((unlisten) => {
+        // cleanup 先于 Promise resolve 时立即退订，不泄漏监听。
+        if (cancelled) unlisten();
+        else dispose = unlisten;
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setSyncError(`实时更新监听失败，界面将靠轮询更新：${String(cause)}`);
+        }
+      });
+    const watch = new RevisionPollWatch();
     const timer = window.setInterval(async () => {
       try {
         const revision = await api.revision();
-        if (revisionRef.current !== revision) {
+        const recovering = watch.recordSuccess();
+        if (recovering || revisionRef.current !== revision) {
           revisionRef.current = revision;
           refreshAll();
         }
-      } catch {
-        /* 连接切换期间由错误提示与下一次刷新兜底 */
+      } catch (cause) {
+        // 连续失败判定断连后置 unavailable 并提示，不再静默吞掉；
+        // 单次抖动不打扰，恢复时由 recordSuccess 触发刷新确认。
+        const message = watch.recordFailure(cause);
+        if (message) {
+          setInboxStatus('unavailable');
+          setSyncError(message);
+        }
       }
     }, 1200);
     return () => {
+      cancelled = true;
       dispose?.();
       window.clearInterval(timer);
     };
