@@ -23,6 +23,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check relative Markdown links
         run: cargo run --locked -p xtask -- check-docs-links
+      - name: Check release workflow permissions
+        run: cargo run --locked -p xtask -- check-release-workflow
 
   native-linux:
     runs-on: ubuntu-24.04
