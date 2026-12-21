@@ -14,3 +14,10 @@ apps/desktop/gen/
 .DS_Store
 Thumbs.db
 .alma-snapshots
+
+# Local agent configuration and skills
+.agents/
+.claude/
+.codex/
+.mcp.json
+.omp/
