@@ -58,3 +58,7 @@ cargo +nightly run --locked -p xtask -- build-portable --label 0.1.1009-native-p
 `release/vela-<label>-win-x64.current.json`，再在其 `directory` 指向的
 release 子目录读取三个同代产物。发布仅替换这一份指针，旧代不自动删除；
 现有平铺路径保留给旧脚本，不能当成跨三路径原子快照。指针切换不等同断电持久性保证。
+
+## 协议
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)：在 MIT 条款基础上，排除 Anthropic, PBC 及其关联方、Claude 等其自动化系统对本项目的使用权。这是 source-available 协议，不是 OSI 认定的开源协议。
