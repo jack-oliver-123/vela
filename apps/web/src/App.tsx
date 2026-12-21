@@ -8,7 +8,7 @@ import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, t
 import { OperationGate } from './lib/operationFlight';
 import { RevisionPollWatch } from './lib/connectionWatch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
-import { retainedTaskSelection } from './lib/taskNavigation';
+import { missingTaskView, retainedTaskSelection, type SnapshotStatus } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, emptyTranscript } from './lib/transcript';
@@ -83,6 +83,8 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
+  // 最近一次快照刷新结果：选中任务不在列表时区分载入中与载入失败（issue #102）。
+  const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>('loading');
 
   const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
@@ -101,6 +103,7 @@ export default function App() {
 
   const refreshAll = useCallback(async (reportError = true): Promise<RefreshOutcome> => {
     const request = ++snapshotRequest.current;
+    setSnapshotStatus('loading');
     // 被更新请求取代时，若更新请求已成功刷新，旧请求同样视为已确认。
     const supersededOutcome = (): RefreshOutcome =>
       refreshedRequest.current > request ? { status: 'refreshed' } : { status: 'superseded' };
@@ -114,6 +117,7 @@ export default function App() {
         mcpTemplates: templateList,
       } = await api.snapshot();
       if (snapshotRequest.current !== request) return supersededOutcome();
+      setSnapshotStatus(environment.disconnected ? 'failed' : 'ready');
       setEnv(environment);
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
@@ -147,6 +151,7 @@ export default function App() {
       return { status: 'refreshed' };
     } catch (cause) {
       if (snapshotRequest.current !== request) return supersededOutcome();
+      setSnapshotStatus('failed');
       setInboxStatus('unavailable');
       if (reportError) {
         const message = String(cause);
@@ -662,8 +667,21 @@ export default function App() {
           )}
         />
       ) : selectedTaskId ? (
-        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          正在载入会话…
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-sm text-muted-foreground">
+          {missingTaskView(selectedTaskId, false, snapshotStatus, busy) === 'unavailable' ? (
+            <>
+              <p role="alert">无法载入这个会话。它可能已被归档，或当前连接不可用。</p>
+              <div className="flex gap-2">
+                <Button size="sm" disabled={busy} onClick={() => void refreshAll()}>重新载入</Button>
+                <Button size="sm" variant="ghost" onClick={() => { setReviewNavigation(null); navigateSession(null); }}>返回首页</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>正在载入会话…</p>
+              <Button size="sm" variant="ghost" onClick={() => { setReviewNavigation(null); navigateSession(null); }}>返回首页</Button>
+            </>
+          )}
         </div>
       ) : (
         <HomeView
@@ -734,7 +752,7 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {(syncError || (error && selectedTask)) && (
+      {(syncError || (error && selectedTaskId)) && (
         <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex max-w-[420px] flex-col gap-2">
           {syncError && (
             <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
@@ -750,7 +768,7 @@ export default function App() {
               </Button>
             </div>
           )}
-          {error && selectedTask && (
+          {error && selectedTaskId && (
             <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
               <span className="min-w-0 flex-1 break-words">{error}</span>
               <Button
