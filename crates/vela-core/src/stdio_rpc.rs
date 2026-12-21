@@ -11,7 +11,11 @@
 //! explicit error delivered to the consumer rather than a silent exit.
 
 use serde_json::Value;
-use std::{io::{BufRead, Read}, sync::mpsc, thread};
+use std::{
+    io::{BufRead, Read},
+    sync::mpsc,
+    thread,
+};
 
 /// Largest single JSON-RPC line accepted from an MCP server or ACP
 /// adapter. Generous enough for tool results such as Playwright page

@@ -236,7 +236,10 @@ fn event_preview(value: &Value) -> (Value, bool) {
         (value.clone(), false)
     } else {
         (
-            json!(serialized.chars().take(EVENT_PREVIEW_CAP_CHARS).collect::<String>()),
+            json!(serialized
+                .chars()
+                .take(EVENT_PREVIEW_CAP_CHARS)
+                .collect::<String>()),
             true,
         )
     }
@@ -913,8 +916,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                     if let Some(call_id) = update["toolCallId"].as_str() {
                         tool_started.insert(call_id.to_string(), Instant::now());
                     }
-                    let (args_preview, args_preview_truncated) =
-                        event_preview(&update["rawInput"]);
+                    let (args_preview, args_preview_truncated) = event_preview(&update["rawInput"]);
                     core.event(task, "tool.call", json!({
                         "callId":update["toolCallId"],
                         "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用").chars().take(500).collect::<String>(),
