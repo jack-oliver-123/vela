@@ -49,19 +49,120 @@ pub trait Work: Send {
     }
 }
 
-fn output_tail(mut pipe: impl Read, mut raw: File) -> Result<String> {
-    let mut tail = VecDeque::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        let count = pipe.read(&mut buffer)?;
-        if count == 0 {
-            break;
+/// How long to keep draining stdout/stderr after the verify process itself
+/// has exited. A descendant that inherited the pipe write ends (and escaped
+/// the Job Object / process group) must not hold verify — and with it stop —
+/// hostage forever: after this grace period the reader threads are detached
+/// and the log is reported as truncated instead of joining them unbounded.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for a terminated verify process to exit before force
+/// killing it, and again after the force kill before giving up on it.
+const TERMINATE_WAIT: Duration = Duration::from_secs(5);
+
+enum PipeChunk {
+    Data(Vec<u8>),
+    Failed(String),
+}
+
+/// Collects one output pipe on the calling thread. The reader thread only
+/// forwards chunks through a bounded channel, so the caller can stop
+/// collecting at a deadline without joining a thread that may be blocked in
+/// `read` on a pipe a descendant still holds. Dropping the receiver makes
+/// the reader exit on its next chunk instead of writing logs unbounded.
+struct PipeCollector {
+    receiver: Option<mpsc::Receiver<PipeChunk>>,
+    raw: File,
+    tail: VecDeque<u8>,
+    closed: bool,
+    error: Option<String>,
+}
+
+impl PipeCollector {
+    fn spawn(mut pipe: impl Read + Send + 'static, raw: File) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<PipeChunk>(64);
+        thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if sender
+                            .send(PipeChunk::Data(buffer[..count].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(PipeChunk::Failed(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            receiver: Some(receiver),
+            raw,
+            tail: VecDeque::new(),
+            closed: false,
+            error: None,
         }
-        raw.write_all(&buffer[..count])?;
-        tail.extend(&buffer[..count]);
-        tail.drain(..tail.len().saturating_sub(48_000));
     }
-    Ok(String::from_utf8_lossy(tail.make_contiguous()).replace('\r', ""))
+
+    /// Drains every chunk currently available without blocking. Raw log
+    /// write failures are remembered (and reported after the process exits)
+    /// instead of aborting collection, so the child never blocks on a full
+    /// pipe because its log could not be written.
+    fn drain_available(&mut self) {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        loop {
+            match receiver.try_recv() {
+                Ok(PipeChunk::Data(chunk)) => {
+                    if self.error.is_none() {
+                        if let Err(error) = self.raw.write_all(&chunk) {
+                            self.error = Some(error.to_string());
+                        }
+                    }
+                    self.tail.extend(&chunk);
+                    self.tail.drain(..self.tail.len().saturating_sub(48_000));
+                }
+                Ok(PipeChunk::Failed(error)) => {
+                    self.error.get_or_insert(error);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn detach(&mut self) {
+        self.receiver = None;
+    }
+
+    fn text(&mut self) -> String {
+        String::from_utf8_lossy(self.tail.make_contiguous()).replace('\r', "")
+    }
+}
+
+fn wait_bounded(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            return Ok(Some(exit));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub(crate) fn run(
@@ -69,6 +170,24 @@ pub(crate) fn run(
     timeout: Duration,
     cancelled: &mpsc::Receiver<()>,
     directory: &Path,
+) -> Result<(&'static str, String, Option<i32>)> {
+    run_bounded(
+        command,
+        timeout,
+        cancelled,
+        directory,
+        PIPE_DRAIN_GRACE,
+        TERMINATE_WAIT,
+    )
+}
+
+fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: &mpsc::Receiver<()>,
+    directory: &Path,
+    drain_grace: Duration,
+    terminate_wait: Duration,
 ) -> Result<(&'static str, String, Option<i32>)> {
     let out_file = File::create_new(directory.join("stdout.log"))?;
     let err_file = File::create_new(directory.join("stderr.log"))?;
@@ -80,28 +199,61 @@ pub(crate) fn run(
     let started = Instant::now();
     let stdout = child.stdout.take().context("缺少验收标准输出")?;
     let stderr = child.stderr.take().context("缺少验收错误输出")?;
-    let output = thread::spawn(move || output_tail(stdout, out_file));
-    let errors = thread::spawn(move || output_tail(stderr, err_file));
+    let mut output = PipeCollector::spawn(stdout, out_file);
+    let mut errors = PipeCollector::spawn(stderr, err_file);
+    let mut notes: Vec<&str> = Vec::new();
     let (status, code) = loop {
+        output.drain_available();
+        errors.drain_available();
         if let Some(exit) = child.try_wait()? {
             break (
                 if exit.success() { "passed" } else { "failed" },
                 exit.code(),
             );
         }
-        let stopped = cancelled.recv_timeout(Duration::from_millis(30)).is_ok();
+        let stopped = cancelled.try_recv().is_ok();
         if stopped || started.elapsed() >= timeout {
             workspace::terminate(&mut child)?;
-            let exit = child.wait()?;
-            break (if stopped { "cancelled" } else { "timeout" }, exit.code());
+            // Termination itself must be bounded too: a process ignoring
+            // SIGTERM (or a wedged helper) cannot be allowed to hang stop.
+            let mut exit = wait_bounded(&mut child, terminate_wait)?;
+            if exit.is_none() {
+                let _ = child.kill();
+                exit = wait_bounded(&mut child, terminate_wait)?;
+            }
+            if exit.is_none() {
+                notes.push("验收进程终止后仍未退出，已放弃等待");
+            }
+            break (
+                if stopped { "cancelled" } else { "timeout" },
+                exit.and_then(|exit| exit.code()),
+            );
         }
+        thread::sleep(Duration::from_millis(10));
     };
-    let output = output
-        .join()
-        .map_err(|_| anyhow::anyhow!("验收输出读取线程异常"))??;
-    let errors = errors
-        .join()
-        .map_err(|_| anyhow::anyhow!("验收错误读取线程异常"))??;
+    // The process has exited (or been abandoned); give its pipes a bounded
+    // grace period to reach EOF, then detach the readers instead of joining
+    // them. A descendant holding a pipe open truncates the log, never hangs.
+    let deadline = Instant::now() + drain_grace;
+    loop {
+        output.drain_available();
+        errors.drain_available();
+        if output.closed && errors.closed {
+            break;
+        }
+        if Instant::now() >= deadline {
+            notes.push("输出管道未在宽限期内关闭（可能有后台后代持有），日志已截断");
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    output.detach();
+    errors.detach();
+    if let Some(error) = output.error.take().or_else(|| errors.error.take()) {
+        anyhow::bail!("验收输出读取失败：{error}");
+    }
+    let output = output.text();
+    let errors = errors.text();
     let tail = |text: &str, limit: usize| {
         text.chars()
             .skip(text.chars().count().saturating_sub(limit))
@@ -113,6 +265,12 @@ pub(crate) fn run(
     if !errors.is_empty() {
         log.push('\n');
         log.push_str(&errors);
+    }
+    for note in notes {
+        if !log.is_empty() {
+            log.push('\n');
+        }
+        log.push_str(&format!("[{note}]"));
     }
     Ok((status, log, code))
 }
@@ -342,4 +500,103 @@ impl Work for Cancel {
         }
     }
     fn join(self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("cmd");
+            command.args(["/C", script]);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        }
+    }
+
+    #[test]
+    fn descendant_holding_pipe_does_not_hang_run() {
+        // The shell exits at once, but a background descendant keeps the
+        // stdout pipe open for several seconds. Joining the reader thread
+        // (the old behavior) would block until the descendant exits.
+        #[cfg(windows)]
+        let script = "echo hello & start /b ping -n 6 127.0.0.1";
+        #[cfg(not(windows))]
+        let script = "echo hello; sleep 5 &";
+        let directory = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = mpsc::channel();
+        let started = Instant::now();
+        let (status, log, code) = run_bounded(
+            &mut shell(script),
+            Duration::from_secs(30),
+            &cancelled,
+            directory.path(),
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(status, "passed");
+        assert_eq!(code, Some(0));
+        assert!(log.contains("hello"), "log: {log}");
+        assert!(log.contains("日志已截断"), "log: {log}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "run took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn normal_run_collects_output_without_truncation_note() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = mpsc::channel();
+        let (status, log, code) = run_bounded(
+            &mut shell("echo hello"),
+            Duration::from_secs(30),
+            &cancelled,
+            directory.path(),
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(status, "passed");
+        assert_eq!(code, Some(0));
+        assert!(log.contains("hello"), "log: {log}");
+        assert!(!log.contains("日志已截断"), "log: {log}");
+        let raw = fs::read_to_string(directory.path().join("stdout.log")).unwrap();
+        assert!(raw.contains("hello"), "raw: {raw}");
+    }
+
+    #[test]
+    fn timeout_terminates_long_running_process() {
+        #[cfg(windows)]
+        let script = "ping -n 30 127.0.0.1";
+        #[cfg(not(windows))]
+        let script = "sleep 30";
+        let directory = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = mpsc::channel();
+        let started = Instant::now();
+        let (status, _log, _code) = run_bounded(
+            &mut shell(script),
+            Duration::from_millis(200),
+            &cancelled,
+            directory.path(),
+            Duration::from_millis(300),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, "timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run took {:?}",
+            started.elapsed()
+        );
+    }
 }
