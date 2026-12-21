@@ -811,13 +811,29 @@ fn setup_window(app: &tauri::App) -> Result<()> {
 fn setup_watcher(handle: AppHandle) {
     std::thread::spawn(move || {
         let mut last: Option<u64> = None;
+        let mut failing = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let revision = handle.state::<AppState>().endpoint().revision().ok();
-            if let Some(revision) = revision {
-                if last != Some(revision) {
-                    last = Some(revision);
-                    let _ = handle.emit("vela://changed", revision);
+            match handle.state::<AppState>().endpoint().revision() {
+                Ok(revision) => {
+                    // 断连恢复后即使 revision 未变也发一次变更，
+                    // 让界面刷新确认数据，而不是继续显示旧快照。
+                    if failing || last != Some(revision) {
+                        if failing {
+                            eprintln!("vela watcher: revision 读取已恢复");
+                        }
+                        last = Some(revision);
+                        let _ = handle.emit("vela://changed", revision);
+                    }
+                    failing = false;
+                }
+                Err(error) => {
+                    // 只在进入失败状态时记录一次，不静默吞掉也不刷屏；
+                    // 界面侧的 revision 轮询会据此判定断连并提示用户。
+                    if !failing {
+                        eprintln!("vela watcher: revision 读取失败：{error:#}");
+                    }
+                    failing = true;
                 }
             }
         }
