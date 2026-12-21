@@ -1,15 +1,20 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
-  CommitPreview,
-  Engine,
-  EnvironmentInfo,
-  Event,
-  EvidenceEntry,
-  McpServer,
-  McpTemplate,
-  Policy,
-  Repository,
-  Task,
+    CommitPreview,
+    Engine,
+    EnvironmentInfo,
+    Event,
+    EvidenceEntry,
+    McpServer,
+    McpTemplate,
+    MemorySave,
+    MemoryStatus,
+    Policy,
+    Repository,
+    SkillInstallPreview,
+    SkillPreview,
+    SkillStatus,
+    Task,
 } from './types';
 
 export const api = {
@@ -56,6 +61,8 @@ export const api = {
   reviewAction: (task: string, action: string) =>
     invoke<void>('vela_review_action', { task, action }),
   today: () => invoke<string>('vela_today'),
+  memoryStatus: (task: string, project: boolean) =>
+    invoke<MemoryStatus>('vela_memory_status', { task, project }),
   memory: (task: string, project: boolean) =>
     invoke<string>('vela_memory', { task, project }),
   memoryEnabled: (task: string) => invoke<boolean>('vela_memory_enabled', { task }),
@@ -63,6 +70,23 @@ export const api = {
     invoke<void>('vela_set_memory', { task, enabled }),
   saveMemory: (task: string, project: boolean, expected: string, content: string) =>
     invoke<void>('vela_save_memory', { task, project, expected, content }),
+  memoryCandidate: (task: string, turn: string) =>
+    invoke<string | null>('vela_memory_candidate', { task, turn }),
+  resolveMemoryCandidate: (task: string, turn: string, save: MemorySave | null) =>
+    invoke<void>('vela_resolve_memory_candidate', { task, turn, save }),
+  skills: (task: string | null) => invoke<SkillStatus[]>('vela_skills', { task }),
+  previewSkill: (name: string) => invoke<SkillPreview>('vela_preview_skill', { name }),
+  setSkillEnabled: (task: string | null, name: string, enabled: boolean | null) =>
+    invoke<void>('vela_set_skill_enabled', { task, name, enabled }),
+  trustSkill: (task: string, name: string, digest: string | null) =>
+    invoke<void>('vela_trust_skill', { task, name, digest }),
+  generateSkill: () => invoke<void>('vela_generate_skill'),
+  skillFeedback: (task: string, activation: number, useful: boolean) =>
+    invoke<void>('vela_skill_feedback', { task, activation, useful }),
+  previewSkillInstall: (task: string, name: string, target: SkillInstallPreview['target']) =>
+    invoke<SkillInstallPreview>('vela_preview_skill_install', { task, name, target }),
+  installSkill: (task: string, preview: SkillInstallPreview) =>
+    invoke<'installed' | 'alreadyInstalled'>('vela_install_skill', { task, preview }),
   addEngine: (name: string, command: string, args: string[]) =>
     invoke<string>('vela_add_engine', { name, command, args }),
   probeEngine: (id: string) => invoke<Engine>('vela_probe_engine', { id }),

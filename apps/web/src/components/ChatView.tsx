@@ -15,12 +15,13 @@ import {
   Sun,
   XCircle,
 } from 'lucide-react';
-import type { Approval, Task, TranscriptRow, TranscriptState } from '../lib/types';
+import type { Approval, MemorySave, Task, TranscriptRow, TranscriptState } from '../lib/types';
 import { cn, shortPath } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
+import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
 import type { HandoffPlacement } from '../lib/sessionHandoff';
 
 interface ChatViewProps {
@@ -52,6 +53,9 @@ interface ChatViewProps {
   onArchive: () => void;
   onDecide: (request: string, choice: string) => void;
   onToggleReview: () => void;
+  onSkillFeedback: (activation: number, useful: boolean) => Promise<boolean>;
+  onReadMemory: (turnId: string, project: boolean) => Promise<string>;
+  onResolveMemory: (turnId: string, save: MemorySave | null) => Promise<void>;
 }
 
 function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
@@ -205,6 +209,9 @@ function RowView({ row }: { row: TranscriptRow }) {
       );
     case 'verify':
       return <VerifyRow row={row} />;
+    case 'skill':
+    case 'memory':
+      return null;
   }
 }
 
@@ -237,6 +244,9 @@ export function ChatView({
   onArchive,
   onDecide,
   onToggleReview,
+  onSkillFeedback,
+  onReadMemory,
+  onResolveMemory,
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -252,6 +262,9 @@ export function ChatView({
   const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
   const running = task.state === 'WORKING' || task.state === 'VERIFYING'
     || (task.state === 'NEEDS_YOU' && transcript.task === task.id && !!transcript.approval);
+  // Built-in /skill: commands must enter the queue; they never steer the active turn.
+  const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
+  const steerAllowed = task.accepting_prompts && !skillCommand;
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -260,15 +273,19 @@ export function ChatView({
     }
   }, [transcript.rows.length, transcript.cursor]);
 
-  const submit = (mode: 'prompt' | 'steer' | 'queue' = running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt') => {
+  const submit = (mode?: 'prompt' | 'steer' | 'queue') => {
     const value = text.trim();
     if (!value || busy || !draftAvailable) return;
     if (choice) {
       if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text);
       return;
     }
+    const fallback: 'prompt' | 'steer' | 'queue' = running
+      ? (steerAllowed ? 'steer' : 'queue')
+      : 'prompt';
+    const resolved = running && skillCommand ? 'queue' : (mode ?? fallback);
     stickRef.current = true;
-    onSend(value, mode);
+    onSend(value, resolved);
   };
 
   return (
@@ -345,9 +362,28 @@ export function ChatView({
               发一条消息开始这个会话。
             </div>
           )}
-          {transcript.rows.map((row, index) => (
-            <RowView key={index} row={row} />
-          ))}
+          {transcript.rows.map((row, index) => {
+            if (row.kind === 'skill') {
+              return (
+                <SkillRow
+                  key={`skill-${row.activation}`}
+                  row={row}
+                  onFeedback={onSkillFeedback}
+                />
+              );
+            }
+            if (row.kind === 'memory') {
+              return task.engine === 'vela-builtin' ? (
+                <MemoryCandidateRow
+                  key={`memory-${row.turnId}`}
+                  row={row}
+                  onRead={onReadMemory}
+                  onResolve={onResolveMemory}
+                />
+              ) : null;
+            }
+            return <RowView key={index} row={row} />;
+          })}
           {transcript.approval && (
             <ApprovalCard approval={transcript.approval} onDecide={onDecide} />
           )}
@@ -385,7 +421,13 @@ export function ChatView({
                   if (!event.repeat) submit();
                 }
               }}
-              placeholder={running ? '插话或排队，Enter 发送，Shift+Enter 换行' : '输入消息，Enter 发送'}
+              placeholder={
+                running
+                  ? skillCommand
+                    ? '排队，Enter 发送，Shift+Enter 换行'
+                    : '插话或排队，Enter 发送，Shift+Enter 换行'
+                  : '输入消息，Enter 发送'
+              }
               className="min-h-[64px] border-0 bg-transparent px-2 py-1.5 focus:ring-0"
             />
             <div className="flex items-center gap-1.5 px-1 pb-0.5 pt-1">
@@ -399,7 +441,7 @@ export function ChatView({
                 )
               ) : running ? (
                 <>
-                  {task.accepting_prompts && (
+                  {steerAllowed && (
                     <Button
                       size="sm"
                       onClick={() => submit('steer')}
@@ -411,7 +453,7 @@ export function ChatView({
                   )}
                   <Button
                     size="sm"
-                    variant={task.accepting_prompts ? 'secondary' : 'default'}
+                    variant={steerAllowed ? 'secondary' : 'default'}
                     onClick={() => submit('queue')}
                     disabled={!text.trim() || busy || !draftAvailable}
                   >

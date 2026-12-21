@@ -7,7 +7,7 @@ import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { retainedTaskSelection } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
-import { applyEvents, emptyTranscript } from './lib/transcript';
+import { applyEvents, applyMemoryCandidate, emptyTranscript } from './lib/transcript';
 import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, sessionDraftScope, SessionDraftStore, type HandoffPlacement } from './lib/sessionHandoff';
 import type {
   Engine,
@@ -16,6 +16,7 @@ import type {
   McpTemplate,
   Repository,
   Task,
+  TranscriptRow,
   TranscriptState,
 } from './lib/types';
 import { ChatView } from './components/ChatView';
@@ -75,6 +76,7 @@ export default function App() {
   const [refreshTick, setRefreshTick] = useState(0);
 
   const transcriptRef = useRef(transcriptSnapshot);
+  const transcriptTaskKeyRef = useRef<string | null>(null);
   const revisionRef = useRef<number | null>(null);
   const snapshotRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
@@ -83,6 +85,7 @@ export default function App() {
   const transcriptTaskKey = draftScope && selectedTaskId ? JSON.stringify([draftScope, selectedTaskId]) : null;
 
   transcriptRef.current = transcriptSnapshot;
+  transcriptTaskKeyRef.current = transcriptTaskKey;
   selectedRepoRef.current = selectedRepoId;
 
   const refreshAll = useCallback(async (reportError = true) => {
@@ -208,7 +211,44 @@ export default function App() {
   const transcript = transcriptSnapshot?.taskKey === transcriptTaskKey
     ? transcriptSnapshot.state
     : emptyTaskTranscript;
+  const memoryCandidateKey = transcript.task === selectedTaskId
+    ? transcript.rows
+        .filter((row): row is Extract<TranscriptRow, { kind: 'memory' }> => row.kind === 'memory')
+        .map((row) => row.turnId)
+        .join('\n')
+    : '';
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
+  // Candidate bodies live only in Core; re-read them for the current env and task.
+  useEffect(() => {
+    const taskId = selectedTaskId;
+    const taskKey = transcriptTaskKey;
+    if (!taskId || !taskKey || !memoryCandidateKey) return;
+    const snapshot = transcriptRef.current;
+    if (!snapshot || snapshot.taskKey !== taskKey || snapshot.state.task !== taskId) return;
+    const turns = snapshot.state.rows
+      .filter((row): row is Extract<TranscriptRow, { kind: 'memory' }> => row.kind === 'memory')
+      .map((row) => row.turnId);
+    let cancelled = false;
+    for (const turnId of turns) {
+      api
+        .memoryCandidate(taskId, turnId)
+        .then((text) => {
+          if (cancelled) return;
+          setTranscriptSnapshot((current) => {
+            if (!current || current.taskKey !== taskKey || current.state.task !== taskId) return current;
+            const nextState = applyMemoryCandidate(current.state, taskId, turnId, text);
+            return nextState === current.state ? current : { taskKey, state: nextState };
+          });
+        })
+        .catch((cause) => {
+          if (!cancelled && transcriptTaskKeyRef.current === taskKey) setError(String(cause));
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, transcriptTaskKey, refreshTick, memoryCandidateKey]);
+
   const rememberScope = inboxStatus === 'ready' ? draftScope : null;
   const recentProject = selectedTask?.repo ?? selectedRepoId;
   const recentIds = useMemo(() => recentSessionsFor(recentTrail, rememberScope, recentProject, tasks),
@@ -516,6 +556,51 @@ export default function App() {
                 run(() => api.decide(request, choice))
               }
               onToggleReview={() => setReviewOpen((value) => !value)}
+              onSkillFeedback={async (activation, useful) => {
+                if (!selectedTask || !transcriptTaskKey) return false;
+                const snapshot = transcriptRef.current;
+                if (
+                  !snapshot || snapshot.taskKey !== transcriptTaskKey ||
+                  snapshot.state.task !== selectedTask.id ||
+                  !snapshot.state.rows.some(
+                    (row) => row.kind === 'skill' && row.activation === activation,
+                  )
+                ) {
+                  return false;
+                }
+                await api.skillFeedback(selectedTask.id, activation, useful);
+                if (transcriptTaskKeyRef.current === transcriptTaskKey) await refreshAll(false);
+                return true;
+              }}
+              onReadMemory={async (turnId, project) => {
+                if (!selectedTask || !transcriptTaskKey) throw '任务已切换';
+                const snapshot = transcriptRef.current;
+                if (
+                  !snapshot || snapshot.taskKey !== transcriptTaskKey ||
+                  snapshot.state.task !== selectedTask.id ||
+                  !snapshot.state.rows.some(
+                    (row) => row.kind === 'memory' && row.turnId === turnId,
+                  )
+                ) {
+                  throw '记忆建议已失效';
+                }
+                return api.memory(selectedTask.id, project);
+              }}
+              onResolveMemory={async (turnId, save) => {
+                if (!selectedTask || !transcriptTaskKey) throw '任务已切换';
+                const snapshot = transcriptRef.current;
+                if (
+                  !snapshot || snapshot.taskKey !== transcriptTaskKey ||
+                  snapshot.state.task !== selectedTask.id ||
+                  !snapshot.state.rows.some(
+                    (row) => row.kind === 'memory' && row.turnId === turnId,
+                  )
+                ) {
+                  throw '记忆建议已失效';
+                }
+                await api.resolveMemoryCandidate(selectedTask.id, turnId, save);
+                if (transcriptTaskKeyRef.current === transcriptTaskKey) await refreshAll(false);
+              }}
             />
           </div>}
           review={reviewOpen && (

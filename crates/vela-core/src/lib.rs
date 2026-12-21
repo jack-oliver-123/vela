@@ -14,6 +14,9 @@ pub mod mcp;
 pub mod mcp_pipe;
 pub mod mcp_server;
 mod personal;
+pub use personal::{MemorySave, MemoryStatus};
+mod skills;
+pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
 mod queue;
 pub mod scheduler_model;
 pub mod scheduler_rehearsal;
@@ -34,14 +37,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
 use workspace::{git, Config, Ports};
@@ -219,6 +223,12 @@ enum DecisionSource<'a> {
 
 #[derive(Default)]
 struct Active {
+    skills: BTreeMap<String, String>,
+    kernel_tool: Option<(String, std::time::Instant)>,
+    skill_disclosed: BTreeSet<String>,
+    skill_monitor: bool,
+    pending_skill: Option<String>,
+    memory_warned: [bool; 2],
     idle_state: Option<String>,
     retry: Option<String>,
     turn: String,
@@ -244,11 +254,22 @@ impl Active {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct SkillInvalidated(pub String);
+impl std::fmt::Display for SkillInvalidated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SkillInvalidated {}
+
 pub struct Core {
     _lock: File,
     home: PathBuf,
     db: Mutex<Connection>,
     active: Mutex<HashMap<String, Active>>,
+    memory_candidates: Mutex<HashMap<(String, String), String>>,
+    skill_headers: Mutex<skills::SkillHeaders>,
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
@@ -332,6 +353,8 @@ impl Core {
             home,
             db: Mutex::new(db),
             active: Mutex::default(),
+            memory_candidates: Mutex::default(),
+            skill_headers: Mutex::default(),
             terminals: Mutex::default(),
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
@@ -401,6 +424,9 @@ impl Core {
         }
         tx.commit()?;
         drop(db);
+        if let Err(error) = core.refresh_skills() {
+            eprintln!("技能目录不可用：{error:#}");
+        }
         Ok(core)
     }
 
@@ -532,6 +558,192 @@ impl Core {
         self.workspace_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("工作区锁异常"))
+    }
+    pub(crate) fn memory_warning(
+        &self,
+        task: &str,
+        turn: &str,
+        project: bool,
+        location: &str,
+        bytes: u64,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        else {
+            return Ok(());
+        };
+        let warned = &mut entry.memory_warned[usize::from(project)];
+        if *warned {
+            return Ok(());
+        }
+        *warned = true;
+        append(
+            &*self.db()?,
+            task,
+            "memory.warning",
+            json!({"turnId":turn,"location":location,"bytes":bytes}),
+        )?;
+        drop(active);
+        self.changed();
+        Ok(())
+    }
+    fn validate_activated(
+        &self,
+        task: &str,
+        snapshot: &BTreeMap<String, String>,
+        full: bool,
+    ) -> Result<()> {
+        for (name, digest) in snapshot {
+            if let Err(error) = skills::check_skill(self, task, name, digest, full) {
+                return Err(SkillInvalidated(format!("技能 {name} 已失效：{error:#}")).into());
+            }
+        }
+        Ok(())
+    }
+    /// Revalidate only the active turn's snapshot, if that turn is still live.
+    /// Callers that require a live turn check it separately; memory candidates
+    /// may be resolved after their turn has ended.
+    pub(crate) fn check_turn_skills(&self, task: &str, turn: &str, full: bool) -> Result<()> {
+        let snapshot = {
+            let active = self.active()?;
+            match active.get(task).filter(|entry| entry.turn == turn) {
+                Some(entry) if !entry.skills.is_empty() => entry.skills.clone(),
+                _ => return Ok(()),
+            }
+        };
+        self.validate_activated(task, &snapshot, full)
+    }
+    pub(crate) fn activate_skill(
+        self: &Arc<Self>,
+        task: &str,
+        turn: &str,
+        name: &str,
+        trigger: &str,
+    ) -> Result<(String, String)> {
+        let status = skills::status_for(self, task, name)?;
+        if status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("授权已失效") || reason.contains("变化"))
+        {
+            return Err(SkillInvalidated(format!(
+                "技能 {name} 已失效：{}",
+                status.reason.unwrap_or_default()
+            ))
+            .into());
+        }
+        let digest = status.digest.clone().context("技能内容摘要缺失")?;
+        let content = skills::check_and_read(self, task, name, &digest).map_err(|error| {
+            let reason = error.to_string();
+            if reason.contains("授权已失效") || reason.contains("清单") || reason.contains("变化")
+            {
+                anyhow::Error::new(SkillInvalidated(format!("技能 {name} 已失效：{reason}")))
+            } else {
+                error
+            }
+        })?;
+        let text = content["text"].as_str().context("技能缺少正文")?.to_owned();
+        let mut start_monitor = false;
+        {
+            let mut active = self.active()?;
+            let entry = active
+                .get_mut(task)
+                .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+                .context("轮次已结束")?;
+            if !entry.skills.contains_key(name) {
+                entry.skills.insert(name.to_owned(), digest.clone());
+                append(
+                    &*self.db()?,
+                    task,
+                    "skill.activated",
+                    json!({"turnId":turn,"name":name,"digest":digest,"version":status.version,
+                        "source":status.source,"trigger":trigger}),
+                )?;
+                if !entry.skill_monitor {
+                    entry.skill_monitor = true;
+                    start_monitor = true;
+                }
+            }
+        }
+        self.changed();
+        if start_monitor {
+            self.start_skill_monitor(task.to_owned(), turn.to_owned());
+        }
+        Ok((text, digest))
+    }
+    pub(crate) fn activated_digest(
+        &self,
+        task: &str,
+        turn: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let active = self.active()?;
+        Ok(active
+            .get(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .and_then(|entry| entry.skills.get(name).cloned()))
+    }
+    pub(crate) fn set_skill_disclosed(
+        &self,
+        task: &str,
+        turn: &str,
+        names: BTreeSet<String>,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        if let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        {
+            entry.skill_disclosed = names;
+        }
+        Ok(())
+    }
+    pub(crate) fn skill_was_disclosed(&self, task: &str, turn: &str, name: &str) -> Result<bool> {
+        Ok(self
+            .active()?
+            .get(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .is_some_and(|entry| entry.skill_disclosed.contains(name)))
+    }
+    pub(crate) fn set_pending_skill(
+        &self,
+        task: &str,
+        turn: &str,
+        name: Option<String>,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        if let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        {
+            entry.pending_skill = name;
+        }
+        Ok(())
+    }
+    fn start_skill_monitor(self: &Arc<Self>, task: String, turn: String) {
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            let Some(core) = weak.upgrade() else { break };
+            let snapshot = core.active().ok().and_then(|active| {
+                active
+                    .get(&task)
+                    .filter(|entry| entry.turn == turn && !entry.skills.is_empty())
+                    .map(|entry| entry.skills.clone())
+            });
+            let Some(snapshot) = snapshot else { break };
+            if let Err(error) = core.validate_activated(&task, &snapshot, true) {
+                let reason = error
+                    .downcast_ref::<SkillInvalidated>()
+                    .map(|error| error.0.clone())
+                    .unwrap_or_else(|| format!("{error:#}"));
+                let _ = core.interrupt_with_kind(&task, Some(&turn), "skill_invalidated", &reason);
+                break;
+            }
+            drop(core);
+            thread::sleep(Duration::from_millis(250));
+        });
     }
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);
@@ -1151,6 +1363,7 @@ impl Core {
         );
         let (process, protocol) = {
             let _guard = self.workspace_lock()?;
+            self.check_turn_skills(task, &turn, true)?;
             let refreshed = self.task(task)?;
             ensure!(
                 refreshed.path == current.path && refreshed.repo == current.repo,
@@ -1344,18 +1557,27 @@ impl Core {
                 "permission.decision",
                 json!({"reqId":pending.info.request,"decision":"deny","decidedBy":"user","note":reason,"rule":pending.info.rule,"reason":reason}),
             )?;
-            if let Some(call) = &pending.kernel_call {
-                append(
-                    &tx,
-                    task,
-                    "tool.result",
-                    json!({
-                        "turnId":entry_turn, "callId":call, "status":"failed",
-                        "durationMs":pending.requested_at.elapsed().as_millis() as u64,
-                        "outputPreview":reason, "truncated":false, "previewTruncated":false
-                    }),
-                )?;
-            }
+        }
+        // Cancellation may win after approval, or during a read with no approval.
+        let interrupted = entry
+            .kernel_tool
+            .as_ref()
+            .map(|(id, start)| (id, *start))
+            .or_else(|| {
+                let pending = entry.pending.as_ref()?;
+                Some((pending.kernel_call.as_ref()?, pending.requested_at))
+            });
+        if let Some((call, started)) = interrupted {
+            append(
+                &tx,
+                task,
+                "tool.result",
+                json!({
+                    "turnId":entry_turn, "callId":call, "status":"failed",
+                    "durationMs":started.elapsed().as_millis() as u64,
+                    "outputPreview":reason, "truncated":false, "previewTruncated":false
+                }),
+            )?;
         }
         entry.queued.settle(&tx, task, reason)?;
         if engine == kernel::ENGINE_ID {
@@ -1722,6 +1944,12 @@ impl Core {
     ) -> Result<PromptDispatchResult> {
         let _guard = self.workspace_lock()?;
         let current = self.prompt_task(task, text)?;
+        if current.engine == kernel::ENGINE_ID && text.trim_start().starts_with("/skill:") {
+            return Ok(PromptDispatchResult::Denied {
+                rule: "SKILL_USER_ONLY".into(),
+                reason: "请在 Vela 对话中显式调用技能".into(),
+            });
+        }
         let target = format!("mcp:prompt_send:{task}");
         let mut active = self.active()?;
         let mut db = self.db()?;
@@ -2033,6 +2261,7 @@ impl Core {
         ensure!(entry.turn == turn, "完成事件轮次已失效");
         ensure!(entry.pending.is_none(), "审批未结算");
         ensure!(entry.mcp.is_none(), "MCP 尚未结束");
+        self.validate_activated(task, &entry.skills, true)?;
         if let Some(chunk) = entry
             .coalescer
             .as_mut()
@@ -2055,6 +2284,11 @@ impl Core {
             .queued
             .dispatch(self, task, entry.work.as_deref_mut())?
         {
+            entry.skills.clear();
+            entry.skill_disclosed.clear();
+            entry.skill_monitor = false;
+            entry.pending_skill = None;
+            entry.memory_warned = [false; 2];
             entry.turn = next;
             return Ok(Some(entry.turn.clone()));
         }

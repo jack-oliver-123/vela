@@ -18,8 +18,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from './ui/dialog';
-import { Input, Textarea } from './ui/input';
+import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import { SettingsMemoryPanel, useMemorySettings } from './SettingsMemoryPanel';
+import { SettingsSkillsPanel, useSkillsSettings } from './SettingsSkillsPanel';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -57,12 +59,11 @@ export function SettingsDialog({
   const [policyPattern, setPolicyPattern] = useState('');
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
-  const [memoryProject, setMemoryProject] = useState(false);
-  const [memoryEnabled, setMemoryEnabled] = useState(false);
-  const [memoryText, setMemoryText] = useState('');
-  const [memoryExpected, setMemoryExpected] = useState('');
   const [doctor, setDoctor] = useState('');
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState('engines');
+  const memoryModel = useMemorySettings(env, selectedTask, open, onChanged);
+  const skillsModel = useSkillsSettings(env, selectedTask, open && tab === 'skills', onChanged);
 
   const loadPolicies = useCallback(async () => {
     try {
@@ -72,20 +73,9 @@ export function SettingsDialog({
     }
   }, []);
 
-  const loadMemory = useCallback(async () => {
-    if (!selectedTask) return;
-    try {
-      const [enabled, text] = await Promise.all([
-        api.memoryEnabled(selectedTask.id),
-        api.memory(selectedTask.id, memoryProject),
-      ]);
-      setMemoryEnabled(enabled);
-      setMemoryText(text);
-      setMemoryExpected(text);
-    } catch (error) {
-      setErrorMessage(String(error));
-    }
-  }, [selectedTask, memoryProject]);
+  useEffect(() => {
+    if (open) setTab('engines');
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -93,10 +83,6 @@ export function SettingsDialog({
     setPolicies([]);
     loadPolicies();
   }, [open, loadPolicies, env?.environment]);
-
-  useEffect(() => {
-    if (open) loadMemory();
-  }, [open, loadMemory]);
 
   const run = async (action: () => Promise<void>) => {
     setErrorMessage('');
@@ -187,19 +173,20 @@ export function SettingsDialog({
       <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-rows-[auto_1fr]">
         <DialogHeader>
           <DialogTitle>设置</DialogTitle>
-          <DialogDescription>引擎、MCP、审批策略、记忆与环境。</DialogDescription>
+          <DialogDescription>引擎、MCP、审批策略、记忆、技能与环境。</DialogDescription>
           {errorMessage && (
             <div role="alert" className="max-h-20 overflow-auto break-words text-xs text-danger">
               {errorMessage}
             </div>
           )}
         </DialogHeader>
-        <Tabs defaultValue="engines" className="flex min-h-0 flex-col">
+        <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-col">
           <TabsList className="self-start">
             <TabsTrigger value="engines">引擎</TabsTrigger>
             <TabsTrigger value="mcp">MCP</TabsTrigger>
             <TabsTrigger value="policies">审批策略</TabsTrigger>
             <TabsTrigger value="memory">记忆</TabsTrigger>
+            <TabsTrigger value="skills">技能</TabsTrigger>
             <TabsTrigger value="environment">环境</TabsTrigger>
             <TabsTrigger value="about">关于</TabsTrigger>
           </TabsList>
@@ -443,59 +430,11 @@ export function SettingsDialog({
           </TabsContent>
 
           <TabsContent value="memory" className="scrollbar-thin overflow-auto">
-            {selectedTask ? (
-              <div className="space-y-3">
-                <div className="flex items-center gap-3 text-xs">
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={memoryEnabled}
-                      onChange={(event) => {
-                        const enabled = event.target.checked;
-                        setMemoryEnabled(enabled);
-                        run(() => api.setMemory(selectedTask.id, enabled));
-                      }}
-                    />
-                    为此会话启用记忆注入
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={memoryProject}
-                      onChange={(event) => setMemoryProject(event.target.checked)}
-                    />
-                    编辑项目记忆
-                  </label>
-                </div>
-                <Textarea
-                  value={memoryText}
-                  onChange={(event) => setMemoryText(event.target.value)}
-                  className="min-h-[220px] font-mono text-xs"
-                  placeholder="记忆内容"
-                />
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() =>
-                    run(async () => {
-                      await api.saveMemory(
-                        selectedTask.id,
-                        memoryProject,
-                        memoryExpected,
-                        memoryText,
-                      );
-                      setMemoryExpected(memoryText);
-                    })
-                  }
-                >
-                  保存记忆
-                </Button>
-              </div>
-            ) : (
-              <div className="py-8 text-center text-xs text-muted-foreground">
-                先选中一个会话，再编辑记忆。
-              </div>
-            )}
+            <SettingsMemoryPanel model={memoryModel} busy={busy} />
+          </TabsContent>
+
+          <TabsContent value="skills" className="scrollbar-thin overflow-auto">
+            <SettingsSkillsPanel model={skillsModel} busy={busy} />
           </TabsContent>
 
           <TabsContent value="environment" className="scrollbar-thin overflow-auto">

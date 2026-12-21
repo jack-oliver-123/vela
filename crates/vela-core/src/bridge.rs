@@ -1,6 +1,7 @@
 use crate::{
     workspace::CommitPreview, Core, Engine, Event, EvidenceEntry, IntegrationPreflight, McpServer,
-    Repository, Task, VERSION,
+    MemorySave, MemoryStatus, Repository, SkillInstallPreview, SkillPreview, SkillStatus, Task,
+    VERSION,
 };
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
@@ -184,8 +185,19 @@ operations! {
     today() -> String;
     memory_enabled(task: &str => String; borrow) -> bool;
     set_memory(task: &str => String; borrow, enabled: bool => bool) -> ();
+    memory_status(task: &str => String; borrow, project: bool => bool) -> MemoryStatus;
     memory(task: &str => String; borrow, project: bool => bool) -> String;
     save_memory(task: &str => String; borrow, project: bool => bool, expected: &str => String; borrow, content: &str => String; borrow) -> ();
+    memory_candidate(task: &str => String; borrow, turn: &str => String; borrow) -> Option<String>;
+    resolve_memory_candidate(task: &str => String; borrow, turn: &str => String; borrow, save: Option<MemorySave> => Option<MemorySave>) -> ();
+    skills(task: Option<&str> => Option<String>; as_deref) -> Vec<SkillStatus>;
+    preview_skill(name: &str => String; borrow) -> SkillPreview;
+    set_skill_enabled(task: Option<&str> => Option<String>; as_deref, name: &str => String; borrow, enabled: Option<bool> => Option<bool>) -> ();
+    trust_skill(task: &str => String; borrow, name: &str => String; borrow, digest: Option<&str> => Option<String>; as_deref) -> ();
+    generate_skill() -> ();
+    skill_feedback(task: &str => String; borrow, activation: i64 => i64, useful: bool => bool) -> ();
+    preview_skill_install(task: &str => String; borrow, name: &str => String; borrow, target: &str => String; borrow) -> SkillInstallPreview;
+    install_skill(task: &str => String; borrow, preview: SkillInstallPreview => SkillInstallPreview) -> String;
 }
 
 impl Endpoint {

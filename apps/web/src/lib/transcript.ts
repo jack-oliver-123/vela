@@ -9,6 +9,7 @@ export function emptyTranscript(): TranscriptState {
     rows: [],
     pendingInterruptReason: null,
     pendingManualCompactTurn: null,
+    memoryWarnings: [],
   };
 }
 
@@ -27,6 +28,7 @@ function bool(data: Record<string, unknown>, key: string, fallback = false) {
 function formatKernelInterrupt(data: Record<string, unknown>) {
   const kind = str(data, 'kind');
   const reason = str(data, 'reason').trim();
+  if (kind === 'skill_invalidated') return reason || '技能已失效';
   const prefix =
     kind === 'user_stop'
       ? '已停止'
@@ -84,6 +86,7 @@ export function applyEvents(
     ...state,
     task,
     rows: [...state.rows],
+    memoryWarnings: [...state.memoryWarnings],
   };
   for (const event of events) {
     if (event.task !== task || event.seq <= next.cursor) continue;
@@ -243,6 +246,75 @@ export function applyEvents(
         }
         break;
       }
+      case 'skill.activated': {
+        const name = str(data, 'name');
+        if (!name) break;
+        if (!next.rows.some((row) => row.kind === 'skill' && row.activation === event.seq)) {
+          next.rows.push({
+            kind: 'skill',
+            activation: event.seq,
+            turnId: str(data, 'turnId'),
+            name,
+            digest: str(data, 'digest'),
+            version: str(data, 'version'),
+            source: str(data, 'source', 'local'),
+            trigger: str(data, 'trigger') === 'explicit' ? 'explicit' : 'implicit',
+            feedback: null,
+          });
+        }
+        break;
+      }
+      case 'skill.feedback': {
+        const activation = num(data, 'activation', -1);
+        for (let index = next.rows.length - 1; index >= 0; index -= 1) {
+          const row = next.rows[index];
+          if (row.kind !== 'skill' || row.activation !== activation) continue;
+          if (row.feedback === null) {
+            next.rows[index] = {
+              ...row,
+              feedback: bool(data, 'useful') ? 'useful' : 'useless',
+            };
+          }
+          break;
+        }
+        break;
+      }
+      case 'memory.warning': {
+        const location = str(data, 'location').trim();
+        const key = `${str(data, 'turnId')}:${location}`;
+        if (!next.memoryWarnings.includes(key)) {
+          next.memoryWarnings.push(key);
+          next.rows.push({
+            kind: 'system',
+            text: `${location || '记忆'} · 记忆超过 16 KiB，请在文件中整理后重新加载`,
+          });
+        }
+        break;
+      }
+      case 'memory.switch': {
+        if (!bool(data, 'enabled', true)) {
+          next.rows = next.rows.filter((row) => row.kind !== 'memory');
+        }
+        break;
+      }
+      case 'memory.suggested': {
+        const turnId = str(data, 'turnId');
+        if (turnId && !next.rows.some((row) => row.kind === 'memory' && row.turnId === turnId)) {
+          next.rows.push({ kind: 'memory', turnId, text: null });
+        }
+        break;
+      }
+      case 'memory.resolved': {
+        const turnId = str(data, 'turnId');
+        next.rows = next.rows.filter(
+          (row) => !(row.kind === 'memory' && row.turnId === turnId),
+        );
+        next.rows.push({
+          kind: 'system',
+          text: bool(data, 'saved') ? '已保存记忆建议' : '已忽略记忆建议',
+        });
+        break;
+      }
       case 'review.result':
         next.rows.push({
           kind: 'system',
@@ -286,6 +358,28 @@ export function applyEvents(
     }
   }
   return next;
+}
+
+export function applyMemoryCandidate(
+  state: TranscriptState,
+  task: string,
+  turnId: string,
+  text: string | null,
+): TranscriptState {
+  if (state.task !== task) return state;
+  const index = state.rows.findIndex(
+    (row) => row.kind === 'memory' && row.turnId === turnId,
+  );
+  if (index < 0) return state;
+  const value = typeof text === 'string' && text.trim() ? text : null;
+  if (value === null) {
+    return { ...state, rows: state.rows.filter((_, position) => position !== index) };
+  }
+  const row = state.rows[index];
+  if (row.kind === 'memory' && row.text === value) return state;
+  const rows = [...state.rows];
+  rows[index] = { kind: 'memory', turnId, text: value };
+  return { ...state, rows };
 }
 
 export interface DiffLine {
