@@ -54,4 +54,4 @@
 - [x] 7.3 文档断链检查 `cargo run --locked -p xtask -- check-docs-links` 已在本分支（Linux）运行通过：309 条相对链接、232 个 Markdown 文件，退出码 0
 - [x] 7.4 四个 PR 按 #79→#76→#77→#78 合入（#78 因 kernel.rs 冲突且连接器无法生成 merge commit，内容以 snapshot 提交落入 main 并关闭 PR 说明）；合并树 lib 57/57、断链检查通过；nightly fmt/clippy 未验证
 - [ ] 7.5 **Windows 真机验收（未验证，开放项）**：真机桌面执行四命令核对呈现与空态；真实模型 turn 调用 11 工具核对事件与折叠行；`vela_create` 真建 Worktree 全链路（含 Job Object 回收）；`vela_events` 分页与 `vela_diff` 256 KiB 截断真机可验。自动化与 Linux 本机结果不替代此项
-- [ ] 7.6 归档本变更并回写能力基线（`openspec/specs/tool-system/`），同步 roadmap 状态为已交付口径
+- [x] 7.6 归档本变更并回写能力基线（`openspec/specs/tool-system/`），同步 roadmap 状态为已交付口径
