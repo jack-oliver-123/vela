@@ -171,4 +171,4 @@ Policy Evaluator SHALL 支持四级档位与规则矩阵，审批卡 MUST 提供
 #### Scenario: 旧版 pattern 迁移保留命中范围
 
 - **WHEN** 数据库中存在旧版 Deny pattern `kernel:vela_create:%` 并启动新版
-- **THEN** pattern 迁移为 `kernel:vela_create:*` 且仍拦截建任务，列表中显示新语法
+- **THEN** pattern 按 LIKE 语义迁移为 `kernel:vela?create:*` 且仍拦截建任务，列表中显示新语法

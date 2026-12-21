@@ -5006,8 +5006,8 @@ verify:
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             drop(stmt);
-            assert!(patterns.contains(&"kernel:vela_create:*".to_owned()));
-            assert!(patterns.contains(&"mcp:prompt_send:*".to_owned()));
+            assert!(patterns.contains(&"kernel:vela?create:*".to_owned()));
+            assert!(patterns.contains(&"mcp:prompt?send:*".to_owned()));
             assert!(patterns.contains(&"edit:notes?1*".to_owned()));
             // 迁移后旧 Deny 仍命中，且按直觉写的 `*` 规则开始生效
             assert_eq!(
