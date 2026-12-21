@@ -26,6 +26,11 @@
 - **WHEN** 停止任务且 Worktree 存在未提交改动或未合并分支
 - **THEN** 清理被拒绝并说明原因，改动不被丢弃
 
+#### Scenario: 有被 Git 忽略的本地文件时拒绝归档
+
+- **WHEN** 归档受管 Worktree 且其中存在被 Git 忽略、未备份的本地文件（`git status` 不显示）
+- **THEN** 归档被拒绝并列出被忽略的路径，任务与文件均保留；移走或备份后可正常归档，真正干净的 Worktree 不受影响
+
 ### Requirement: 未信任仓库配置冻结
 
 仓库获得显式信任前，系统 SHALL 冻结 `.vela.yaml` 中的可执行命令、`.vela/hooks/` 与第三方 `SKILL.md`，不得执行。

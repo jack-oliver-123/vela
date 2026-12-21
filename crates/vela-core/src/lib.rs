@@ -2880,6 +2880,41 @@ mod tests {
     }
 
     #[test]
+    fn archive_refuses_to_delete_ignored_local_files() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        for args in [&["add", ".gitignore"][..], &["commit", "-m", "ignore"][..]] {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let managed = core.create(&repo_id, "ignored", true).unwrap();
+        let task = core.task(&managed).unwrap();
+        fs::write(task.path.join("output.log"), "local output\n").unwrap();
+        fs::create_dir_all(task.path.join("build")).unwrap();
+        fs::write(task.path.join("build/artifact.bin"), "bin").unwrap();
+        let error = core.archive(&managed).unwrap_err().to_string();
+        assert!(error.contains("output.log"), "{error}");
+        assert!(error.contains("build/"), "{error}");
+        assert!(task.path.join("output.log").exists());
+        assert!(task.path.join("build/artifact.bin").exists());
+        assert_eq!(core.task(&managed).unwrap().slot, task.slot);
+        assert_eq!(core.task(&managed).unwrap().state, task.state);
+        fs::remove_file(task.path.join("output.log")).unwrap();
+        fs::remove_dir_all(task.path.join("build")).unwrap();
+        core.archive(&managed).unwrap();
+        assert!(!task.path.exists());
+    }
+
+    #[test]
     fn archive_recovers_after_git_removal_and_sqlite_failure() {
         let home = tempfile::tempdir().unwrap();
         let repo = repo();
