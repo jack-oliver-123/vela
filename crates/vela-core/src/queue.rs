@@ -49,9 +49,13 @@ impl FollowUps {
         // settle before that reports delivery-unknown instead of a sent
         // user message the engine may never have received.
         if work.follow_up(&id, &text)? == FollowUpDelivery::Confirmed {
-            core.event(task, "message.delta", json!({
-                "role":"user", "chunk":text, "turnId":id, "queueId":id, "queued":true
-            }))?;
+            core.event(
+                task,
+                "message.delta",
+                json!({
+                    "role":"user", "chunk":text, "turnId":id, "queueId":id, "queued":true
+                }),
+            )?;
             self.0.pop_front();
         }
         Ok(Some(id))

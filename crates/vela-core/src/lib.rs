@@ -4659,7 +4659,9 @@ verify:
                 // restart settles it as delivery-unknown below.
                 assert!(core.complete(&key, &turn).unwrap().is_some());
                 let events = core.events(&key, 0).unwrap();
-                assert!(events.iter().any(|event| event.kind == "prompt.dispatching"));
+                assert!(events
+                    .iter()
+                    .any(|event| event.kind == "prompt.dispatching"));
                 assert!(!events.iter().any(|event| event.data["queued"] == true));
             }
             drop(core);
