@@ -290,7 +290,10 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     // Every tag must smoke through the empty-profile assertion instead;
     // branching the smoke on the tag name is what made non-preview
     // releases unpublishable.
-    if !lines.iter().any(|line| line.contains("smoke-native-preview")) {
+    if !lines
+        .iter()
+        .any(|line| line.contains("smoke-native-preview"))
+    {
         bail!("release.yml must smoke the packaged build with xtask smoke-native-preview");
     }
     if lines.iter().any(|line| {
@@ -479,9 +482,7 @@ fn check_link(
 }
 
 fn smoke_native_preview(folder: &Path) -> Result<()> {
-    let folder = folder
-        .canonicalize()
-        .context("resolve packaged folder")?;
+    let folder = folder.canonicalize().context("resolve packaged folder")?;
     let temp = tempfile::Builder::new()
         .prefix("vela-smoke-")
         .tempdir()
