@@ -26,6 +26,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(65);
 ///   write probe another 90s (120s sequential worst case).
 /// - `probe_mcp`: MCP initialize allows 120s and tools/list another 30s
 ///   (150s sequential worst case).
+///
 /// Both get a margin for process spawn and profile digest checks around the
 /// probe itself.
 fn call_timeout(method: &str) -> Duration {
