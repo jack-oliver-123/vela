@@ -17,6 +17,7 @@ mod personal;
 mod queue;
 pub mod scheduler_model;
 pub mod scheduler_rehearsal;
+mod stdio_rpc;
 pub mod task_graph;
 #[cfg(windows)]
 mod terminal;

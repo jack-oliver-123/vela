@@ -95,3 +95,17 @@
 - **WHEN** 外部引擎原生会话无法恢复
 - **THEN** 界面明确报错并只恢复可见对话，不宣称已恢复引擎内部状态
 
+
+### Requirement: ACP 输入与事件载荷上限
+
+ACP 适配器的 stdout SHALL 按行设字节上限（4 MiB），超限或非 UTF-8 输出 MUST 断开连接并显式报错，不得无界缓冲；读取线程与消费方之间的消息队列 MUST 有界，适配器灌入速度超过消费速度（如等待审批期间）时形成管道背压而非内存增长。适配器提供的 `rawInput`/`rawOutput` 落入 `tool.call`/`tool.result` 事件前 MUST 按序列化长度截断（1000 字符，与内核预览口径一致）并以 `argsPreviewTruncated`/`previewTruncated` 标记，恰好达到上限不算截断。
+
+#### Scenario: 适配器输出超大行
+
+- **WHEN** ACP 适配器持续输出超过 4 MiB 的单行而不换行
+- **THEN** 客户端断开并报告输出超限，当前轮次以该错误中断，内存占用保持有界
+
+#### Scenario: 工具原始载荷超大
+
+- **WHEN** 适配器上报的 `rawInput` 或 `rawOutput` 序列化后超过 1000 字符
+- **THEN** 事件中只保存截断后的预览并标记截断，事件库不保存完整载荷
