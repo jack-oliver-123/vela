@@ -9,7 +9,7 @@ default-members = ["apps/desktop", "crates/vela-core", "crates/vela-native"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1008"
+version = "0.1.1009"
 edition = "2021"
 publish = false
 
