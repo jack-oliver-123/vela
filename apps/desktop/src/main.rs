@@ -1051,6 +1051,9 @@ mod environment_slot_tests {
         }
         writer.join().unwrap();
         let (name, endpoint, generation) = slot.capture();
-        assert_eq!((name.as_str(), *endpoint, generation), ("env-1000", 1000, 1000));
+        assert_eq!(
+            (name.as_str(), *endpoint, generation),
+            ("env-1000", 1000, 1000)
+        );
     }
 }
