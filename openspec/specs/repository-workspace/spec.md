@@ -40,6 +40,20 @@
 - **WHEN** 未信任仓库的 `.vela.yaml` 声明了启动或验收命令
 - **THEN** 系统不执行这些命令，并显示仓库尚未信任
 
+### Requirement: 仓库本地 Git 配置不执行命令
+
+系统运行 Git 时 SHALL 中和仓库本地（local/worktree 作用域）Git 配置中的可执行项，包括 filter/merge/diff driver、credential helper、`core.sshCommand`、`core.gitProxy`、pager/editor、GPG program 与 submodule update 命令，使归档、审查、集成与推送等操作在用户审批前不执行仓库配置声明的命令。具名 driver MUST 按本地配置逐个枚举中和（`-c` 不支持通配）。用户全局 Git 配置属于其自身受信配置，不受此中和影响。本地配置包含 `include.path`/`includeIf.*.path` 时，因被包含配置无法用 `-c` 撤销，系统 MUST 拒绝运行 Git 并提示移除该 include 或把自身配置移到全局配置；读取与修改配置本身的命令不受此拒绝影响。
+
+#### Scenario: 本地 filter 配置不在状态检查时执行
+
+- **WHEN** 仓库本地配置声明了 filter clean/smudge 命令且 `.gitattributes` 引用该 filter，用户触发状态检查、暂存或归档
+- **THEN** 系统不执行该命令，文件按未过滤内容处理
+
+#### Scenario: 本地 include 被拒绝
+
+- **WHEN** 仓库本地配置包含 `include.path`
+- **THEN** 系统拒绝运行 Git 并说明原因，用户移除 include 后可恢复
+
 ### Requirement: 信任状态与配置哈希校验
 
 系统 SHALL 在执行配置声明的命令前校验信任状态与配置哈希；执行相关配置发生变更时 MUST 要求重新确认。
