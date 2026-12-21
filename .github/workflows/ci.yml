@@ -159,6 +159,27 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:VELA_PLAYWRIGHT_MODULE = Join-Path $tools 'node_modules/playwright'
           node apps/web/tests/windows-webview.cjs
+      - name: Exercise builtin approval gates in the release WebView2
+        timeout-minutes: 8
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          VELA_APPROVAL_EVIDENCE: ${{ runner.temp }}/approval-desktop-evidence
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'approval-desktop.log'
+          cargo +nightly test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Path $log -SimpleMatch 'PASS: Windows desktop approval gates')) { throw 'Missing approval acceptance evidence' }
+      - name: Save approval acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-approval-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/approval-desktop.log
+            ${{ runner.temp }}/approval-desktop-evidence/**
+          if-no-files-found: warn
+          retention-days: 3
       - name: Exercise three managed worktrees in Windows Mission Control
         timeout-minutes: 5
         env:

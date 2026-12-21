@@ -63,6 +63,8 @@ export interface Event {
 
 export interface Approval {
   task: string;
+  turnId?: string;
+  callId?: string;
   request: string;
   target: string;
   rule: string;

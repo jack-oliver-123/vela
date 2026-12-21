@@ -1,6 +1,6 @@
 import { stateLabels } from '../lib/taskStateLabels';
-import { approvalShortcut } from '../lib/approval';
-import { useEffect, useRef } from 'react';
+import { approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -32,7 +32,10 @@ interface ChatViewProps {
   draftAvailable: boolean;
   undoHandoffAvailable: boolean;
   undoReviewAvailable: boolean;
-  onChangeText: (text: string) => void;
+  draftRevision: number;
+  approvalReply: boolean;
+  onChangeText: (text: string, approvalReply: boolean) => number;
+  onApprovalText: (turn: string, request: string, text: string) => void;
   onUndoHandoff: () => void;
   onUndoReview: () => void;
   handoffAvailable: boolean;
@@ -112,6 +115,8 @@ function ApprovalCard({
   };
   return (
     <div
+      role="group"
+      aria-label="需要你的批准"
       tabIndex={0}
       onKeyDown={handleKey}
       className="my-2 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5 outline-none focus:ring-2 focus:ring-[#c98a1b]/25"
@@ -119,12 +124,12 @@ function ApprovalCard({
       <div className="flex items-center gap-2 text-xs font-medium text-accent-foreground">
         <AlertTriangle size={14} strokeWidth={1.8} />
         需要你的批准
-        <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+        <span className="ml-auto min-w-0 break-all font-mono text-xs text-foreground">
           {approval.rule}
         </span>
       </div>
-      <div className="mt-2 break-all font-mono text-xs text-foreground">{approval.target}</div>
-      <div className="mt-1 text-xs leading-relaxed text-muted-foreground">{approval.reason}</div>
+      <div className="mt-2 whitespace-pre-wrap break-all font-mono text-xs text-foreground">{approvalTarget(approval.target)}</div>
+      <div className="mt-1 break-words text-xs leading-relaxed text-foreground">{approval.reason}</div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" onClick={() => onDecide(approval.request, 'allow_once')}>
           允许一次
@@ -170,7 +175,7 @@ function RowView({ row }: { row: TranscriptRow }) {
       );
     case 'system':
       return (
-        <div className="border-l-2 border-border pl-3 text-xs leading-relaxed text-muted-foreground">
+        <div className="break-words border-l-2 border-border pl-3 text-xs leading-relaxed text-muted-foreground">
           {row.text}
         </div>
       );
@@ -212,6 +217,9 @@ export function ChatView({
   draftAvailable,
   undoHandoffAvailable,
   undoReviewAvailable,
+  draftRevision,
+  approvalReply,
+  onApprovalText,
   onChangeText,
   onUndoHandoff,
   onUndoReview,
@@ -232,6 +240,15 @@ export function ChatView({
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  // A request object survives incremental events, not replacement or task navigation.
+  const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
+  const pending = transcript.approval;
+  const card = task.engine === 'vela-builtin' && transcript.task === task.id && pending?.task === task.id
+    && pending.turnId && pending.callId && pending.request ? pending : null;
+  const choice = card || approvalReply ? approvalTextChoice(text) : null;
+  const bound = card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
+  const approvalError = !bound ? '审批已失效'
+    : choice === 'allow_session' && !card?.session ? '此操作不允许会话授权' : null;
   const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
   const running = task.state === 'WORKING' || task.state === 'VERIFYING'
     || (task.state === 'NEEDS_YOU' && transcript.task === task.id && !!transcript.approval);
@@ -243,9 +260,13 @@ export function ChatView({
     }
   }, [transcript.rows.length, transcript.cursor]);
 
-  const submit = (mode: 'prompt' | 'steer' | 'queue') => {
+  const submit = (mode: 'prompt' | 'steer' | 'queue' = running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt') => {
     const value = text.trim();
     if (!value || busy || !draftAvailable) return;
+    if (choice) {
+      if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text);
+      return;
+    }
     stickRef.current = true;
     onSend(value, mode);
   };
@@ -352,18 +373,31 @@ export function ChatView({
               value={text}
               aria-label="消息草稿"
               readOnly={busy || !draftAvailable}
-              onChange={(event) => onChangeText(event.currentTarget.value)}
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                const reply = card && approvalTextChoice(next);
+                const revision = onChangeText(next, !!reply);
+                setBinding(card && reply ? { card, revision, text: next } : null);
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                   event.preventDefault();
-                  submit(running ? (task.accepting_prompts ? 'steer' : 'queue') : 'prompt');
+                  if (!event.repeat) submit();
                 }
               }}
               placeholder={running ? '插话或排队，Enter 发送，Shift+Enter 换行' : '输入消息，Enter 发送'}
               className="min-h-[64px] border-0 bg-transparent px-2 py-1.5 focus:ring-0"
             />
             <div className="flex items-center gap-1.5 px-1 pb-0.5 pt-1">
-              {running ? (
+              {choice ? (
+                approvalError ? (
+                  <span role="alert" className="text-xs text-danger">{approvalError}</span>
+                ) : (
+                  <Button size="sm" disabled={busy || !draftAvailable} onClick={() => submit()}>
+                    {text.trim()}
+                  </Button>
+                )
+              ) : running ? (
                 <>
                   {task.accepting_prompts && (
                     <Button
@@ -383,15 +417,6 @@ export function ChatView({
                   >
                     排队
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="ml-auto text-danger"
-                    onClick={onStop}
-                  >
-                    <CircleStop size={13} strokeWidth={1.6} />
-                    停止
-                  </Button>
                 </>
               ) : (
                 <>
@@ -408,6 +433,12 @@ export function ChatView({
                     发送
                   </Button>
                 </>
+              )}
+              {running && (
+                <Button size="sm" variant="secondary" className="ml-auto text-danger" onClick={onStop}>
+                  <CircleStop size={13} strokeWidth={1.6} />
+                  停止
+                </Button>
               )}
             </div>
           </div>

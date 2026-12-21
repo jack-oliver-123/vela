@@ -47,10 +47,47 @@ describe('applyEvents', () => {
       rule: 'write_file',
       session: true,
     });
+    expect(pending.approval).not.toHaveProperty('turnId');
+    expect(pending.approval).not.toHaveProperty('callId');
     const decided = applyEvents(pending, 't1', [
       event(2, 'permission.decision', { reqId: 'req-1', decision: 'allow_once' }),
     ]);
     expect(decided.approval).toBeNull();
+  });
+
+  it('takes nonblank identifiers only from the current approval request', () => {
+    const ids = { turnId: 'turn', callId: 'call' };
+    const pending = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'permission.request', { reqId: 'kernel-call', ...ids }),
+      event(2, 'permission.decision', { reqId: 'other', turnId: 'other', callId: 'other' }),
+    ]);
+    expect(pending.approval).toMatchObject(ids);
+    const next = applyEvents(pending, 't1', [
+      event(3, 'permission.request', { reqId: 'legacy', turnId: ' \n', callId: 5 }),
+      event(4, 'message.delta', { ...ids, role: 'user', chunk: '允许这一次' }),
+    ]);
+    expect(next.approval).not.toHaveProperty('turnId');
+    expect(next.approval).not.toHaveProperty('callId');
+  });
+
+  it('replays only the interrupt explanation and never tool output or the decision as a message', () => {
+    const reason = '审批拒绝：rule-1010 · 禁止建任务';
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.call', { callId: 'ok', summaryLabel: 'vela_task' }),
+      event(2, 'tool.result', { callId: 'ok', status: 'completed', outputPreview: 'secret' }),
+      event(3, 'tool.call', { callId: 'no', summaryLabel: 'vela_create' }),
+      event(4, 'permission.request', { reqId: 'kernel-no', turnId: 'turn', callId: 'no' }),
+      event(5, 'permission.decision', { reqId: 'kernel-no', decision: 'deny', rule: 'rule-1010', reason: '禁止建任务' }),
+      event(6, 'tool.result', { callId: 'no', status: 'failed', outputPreview: reason }),
+      event(7, 'kernel.interrupt', { kind: 'model_error', reason }),
+      event(8, 'message.delta', { role: 'system', chunk: reason }),
+    ]);
+    expect(state.approval).toBeNull();
+    expect(state.rows).toEqual([
+      { kind: 'tool', call: 'ok', label: 'vela_task', status: 'completed · 0ms' },
+      { kind: 'tool', call: 'no', label: 'vela_create', status: 'failed · 0ms' },
+      { kind: 'system', text: `模型中断：${reason}` },
+    ]);
   });
 
   it('updates tool call status and verify rows in place', () => {

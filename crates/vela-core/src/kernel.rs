@@ -558,6 +558,30 @@ pub fn run_model_fixture() -> Result<()> {
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"fixture.txt","content":"已批准"}})
         ),
+        "审批写入" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval.txt","content":"已批准"}})
+        ),
+        "审批写入拒绝" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval-denied.txt","content":"不应写入"}})
+        ),
+        "审批创建" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"vela_create","arguments":{"title":"审批创建任务"}})
+        ),
+        "审批创建拒绝" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"vela_create","arguments":{"title":"禁止创建任务"}})
+        ),
+        base if base.starts_with("审批跨任务读取 ") => {
+            let id = base.trim_start_matches("审批跨任务读取 ").trim();
+            ensure!(!id.is_empty(), "缺少跨任务目标");
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"vela_task","arguments":{"task":id}})
+            );
+        }
         "五百" => {
             for chunk in fixture_500_chunks() {
                 println!("{}", json!({"type":"chunk","text":chunk}));
@@ -623,8 +647,13 @@ pub fn run_model_fixture() -> Result<()> {
         _ => {
             if last.role == "tool" {
                 let value: Value = serde_json::from_str(&last.content)?;
-                if value.get("path").is_some() {
-                    ensure!(value["path"] == "fixture.txt", "工具回传错误");
+                if value.get("bytes").is_some() {
+                    if let Some(path) = value.get("path").and_then(Value::as_str) {
+                        ensure!(
+                            matches!(path, "fixture.txt" | "approval.txt" | "approval-denied.txt"),
+                            "工具回传错误"
+                        );
+                    }
                 }
                 if messages
                     .iter()
@@ -1079,6 +1108,10 @@ impl Turn<'_> {
     }
 
     fn tool(&self, name: &str, args: &Value) -> Result<Value> {
+        self.tool_with_timeout(name, args, Duration::from_secs(300))
+    }
+
+    fn tool_with_timeout(&self, name: &str, args: &Value, timeout: Duration) -> Result<Value> {
         let call = crate::id();
         let started = std::time::Instant::now();
         let core = self.core;
@@ -1094,33 +1127,28 @@ impl Turn<'_> {
         core.event(
             self.task,
             "tool.call",
-            json!({"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
+            json!({"turnId":self.turn,"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
         )?;
-        // Dispatch routing comes from the registry, not name matching:
-        // an unregistered tool fails loudly instead of falling through
-        // to a default handler. The probe also rejects a registered
-        // name with no inner arm in its handler group, so such an entry
-        // errors here instead of being misrouted to a sibling body.
-        let result = if !dispatch_probe(name) {
-            Err(anyhow::anyhow!("未知内置工具：{name}"))
-        } else {
-            match registry::lookup(name).map(|entry| entry.handler) {
-                Some(registry::ToolHandler::Write) => self.write(&call, args),
-                Some(registry::ToolHandler::Vela) => self.vela_tool(name, args),
-                Some(registry::ToolHandler::Mcp) => core.mcp_call(
-                    self.task,
-                    args["server"].as_str().context("缺少 MCP 服务")?,
-                    args["tool"].as_str().context("缺少 MCP 工具")?,
-                    &args["arguments"],
-                ),
-                Some(registry::ToolHandler::File) => run_tool(self.cwd, name, args),
-                None => Err(anyhow::anyhow!("未知内置工具：{name}")),
-            }
-        };
-        ensure!(
-            core.active_turn(self.task).as_deref() == Some(self.turn),
-            "工具轮次已结束"
-        );
+        let result = (|| {
+            ensure!(dispatch_probe(name), "未知内置工具：{name}");
+            let entry = registry::lookup(name).context("工具未注册")?;
+            self.dispatch(entry, args, &call, timeout)
+        })();
+        // A pending call is settled by the cancellation transaction, including
+        // when the wait itself failed before it could resolve the request.
+        let active = core.active()?;
+        let entry = active
+            .get(self.task)
+            .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
+            .context("工具轮次已结束")?;
+        if entry
+            .pending
+            .as_ref()
+            .and_then(|p| p.kernel_call.as_deref())
+            == Some(call.as_str())
+        {
+            return result;
+        }
         // `argsPreview` on tool.call is a single target scalar (path/task/
         // title), never truncated, so it needs no truncated flag.
         // `truncated` is result-level only (the result the model received
@@ -1131,25 +1159,116 @@ impl Turn<'_> {
             Err(error) => (error.to_string(), false),
         };
         let truncated = observability::result_truncated(result.as_ref().ok());
-        core.event(self.task, "tool.result", json!({"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
+        core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
         result
     }
 
-    fn vela_tool(&self, name: &str, args: &Value) -> Result<Value> {
+    fn dispatch(
+        &self,
+        entry: &ToolEntry,
+        args: &Value,
+        call: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        use ToolHandler as Handler;
+        let name = entry.name;
+        match (entry.risk, entry.scope, entry.handler) {
+            (ToolRisk::Read, ToolScope::Workspace, Handler::File) => run_tool(self.cwd, name, args),
+            (ToolRisk::Write, ToolScope::Workspace, Handler::Write) => {
+                let path = args["path"]
+                    .as_str()
+                    .context("缺少 path")?
+                    .replace('\\', "/");
+                let content = args["content"].as_str().context("缺少 content")?;
+                safe_path(self.cwd, &path)?;
+                self.approve(call, &format!("kernel:write_file:{path}"), timeout)?;
+                self.write(&path, content)
+            }
+            (ToolRisk::Write, ToolScope::External, Handler::Mcp) => self.core.mcp_call(
+                self.task,
+                args["server"].as_str().context("缺少 MCP 服务")?,
+                args["tool"].as_str().context("缺少 MCP 工具")?,
+                &args["arguments"],
+            ),
+            (risk, ToolScope::Vela, Handler::Vela) => {
+                let kind = vela_tool_kind(name).context("未知内置工具")?;
+                ensure!(
+                    matches!(
+                        (risk, kind),
+                        (ToolRisk::Write, VelaTool::Create)
+                            | (
+                                ToolRisk::Read,
+                                VelaTool::Tasks
+                                    | VelaTool::Task
+                                    | VelaTool::Events
+                                    | VelaTool::Diff
+                                    | VelaTool::Approvals
+                            )
+                    ),
+                    "未定义工具权限：{name}"
+                );
+                ensure!(args.is_object(), "工具参数必须为 JSON 对象");
+                if kind == VelaTool::Create {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Create<'a> {
+                        title: &'a str,
+                        repo: Option<&'a str>,
+                        engine: Option<&'a str>,
+                    }
+                    let request = Create::deserialize(args)?;
+                    ensure!(!request.title.trim().is_empty(), "任务标题不能为空");
+                    let default_repo;
+                    let repo = match request.repo {
+                        Some(repo) => repo,
+                        None => {
+                            default_repo = self.core.task(self.task)?.repo;
+                            &default_repo
+                        }
+                    };
+                    let engine = request.engine.unwrap_or(ENGINE_ID);
+                    let key = serde_json::to_string(&[repo, engine, request.title])?;
+                    self.approve(call, &format!("kernel:vela_create:{key}"), timeout)?;
+                    self.create(repo, engine, request.title)
+                } else {
+                    self.vela_tool(kind, name, args, call, timeout)
+                }
+            }
+            _ => bail!("未定义工具权限：{name}"),
+        }
+    }
+
+    fn vela_tool(
+        &self,
+        kind: VelaTool,
+        name: &str,
+        args: &Value,
+        call: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
         let core = self.core;
-        ensure!(args.is_object(), "工具参数必须为 JSON 对象");
-        let task = || {
-            args["task"]
+        let task = || -> Result<&str> {
+            let id = args["task"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .context("缺少任务 ID")
+                .filter(|s| !s.trim().is_empty())
+                .context("缺少任务 ID")?;
+            if id != self.task {
+                self.approve(call, &format!("kernel:{name}:task:{id}"), timeout)?;
+            }
+            Ok(id)
         };
-        match vela_tool_kind(name) {
-            Some(VelaTool::Tasks) => {
+        match kind {
+            VelaTool::Tasks => {
                 let include_paths = match args.get("includePaths") {
                     None => false,
                     Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
                 };
+                let target = if include_paths {
+                    "kernel:vela_tasks:paths"
+                } else {
+                    "kernel:vela_tasks:summary"
+                };
+                self.approve(call, target, timeout)?;
                 let repos = core.repositories()?;
                 let mut tasks = Vec::new();
                 for entry in core.tasks()?.into_iter().filter(|entry| entry.managed) {
@@ -1168,8 +1287,8 @@ impl Turn<'_> {
                 }
                 Ok(json!({"tasks":tasks}))
             }
-            Some(VelaTool::Task) => Ok(json!(core.task(task()?)?)),
-            Some(VelaTool::Events) => {
+            VelaTool::Task => Ok(json!(core.task(task()?)?)),
+            VelaTool::Events => {
                 let cursor = match args.get("cursor") {
                     None => 0,
                     Some(value) => value
@@ -1190,7 +1309,7 @@ impl Turn<'_> {
                 let next = events.last().map_or(cursor, |event| event.seq);
                 Ok(json!({"events":events, "nextCursor":next}))
             }
-            Some(VelaTool::Diff) => {
+            VelaTool::Diff => {
                 const LIMIT: usize = 256 * 1024;
                 let mut diff = core.diff(task()?)?;
                 let truncated = diff.len() > LIMIT;
@@ -1199,8 +1318,13 @@ impl Turn<'_> {
                 }
                 Ok(json!({"diff":diff, "truncated":truncated}))
             }
-            Some(VelaTool::Approvals) => {
-                let filter = args.get("task").map(|_| task()).transpose()?;
+            VelaTool::Approvals => {
+                let filter = if args.get("task").is_some() {
+                    Some(task()?)
+                } else {
+                    self.approve(call, "kernel:vela_approvals:all", timeout)?;
+                    None
+                };
                 let approvals: Vec<_> = crate::pending_requests(&*core.db()?, filter)?
                     .into_iter()
                     .map(|(task, data)| {
@@ -1212,57 +1336,72 @@ impl Turn<'_> {
                     .collect();
                 Ok(json!({"approvals":approvals}))
             }
-            Some(VelaTool::Create) => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Create {
-                    title: String,
-                    repo: Option<String>,
-                    engine: Option<String>,
-                }
-                let request: Create = serde_json::from_value(args.clone())?;
-                let repo = match request.repo {
-                    Some(repo) => repo,
-                    None => core.task(self.task)?.repo,
-                };
-                let engine = request.engine.as_deref().unwrap_or(ENGINE_ID);
-                // Stop and turn handoff take this same lock. Recheck ownership after waiting.
-                let guard = core.workspace_lock()?;
-                ensure!(
-                    core.active_turn(self.task).as_deref() == Some(self.turn),
-                    "工具轮次已结束"
-                );
-                let id = core.create_with_engine_locked(
-                    &guard,
-                    &repo,
-                    &request.title,
-                    true,
-                    Some(engine),
-                )?;
-                Ok(json!({"task":id, "repo":repo, "engine":engine}))
-            }
-            None => bail!("未知内置工具：{name}"),
+            VelaTool::Create => bail!("未定义工具权限：{name}"),
         }
     }
 
-    fn write(&self, call: &str, args: &Value) -> Result<Value> {
-        let path = args["path"]
-            .as_str()
-            .context("缺少 path")?
-            .replace('\\', "/");
-        let content = args["content"].as_str().context("缺少 content")?;
-        safe_path(self.cwd, &path)?;
-        let answer = self.core.request_approval(
+    fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let request = format!("kernel-{call}");
+        let mut answer = self.core.request_approval_inner(
             self.task,
             Some(self.turn),
-            &format!("kernel-{call}"),
-            &format!("kernel:write_file:{path}"),
+            &request,
+            target,
+            Some(call),
         )?;
-        let decision = answer.blocking_recv().context("审批已中断")?;
+        let decision = match answer.try_recv() {
+            Ok(choice) => choice,
+            Err(TryRecvError::Closed) => bail!("审批已中断"),
+            Err(TryRecvError::Empty) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?;
+                match runtime.block_on(async { tokio::time::timeout(timeout, &mut answer).await }) {
+                    Ok(reply) => reply.context("审批已中断")?,
+                    Err(_) => {
+                        self.core.decide_from(
+                            &request,
+                            "deny",
+                            crate::DecisionSource::Timeout {
+                                task: self.task,
+                                turn: self.turn,
+                            },
+                        )?;
+                        answer.blocking_recv().context("审批已中断")?
+                    }
+                }
+            }
+        };
+        if !matches!(decision.as_str(), "allow_once" | "allow_session") {
+            let (rule, reason): (String, String) = self.core.db()?.query_row(
+                "SELECT json_extract(payload_json,'$.rule'), json_extract(payload_json,'$.reason')
+                 FROM events WHERE task_id=?1 AND kind='permission.decision'
+                 AND json_extract(payload_json,'$.reqId')=?2 ORDER BY seq DESC LIMIT 1",
+                [self.task, &request], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.context("审批裁决记录缺失")?;
+            bail!("审批拒绝：{rule} · {reason}");
+        }
         ensure!(
-            matches!(decision.as_str(), "allow_once" | "allow_session"),
-            "写入被拒绝"
+            self.core.active_turn(self.task).as_deref() == Some(self.turn),
+            "工具轮次已结束"
         );
+        Ok(())
+    }
+
+    fn create(&self, repo: &str, engine: &str, title: &str) -> Result<Value> {
+        let guard = self.core.workspace_lock()?;
+        ensure!(
+            self.core.active_turn(self.task).as_deref() == Some(self.turn),
+            "工具轮次已结束"
+        );
+        let id = self
+            .core
+            .create_with_engine_locked(&guard, repo, title, true, Some(engine))?;
+        Ok(json!({"task":id, "repo":repo, "engine":engine}))
+    }
+
+    fn write(&self, path: &str, content: &str) -> Result<Value> {
         let _guard = self.core.workspace_lock()?;
         ensure!(
             self.core.active_turn(self.task).as_deref() == Some(self.turn),
@@ -1271,7 +1410,7 @@ impl Turn<'_> {
         let current = self.core.task(self.task)?;
         ensure!(current.path == self.cwd, "审批后任务目录已变化");
         self.core.check_managed_task_directory(&current)?;
-        let target = safe_path(self.cwd, &path)?;
+        let target = safe_path(self.cwd, path)?;
         let mut temporary =
             tempfile::NamedTempFile::new_in(target.parent().context("目标目录不存在")?)?;
         std::io::Write::write_all(&mut temporary, content.as_bytes())?;

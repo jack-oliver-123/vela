@@ -1,0 +1,94 @@
+## MODIFIED Requirements
+
+### Requirement: 内置内核的 Vela 自身查询工具
+
+内置自研内核（`vela-builtin`）SHALL 提供 `vela_tasks`、`vela_task`、`vela_events`、`vela_diff`、`vela_approvals` 五个只读工具，返回值 MUST 来自归一化事件（`events.seq`）与真实 Git Worktree，MUST NOT 暴露 ACP 原始报文。除明确指定当前任务的单任务查询外，系统 MUST 在读取前裁决。
+
+#### Scenario: 查询任务列表
+
+- **WHEN** 模型调用 `vela_tasks` 且获准
+- **THEN** 返回全部受管任务摘要，默认不含绝对路径；传 `includePaths: true` 时才包含路径；默认或 false 使用 `kernel:vela_tasks:summary`，true 使用 `kernel:vela_tasks:paths`，两者不能共用授权
+
+#### Scenario: 分页查询事件
+
+- **WHEN** 模型在允许的范围内调用 `vela_events` 并传入 `cursor`
+- **THEN** 返回 `seq > cursor` 的事件，条数不超过 `limit`（默认 200、上限 500），并返回 `nextCursor`
+
+#### Scenario: Diff 超限截断
+
+- **WHEN** 允许读取的 `vela_diff` 输出超过 256 KiB
+- **THEN** 返回前 256 KiB 并标记 `truncated: true`，不静默截断
+
+#### Scenario: 待审审批来自事件推导
+
+- **WHEN** 模型在允许的范围内调用 `vela_approvals`
+- **THEN** 只返回「有 `permission.request` 且无对应 `permission.decision`」的待审项，不返回已决或超时项
+
+#### Scenario: 单任务与全局范围
+
+- **WHEN** `vela_task`、`vela_events`、`vela_diff` 或 `vela_approvals` 指定非空任务
+- **THEN** 当前任务直读，其他任务按 `kernel:{name}:task:{task}` 裁决；仅 `vela_approvals` 省略 task 时按 `kernel:vela_approvals:all` 裁决
+
+#### Scenario: 非法参数不扩大读取范围
+
+- **WHEN** 必填 task 缺失、task 为空或类型错误、includePaths 非布尔，或分页参数非法
+- **THEN** 在申请和读取前返回参数错误，不降级到全局查询
+
+### Requirement: 内置内核的建任务工具
+
+内置自研内核 SHALL 提供 `vela_create` 工具，严格校验参数后按 `kernel:vela_create:` 加紧凑 JSON 数组 `[repo,engine,title]` 逐次裁决，仅获准后以相同参数直调 `Core::create_with_engine` 创建受管任务，MUST NOT 限制单 turn 建任务数量，MUST NOT 自动派发指令。
+
+#### Scenario: 引擎未探针时失败
+
+- **WHEN** 模型调用 `vela_create` 获准但目标引擎状态不是 `verified`
+- **THEN** 工具返回包含引擎状态与原因的明确错误，不创建 Worktree
+
+#### Scenario: 连续创建不受数量限制
+
+- **WHEN** 模型在同一 turn 内多次调用 `vela_create`
+- **THEN** 每次调用独立裁决，获准后独立执行，不计入其他工具的 8 次上限；槽位或端口耗尽时返回 `allocate` 的明确错误，不静默失败
+
+#### Scenario: 未获准前无副作用
+
+- **WHEN** 默认询问等待中、策略或用户拒绝、超时或停止先赢
+- **THEN** 不新增任务、分支或 Worktree；有效批准只创建一次，成功结果含新任务 ID、仓库和引擎；GUI 手动创建不经过内核门禁
+
+#### Scenario: 创建卡片可核对
+
+- **WHEN** 创建参数省略仓库或引擎，或标题含分隔符与引号
+- **THEN** 以当前仓库和内置引擎补齐缺省值，卡片展示解码后的标题、仓库和引擎；旧格式或解析失败显示原目标，不改授权键
+
+## ADDED Requirements
+
+### Requirement: 注册表驱动分发前裁决
+
+系统 SHALL 以同一注册条目的 risk、scope、handler 和实际参数决定门禁，取代 1009 的仅标记行为，MUST NOT 改变模型 Schema 或稳定前缀字节。
+
+#### Scenario: 工作树文件访问
+
+- **WHEN** 调用 `read_file`、`glob`、`grep` 或 `write_file`
+- **THEN** 前三者在路径边界内直读；写入先验证内容和安全路径，反斜线转 `/` 后按 `kernel:write_file:{path}` 裁决一次，获准后复核轮次、目录和路径才写入
+
+#### Scenario: 外部调用不重复审批
+
+- **WHEN** 调用 `mcp_call`
+- **THEN** 仅走原 MCP 信任、摘要、参数校验与单次审批，不附加内核审批
+
+#### Scenario: 未定义权限与自审批失败
+
+- **WHEN** 已注册工具的权限组合未知，或模型尝试 `decide`、`vela_decide`、`approval_decide`
+- **THEN** 前者报 `未定义工具权限：{name}`，后者按未知工具拒绝，不产生授权或执行副作用
+
+### Requirement: 内核调用失败可关联且可恢复
+
+系统 SHALL 在 `tool.call` 与 `tool.result` 记录同一真实 `turnId` 和 `callId`，包括校验失败与审批失败；结果 MUST 包含状态和耗时。
+
+#### Scenario: 拒绝可重放
+
+- **WHEN** 策略、人工或超时拒绝内核申请
+- **THEN** 仅写一次 `failed` 结果，`outputPreview` 与中断原因包含 `审批拒绝：{rule} · {reason}`，取自已提交裁决；任务回到 `READY_FOR_REVIEW`，重放可见规则与原因，不重复插入裁决消息
+
+#### Scenario: 停止撤销待审调用
+
+- **WHEN** 用户在待审期间停止任务
+- **THEN** 撤销与该调用唯一的失败结果一起提交，旧轮次不重复写结果，任务不留在运行态

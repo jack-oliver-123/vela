@@ -272,6 +272,20 @@ async fn vela_decide(
 }
 
 #[tauri::command]
+async fn vela_decide_builtin_chat(
+    app: AppHandle,
+    task: String,
+    turn: String,
+    request: String,
+    text: String,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.decide_builtin_chat(&task, &turn, &request, &text)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn vela_events(
     app: AppHandle,
     task: String,
@@ -852,6 +866,7 @@ fn main() {
             vela_wake,
             vela_archive,
             vela_decide,
+            vela_decide_builtin_chat,
             vela_events,
             vela_diff,
             github_checks::vela_github_pr_checks,

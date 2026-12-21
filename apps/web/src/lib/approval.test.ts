@@ -1,5 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { approvalShortcut } from './approval';
+import { approvalShortcut, approvalTarget, approvalTextChoice } from './approval';
+
+it('only accepts whole approval commands', () => {
+  expect(approvalTextChoice(' \n允许这一次\t')).toBe('allow_once');
+  expect(approvalTextChoice('会话允许')).toBe('allow_session');
+  expect(approvalTextChoice('拒绝')).toBe('deny');
+  for (const text of ['不允许这一次', '“拒绝”', '会话允许。', '允许这一次\n拒绝', 'allow_once', '']) {
+    expect(approvalTextChoice(text)).toBeNull();
+  }
+});
+
+it('shows the exact creation tuple and leaves unrecognized targets intact', () => {
+  const prefix = 'kernel:vela_create:';
+  expect(approvalTarget(prefix + JSON.stringify(['a:b', 'vela-builtin', '修复："测试" / C:\\x'])))
+    .toBe('创建任务：修复："测试" / C:\\x\n仓库：a:b\n引擎：vela-builtin');
+  for (const suffix of ['repo:engine:title', '[', '{}', '["a","b"]', '["a","b",null]', '["a","b"," ","d"]', '["a","","c"]']) {
+    expect(approvalTarget(prefix + suffix)).toBe(prefix + suffix);
+  }
+  const path = 'kernel:write_file:["a","b","c"]';
+  expect(approvalTarget(path)).toBe(path);
+});
 
 describe('approval shortcuts', () => {
   const card = new EventTarget();

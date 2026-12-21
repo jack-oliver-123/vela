@@ -43,6 +43,7 @@ fn ten_vela_create_calls_in_one_turn_all_succeed() -> Result<()> {
     let repo_id = core.register(root)?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = core.create_with_engine(&repo_id, "对话", false, Some(ENGINE_ID))?;
+    let rule = core.set_policy("kernel:vela_create:%", "Allow", "批量创建测试")?;
 
     core.prompt(&task, "批量创建十个")?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -66,17 +67,31 @@ fn ten_vela_create_calls_in_one_turn_all_succeed() -> Result<()> {
     assert_eq!(titles.len(), 10);
 
     let events = core.events(&task, 0)?;
-    let calls: HashSet<&str> = events
+    let calls = events
         .iter()
-        .filter(|event| event.kind == "tool.call" && event.data["name"] == "vela_create")
-        .filter_map(|event| event.data["callId"].as_str())
-        .collect();
-    let results: HashSet<&str> = events
-        .iter()
-        .filter(|event| event.kind == "tool.result" && event.data["status"] == "completed")
-        .filter_map(|event| event.data["callId"].as_str())
-        .collect();
-    assert_eq!(calls.len(), 10, "应有十条 vela_create tool.call 事件");
-    assert_eq!(calls, results, "每次 create 都应有配对的 completed 结果");
+        .filter(|e| e.kind == "tool.call" && e.data["name"] == "vela_create");
+    let decisions = events.iter().filter(|e| e.kind == "permission.decision");
+    let results = events.iter().filter(|e| e.kind == "tool.result");
+    assert_eq!(calls.clone().count(), 10);
+    assert_eq!(decisions.clone().count(), 10);
+    assert_eq!(results.clone().count(), 10);
+    let turn = calls.clone().next().unwrap().data["turnId"]
+        .as_str()
+        .unwrap();
+    let mut ids = HashSet::new();
+    for call in calls {
+        let id = call.data["callId"].as_str().unwrap();
+        assert!(ids.insert(id));
+        let req = format!("kernel-{id}");
+        let decision = decisions.clone().find(|e| e.data["reqId"] == req).unwrap();
+        let result = results.clone().find(|e| e.data["callId"] == id).unwrap();
+        assert_eq!(call.data["turnId"], turn);
+        assert_eq!(decision.data["decidedBy"], "operator_policy");
+        assert_eq!(decision.data["rule"], rule);
+        assert_eq!(decision.data["decision"], "allow_once");
+        assert_eq!(result.data["status"], "completed");
+        assert_eq!(result.data["turnId"], turn);
+        assert!(call.seq < decision.seq && decision.seq < result.seq);
+    }
     Ok(())
 }

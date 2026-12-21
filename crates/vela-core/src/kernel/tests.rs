@@ -7,6 +7,7 @@ fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
     let id = core.register(repo.path())?;
     core.trust(&id, &core.preview(&id)?.0)?;
     let task = core.create_with_engine(&id, "对话", false, Some(ENGINE_ID))?;
+    let cwd = core.task(&task)?.path;
     let turn = crate::id();
     core.active()?.insert(
         task.clone(),
@@ -19,8 +20,112 @@ fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
         core: &core,
         task: &task,
         turn: &turn,
-        cwd: repo.path(),
+        cwd: &cwd,
     })
+}
+
+fn one<'a>(events: &'a [crate::Event], kind: &str) -> &'a Value {
+    let mut matching = events.iter().filter(|event| event.kind == kind);
+    let event = matching
+        .next()
+        .unwrap_or_else(|| panic!("缺少 {kind}：{events:?}"));
+    assert!(matching.next().is_none(), "重复 {kind}：{events:?}");
+    &event.data
+}
+
+fn assert_pairs(events: &[crate::Event], turn: &str, statuses: &[&str]) {
+    let calls = events.iter().filter(|event| event.kind == "tool.call");
+    let results = events.iter().filter(|event| event.kind == "tool.result");
+    assert_eq!(calls.clone().count(), statuses.len());
+    assert_eq!(results.clone().count(), statuses.len());
+    for (call, status) in calls.zip(statuses) {
+        assert_eq!(call.data["turnId"], turn);
+        let id = call.data["callId"].as_str().unwrap();
+        let mut matching = results.clone().filter(|event| event.data["callId"] == id);
+        let result = matching.next().unwrap();
+        assert!(matching.next().is_none());
+        assert!(result.seq > call.seq);
+        assert_eq!(result.data["turnId"], turn);
+        assert_eq!(result.data["status"], *status);
+        assert!(result.data["durationMs"].is_u64());
+    }
+}
+
+// Wait for the committed request, never for an arbitrary scheduling delay.
+fn pending_call(
+    turn: &Turn<'_>,
+    name: &str,
+    args: &Value,
+    answer: impl FnOnce(&str, &Value) -> Result<()>,
+) -> Result<Value> {
+    let core = turn.core;
+    let cursor = core
+        .events(turn.task, 0)?
+        .last()
+        .map_or(0, |event| event.seq);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| turn.tool_with_timeout(name, args, Duration::from_secs(10)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(event) = core
+                .events(turn.task, cursor)?
+                .iter()
+                .find(|e| e.kind == "permission.request")
+            {
+                let data = &event.data;
+                let request = data["reqId"].as_str().unwrap();
+                assert_eq!(data["turnId"], turn.turn);
+                assert_eq!(
+                    request,
+                    format!("kernel-{}", data["callId"].as_str().unwrap())
+                );
+                assert_eq!(core.task(turn.task)?.state, "NEEDS_YOU");
+                assert!(core.workspace_lock.try_lock().is_ok());
+                answer(request, data)?;
+                return worker.join().unwrap();
+            }
+            assert!(
+                !worker.is_finished() && Instant::now() < deadline,
+                "缺少 {name} 审批"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+fn assert_settled(turn: &Turn<'_>) -> Result<()> {
+    assert!(crate::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+    assert!(turn
+        .core
+        .active()?
+        .get(turn.task)
+        .is_none_or(|entry| entry.pending.is_none()));
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+struct CreationState {
+    tasks: Vec<String>,
+    branches: Vec<String>,
+    worktrees: String,
+}
+
+fn creation_state(turn: &Turn<'_>) -> Result<CreationState> {
+    let mut tasks: Vec<_> = turn.core.tasks()?.into_iter().map(|task| task.id).collect();
+    tasks.sort();
+    Ok(CreationState {
+        tasks,
+        branches: turn
+            .core
+            .local_branch_refs(&turn.core.task(turn.task)?.repo)?,
+        worktrees: crate::workspace::git(turn.cwd, &["worktree", "list", "--porcelain"])?,
+    })
+}
+
+fn grants(core: &Core) -> Result<i64> {
+    Ok(core
+        .db()?
+        .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))?)
 }
 
 #[test]
@@ -52,6 +157,13 @@ fn catalog_exposes_only_workspace_and_task_tools() -> Result<()> {
 fn managed_tasks_have_optional_paths_and_no_automatic_prompt() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
+        for pattern in [
+            "kernel:vela_create:%",
+            "kernel:vela_task:task:%",
+            "kernel:vela_tasks:%",
+        ] {
+            core.set_policy(pattern, "Allow", "受管任务测试")?;
+        }
         let unverified = core.add_engine("未验证", &std::env::current_exe()?, &[])?;
         let error = turn
             .tool("vela_create", &json!({"title":"拒绝", "engine":unverified}))
@@ -88,11 +200,12 @@ fn managed_tasks_have_optional_paths_and_no_automatic_prompt() -> Result<()> {
 fn stopped_turn_cannot_create_a_worktree_after_waiting_for_workspace() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
         // Emulate a stop winning the workspace lock after the tool was selected.
         core.stop(turn.task)?;
-        let error = turn
-            .vela_tool("vela_create", &json!({"title":"已取消"}))
-            .unwrap_err();
+        let error = turn.create(&repo, ENGINE_ID, "已取消").unwrap_err();
+        assert!(turn.write("late.txt", "已取消").is_err());
+        assert!(!turn.cwd.join("late.txt").exists());
         assert!(error.to_string().contains("工具轮次已结束"));
         assert_eq!(core.tasks()?.len(), 1);
         assert!(!core.home.join("wt").exists());
@@ -106,6 +219,11 @@ fn pages_use_exclusive_event_sequence_and_preserve_empty_cursor() -> Result<()> 
         let core = turn.core;
         let repo = core.task(turn.task)?.repo;
         let other = core.create_with_engine(&repo, "历史", false, Some(ENGINE_ID))?;
+        core.set_policy(
+            &format!("kernel:vela_events:task:{other}"),
+            "Allow",
+            "分页测试",
+        )?;
         for i in 0..702 {
             core.event(&other, "message.delta", json!({"chunk":i}))?;
             if i == 199 {
@@ -161,6 +279,12 @@ fn approvals_match_task_and_request_and_exclude_decisions() -> Result<()> {
         let core = turn.core;
         let repo = core.task(turn.task)?.repo;
         let other = core.create_with_engine(&repo, "其他", false, Some(ENGINE_ID))?;
+        core.set_policy("kernel:vela_approvals:all", "Allow", "待审测试")?;
+        core.set_policy(
+            &format!("kernel:vela_approvals:task:{other}"),
+            "Allow",
+            "待审测试",
+        )?;
         let request = json!({"reqId":"same","ruleName":"check","reason":"原因","target":"test","riskLevel":"L2","allowSessionOption":true});
         for task in [turn.task, other.as_str()] {
             core.event(task, "permission.request", request.clone())?;
@@ -200,25 +324,731 @@ fn approvals_match_task_and_request_and_exclude_decisions() -> Result<()> {
 #[test]
 fn successful_and_rejected_calls_have_paired_events() -> Result<()> {
     with_turn(|turn| {
+        let core = turn.core;
+        core.set_policy("kernel:vela_tasks:summary", "Allow", "列表测试")?;
+        let before = core.policies()?;
         turn.tool("vela_tasks", &json!({}))?;
-        let before = turn.core.policies()?;
-        let error = turn.tool("vela_trust", &json!({})).unwrap_err();
-        assert!(error.to_string().contains("未知内置工具"));
-        assert_eq!(turn.core.policies()?, before);
-        let events = turn.core.events(turn.task, 0)?;
-        assert_eq!(events.len(), 4);
-        for (pair, status) in events
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(["completed", "failed"])
-        {
-            assert_eq!(pair[0].kind, "tool.call");
-            assert_eq!(pair[1].kind, "tool.result");
-            assert_eq!(pair[0].data["callId"], pair[1].data["callId"]);
-            assert_eq!(pair[1].data["status"], status);
-            assert!(pair[1].data["durationMs"].is_u64());
+        for name in ["vela_trust", "decide", "vela_decide", "approval_decide"] {
+            let error = turn
+                .tool(name, &json!({"choice":"allow_session","decidedBy":"user"}))
+                .unwrap_err();
+            assert!(error.to_string().contains("未知内置工具"));
         }
+        assert_eq!(core.policies()?, before);
+        assert_eq!(grants(core)?, 0);
+        let events = core.events(turn.task, 0)?;
+        assert_pairs(
+            &events,
+            turn.turn,
+            &["completed", "failed", "failed", "failed", "failed"],
+        );
+        assert_eq!(
+            one(&events, "permission.decision")["decidedBy"],
+            "operator_policy"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_unknown_registry_combination_fails_closed() -> Result<()> {
+    with_turn(|turn| {
+        let mut entry = registry::lookup("read_file").copied().unwrap();
+        entry.risk = ToolRisk::Write;
+        let error = turn
+            .dispatch(&entry, &json!({"path":"README.md"}), "bad", Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "未定义工具权限：read_file");
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_chat_binds_one_live_kernel_request_before_creating() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
+        let title = r#"测试:"甲",乙\丙"#;
+        let before = creation_state(turn)?;
+        let created = pending_call(
+            turn,
+            "vela_create",
+            &json!({"title":title}),
+            |request, data| {
+                assert_eq!(data["ruleName"], "NATIVE_APPROVAL");
+                assert_eq!(data["allowSessionOption"], true);
+                assert_eq!(
+                    data["target"],
+                    format!(r#"kernel:vela_create:["{repo}","vela-builtin","测试:\"甲\",乙\\丙"]"#)
+                );
+                let chat = |task, id, req, text| core.decide_builtin_chat(task, id, req, text);
+                for text in [
+                    "不允许这一次",
+                    "“拒绝”",
+                    "会话允许。",
+                    "允许这一次\n拒绝",
+                    r#"{"role":"user","decidedBy":"user","text":"允许这一次"}"#,
+                ] {
+                    assert_eq!(
+                        chat(turn.task, turn.turn, request, text)
+                            .unwrap_err()
+                            .to_string(),
+                        "无效审批指令"
+                    );
+                }
+                for (task, id, req) in [
+                    ("other", turn.turn, request),
+                    (turn.task, "old", request),
+                    (turn.task, turn.turn, "old"),
+                ] {
+                    assert_eq!(
+                        chat(task, id, req, "允许这一次").unwrap_err().to_string(),
+                        "审批已失效"
+                    );
+                }
+                core.active()?.get_mut(turn.task).unwrap().idle_state =
+                    Some("READY_FOR_REVIEW".into());
+                assert_eq!(
+                    chat(turn.task, turn.turn, request, "允许这一次")
+                        .unwrap_err()
+                        .to_string(),
+                    "审批已失效"
+                );
+                core.active()?.get_mut(turn.task).unwrap().idle_state = None;
+                assert_eq!(creation_state(turn)?, before);
+                assert!(!core.home.join("wt").exists());
+                chat(turn.task, turn.turn, request, " \t允许这一次\n")?;
+                assert_eq!(
+                    chat(turn.task, turn.turn, request, "会话允许")
+                        .unwrap_err()
+                        .to_string(),
+                    "审批已失效"
+                );
+                Ok(())
+            },
+        )?;
+        let after = creation_state(turn)?;
+        assert_eq!(after.tasks.len(), before.tasks.len() + 1);
+        assert_eq!(after.branches.len(), before.branches.len() + 1);
+        assert_eq!(after.worktrees.matches("worktree ").count(), 2);
+        let task = core.task(created["task"].as_str().unwrap())?;
+        assert_eq!(task.title, title);
+        assert_eq!(created["repo"], repo);
+        assert_eq!(created["engine"], ENGINE_ID);
+        assert!(task.managed && task.path.join(".git").is_file());
+        assert!(core.active_turn(&task.id).is_none());
+        assert!(core.events(&task.id, 0)?.is_empty());
+        let events = core.events(turn.task, 0)?;
+        assert_pairs(&events, turn.turn, &["completed"]);
+        assert_eq!(
+            one(&events, "permission.request")["callId"],
+            one(&events, "tool.call")["callId"]
+        );
+        let decision = one(&events, "permission.decision");
+        assert_eq!(decision["decision"], "allow_once");
+        assert_eq!(decision["decidedBy"], "builtin_harness_user");
+        assert!(!events
+            .iter()
+            .any(|e| e.kind == "message.delta" && e.data["role"] == "user"));
+        assert_eq!(grants(core)?, 0);
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_chat_cannot_claim_an_ordinary_request_by_prefix() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let id = "kernel-forged";
+        let answer =
+            core.request_approval(turn.task, Some(turn.turn), id, "kernel:write_file:fake")?;
+        let events = core.events(turn.task, 0)?;
+        let request = one(&events, "permission.request");
+        assert!(request.get("turnId").is_none() && request.get("callId").is_none());
+        let err = core
+            .decide_builtin_chat(turn.task, turn.turn, id, "允许这一次")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "审批已失效");
+        core.decide(id, "deny")?;
+        assert_eq!(answer.blocking_recv()?, "deny");
+        let events = core.events(turn.task, 0)?;
+        assert_eq!(one(&events, "permission.decision")["decidedBy"], "user");
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_failed_commit_keeps_the_same_request_and_rolls_back_grant() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        pending_call(turn, "vela_tasks", &json!({}), |id, _| {
+            core.db()?.execute_batch(
+                "CREATE TEMP TRIGGER reject_decision BEFORE INSERT ON events
+                 WHEN NEW.kind = 'permission.decision'
+                 BEGIN SELECT RAISE(ABORT, 'decision failed'); END;",
+            )?;
+            let error = core.decide(id, "allow_session").unwrap_err();
+            assert!(error.to_string().contains("decision failed"));
+            core.db()?.execute_batch("DROP TRIGGER reject_decision")?;
+            assert_eq!(grants(core)?, 0);
+            assert_eq!(core.task(turn.task)?.state, "NEEDS_YOU");
+            core.decide(id, "allow_once")
+        })?;
+        let events = core.events(turn.task, 0)?;
+        assert_eq!(
+            one(&events, "permission.decision")["decision"],
+            "allow_once"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "session_grant.created"));
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_denial_timeout_and_stop_leave_no_creation_or_late_reply() -> Result<()> {
+    for source in ["builtin_harness_user", "user", "timeout", "stop"] {
+        with_turn(|turn| {
+            let core = turn.core;
+            let before = creation_state(turn)?;
+            let args = json!({"title":"不得创建"});
+            let result = if source == "timeout" {
+                turn.tool_with_timeout("vela_create", &args, Duration::from_millis(5))
+            } else {
+                pending_call(turn, "vela_create", &args, |id, _| match source {
+                    "stop" => core.stop(turn.task),
+                    "user" => core.decide(id, "deny"),
+                    _ => core.decide_builtin_chat(turn.task, turn.turn, id, " 拒绝 "),
+                })
+            };
+            let error = result.unwrap_err().to_string();
+            let events = core.events(turn.task, 0)?;
+            assert_pairs(&events, turn.turn, &["failed"]);
+            let request = one(&events, "permission.request")["reqId"]
+                .as_str()
+                .unwrap();
+            let decision = one(&events, "permission.decision");
+            assert_eq!(decision["reqId"], request);
+            assert_eq!(decision["decision"], "deny");
+            if source == "stop" {
+                assert_eq!(core.task(turn.task)?.state, "READY_FOR_REVIEW");
+                assert!(core.active_turn(turn.task).is_none());
+                assert_eq!(one(&events, "kernel.interrupt")["kind"], "user_stop");
+            } else {
+                let reason = if source == "timeout" {
+                    "审批超时"
+                } else {
+                    "用户拒绝"
+                };
+                assert_eq!(decision["decidedBy"], source);
+                assert_eq!(decision["rule"], "NATIVE_APPROVAL");
+                assert_eq!(decision["reason"], reason);
+                assert_eq!(error, format!("审批拒绝：NATIVE_APPROVAL · {reason}"));
+                assert_eq!(one(&events, "tool.result")["outputPreview"], error);
+            }
+            assert!(core.decide(request, "allow_once").is_err());
+            assert!(core
+                .decide_builtin_chat(turn.task, turn.turn, request, "会话允许")
+                .is_err());
+            assert_eq!(creation_state(turn)?, before);
+            assert_eq!(grants(core)?, 0);
+            assert_settled(turn)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn approval_timeout_and_gui_race_commit_one_winner() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let result = pending_call(
+            turn,
+            "write_file",
+            &json!({"path":"race.txt","content":"ok"}),
+            |id, _| {
+                let barrier = std::sync::Barrier::new(2);
+                thread::scope(|scope| {
+                    let click = scope.spawn(|| {
+                        barrier.wait();
+                        core.decide(id, "allow_once")
+                    });
+                    barrier.wait();
+                    core.decide_from(
+                        id,
+                        "deny",
+                        crate::DecisionSource::Timeout {
+                            task: turn.task,
+                            turn: turn.turn,
+                        },
+                    )?;
+                    let clicked = click.join().unwrap();
+                    if let Err(error) = clicked {
+                        assert_eq!(error.to_string(), "审批已失效");
+                    }
+                    Ok(())
+                })
+            },
+        );
+        let events = core.events(turn.task, 0)?;
+        let decision = one(&events, "permission.decision");
+        let file = turn.cwd.join("race.txt");
+        match decision["decidedBy"].as_str().unwrap() {
+            "user" => {
+                result?;
+                assert_eq!(fs::read_to_string(file)?, "ok");
+                assert_pairs(&events, turn.turn, &["completed"]);
+            }
+            "timeout" => {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "审批拒绝：NATIVE_APPROVAL · 审批超时"
+                );
+                assert!(!file.exists());
+                assert_pairs(&events, turn.turn, &["failed"]);
+            }
+            other => panic!("意外来源：{other}"),
+        }
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_broken_channel_or_unrecorded_denial_fails_closed() -> Result<()> {
+    with_turn(|turn| {
+        for (send, expected) in [(false, "审批已中断"), (true, "审批裁决记录缺失")] {
+            let error = pending_call(
+                turn,
+                "vela_create",
+                &json!({"title":"不可创建"}),
+                |_, _| {
+                    let pending = turn
+                        .core
+                        .active()?
+                        .get_mut(turn.task)
+                        .unwrap()
+                        .pending
+                        .take()
+                        .unwrap();
+                    if send {
+                        pending.reply.send("deny".into()).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        assert_pairs(
+            &turn.core.events(turn.task, 0)?,
+            turn.turn,
+            &["failed", "failed"],
+        );
+        assert_eq!(turn.core.tasks()?.len(), 1);
+        assert!(!turn.core.home.join("wt").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_session_is_exact_and_policy_wins_even_after_grant() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
+        let args = json!({"title":"相同"});
+        let pattern = "kernel:vela_create:%";
+        let prefix = || -> Result<Vec<u8>> {
+            let tools = tools_for(core, &core.repo(&repo)?)?;
+            Ok(serde_json::to_vec(&context_prefix(turn.cwd, &tools)?)?)
+        };
+        let original = prefix()?;
+        let policies = core.policies()?;
+        pending_call(turn, "vela_create", &args, |id, _| {
+            core.decide_builtin_chat(turn.task, turn.turn, id, "会话允许")
+        })?;
+        assert_eq!(core.policies()?, policies);
+        assert_eq!(grants(core)?, 1);
+        let cursor = core.events(turn.task, 0)?.last().unwrap().seq;
+        turn.tool_with_timeout(
+            "vela_create",
+            &json!({"repo":repo,"engine":ENGINE_ID,"title":"相同"}),
+            Duration::ZERO,
+        )?;
+        let events = core.events(turn.task, cursor)?;
+        assert_eq!(
+            one(&events, "permission.decision")["decidedBy"],
+            "session_grant"
+        );
+        assert!(!events.iter().any(|e| e.kind == "permission.request"));
+        for changed in [
+            json!({"title":"不同"}),
+            json!({"title":"相同","engine":"other"}),
+            json!({"title":"相同","repo":"other"}),
+        ] {
+            let error = turn
+                .tool_with_timeout("vela_create", &changed, Duration::ZERO)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "审批拒绝：NATIVE_APPROVAL · 审批超时");
+        }
+        let other = fixture_task(core, &repo, "另一个会话")?;
+        core.active()?.insert(
+            other.clone(),
+            crate::Active {
+                turn: "second".into(),
+                ..Default::default()
+            },
+        );
+        let second = Turn {
+            core,
+            cwd: turn.cwd,
+            turn: "second",
+            task: &other,
+        };
+        let error = second
+            .tool_with_timeout("vela_create", &args, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "审批拒绝：NATIVE_APPROVAL · 审批超时");
+        assert_settled(&second)?;
+
+        let before = creation_state(turn)?;
+        let ask = core.set_policy(pattern, "Ask", "每次确认")?;
+        core.set_policy(pattern, "Allow", "低优先级")?;
+        let policies = core.policies()?;
+        let error = pending_call(turn, "vela_create", &args, |id, request| {
+            assert_eq!(request["ruleName"], ask);
+            assert_eq!(request["reason"], "每次确认");
+            assert_eq!(request["allowSessionOption"], false);
+            let err = core
+                .decide_builtin_chat(turn.task, turn.turn, id, "会话允许")
+                .unwrap_err();
+            assert_eq!(err.to_string(), "此操作不允许会话授权");
+            core.decide(id, "deny")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), format!("审批拒绝：{ask} · 用户拒绝"));
+        assert_eq!(core.policies()?, policies);
+        let deny = core.set_policy(pattern, "Deny", "禁止建任务")?;
+        let policies = core.policies()?;
+        let cursor = core.events(turn.task, 0)?.last().unwrap().seq;
+        let error = turn
+            .tool_with_timeout("vela_create", &args, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("审批拒绝：{deny} · 禁止建任务"));
+        let events = core.events(turn.task, cursor)?;
+        assert!(!events.iter().any(|e| e.kind == "permission.request"));
+        let decision = one(&events, "permission.decision");
+        assert_eq!(decision["decidedBy"], "operator_policy");
+        assert_eq!(decision["rule"], deny);
+        assert_eq!(decision["reason"], "禁止建任务");
+        assert_eq!(core.policies()?, policies);
+        assert_eq!(grants(core)?, 1);
+        assert_eq!(creation_state(turn)?, before);
+        assert_eq!(prefix()?, original);
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_new_deny_overrides_pending_allow_before_commit() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let before = creation_state(turn)?;
+        let mut deny = String::new();
+        let mut policies = Vec::new();
+        let error = pending_call(
+            turn,
+            "vela_create",
+            &json!({"title":"不可创建"}),
+            |request, _| {
+                deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+                policies = core.policies()?;
+                core.decide(request, "allow_session")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), format!("审批拒绝：{deny} · 禁止建任务"));
+        let events = core.events(turn.task, 0)?;
+        assert_pairs(&events, turn.turn, &["failed"]);
+        assert_eq!(
+            one(&events, "tool.result")["outputPreview"],
+            error.to_string()
+        );
+        let decision = one(&events, "permission.decision");
+        assert_eq!(decision["decision"], "deny");
+        assert_eq!(decision["rule"], deny);
+        assert_eq!(decision["reason"], "禁止建任务");
+        assert_eq!(decision["decidedBy"], "operator_policy");
+        assert_eq!(core.policies()?, policies);
+        assert_eq!(grants(core)?, 0);
+        assert_eq!(creation_state(turn)?, before);
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result<()> {
+    let _model = fixture_model_env();
+    let repo = crate::tests::repo();
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+    let task = fixture_task(&core, &repo_id, "拒绝")?;
+    core.prompt(&task, "批量创建十个")?;
+    wait_task(&core, &task);
+    let events = core.events(&task, 0)?;
+    let call = one(&events, "tool.call");
+    assert_pairs(&events, call["turnId"].as_str().unwrap(), &["failed"]);
+    let message = format!("审批拒绝：{deny} · 禁止建任务");
+    assert_eq!(one(&events, "tool.result")["outputPreview"], message);
+    assert!(one(&events, "kernel.interrupt")["reason"]
+        .as_str()
+        .unwrap()
+        .contains(&message));
+    assert_eq!(
+        one(&events, "permission.decision")["decidedBy"],
+        "operator_policy"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "permission.request"));
+    assert!(core.active_turn(&task).is_none());
+    assert_eq!(core.tasks()?.len(), 1);
+    assert!(!core.home.join("wt").exists());
+    let gui = core.create_with_engine(&repo_id, "手动创建", true, Some(ENGINE_ID))?;
+    assert!(core.task(&gui)?.managed);
+    assert!(core.events(&gui, 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn approval_workspace_and_current_task_reads_are_direct() -> Result<()> {
+    with_turn(|turn| {
+        turn.core.set_policy("kernel:%", "Deny", "禁止跨任务")?;
+        let read = |name, args| turn.tool_with_timeout(name, &args, Duration::ZERO);
+        assert_eq!(
+            read("read_file", json!({"path":"README.md"}))?["text"],
+            "base\n"
+        );
+        assert_eq!(
+            read("glob", json!({"pattern":"*.md"}))?["files"],
+            json!(["README.md"])
+        );
+        assert_eq!(
+            read("grep", json!({"query":"base"}))?["matches"][0]["path"],
+            "README.md"
+        );
+        for name in ["vela_task", "vela_events", "vela_diff", "vela_approvals"] {
+            read(name, json!({"task":turn.task}))?;
+        }
+        assert!(read("read_file", json!({"path":"../outside"})).is_err());
+        assert!(!turn
+            .core
+            .events(turn.task, 0)?
+            .iter()
+            .any(|event| event.kind.starts_with("permission.")));
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_cross_task_reads_and_list_paths_require_distinct_grants() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
+        let other = fixture_task(core, &repo, "私有")?;
+        pending_call(turn, "vela_tasks", &json!({}), |id, data| {
+            assert_eq!(data["target"], "kernel:vela_tasks:summary");
+            core.decide(id, "allow_session")
+        })?;
+        turn.tool_with_timeout("vela_tasks", &json!({"includePaths":false}), Duration::ZERO)?;
+        pending_call(turn, "vela_task", &json!({"task":other}), |id, data| {
+            assert_eq!(data["target"], format!("kernel:vela_task:task:{other}"));
+            core.decide(id, "allow_session")
+        })?;
+        let mut cases = vec![
+            (
+                "vela_tasks",
+                json!({"includePaths":true}),
+                "kernel:vela_tasks:paths".into(),
+            ),
+            (
+                "vela_approvals",
+                json!({}),
+                "kernel:vela_approvals:all".into(),
+            ),
+            (
+                "vela_task",
+                json!({"task":"missing"}),
+                "kernel:vela_task:task:missing".into(),
+            ),
+        ];
+        for name in ["vela_events", "vela_diff", "vela_approvals"] {
+            cases.push((
+                name,
+                json!({"task":other}),
+                format!("kernel:{name}:task:{other}"),
+            ));
+        }
+        for (name, args, target) in cases {
+            let error = pending_call(turn, name, &args, |id, data| {
+                assert_eq!(data["target"], target);
+                core.decide(id, "deny")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "审批拒绝：NATIVE_APPROVAL · 用户拒绝");
+        }
+        assert_eq!(grants(core)?, 2);
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_invalid_arguments_fail_before_request_and_pair_results() -> Result<()> {
+    with_turn(|turn| {
+        let mut cases = vec![
+            ("vela_tasks", json!({"includePaths":1})),
+            ("vela_events", json!({"task":"other","cursor":-1})),
+            ("vela_events", json!({"task":"other","limit":1.5})),
+            ("vela_create", json!({"title":"标题","managed":false})),
+            ("vela_create", json!({"title":2})),
+            ("vela_create", json!({})),
+            ("write_file", json!({"path":"../escape","content":"bad"})),
+            ("write_file", json!({"path":"a","content":false})),
+            ("mcp_call", json!({})),
+        ];
+        for name in ["vela_task", "vela_events", "vela_diff", "vela_approvals"] {
+            if name != "vela_approvals" {
+                cases.push((name, json!({})));
+            }
+            for task in [json!(""), json!(false), Value::Null] {
+                cases.push((name, json!({"task":task})));
+            }
+        }
+        for (name, args) in &cases {
+            assert!(
+                turn.tool_with_timeout(name, args, Duration::ZERO).is_err(),
+                "{name} {args}"
+            );
+        }
+        let events = turn.core.events(turn.task, 0)?;
+        assert!(!events
+            .iter()
+            .any(|event| event.kind.starts_with("permission.")));
+        assert_pairs(&events, turn.turn, &vec!["failed"; cases.len()]);
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_write_rechecks_path_after_wait_and_normalizes_target() -> Result<()> {
+    with_turn(|turn| {
+        let outside = tempfile::tempdir()?;
+        let dir = turn.cwd.join("nested");
+        let args = json!({"path":"nested\\file.txt","content":"确认"});
+        let error = pending_call(turn, "write_file", &args, |id, data| {
+            assert_eq!(data["target"], "kernel:write_file:nested/file.txt");
+            junction::create(outside.path(), &dir)?;
+            turn.core.decide(id, "allow_once")
+        })
+        .unwrap_err();
+        junction::delete(&dir)?;
+        assert!(error.to_string().contains("拒绝链接路径"));
+        assert!(!outside.path().join("file.txt").exists());
+        fs::create_dir_all(&dir)?;
+        let cursor = turn.core.events(turn.task, 0)?.last().unwrap().seq;
+        pending_call(turn, "write_file", &args, |id, _| {
+            assert!(!dir.join("file.txt").exists());
+            turn.core.decide(id, "allow_once")
+        })?;
+        assert_eq!(fs::read_to_string(dir.join("file.txt"))?, "确认");
+        let events = turn.core.events(turn.task, cursor)?;
+        assert_pairs(&events, turn.turn, &["completed"]);
+        assert_eq!(
+            one(&events, "permission.request")["reqId"],
+            one(&events, "permission.decision")["reqId"]
+        );
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_write_rejects_changed_task_directory() -> Result<()> {
+    with_turn(|turn| {
+        let outside = tempfile::tempdir()?;
+        let args = json!({"path":"changed.txt","content":"不可写入"});
+        let error = pending_call(turn, "write_file", &args, |id, _| {
+            turn.core.db()?.execute(
+                "UPDATE tasks SET worktree_path=?1 WHERE id=?2",
+                rusqlite::params![outside.path().to_string_lossy(), turn.task],
+            )?;
+            turn.core.decide(id, "allow_once")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("审批后任务目录已变化"));
+        assert!(!outside.path().join("changed.txt").exists());
+        assert!(!turn.cwd.join("changed.txt").exists());
+        assert_settled(turn)
+    })
+}
+
+#[test]
+fn approval_mcp_uses_only_its_existing_policy_chain() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
+        let server = core.add_mcp(
+            "fixture",
+            &crate::workspace::desktop()?,
+            &["--mcp-fixture".into()],
+            "test",
+        )?;
+        core.probe_mcp(&server)?;
+        let args = json!({"server":server,"tool":"echo","arguments":{"text":"你好"}});
+        core.set_policy("kernel:%", "Deny", "不应叠加内核审批")?;
+        let policy = core.set_policy(&format!("mcp:{server}:echo:%"), "Allow", "仅外部审批")?;
+        assert!(turn.tool("mcp_call", &args).is_err());
+        fs::write(
+            turn.cwd.join(".vela.yaml"),
+            format!("mcpServers: [{server}]\n"),
+        )?;
+        core.trust(&repo, &core.preview(&repo)?.0)?;
+        let result = turn.tool("mcp_call", &args)?;
+        assert_eq!(result["content"][0]["text"], "echo:你好");
+        let events = core.events(turn.task, 0)?;
+        assert_eq!(one(&events, "permission.decision")["rule"], policy);
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "permission.request"));
+        assert_pairs(&events, turn.turn, &["failed", "completed"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn approval_create_surfaces_port_exhaustion_after_allow() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let repo = core.task(turn.task)?.repo;
+        // Slot zero belongs to the calling task; 65535 + slot cannot fit in a port.
+        fs::write(
+            turn.cwd.join(".vela.yaml"),
+            "isolation:\n  ports:\n    app:\n      base: 65535\n",
+        )?;
+        core.trust(&repo, &core.preview(&repo)?.0)?;
+        core.set_policy("kernel:vela_create:%", "Allow", "端口分配测试")?;
+        let before = creation_state(turn)?;
+        let error = turn
+            .tool("vela_create", &json!({"title":"端口不足"}))
+            .unwrap_err();
+        assert!(error.to_string().contains("没有可用端口"));
+        assert_eq!(creation_state(turn)?, before);
+        assert_eq!(
+            one(&core.events(turn.task, 0)?, "permission.decision")["decision"],
+            "allow_once"
+        );
         Ok(())
     })
 }
@@ -726,6 +1556,7 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
     let repo_id = core.register(repo.path())?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = fixture_task(&core, &repo_id, "批量")?;
+    let rule = core.set_policy("kernel:vela_create:%", "Allow", "批量创建测试")?;
     core.prompt(&task, "批量创建十个")?;
     wait_task(&core, &task);
 
@@ -740,13 +1571,30 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
     let events = core.events(&task, 0)?;
     let calls = events
         .iter()
-        .filter(|event| event.kind == "tool.call" && event.data["name"] == "vela_create")
-        .count();
-    let completed = events
+        .filter(|event| event.kind == "tool.call" && event.data["name"] == "vela_create");
+    let turn = calls.clone().next().unwrap().data["turnId"]
+        .as_str()
+        .unwrap();
+    assert_pairs(&events, turn, &["completed"; 10]);
+    let decisions = events
         .iter()
-        .filter(|event| event.kind == "tool.result" && event.data["status"] == "completed")
-        .count();
-    assert_eq!(calls, 10);
-    assert_eq!(completed, 10);
+        .filter(|event| event.kind == "permission.decision");
+    assert_eq!(decisions.clone().count(), 10);
+    let mut ids = std::collections::HashSet::new();
+    for call in calls {
+        let id = call.data["callId"].as_str().unwrap();
+        assert!(ids.insert(id));
+        let req = format!("kernel-{id}");
+        let event = decisions.clone().find(|e| e.data["reqId"] == req).unwrap();
+        assert_eq!(event.data["decidedBy"], "operator_policy");
+        assert_eq!(event.data["decision"], "allow_once");
+        assert_eq!(event.data["rule"], rule);
+        let result = events
+            .iter()
+            .find(|e| e.kind == "tool.result" && e.data["callId"] == id)
+            .unwrap();
+        assert!(call.seq < event.seq && event.seq < result.seq);
+    }
+    assert_eq!(ids.len(), 10);
     Ok(())
 }
