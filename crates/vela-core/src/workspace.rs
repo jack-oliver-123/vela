@@ -594,6 +594,68 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])
 }
 
+/// Diff prepared for the read-only model review (issue #98). The file list
+/// and the diff come from the same temporary index so the approval card
+/// describes exactly what would be sent.
+pub(crate) struct ReviewDiff {
+    pub files: Vec<String>,
+    pub diff: String,
+    pub sha256: String,
+}
+
+/// Filenames are untrusted input on the approval card: strip control
+/// characters so a crafted name cannot forge extra card lines.
+pub(crate) fn display_path(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
+pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
+    let dir = index_directory(path)?;
+    let temp = dir.path().join("index");
+    let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    run(&["read-tree", "HEAD"])?;
+    run(&["add", "-N", "--all"])?;
+    // --name-status -z: "M\0path\0", renames/copies carry both paths
+    // ("R100\0old\0new\0"), so a protected file renamed to a harmless
+    // name is still caught.
+    let status = run(&["diff", "--name-status", "-z", base, "--"])?;
+    let mut fields = status.split_terminator('\0');
+    let mut files = Vec::new();
+    let mut protected_files = Vec::new();
+    while let Some(code) = fields.next() {
+        let first = fields.next().context("Diff 文件清单不完整")?;
+        let (display, paths): (String, Vec<&str>) = if code.starts_with(['R', 'C']) {
+            let second = fields.next().context("Diff 文件清单不完整")?;
+            (
+                format!("{} \u{2192} {}", display_path(first), display_path(second)),
+                vec![first, second],
+            )
+        } else {
+            (display_path(first), vec![first])
+        };
+        for name in paths {
+            if name.split('/').any(crate::kernel::protected) {
+                protected_files.push(display_path(name));
+            }
+        }
+        files.push(display);
+    }
+    ensure!(
+        protected_files.is_empty(),
+        "待审查变更包含受保护文件，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
+        protected_files.join("、")
+    );
+    let diff = run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])?;
+    let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    Ok(ReviewDiff {
+        files,
+        diff,
+        sha256,
+    })
+}
+
 pub(crate) fn changed_files(task: &crate::Task) -> Result<Vec<String>> {
     let dir = index_directory(&task.path)?;
     let temp = dir.path().join("index");
@@ -728,5 +790,88 @@ mod checkpoint_path_tests {
         }
         #[cfg(windows)]
         assert!(would_replace_ignored("CACHE/LOGS", &target));
+    }
+}
+
+#[cfg(test)]
+mod review_diff_tests {
+    use super::*;
+
+    // Git goes through the native job helper, which unit tests only have
+    // on Windows (same gate as the other worktree unit tests); the
+    // display-path check below runs everywhere.
+    #[cfg(windows)]
+    fn repo() -> Result<(tempfile::TempDir, String)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        git(path, &["init", "-b", "main"])?;
+        git(path, &["config", "user.name", "Vela Test"])?;
+        git(path, &["config", "user.email", "test@localhost"])?;
+        fs::write(path.join("main.txt"), "base\n")?;
+        git(path, &["add", "-A"])?;
+        git(path, &["commit", "-m", "initial"])?;
+        let base = git(path, &["rev-parse", "HEAD"])?;
+        Ok((dir, base))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_diff_lists_files_and_hashes_exact_diff() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        fs::write(dir.path().join("new.txt"), "new\n")?;
+        let review = review_diff(dir.path(), &base)?;
+        assert_eq!(review.files, ["main.txt", "new.txt"]);
+        assert!(review.diff.contains("+changed"));
+        assert_eq!(
+            review.sha256,
+            format!("{:x}", Sha256::digest(review.diff.as_bytes()))
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_diff_refuses_untracked_and_tracked_protected_files() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        fs::write(dir.path().join("credentials.json"), "secret-value")?;
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("credentials.json"), "{error}");
+        assert!(!error.contains("secret-value"), "{error}");
+        fs::remove_file(dir.path().join("credentials.json"))?;
+
+        // Tracked protected file modified in the worktree.
+        fs::write(dir.path().join(".env"), "TOKEN=old\n")?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        fs::write(dir.path().join(".env"), "TOKEN=new-secret\n")?;
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains(".env"), "{error}");
+        assert!(!error.contains("new-secret"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_diff_refuses_protected_file_renamed_or_nested() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::create_dir(dir.path().join("sub"))?;
+        fs::write(dir.path().join("sub").join("server.pem"), "key-material")?;
+        git(dir.path(), &["add", "-f", "sub/server.pem"])?;
+        git(dir.path(), &["commit", "-m", "pem"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        git(dir.path(), &["mv", "sub/server.pem", "sub/notes.txt"])?;
+        git(dir.path(), &["commit", "-m", "rename"])?;
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("server.pem"), "{error}");
+        assert!(!error.contains("key-material"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn display_path_strips_control_characters() {
+        assert_eq!(display_path("a\nb\rc.txt"), "a\u{fffd}b\u{fffd}c.txt");
     }
 }
