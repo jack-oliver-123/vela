@@ -44,6 +44,7 @@ fn run() -> Result<()> {
     match command.as_str() {
         "version" => println!("{}", workspace_version()?),
         "check-docs-links" => check_docs_links()?,
+        "check-release-workflow" => check_release_workflow()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -61,6 +62,7 @@ fn print_help() {
     println!("cargo run --locked -p xtask -- <command>");
     println!("  version");
     println!("  check-docs-links");
+    println!("  check-release-workflow");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -200,6 +202,92 @@ fn percent_decode(value: &str) -> Result<String> {
         }
     }
     Ok(String::from_utf8(decoded)?)
+}
+
+/// The release workflow must keep the repository write token out of every
+/// job that runs dependency or build-script code. Only the `publish` job
+/// may hold `contents: write`, and no checkout may persist credentials into
+/// `.git/config` where a poisoned build script could read them.
+fn check_release_workflow() -> Result<()> {
+    let path = workspace_root()?.join(".github/workflows/release.yml");
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))?;
+    check_release_workflow_text(&text)
+}
+
+fn check_release_workflow_text(text: &str) -> Result<()> {
+    let lines: Vec<&str> = text.lines().collect();
+    let jobs_at = lines
+        .iter()
+        .position(|line| *line == "jobs:")
+        .context("release.yml has no top-level jobs:")?;
+    let top = &lines[..jobs_at];
+    if top.iter().any(|line| line.trim() == "contents: write") {
+        bail!("release.yml top-level permissions must not grant contents: write");
+    }
+    if !top.iter().any(|line| line.trim() == "contents: read") {
+        bail!("release.yml top-level permissions must grant contents: read");
+    }
+
+    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in &lines[jobs_at + 1..] {
+        let is_job_header = line.starts_with("  ")
+            && !line.starts_with("   ")
+            && line.trim_end().ends_with(':')
+            && !line.trim_start().starts_with('#');
+        if is_job_header {
+            jobs.push((line.trim().trim_end_matches(':'), Vec::new()));
+        } else if let Some((_, body)) = jobs.last_mut() {
+            body.push(line);
+        }
+    }
+    if !jobs.iter().any(|(name, _)| *name == "publish") {
+        bail!("release.yml has no publish job");
+    }
+    for (name, body) in &jobs {
+        let has_write = body.iter().any(|line| line.trim() == "contents: write");
+        if has_write && *name != "publish" {
+            bail!("release.yml job {name} must not grant contents: write");
+        }
+        if *name == "publish" {
+            if !has_write {
+                bail!("release.yml publish job must grant contents: write");
+            }
+            if body
+                .iter()
+                .any(|line| line.contains("cargo ") || line.contains("pnpm "))
+            {
+                bail!("release.yml publish job must not run build tooling");
+            }
+        } else if body.iter().any(|line| {
+            line.contains("GH_TOKEN")
+                || line.contains("github.token")
+                || line.contains("secrets.")
+        }) {
+            bail!("release.yml job {name} must not receive a GitHub token");
+        }
+    }
+
+    let mut checkouts = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if line.contains("actions/checkout@") {
+            checkouts += 1;
+            let persisted_off = lines[index + 1..]
+                .iter()
+                .take(3)
+                .any(|next| next.trim() == "persist-credentials: false");
+            if !persisted_off {
+                bail!(
+                    "release.yml checkout at line {} must set persist-credentials: false",
+                    index + 1
+                );
+            }
+        }
+    }
+    if checkouts == 0 {
+        bail!("release.yml has no actions/checkout step");
+    }
+    Ok(())
 }
 
 fn check_docs_links() -> Result<()> {
@@ -811,6 +899,35 @@ mod tests {
     fn slugify_matches_markdown_heading_rules() {
         assert_eq!(slugify("Hello, **World**"), "hello-world");
         assert_eq!(slugify("`Code` 标题"), "code-标题");
+    }
+
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: gh release create\n        env:\n          GH_TOKEN: token\n";
+
+    #[test]
+    fn release_workflow_check_accepts_publish_only_write() {
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK).is_ok());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_top_level_write() {
+        let bad = RELEASE_WORKFLOW_OK.replacen("contents: read", "contents: write", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_persisted_checkout_credentials() {
+        let bad = RELEASE_WORKFLOW_OK.replacen("persist-credentials: false\n", "", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_token_in_build_job() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "- run: cargo build",
+            "- run: cargo build\n        env:\n          GH_TOKEN: token",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
     }
 
     #[test]
