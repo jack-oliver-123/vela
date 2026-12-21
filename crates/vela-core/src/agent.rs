@@ -120,11 +120,14 @@ impl crate::Work for Mock {
     fn accepts_follow_up(&self) -> bool {
         true
     }
-    fn follow_up(&mut self, turn: &str, text: &str) -> Result<()> {
+    fn follow_up(&mut self, turn: &str, text: &str) -> Result<crate::FollowUpDelivery> {
+        // The mock process is already running and this write is the actual
+        // transmission, so delivery is confirmed synchronously.
         send(
             &self.stdin,
             json!({"type":"prompt","turn":turn,"text":text}),
-        )
+        )?;
+        Ok(crate::FollowUpDelivery::Confirmed)
     }
     fn steer(&mut self, request: &str, text: &str) -> Result<()> {
         send(

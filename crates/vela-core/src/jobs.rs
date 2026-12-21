@@ -13,6 +13,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Whether a queued follow-up has actually reached the engine.
+///
+/// `Confirmed` means `follow_up` itself transmitted the prompt (for example a
+/// synchronous write to an already running process), so the queue may record
+/// it as sent immediately. `Pending` means the prompt only entered a local
+/// handoff channel: the engine may still fail to start or initialize before
+/// receiving it, so the queue keeps it in the dispatching state until the
+/// worker confirms real transmission via
+/// `Core::confirm_prompt_delivery`. An unconfirmed prompt that settles is
+/// reported as delivery-unknown, never as sent, and is not resent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowUpDelivery {
+    Confirmed,
+    Pending,
+}
+
 pub trait Work: Send {
     fn begin(&mut self, _core: &Arc<Core>, _task: &str, _turn: &str) -> Result<()> {
         Ok(())
@@ -20,7 +36,7 @@ pub trait Work: Send {
     fn accepts_follow_up(&self) -> bool {
         false
     }
-    fn follow_up(&mut self, _turn: &str, _text: &str) -> Result<()> {
+    fn follow_up(&mut self, _turn: &str, _text: &str) -> Result<FollowUpDelivery> {
         anyhow::bail!("当前执行不支持排队")
     }
     fn steer(&mut self, _request: &str, _text: &str) -> Result<()> {
