@@ -279,13 +279,13 @@ fn prompt_send_uses_current_endpoint_and_audits_before_return() -> Result<()> {
     );
     assert_eq!(send(text)?.is_error, Some(true));
     core.decide(request, "deny")?;
-    let policy = core.set_policy("mcp:%", "Deny", "外部禁令")?;
+    let policy = core.set_policy("mcp:*", "Deny", "外部禁令")?;
     let denied = send(text)?.structured_content.unwrap();
     assert_eq!(denied["status"], "denied");
     assert_eq!(denied["ruleName"], policy);
     assert_eq!(denied["reason"], "外部禁令");
     core.remove_policy(&policy)?;
-    core.set_policy("mcp:%", "Allow", "测试")?;
+    core.set_policy("mcp:*", "Allow", "测试")?;
     let dispatched = send("/status")?.structured_content.unwrap();
     assert_eq!(dispatched["status"], "dispatched");
     assert!(core.events(&task, 0)?.iter().any(|event| {
@@ -308,7 +308,7 @@ fn prompt_send_uses_current_endpoint_and_audits_before_return() -> Result<()> {
     assert_eq!(target["rule"], policy);
     assert_eq!(target["reason"], "外部禁令");
     assert_eq!(target["textLength"], text.chars().count());
-    core.set_policy("mcp:%", "Deny", "不可返回")?;
+    core.set_policy("mcp:*", "Deny", "不可返回")?;
     core.db()?.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'审计失败'); END")?;
     let failure = send(text).unwrap_err();
     assert!(failure.message.contains("审计写入失败"));

@@ -153,3 +153,22 @@ Policy Evaluator SHALL 支持四级档位与规则矩阵，审批卡 MUST 提供
 
 - **WHEN** 写入 `AGENTS.md`、`.vela/hooks/*`、`.github/workflows/*`，或外部工具再次 `prompt_send`
 - **THEN** 审批卡不提供会话允许，尝试会话授权被拒绝且待审项保留
+
+### Requirement: 策略 pattern 语法明确且不被通配放大
+
+全局策略 pattern SHALL 以 `*` 匹配任意长度字符、`?` 匹配单个字符、`\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）MUST 按字面量匹配且大小写敏感，不得使用 SQL `LIKE` 的通配与大小写不敏感语义。设置页 MUST 提示该语法。旧版按 LIKE 语义落库的 pattern（`%`/`_` 通配）在启动时 MUST 一次性迁移到新语法并保留原命中范围，已有 Deny MUST NOT 因升级静默失效；旧版按界面提示写下的 `*` pattern 迁移后 SHALL 作为通配生效。
+
+#### Scenario: 星号 Deny 生效
+
+- **WHEN** 用户设置 Deny pattern `mcp:prompt_send:*`，外部工具对任意任务调用 `prompt_send`
+- **THEN** 命中 Deny 并透传规则名与原因
+
+#### Scenario: 精确 Allow 不被放大
+
+- **WHEN** 用户设置 Allow pattern `edit:notes_1%`，随后请求目标为 `edit:notesA1xyz` 或大小写不同的目标
+- **THEN** 不命中该 Allow，按默认审批裁决
+
+#### Scenario: 旧版 pattern 迁移保留命中范围
+
+- **WHEN** 数据库中存在旧版 Deny pattern `kernel:vela_create:%` 并启动新版
+- **THEN** pattern 按 LIKE 语义迁移为 `kernel:vela?create:*` 且仍拦截建任务，列表中显示新语法
