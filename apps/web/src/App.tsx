@@ -317,9 +317,9 @@ export default function App() {
         setError('');
         if (outcome.status === 'refresh-unconfirmed') {
           setSyncError(refreshUnconfirmedMessage(outcome.cause));
-        } else {
-          setSyncError('');
         }
+        // refreshed 时不在此清除 syncError：成功刷新已在 refreshAll 内清除，
+        // 此后再出现的提示属于更新的操作，旧请求的完成事件不得清掉它。
         return true;
       } finally {
         setBusy(false);
@@ -333,10 +333,9 @@ export default function App() {
     setBusy(true);
     try {
       const outcome = await retryRefreshOnly(() => refreshAll(false));
-      if (outcome.status === 'refreshed') {
-        setSyncError('');
-        setError('');
-      } else if (outcome.status === 'failed') {
+      // refreshed 时提示已由 refreshAll 在成功当刻清除，不在此重复清除，
+      // 以免清掉更新操作刚产生的提示。
+      if (outcome.status === 'failed') {
         setSyncError(refreshUnconfirmedMessage(outcome.cause));
       }
       // superseded：保留提示，更新请求的成功刷新会清除它。
