@@ -1,0 +1,191 @@
+//! Bounded JSON-RPC stdio reading shared by the MCP client and the ACP
+//! adapter host.
+//!
+//! Both peers are external processes whose output is untrusted: a runaway
+//! or malicious server/adapter must not be able to exhaust memory by
+//! emitting one endless line, nor grow an unbounded queue while the
+//! consumer is busy (e.g. waiting on a permission approval). Each line is
+//! capped at [`MAX_LINE_BYTES`], the hand-off channel is bounded so a
+//! flooding peer blocks on its stdout pipe instead of in our heap, and a
+//! line past the cap (or invalid UTF-8) terminates the stream with an
+//! explicit error delivered to the consumer rather than a silent exit.
+
+use serde_json::Value;
+use std::{io::{BufRead, Read}, sync::mpsc, thread};
+
+/// Largest single JSON-RPC line accepted from an MCP server or ACP
+/// adapter. Generous enough for tool results such as Playwright page
+/// snapshots or a large `write_file` rawInput, small enough that the
+/// bounded queue below stays a sane worst case.
+pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Messages buffered between the reader thread and the consumer. When
+/// full, the reader blocks and the peer feels pipe backpressure.
+pub(crate) const CHANNEL_CAPACITY: usize = 32;
+
+/// One parsed message, or the fatal stream error that ended reading.
+pub(crate) type Message = Result<Value, String>;
+pub(crate) type MessageReceiver = mpsc::Receiver<Message>;
+
+/// Read one `\n`-terminated line with a byte cap. Returns `Ok(None)` at
+/// clean EOF, `Err` when the line exceeds `limit` bytes (terminator not
+/// counted) or is not valid UTF-8. A final line without a terminator is
+/// accepted when within the limit, matching `BufRead::lines`.
+fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Option<String>, String> {
+    let mut bytes = Vec::new();
+    // Read at most limit + 2 bytes: the longest acceptable line is
+    // `limit` bytes plus a "\r\n" terminator, so anything beyond that is
+    // provably over the cap without buffering the whole line.
+    let read = reader
+        .by_ref()
+        .take((limit + 2) as u64)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| format!("读取输出失败：{error}"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let terminated = bytes.last() == Some(&b'\n');
+    if terminated {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.len() > limit {
+        return Err(format!(
+            "单行输出超过 {} MiB 上限，已断开连接",
+            limit / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "输出不是有效 UTF-8，已断开连接".to_string())
+}
+
+/// Spawn the reader thread for a peer's stdout. Non-JSON lines are
+/// skipped (peers may print banners); a fatal line error is delivered as
+/// the final `Err` message before the channel closes. `label` prefixes
+/// that error, e.g. `"MCP 服务器"`.
+pub(crate) fn spawn_reader(
+    mut stdout: impl BufRead + Send + 'static,
+    label: &'static str,
+) -> (MessageReceiver, thread::JoinHandle<()>) {
+    let (sender, messages) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let reader = thread::spawn(move || loop {
+        match read_bounded_line(&mut stdout, MAX_LINE_BYTES) {
+            Ok(Some(line)) => {
+                if let Ok(value) = serde_json::from_str(&line) {
+                    if sender.send(Ok(value)).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let _ = sender.send(Err(format!("{label}{error}")));
+                break;
+            }
+        }
+    });
+    (messages, reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn read_all(input: &[u8], limit: usize) -> Vec<Result<Option<String>, String>> {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut lines = Vec::new();
+        loop {
+            let line = read_bounded_line(&mut reader, limit);
+            let done = !matches!(line, Ok(Some(_)));
+            lines.push(line);
+            if done {
+                return lines;
+            }
+        }
+    }
+
+    #[test]
+    fn lines_within_limit_pass_through() {
+        let lines = read_all(b"{\"a\":1}\r\n{\"b\":2}\n{\"c\":3}", 16);
+        assert_eq!(
+            lines,
+            vec![
+                Ok(Some("{\"a\":1}".to_string())),
+                Ok(Some("{\"b\":2}".to_string())),
+                Ok(Some("{\"c\":3}".to_string())),
+                Ok(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn line_exactly_at_limit_is_accepted() {
+        let exact = "x".repeat(16);
+        let lines = read_all(format!("{exact}\n").as_bytes(), 16);
+        assert_eq!(lines, vec![Ok(Some(exact)), Ok(None)]);
+        // Exactly at the limit with CRLF, and as an unterminated tail.
+        let exact = "x".repeat(16);
+        assert_eq!(
+            read_all(format!("{exact}\r\n").as_bytes(), 16)[0],
+            Ok(Some(exact.clone()))
+        );
+        assert_eq!(read_all(exact.as_bytes(), 16)[0], Ok(Some(exact)));
+    }
+
+    #[test]
+    fn line_over_limit_is_rejected_without_buffering_it_all() {
+        let over = "x".repeat(17);
+        let lines = read_all(format!("{over}\n{{\"ok\":true}}\n").as_bytes(), 16);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].as_ref().unwrap_err().contains("上限"));
+        // Unterminated over-limit tail (peer never sends a newline).
+        let lines = read_all("x".repeat(10_000).as_bytes(), 16);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].as_ref().unwrap_err().contains("上限"));
+        // One byte over, unterminated: still over.
+        let lines = read_all("x".repeat(17).as_bytes(), 16);
+        assert!(lines[0].is_err());
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_stream_error() {
+        let lines = read_all(b"\xff\xfe\n", 16);
+        assert!(lines[0].as_ref().unwrap_err().contains("UTF-8"));
+    }
+
+    #[test]
+    fn reader_skips_non_json_and_reports_oversize_once() {
+        let mut input = b"banner text\n{\"id\":1}\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 1));
+        input.push(b'\n');
+        let (messages, reader) = spawn_reader(Cursor::new(input), "测试对端");
+        assert_eq!(messages.recv().unwrap().unwrap()["id"], 1);
+        let error = messages.recv().unwrap().unwrap_err();
+        assert!(error.starts_with("测试对端"), "{error}");
+        assert!(error.contains("上限"), "{error}");
+        // Channel closes after the fatal error.
+        assert!(messages.recv().is_err());
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn reader_channel_is_bounded() {
+        // More messages than the capacity with no consumer: the reader
+        // must block instead of queueing everything.
+        let mut input = Vec::new();
+        for id in 0..CHANNEL_CAPACITY + 8 {
+            input.extend(format!("{{\"id\":{id}}}\n").into_bytes());
+        }
+        let (messages, reader) = spawn_reader(Cursor::new(input), "测试对端");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!reader.is_finished());
+        for id in 0..CHANNEL_CAPACITY + 8 {
+            assert_eq!(messages.recv().unwrap().unwrap()["id"], id);
+        }
+        reader.join().unwrap();
+    }
+}
