@@ -201,8 +201,7 @@ fn execute(home: &Path, name: &str, args: &Value, key: Option<&str>) -> Result<V
             let task = task_arg(args)?;
             let text = args["text"].as_str().context("缺少指令文本")?;
             let key = key.context("缺少幂等键")?;
-            let mut value =
-                serde_json::to_value(crate::mcp_pipe::send(home, task, text, key)?)?;
+            let mut value = serde_json::to_value(crate::mcp_pipe::send(home, task, text, key)?)?;
             value["idempotencyKey"] = json!(key);
             return Ok(value);
         }
@@ -303,12 +302,7 @@ fn audit(
 /// prompt_send 的副作用（派发/建待审）发生前先落 intent 审计行（issue #100）：
 /// intent 写失败就不执行；执行后收口更新同一行，收口失败时 intent 行仍在，
 /// 调用方按结果未知以同一幂等键重试确认，不会无审计派发。
-fn audit_intent(
-    home: &Path,
-    client: Option<&str>,
-    args: &Value,
-    key: &str,
-) -> Result<i64> {
+fn audit_intent(home: &Path, client: Option<&str>, args: &Value, key: &str) -> Result<i64> {
     let db = audit_db(home)?;
     let (task, target, _, _) = audit_fields(client, "prompt_send", args, Some(key), None);
     let written = db.execute(
@@ -330,8 +324,7 @@ fn audit_finalize(
     elapsed: Duration,
 ) -> Result<()> {
     let db = audit_db(home)?;
-    let (_, target, decision, ok) =
-        audit_fields(client, "prompt_send", args, Some(key), result);
+    let (_, target, decision, ok) = audit_fields(client, "prompt_send", args, Some(key), result);
     let written = db.execute(
         "UPDATE audit_logs SET command_or_target=?1,policy_decision=?2,exit_code=?3,duration_ms=?4 WHERE id=?5",
         rusqlite::params![target.to_string(), decision, i32::from(!ok), elapsed.as_millis() as u64, id],
@@ -353,7 +346,9 @@ pub fn invoke(
         ErrorData,
     };
     let started = Instant::now();
-    let def = tools(allow_write).into_iter().find(|tool| tool.name == name);
+    let def = tools(allow_write)
+        .into_iter()
+        .find(|tool| tool.name == name);
     let args_valid = def.as_ref().is_some_and(|def| {
         args.as_object().is_some_and(|obj| {
             obj.keys()

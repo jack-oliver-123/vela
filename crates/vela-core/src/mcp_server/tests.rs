@@ -345,10 +345,7 @@ fn desktop_offline_rejects_writes_but_keeps_read_only_tools() -> Result<()> {
 fn prompt_send_intent_audit_gates_dispatch_and_key_dedupes_retry() -> Result<()> {
     use crate::{bridge::Endpoint, mcp_pipe::Server};
     let (home, _repo, core, task) = fixture();
-    let _server = Server::start(
-        home.path(),
-        Arc::new(Endpoint::Local(core.clone())),
-    )?;
+    let _server = Server::start(home.path(), Arc::new(Endpoint::Local(core.clone())))?;
     core.set_policy("mcp:*", "Allow", "测试")?;
     let send = |text: &str, key: &str| {
         invoke(
@@ -371,10 +368,13 @@ fn prompt_send_intent_audit_gates_dispatch_and_key_dedupes_retry() -> Result<()>
         "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'审计失败'); END",
     )?;
     let failure = send("/status", "key-intent").unwrap_err();
-    assert!(failure.message.contains("审计写入失败"), "{}", failure.message);
+    assert!(
+        failure.message.contains("审计写入失败"),
+        "{}",
+        failure.message
+    );
     assert_eq!(user_messages(&core), 0, "审计失败不得已派发");
-    core.db()?
-        .execute_batch("DROP TRIGGER fail_audit")?;
+    core.db()?.execute_batch("DROP TRIGGER fail_audit")?;
     // 收口更新失败：intent 行保留、结果未知，同键重试回放首次结果不重复派发。
     core.db()?.execute_batch(
         "CREATE TRIGGER fail_finalize BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT,'收口失败'); END",
@@ -391,8 +391,7 @@ fn prompt_send_intent_audit_gates_dispatch_and_key_dedupes_retry() -> Result<()>
     )?;
     assert_eq!(intent, 1, "收口失败应保留 intent 审计行");
     drop(db);
-    core.db()?
-        .execute_batch("DROP TRIGGER fail_finalize")?;
+    core.db()?.execute_batch("DROP TRIGGER fail_finalize")?;
     let replay = send("/status", "key-retry")?.structured_content.unwrap();
     assert_eq!(replay["status"], "dispatched");
     assert_eq!(replay["idempotencyKey"], "key-retry");

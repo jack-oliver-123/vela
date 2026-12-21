@@ -241,10 +241,7 @@ async fn handle(
     write_frame(pipe, &response).await
 }
 
-async fn dispatch(
-    endpoint: &watch::Receiver<Arc<Endpoint>>,
-    request: &Request,
-) -> Response {
+async fn dispatch(endpoint: &watch::Receiver<Arc<Endpoint>>, request: &Request) -> Response {
     let core = endpoint.borrow().clone();
     let task = request.task.clone();
     let text = request.text.clone();
@@ -314,12 +311,7 @@ impl Server {
     }
 }
 
-pub(crate) fn send(
-    home: &Path,
-    task: &str,
-    text: &str,
-    key: &str,
-) -> Result<PromptDispatchResult> {
+pub(crate) fn send(home: &Path, task: &str, text: &str, key: &str) -> Result<PromptDispatchResult> {
     let name = pipe_name(home)?;
     let request = Request {
         task: task.into(),
@@ -422,9 +414,7 @@ mod tests {
             &dedupe,
             "k1",
             "d1".into(),
-            &Ok(PromptDispatchResult::Dispatched {
-                turn: "t1".into(),
-            }),
+            &Ok(PromptDispatchResult::Dispatched { turn: "t1".into() }),
         );
         match claim(&dedupe, "k1", "d1") {
             Claim::Replay(Ok(PromptDispatchResult::Dispatched { turn })) => {
