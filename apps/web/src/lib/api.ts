@@ -4,6 +4,7 @@ import type {
   Engine,
   Event,
   EvidenceEntry,
+  McpServer,
   Policy,
   Snapshot,
 } from './types';
