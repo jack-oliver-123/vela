@@ -1,8 +1,68 @@
-use super::{git, port_open, transition, Core, Task};
+use super::{git, port_open, transition, workspace, Core, Task};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::{io::ErrorKind, time::Duration};
+use std::{fs, io::ErrorKind, path::Path, time::Duration};
+
+/// Local entries Git ignores, which `git status` hides and
+/// `git worktree remove` would silently delete along with the worktree.
+/// Ignored directories are collapsed to one entry each. Empty ignored
+/// directories and links (shared-directory junctions/symlinks whose target
+/// lives outside the worktree) lose nothing when removed, so they do not
+/// block archiving.
+fn ignored_local_entries(path: &Path) -> Result<Vec<String>> {
+    let listed = git(
+        path,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )?;
+    filter_ignored_entries(path, &listed)
+}
+
+fn filter_ignored_entries(path: &Path, listed: &str) -> Result<Vec<String>> {
+    let mut entries = Vec::new();
+    for entry in listed.split_terminator('\0') {
+        // A trailing slash would make symlink_metadata follow a link to its
+        // target instead of reporting the link itself.
+        let full = path.join(entry.trim_end_matches('/'));
+        match full.symlink_metadata() {
+            Ok(meta) if workspace::linked(&meta) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        if entry.ends_with('/') && !directory_has_local_content(&full)? {
+            continue;
+        }
+        entries.push(entry.to_owned());
+    }
+    Ok(entries)
+}
+
+fn directory_has_local_content(path: &Path) -> Result<bool> {
+    let mut stack = vec![path.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = entry.path().symlink_metadata()?;
+            if workspace::linked(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 impl Core {
     pub fn archive(&self, key: &str) -> Result<()> {
@@ -32,6 +92,22 @@ impl Core {
             )?
             .is_empty(),
             "存在未提交更改，保留工作树"
+        );
+        let ignored = ignored_local_entries(&task.path)?;
+        ensure!(
+            ignored.is_empty(),
+            "存在被 Git 忽略的本地文件，归档会将其一并删除，保留工作树：{}{}。请先移走或备份后再归档",
+            ignored
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("、"),
+            if ignored.len() > 5 {
+                format!(" 等 {} 项", ignored.len())
+            } else {
+                String::new()
+            }
         );
         for attempt in 0..=10 {
             if !task.ports.values().any(port_open) {
@@ -143,5 +219,43 @@ impl Core {
             "工作树或分支仍被 Git 占用"
         );
         self.finish_archive(&task.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignored_entries_keep_files_and_nonempty_dirs_but_skip_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("output.log"), "local output\n").unwrap();
+        fs::create_dir_all(dir.path().join("build/nested")).unwrap();
+        fs::write(dir.path().join("build/nested/artifact.bin"), "bin").unwrap();
+        fs::create_dir_all(dir.path().join("empty-cache/inner")).unwrap();
+        let listed = "output.log\0build/\0empty-cache/\0gone.log\0";
+        assert_eq!(
+            filter_ignored_entries(dir.path(), listed).unwrap(),
+            ["output.log", "build/"]
+        );
+        assert!(filter_ignored_entries(dir.path(), "").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignored_entries_skip_links_to_outside_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("shared.txt"), "shared").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("shared.txt"),
+            dir.path().join("linked.env"),
+        )
+        .unwrap();
+        let listed = "node_modules/\0linked.env\0";
+        assert!(filter_ignored_entries(dir.path(), listed)
+            .unwrap()
+            .is_empty());
     }
 }
