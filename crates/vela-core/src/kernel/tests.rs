@@ -158,9 +158,9 @@ fn managed_tasks_have_optional_paths_and_no_automatic_prompt() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
         for pattern in [
-            "kernel:vela_create:%",
-            "kernel:vela_task:task:%",
-            "kernel:vela_tasks:%",
+            "kernel:vela_create:*",
+            "kernel:vela_task:task:*",
+            "kernel:vela_tasks:*",
         ] {
             core.set_policy(pattern, "Allow", "受管任务测试")?;
         }
@@ -657,7 +657,7 @@ fn approval_session_is_exact_and_policy_wins_even_after_grant() -> Result<()> {
         let core = turn.core;
         let repo = core.task(turn.task)?.repo;
         let args = json!({"title":"相同"});
-        let pattern = "kernel:vela_create:%";
+        let pattern = "kernel:vela_create:*";
         let prefix = || -> Result<Vec<u8>> {
             let tools = tools_for(core, &core.repo(&repo)?)?;
             Ok(serde_json::to_vec(&context_prefix(turn.cwd, &tools)?)?)
@@ -761,7 +761,7 @@ fn approval_new_deny_overrides_pending_allow_before_commit() -> Result<()> {
             "vela_create",
             &json!({"title":"不可创建"}),
             |request, _| {
-                deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+                deny = core.set_policy("kernel:vela_create:*", "Deny", "禁止建任务")?;
                 policies = core.policies()?;
                 core.decide(request, "allow_session")
             },
@@ -794,7 +794,7 @@ fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result
     let core = Core::open(home.path().to_owned())?;
     let repo_id = core.register(repo.path())?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
-    let deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+    let deny = core.set_policy("kernel:vela_create:*", "Deny", "禁止建任务")?;
     let task = fixture_task(&core, &repo_id, "拒绝")?;
     core.prompt(&task, "批量创建十个")?;
     wait_task(&core, &task);
@@ -826,7 +826,7 @@ fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result
 #[test]
 fn approval_workspace_and_current_task_reads_are_direct() -> Result<()> {
     with_turn(|turn| {
-        turn.core.set_policy("kernel:%", "Deny", "禁止跨任务")?;
+        turn.core.set_policy("kernel:*", "Deny", "禁止跨任务")?;
         let read = |name, args| turn.tool_with_timeout(name, &args, Duration::ZERO);
         assert_eq!(
             read("read_file", json!({"path":"README.md"}))?["text"],
@@ -1007,8 +1007,8 @@ fn approval_mcp_uses_only_its_existing_policy_chain() -> Result<()> {
         )?;
         core.probe_mcp(&server)?;
         let args = json!({"server":server,"tool":"echo","arguments":{"text":"你好"}});
-        core.set_policy("kernel:%", "Deny", "不应叠加内核审批")?;
-        let policy = core.set_policy(&format!("mcp:{server}:echo:%"), "Allow", "仅外部审批")?;
+        core.set_policy("kernel:*", "Deny", "不应叠加内核审批")?;
+        let policy = core.set_policy(&format!("mcp:{server}:echo:*"), "Allow", "仅外部审批")?;
         assert!(turn.tool("mcp_call", &args).is_err());
         fs::write(
             turn.cwd.join(".vela.yaml"),
@@ -1038,7 +1038,7 @@ fn approval_create_surfaces_port_exhaustion_after_allow() -> Result<()> {
             "isolation:\n  ports:\n    app:\n      base: 65535\n",
         )?;
         core.trust(&repo, &core.preview(&repo)?.0)?;
-        core.set_policy("kernel:vela_create:%", "Allow", "端口分配测试")?;
+        core.set_policy("kernel:vela_create:*", "Allow", "端口分配测试")?;
         let before = creation_state(turn)?;
         let error = turn
             .tool("vela_create", &json!({"title":"端口不足"}))
@@ -1556,7 +1556,7 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
     let repo_id = core.register(repo.path())?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = fixture_task(&core, &repo_id, "批量")?;
-    let rule = core.set_policy("kernel:vela_create:%", "Allow", "批量创建测试")?;
+    let rule = core.set_policy("kernel:vela_create:*", "Allow", "批量创建测试")?;
     core.prompt(&task, "批量创建十个")?;
     wait_task(&core, &task);
 

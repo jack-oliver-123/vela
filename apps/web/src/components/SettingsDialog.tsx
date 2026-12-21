@@ -604,6 +604,9 @@ export function SettingsDialog({
                 添加
               </Button>
             </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              动作模式：* 通配任意字符，? 通配单个字符，其余按字面匹配（大小写敏感）。
+            </p>
           </TabsContent>
 
           <TabsContent value="memory" className="scrollbar-thin overflow-auto">

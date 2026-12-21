@@ -376,6 +376,10 @@ impl Core {
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='adapter_version')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN adapter_version TEXT", [])?;
         }
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operator_policies') WHERE name='pattern_syntax')", [], |row| row.get::<_, bool>(0))? {
+            db.execute("ALTER TABLE operator_policies ADD COLUMN pattern_syntax INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        migrate_legacy_policy_patterns(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
         Self::seed_engine_profiles(&db, &home)?;
         let core = Arc::new(Self {
@@ -1475,7 +1479,7 @@ impl Core {
         ensure!(!reason.trim().is_empty(), "策略原因不能为空");
         let id = id();
         self.db()?.execute(
-            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at) VALUES(?1,'global',?2,?3,?4,?5)",
+            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,1)",
             params![id, pattern.trim(), decision, reason.trim(), now()],
         )?;
         self.changed();
@@ -2679,12 +2683,120 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
     )?)
 }
 
+/// 策略 pattern 语法（pattern_syntax=1）：`*` 匹配任意长度字符，`?` 匹配单个字符，
+/// `\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）都是字面量，匹配大小写敏感。
+/// 不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与 ASCII 大小写不敏感会让 Allow 被意外放大，
+/// 而界面提示的 `*` 在 LIKE 里只是字面量、Deny 会静默失效（issue #96）。
+fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Token {
+        Literal(char),
+        AnySequence,
+        AnyOne,
+    }
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        tokens.push(match ch {
+            '*' => Token::AnySequence,
+            '?' => Token::AnyOne,
+            '\\' => Token::Literal(chars.next().unwrap_or('\\')),
+            other => Token::Literal(other),
+        });
+    }
+    let target: Vec<char> = target.chars().collect();
+    // 经典通配匹配：记录最近一个 `*` 的位置，失配时回退让它多吞一个字符。
+    let (mut t, mut p) = (0usize, 0usize);
+    let (mut star, mut star_target) = (None::<usize>, 0usize);
+    while t < target.len() {
+        match tokens.get(p) {
+            Some(Token::AnyOne) => {
+                t += 1;
+                p += 1;
+            }
+            Some(Token::Literal(ch)) if *ch == target[t] => {
+                t += 1;
+                p += 1;
+            }
+            Some(Token::AnySequence) => {
+                star = Some(p);
+                star_target = t;
+                p += 1;
+            }
+            _ => match star {
+                Some(star_p) => {
+                    p = star_p + 1;
+                    star_target += 1;
+                    t = star_target;
+                }
+                None => return false,
+            },
+        }
+    }
+    while matches!(tokens.get(p), Some(Token::AnySequence)) {
+        p += 1;
+    }
+    p == tokens.len()
+}
+
+/// 旧版 pattern（pattern_syntax=0）按 SQL LIKE 语义落库：`%` 任意长度、`_` 单字符、
+/// `*`/`?`/`\` 都是字面量。迁移到新语法时保留原命中范围，避免已有 Deny 静默失效：
+/// `%`→`*`、`_`→`?`，字面 `?`/`\` 转义；字面 `*` 按界面提示的直觉视为通配
+/// （旧版写 `mcp:prompt_send:*` 的 Deny 本就从未命中，迁移后才真正生效）。
+fn legacy_policy_pattern(pattern: &str) -> String {
+    let mut migrated = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        match ch {
+            '%' | '*' => migrated.push('*'),
+            '_' => migrated.push('?'),
+            '?' | '\\' => {
+                migrated.push('\\');
+                migrated.push(ch);
+            }
+            other => migrated.push(other),
+        }
+    }
+    migrated
+}
+
+fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
+    let legacy = {
+        let mut stmt =
+            db.prepare("SELECT id,action_pattern FROM operator_policies WHERE pattern_syntax=0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, pattern) in legacy {
+        db.execute(
+            "UPDATE operator_policies SET action_pattern=?1,pattern_syntax=1 WHERE id=?2 AND pattern_syntax=0",
+            params![legacy_policy_pattern(&pattern), id],
+        )?;
+    }
+    Ok(())
+}
+
 fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, String, String)>> {
-    Ok(db.query_row(
-        "SELECT id,decision,reason FROM operator_policies WHERE scope='global' AND ?1 LIKE action_pattern
-         ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC LIMIT 1",
-        [target], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?)
+    let mut stmt = db.prepare(
+        "SELECT id,action_pattern,decision,reason FROM operator_policies WHERE scope='global'
+         ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, pattern, decision, reason) = row?;
+        if policy_pattern_matches(&pattern, target) {
+            return Ok(Some((id, decision, reason)));
+        }
+    }
+    Ok(None)
 }
 
 fn policy_decision(
@@ -2874,7 +2986,7 @@ mod tests {
             assert_eq!(core.policies()?, policies);
         }
         core.set_policy(&target, "Allow", "允许")?;
-        let deny = core.set_policy("mcp:%", "Deny", "禁止派发")?;
+        let deny = core.set_policy("mcp:*", "Deny", "禁止派发")?;
         let cursor = core.events(&task, 0)?.last().unwrap().seq;
         assert!(matches!(core.prompt_from_mcp(&task, "禁用")?,
             PromptDispatchResult::Denied {rule,reason} if rule == deny && reason == "禁止派发"));
@@ -2896,7 +3008,7 @@ mod tests {
         let core = Core::open(home.path().into())?;
         let repo_id = core.register(repo.path())?;
         let task = core.create(&repo_id, "回退", false)?;
-        let deny = core.set_policy("mcp:%", "Deny", "禁止")?;
+        let deny = core.set_policy("mcp:*", "Deny", "禁止")?;
         assert!(matches!(
             core.prompt_from_mcp(&task, "禁止")?,
             PromptDispatchResult::Denied { .. }
@@ -2918,7 +3030,7 @@ mod tests {
                         "deny" => core.decide(&request, "deny")?,
                         "stop" => core.stop(&task)?,
                         _ => {
-                            let policy = core.set_policy("mcp:%", "Deny", "重查")?;
+                            let policy = core.set_policy("mcp:*", "Deny", "重查")?;
                             core.decide(&request, "allow_once")?;
                             core.remove_policy(&policy)?;
                         }
@@ -3431,7 +3543,7 @@ verify:
         let repo_id = core.register(repo.path())?;
         let (hash, _) = core.preview(&repo_id)?;
         core.trust(&repo_id, &hash)?;
-        let deny = core.set_policy("kernel:vela_create:%禁止创建%", "Deny", "禁止建任务")?;
+        let deny = core.set_policy("kernel:vela_create:*禁止创建*", "Deny", "禁止建任务")?;
         let policies_before = core.policies()?;
         let actor = core.create_with_engine(&repo_id, "审批验收", true, Some(kernel::ENGINE_ID))?;
         let other =
@@ -4802,7 +4914,7 @@ verify:
         let (cancel, stopped) = std::sync::mpsc::channel();
         core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
             .unwrap();
-        core.set_policy("private:%", "Deny", "保护私有目录")
+        core.set_policy("private:*", "Deny", "保护私有目录")
             .unwrap();
         let target = "edit:notes_1%";
         let answer = core.request_approval(&task, None, "first", target).unwrap();
@@ -4825,8 +4937,8 @@ verify:
             core.decide(&request, "deny").unwrap();
             assert_eq!(answer.blocking_recv().unwrap(), "deny");
         }
-        let rule = core.set_policy("edit:%", "Ask", "逐次确认").unwrap();
-        core.set_policy("%", "Allow", "普通操作").unwrap();
+        let rule = core.set_policy("edit:*", "Ask", "逐次确认").unwrap();
+        core.set_policy("*", "Allow", "普通操作").unwrap();
         let answer = core.request_approval(&task, None, "ask", target).unwrap();
         let request = core
             .events(&task, 0)
@@ -4836,12 +4948,89 @@ verify:
             .unwrap();
         assert_eq!(request.data["ruleName"], rule);
         assert_eq!(request.data["reason"], "逐次确认");
-        core.set_policy("edit:%", "Deny", "禁止编辑").unwrap();
+        core.set_policy("edit:*", "Deny", "禁止编辑").unwrap();
         core.decide("ask", "allow_once").unwrap();
         assert_eq!(answer.blocking_recv().unwrap(), "deny");
         assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");
         core.stop(&task).unwrap();
         assert!(core.request_approval(&task, None, "late", target).is_err());
+    }
+
+    #[test]
+    fn policy_pattern_star_wildcard_and_percent_underscore_are_literal() {
+        // 界面提示的 `*` 必须真的通配（旧版 LIKE 里只是字面量，Deny 静默失效）
+        assert!(policy_pattern_matches(
+            "mcp:prompt_send:*",
+            "mcp:prompt_send:task-1"
+        ));
+        assert!(policy_pattern_matches("*", "anything"));
+        assert!(policy_pattern_matches("a*c", "abbbc"));
+        assert!(!policy_pattern_matches("a*c", "abbbd"));
+        // `%`、`_` 是字面量，精确 Allow 不得被放大成通配
+        assert!(policy_pattern_matches("edit:notes_1%", "edit:notes_1%"));
+        assert!(!policy_pattern_matches("edit:notes_1%", "edit:notesA1xyz"));
+        assert!(!policy_pattern_matches("edit:%", "edit:anything"));
+        // 大小写敏感（LIKE 对 ASCII 不敏感）
+        assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t"));
+        // `?` 单字符，`\\*` 是字面星号
+        assert!(policy_pattern_matches("edit:notes?", "edit:notes1"));
+        assert!(!policy_pattern_matches("edit:notes?", "edit:notes12"));
+        assert!(policy_pattern_matches("edit:notes\\*", "edit:notes*"));
+        assert!(!policy_pattern_matches("edit:notes\\*", "edit:notes1"));
+    }
+
+    #[test]
+    fn legacy_like_policy_patterns_migrate_without_losing_deny() {
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        {
+            let db = core.db().unwrap();
+            for (id, pattern) in [
+                ("legacy-percent", "kernel:vela_create:%"),
+                ("legacy-star", "mcp:prompt_send:*"),
+                ("legacy-underscore", "edit:notes_1%"),
+            ] {
+                db.execute(
+                    "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,'Deny','旧版规则',1,0)",
+                    params![id, pattern],
+                )
+                .unwrap();
+            }
+            migrate_legacy_policy_patterns(&db).unwrap();
+            let mut stmt = db
+                .prepare("SELECT action_pattern FROM operator_policies")
+                .unwrap();
+            let patterns: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            drop(stmt);
+            assert!(patterns.contains(&"kernel:vela_create:*".to_owned()));
+            assert!(patterns.contains(&"mcp:prompt_send:*".to_owned()));
+            assert!(patterns.contains(&"edit:notes?1*".to_owned()));
+            // 迁移后旧 Deny 仍命中，且按直觉写的 `*` 规则开始生效
+            assert_eq!(
+                matching_policy(&db, "kernel:vela_create:标题")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "legacy-percent"
+            );
+            assert_eq!(
+                matching_policy(&db, "mcp:prompt_send:task-1")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "legacy-star"
+            );
+        }
+        // 新写入的精确 pattern 含 `%_` 时不通配
+        core.set_policy("file:read_1%", "Allow", "精确允许")
+            .unwrap();
+        let db = core.db().unwrap();
+        assert!(matching_policy(&db, "file:read_1%").unwrap().is_some());
+        assert!(matching_policy(&db, "file:readA1xyz").unwrap().is_none());
     }
 
     #[test]
@@ -4864,7 +5053,7 @@ verify:
             .unwrap();
         wait(&core, &task);
         let policy = core
-            .set_policy("%vela-acp-probe.txt%", "Deny", "L3 禁止写入探针文件")
+            .set_policy("*vela-acp-probe.txt*", "Deny", "L3 禁止写入探针文件")
             .unwrap();
         let grants: i64 = core
             .db()
