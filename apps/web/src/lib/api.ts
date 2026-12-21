@@ -2,23 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   CommitPreview,
   Engine,
-  EnvironmentInfo,
   Event,
   EvidenceEntry,
-  McpServer,
-  McpTemplate,
   Policy,
-  Repository,
-  Task,
+  Snapshot,
 } from './types';
 
 export const api = {
-  environment: () => invoke<EnvironmentInfo>('vela_environment'),
-  repositories: () => invoke<Repository[]>('vela_repositories'),
-  tasks: () => invoke<Task[]>('vela_tasks'),
+  // 刷新只走单次快照：环境与全部列表同代，切换瞬间不会拼出跨环境数据。
+  snapshot: () => invoke<Snapshot>('vela_snapshot'),
   engines: () => invoke<Engine[]>('vela_engines'),
-  mcpServers: () => invoke<McpServer[]>('vela_mcp_servers'),
-  mcpTemplates: () => invoke<McpTemplate[]>('vela_mcp_templates'),
   revision: () => invoke<number>('vela_revision'),
   register: (path: string) => invoke<string>('vela_register', { path }),
   preview: (repo: string) => invoke<[string, string]>('vela_preview', { repo }),

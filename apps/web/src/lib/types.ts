@@ -98,11 +98,23 @@ export interface Policy {
 export interface EnvironmentInfo {
   home: string;
   environment: string;
+  /** 每次环境切换递增；与同一次快照内的数据必然同代。 */
+  generation: number;
   distros: string[];
   distroError: string | null;
   disconnected: boolean;
   mcpError: string | null;
   version: string;
+}
+
+/** 单次刷新快照：环境与全部列表同属一个环境代次，不会跨环境拼接。 */
+export interface Snapshot {
+  environment: EnvironmentInfo;
+  repositories: Repository[];
+  tasks: Task[];
+  engines: Engine[];
+  mcpServers: McpServer[];
+  mcpTemplates: McpTemplate[];
 }
 
 export type TranscriptRow =
