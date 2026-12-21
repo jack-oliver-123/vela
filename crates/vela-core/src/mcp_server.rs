@@ -2,7 +2,7 @@
 //! this module owns data access, auditing and Skill generation so all of it is
 //! independently testable on Windows.
 
-use crate::{pending_requests, VERSION};
+use crate::{approval_summary, pending_requests, VERSION};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -189,12 +189,7 @@ fn approvals_list(db: &Connection, args: &Value) -> Result<Value> {
     let filter = optional_task(args)?;
     let approvals: Vec<Value> = pending_requests(db, filter)?
         .into_iter()
-        .map(|(task, data)| {
-            json!({
-                "task":task, "reqId":data["reqId"], "target":data["target"],
-                "ruleName":data["ruleName"], "reason":data["reason"]
-            })
-        })
+        .map(|(task, data)| approval_summary(&task, &data))
         .collect();
     Ok(json!({"approvals":approvals}))
 }

@@ -167,6 +167,7 @@ operations! {
     steer(task: &str => String; borrow, text: &str => String; borrow) -> ();
     queue(task: &str => String; borrow, text: &str => String; borrow) -> ();
     stop(task: &str => String; borrow) -> ();
+    pending_approval(task: &str => String; borrow) -> Option<crate::Approval>;
     decide(request: &str => String; borrow, choice: &str => String; borrow) -> ();
     decide_builtin_chat(task: &str => String; borrow, turn: &str => String; borrow, request: &str => String; borrow, text: &str => String; borrow) -> ();
     diff(task: &str => String; borrow) -> String;
@@ -360,6 +361,8 @@ mod tests {
                 &request,
                 "kernel:write_file:test",
                 Some(call),
+                None,
+                true,
             )?;
             if call == "local" {
                 local.decide_builtin_chat(&task, &turn, &request, text)?;

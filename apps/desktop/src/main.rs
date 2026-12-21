@@ -350,6 +350,15 @@ async fn vela_archive(app: AppHandle, task: String) -> std::result::Result<(), S
     run(&app, move |endpoint| endpoint.archive(&task)).await
 }
 
+/// 待审项内容预览只经此命令给 GUI，不落事件库（issue #95）。
+#[tauri::command]
+async fn vela_pending_approval(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<Option<vela_core::Approval>, String> {
+    run(&app, move |endpoint| endpoint.pending_approval(&task)).await
+}
+
 #[tauri::command]
 async fn vela_decide(
     app: AppHandle,
@@ -970,6 +979,7 @@ fn main() {
             vela_sleep,
             vela_wake,
             vela_archive,
+            vela_pending_approval,
             vela_decide,
             vela_decide_builtin_chat,
             vela_events,

@@ -1,4 +1,20 @@
 import type { KeyboardEvent } from 'react';
+import type { ApprovalDetail } from './types';
+
+/** 审批卡内容元数据一行：大小 + 哈希前缀 + 截断/敏感提示（issue #95）。 */
+export function approvalDetailMeta(
+  detail: ApprovalDetail | undefined,
+  session: boolean,
+): string | null {
+  if (!detail) return null;
+  const parts: string[] = [];
+  if (typeof detail.bytes === 'number') parts.push(`${detail.bytes} 字节`);
+  if (detail.sha256) parts.push(`SHA-256 ${detail.sha256.slice(0, 12)}…`);
+  if (detail.previewTruncated) parts.push('预览已截断');
+  if (session && detail.sha256) parts.push('会话授权只绑定这一份内容');
+  if (detail.sensitive) parts.push('敏感路径，每次写入都要单独确认');
+  return parts.length ? parts.join(' · ') : null;
+}
 
 export function approvalTextChoice(text: string): 'allow_once' | 'allow_session' | 'deny' | null {
   switch (text.trim()) {
