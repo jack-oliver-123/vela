@@ -1,6 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
+import {
+  applyMemoryEnabledLoad,
+  applyMemoryLoad,
+  applyMemoryLoadFailure,
+  applyMemorySaveSuccess,
+  beginMemoryLoad,
+  canSaveMemory,
+  editMemoryText,
+  isMemoryDirty,
+  memoryScopeKey,
+  rollbackMemoryToggle,
+  sameMemoryScope,
+  type MemoryDraft,
+  type MemoryEditorState,
+  type MemoryScope,
+  type MemoryToggleState,
+} from '../lib/memoryEditor';
 import type {
   Engine,
   EnvironmentInfo,
@@ -58,9 +75,11 @@ export function SettingsDialog({
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
   const [memoryProject, setMemoryProject] = useState(false);
-  const [memoryEnabled, setMemoryEnabled] = useState(false);
-  const [memoryText, setMemoryText] = useState('');
-  const [memoryExpected, setMemoryExpected] = useState('');
+  const [memoryToggle, setMemoryToggle] = useState<MemoryToggleState | null>(null);
+  const [memoryEditor, setMemoryEditor] = useState<MemoryEditorState | null>(null);
+  const memoryEditorRef = useRef<MemoryEditorState | null>(null);
+  const memoryDrafts = useRef(new Map<string, MemoryDraft>());
+  const memoryLoadTicket = useRef(0);
   const [doctor, setDoctor] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -72,20 +91,58 @@ export function SettingsDialog({
     }
   }, []);
 
-  const loadMemory = useCallback(async () => {
-    if (!selectedTask) return;
-    try {
-      const [enabled, text] = await Promise.all([
-        api.memoryEnabled(selectedTask.id),
-        api.memory(selectedTask.id, memoryProject),
-      ]);
-      setMemoryEnabled(enabled);
-      setMemoryText(text);
-      setMemoryExpected(text);
-    } catch (error) {
-      setErrorMessage(String(error));
+  const selectedTaskId = selectedTask?.id ?? null;
+
+  const updateMemoryEditor = useCallback((next: MemoryEditorState) => {
+    memoryEditorRef.current = next;
+    if (next.hasDraft) {
+      memoryDrafts.current.set(memoryScopeKey(next.scope), {
+        text: next.text,
+        expected: next.expected,
+      });
     }
-  }, [selectedTask, memoryProject]);
+    setMemoryEditor(next);
+  }, []);
+
+  // 只依赖 taskId（而非每次刷新都重建的 selectedTask 对象），
+  // 后台刷新不会重新加载并覆盖未保存的记忆编辑。
+  const loadMemory = useCallback(async () => {
+    if (!selectedTaskId) return;
+    const scope: MemoryScope = { taskId: selectedTaskId, project: memoryProject };
+    const ticket = ++memoryLoadTicket.current;
+    updateMemoryEditor(
+      beginMemoryLoad(scope, memoryDrafts.current.get(memoryScopeKey(scope))),
+    );
+    setMemoryToggle((prev) =>
+      prev?.taskId === scope.taskId
+        ? prev
+        : { taskId: scope.taskId, enabled: false, loaded: false },
+    );
+    const [enabledResult, textResult] = await Promise.allSettled([
+      api.memoryEnabled(scope.taskId),
+      api.memory(scope.taskId, scope.project),
+    ]);
+    if (ticket !== memoryLoadTicket.current) return;
+    if (enabledResult.status === 'fulfilled') {
+      setMemoryToggle((prev) =>
+        applyMemoryEnabledLoad(prev, scope.taskId, enabledResult.value),
+      );
+    }
+    const current = memoryEditorRef.current;
+    if (current) {
+      updateMemoryEditor(
+        textResult.status === 'fulfilled'
+          ? applyMemoryLoad(current, scope, textResult.value)
+          : applyMemoryLoadFailure(current, scope),
+      );
+    }
+    const failure = [enabledResult, textResult].find(
+      (result) => result.status === 'rejected',
+    );
+    if (failure?.status === 'rejected') {
+      setErrorMessage(String(failure.reason));
+    }
+  }, [selectedTaskId, memoryProject, updateMemoryEditor]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,6 +166,55 @@ export function SettingsDialog({
     } finally {
       setBusy(false);
     }
+  };
+
+  const memoryScope: MemoryScope | null = selectedTaskId
+    ? { taskId: selectedTaskId, project: memoryProject }
+    : null;
+  const memoryEditorForScope =
+    memoryEditor && memoryScope && sameMemoryScope(memoryEditor.scope, memoryScope)
+      ? memoryEditor
+      : null;
+
+  const toggleMemory = (enabled: boolean) => {
+    if (busy || !selectedTaskId) return;
+    if (!memoryToggle || memoryToggle.taskId !== selectedTaskId || !memoryToggle.loaded) {
+      return;
+    }
+    const taskId = selectedTaskId;
+    const previous = memoryToggle.enabled;
+    setMemoryToggle({ taskId, enabled, loaded: true });
+    setErrorMessage('');
+    setBusy(true);
+    void (async () => {
+      try {
+        await api.setMemory(taskId, enabled);
+        onChanged();
+      } catch (error) {
+        setMemoryToggle((prev) => rollbackMemoryToggle(prev, taskId, enabled, previous));
+        setErrorMessage(String(error));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const saveMemory = () => {
+    if (busy || !memoryScope || !canSaveMemory(memoryEditor, memoryScope)) return;
+    const scope = memoryScope;
+    const { text, expected } = memoryEditor as MemoryEditorState;
+    run(async () => {
+      await api.saveMemory(scope.taskId, scope.project, expected, text);
+      // 先推进保存作用域的缓存期望值（保留保存期间的继续编辑），
+      // 再更新当前编辑器；已切换作用域时不得把期望值写进新作用域。
+      const cached = memoryDrafts.current.get(memoryScopeKey(scope));
+      memoryDrafts.current.set(memoryScopeKey(scope), {
+        text: cached?.text ?? text,
+        expected: text,
+      });
+      const current = memoryEditorRef.current;
+      if (current) updateMemoryEditor(applyMemorySaveSuccess(current, scope, text));
+    });
   };
 
   const engineSetup = buildEngineSetup(engineName, engineCommand, engineArgs);
@@ -449,12 +555,18 @@ export function SettingsDialog({
                   <label className="inline-flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={memoryEnabled}
-                      onChange={(event) => {
-                        const enabled = event.target.checked;
-                        setMemoryEnabled(enabled);
-                        run(() => api.setMemory(selectedTask.id, enabled));
-                      }}
+                      checked={
+                        memoryToggle?.taskId === selectedTask.id
+                          ? memoryToggle.enabled
+                          : false
+                      }
+                      disabled={
+                        busy ||
+                        !memoryToggle ||
+                        memoryToggle.taskId !== selectedTask.id ||
+                        !memoryToggle.loaded
+                      }
+                      onChange={(event) => toggleMemory(event.target.checked)}
                     />
                     为此会话启用记忆注入
                   </label>
@@ -462,34 +574,73 @@ export function SettingsDialog({
                     <input
                       type="checkbox"
                       checked={memoryProject}
+                      disabled={busy}
                       onChange={(event) => setMemoryProject(event.target.checked)}
                     />
                     编辑项目记忆
                   </label>
                 </div>
                 <Textarea
-                  value={memoryText}
-                  onChange={(event) => setMemoryText(event.target.value)}
-                  className="min-h-[220px] font-mono text-xs"
-                  placeholder="记忆内容"
-                />
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() =>
-                    run(async () => {
-                      await api.saveMemory(
-                        selectedTask.id,
-                        memoryProject,
-                        memoryExpected,
-                        memoryText,
+                  value={memoryEditorForScope?.text ?? ''}
+                  disabled={memoryEditorForScope?.status !== 'ready'}
+                  onChange={(event) => {
+                    if (memoryEditorForScope) {
+                      updateMemoryEditor(
+                        editMemoryText(memoryEditorForScope, event.target.value),
                       );
-                      setMemoryExpected(memoryText);
-                    })
+                    }
+                  }}
+                  className="min-h-[220px] font-mono text-xs"
+                  placeholder={
+                    memoryEditorForScope?.status === 'failed'
+                      ? '记忆加载失败'
+                      : memoryEditorForScope?.status === 'ready'
+                        ? '记忆内容'
+                        : '正在加载记忆…'
                   }
-                >
-                  保存记忆
-                </Button>
+                />
+                <div className="flex items-center gap-3">
+                  <Button
+                    size="sm"
+                    disabled={
+                      busy ||
+                      !memoryScope ||
+                      !canSaveMemory(memoryEditor, memoryScope)
+                    }
+                    onClick={saveMemory}
+                  >
+                    保存记忆
+                  </Button>
+                  {memoryEditorForScope?.status === 'loading' && (
+                    <span className="text-xs text-muted-foreground">正在加载…</span>
+                  )}
+                  {memoryEditorForScope?.status === 'failed' && (
+                    <>
+                      <span className="text-xs text-danger">
+                        加载失败，未保存的修改已保留，重新加载后才能保存。
+                      </span>
+                      <Button size="sm" variant="secondary" onClick={() => loadMemory()}>
+                        重新加载
+                      </Button>
+                    </>
+                  )}
+                  {memoryEditorForScope?.status === 'ready' &&
+                    (!memoryToggle ||
+                      memoryToggle.taskId !== selectedTask.id ||
+                      !memoryToggle.loaded) && (
+                      <>
+                        <span className="text-xs text-danger">记忆开关状态未读到。</span>
+                        <Button size="sm" variant="secondary" onClick={() => loadMemory()}>
+                          重新加载
+                        </Button>
+                      </>
+                    )}
+                  {memoryEditorForScope &&
+                    memoryEditorForScope.status === 'ready' &&
+                    isMemoryDirty(memoryEditorForScope) && (
+                      <span className="text-xs text-muted-foreground">有未保存修改</span>
+                    )}
+                </div>
               </div>
             ) : (
               <div className="py-8 text-center text-xs text-muted-foreground">
