@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { api } from './lib/api';
 import { launchSession } from './lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from './lib/configPreview';
+import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, type RefreshOutcome } from './lib/operationSync';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { retainedTaskSelection } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
@@ -59,6 +60,7 @@ export default function App() {
   const [previewReload, setPreviewReload] = useState(0);
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
+  const [syncError, setSyncError] = useState('');
   const [busy, setBusy] = useState(false);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const lifecycleFlight = useRef(false);
@@ -80,6 +82,7 @@ export default function App() {
   const transcriptRef = useRef(transcriptSnapshot);
   const revisionRef = useRef<number | null>(null);
   const snapshotRequest = useRef(0);
+  const refreshedRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
 
   const draftScope = sessionDraftScope(env);
@@ -88,8 +91,11 @@ export default function App() {
   transcriptRef.current = transcriptSnapshot;
   selectedRepoRef.current = selectedRepoId;
 
-  const refreshAll = useCallback(async (reportError = true) => {
+  const refreshAll = useCallback(async (reportError = true): Promise<RefreshOutcome> => {
     const request = ++snapshotRequest.current;
+    // 被更新请求取代时，若更新请求已成功刷新，旧请求同样视为已确认。
+    const supersededOutcome = (): RefreshOutcome =>
+      refreshedRequest.current > request ? { status: 'refreshed' } : { status: 'superseded' };
     try {
       const [environment, repositories, taskList, engineList, mcpList, templateList] =
         await Promise.all([
@@ -100,7 +106,7 @@ export default function App() {
           api.mcpServers(),
           api.mcpTemplates(),
         ]);
-      if (snapshotRequest.current !== request) return;
+      if (snapshotRequest.current !== request) return supersededOutcome();
       setEnv(environment);
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
@@ -123,12 +129,15 @@ export default function App() {
             'vela-builtin'),
       );
       setRefreshTick((value) => value + 1);
-      return !environment.disconnected;
+      if (environment.disconnected) return { status: 'failed' };
+      refreshedRequest.current = request;
+      setSyncError('');
+      return { status: 'refreshed' };
     } catch (cause) {
-      if (snapshotRequest.current !== request) return;
+      if (snapshotRequest.current !== request) return supersededOutcome();
       setInboxStatus('unavailable');
       if (reportError) setError(String(cause));
-      return false;
+      return { status: 'failed', cause };
     }
   }, []);
 
@@ -268,7 +277,7 @@ export default function App() {
     try {
       if (action === 'sleep') await api.sleep(selectedTask.id);
       if (action === 'wake') await api.wake(selectedTask.id);
-      if (await refreshAll(false) === false) {
+      if ((await refreshAll(false)).status === 'failed') {
         setLifecycleError({key, text:'暂时无法确认任务状态。请重新读取任务。', refresh:true});
       }
     } catch (cause) {
@@ -300,20 +309,40 @@ export default function App() {
     async (action: () => Promise<void>, after?: () => void) => {
       setBusy(true);
       try {
-        await action();
-        after?.();
-        await refreshAll();
+        const outcome = await runOperationThenRefresh(action, after, () => refreshAll(false));
+        if (outcome.status === 'action-failed') {
+          setError(String(outcome.cause));
+          return false;
+        }
         setError('');
+        if (outcome.status === 'refresh-unconfirmed') {
+          setSyncError(refreshUnconfirmedMessage(outcome.cause));
+        }
+        // refreshed 时不在此清除 syncError：成功刷新已在 refreshAll 内清除，
+        // 此后再出现的提示属于更新的操作，旧请求的完成事件不得清掉它。
         return true;
-      } catch (cause) {
-        setError(String(cause));
-        return false;
       } finally {
         setBusy(false);
       }
     },
     [refreshAll],
   );
+
+  const retrySyncRefresh = useCallback(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const outcome = await retryRefreshOnly(() => refreshAll(false));
+      // refreshed 时提示已由 refreshAll 在成功当刻清除，不在此重复清除，
+      // 以免清掉更新操作刚产生的提示。
+      if (outcome.status === 'failed') {
+        setSyncError(refreshUnconfirmedMessage(outcome.cause));
+      }
+      // superseded：保留提示，更新请求的成功刷新会清除它。
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, refreshAll]);
 
   const register = (path: string) =>
     run(async () => {
@@ -610,19 +639,35 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {error && selectedTask && (
-        <div className="pointer-events-none fixed bottom-4 right-4 z-40 max-w-[420px]">
-          <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
-            <span className="break-words">{error}</span>
-            <Button
-              size="icon"
-              variant="ghost"
-              className="h-5 w-5 shrink-0 text-danger"
-              onClick={() => setError('')}
-            >
-              <X size={12} />
-            </Button>
-          </div>
+      {(syncError || (error && selectedTask)) && (
+        <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex max-w-[420px] flex-col gap-2">
+          {syncError && (
+            <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
+              <span className="min-w-0 flex-1 break-words">{syncError}</span>
+              <Button size="sm" disabled={busy} onClick={() => void retrySyncRefresh()}>仅重新刷新</Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-5 w-5 shrink-0 text-danger"
+                onClick={() => setSyncError('')}
+              >
+                <X size={12} />
+              </Button>
+            </div>
+          )}
+          {error && selectedTask && (
+            <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-5 w-5 shrink-0 text-danger"
+                onClick={() => setError('')}
+              >
+                <X size={12} />
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </div>
