@@ -11,6 +11,7 @@
 - 桌面界面统一使用 `apps/desktop`（Tauri 2）与 `apps/web`（React），任务状态统一来自 `crates/vela-core` 的归一化事件。
 - 1006 起每个版本的需求与验收写入 OpenSpec change，归档后沉淀为 `openspec/specs/<capability>/spec.md`；`docs/roadmap/` 只记录版本目标、承接缺口与边界。
 - 每版开工前按 [AGENTS.md §3.6](AGENTS.md) 先检索现成实现；检索关键词、候选项目与不采用原因写入对应 change 的 `design.md`。
+- AgentHarness 相关版本（1009–1018、1022）的开源参考只吸收机制、不复用代码或运行时；候选、许可证、固定 SHA 与版本落位见 [开源 AgentHarness 调研](docs/agent-harness-evaluation.md)，开工前重新核验。
 - 1004 先收口 1003 遗留的系统托盘、Toast、全局热键、任务栏角标和外部 ACP 适配器，再扩展并行编排。
 - Windows 子进程必须经过 `vela-native.exe` Job Object 启动器；清理前验证进程、端口和工作树均已释放。
 - 每版都区分“自动化通过”“本机实测通过”和“未验证”，不以构建通过或 Mock 结果替代真实 ACP、性能与恢复验收。
@@ -30,6 +31,7 @@
 | **`v0.1.1019`** | 图表与公式在文档内成图 | `远期规划，DoD 待定` | [v0.1.1019](docs/roadmap/v0.1.1019.md) |
 | **`v0.1.1020`** | Design Mode 点选元素回传样式建议 | `远期规划，DoD 待定` | [v0.1.1020](docs/roadmap/v0.1.1020.md) |
 | **`v0.1.1021`** | 证据规模：索引、缩略图与传输换代 | `远期规划，DoD 待定` | [v0.1.1021](docs/roadmap/v0.1.1021.md) |
+| **`v0.1.1022`** | AgentHarness 内核深化：计划模式、上下文账本与循环检测 | `远期规划，DoD 待定` | [v0.1.1022](docs/roadmap/v0.1.1022.md) |
 
 ## 未排期缺口
 
@@ -45,6 +47,7 @@
 - **[herdr-core](https://github.com/jack-oliver-123/herdr-core)**：终端层可外包，ACP 层不换。语义对齐进 [v0.1.1016](docs/roadmap/v0.1.1016.md)（零依赖），终端层评估与只读接入进 [v0.1.1018](docs/roadmap/v0.1.1018.md) 前置。结论、四条可测指标与硬约束见 [herdr-core 接入评估](docs/herdr-core-evaluation.md)。
 - **已排除的接法**：crate 依赖（`publish = false`、锁死依赖、vendored libghostty 需 Zig 构建）；整体替换终端与 ACP（破审批分表、`events.seq` 与 `Ask`/`Deny` 透传三条红线）。
 - **[openteams](https://github.com/openteams-lab/openteams)**（Apache-2.0）：工作流模型参考，代码不复用。技术栈为 Tauri + React + React Flow，与当前桌面主线同源；四项机制（每节点预算分配、reviewer 循环不变式、节点跳过、prompt 安全）已补入 [v0.1.1018](docs/roadmap/v0.1.1018.md)，检索记录见 [workflow-canvas-evaluation](docs/workflow-canvas-evaluation.md)。
+- **开源 AgentHarness（Codex / OpenCode / Goose / Crush / Gemini CLI / Pi / oh-my-pi / DeepAgents / mini-swe-agent）**：只借鉴机制，不复用代码或运行时（Rust 应用内 crate 无独立库 API；Go/Python/Node/Bun 运行时与栈锁定冲突；Crush 为 FSL 许可；oh-my-pi 的 Rust 部分是 Bun N-API addon）。调研、许可证与固定 SHA 见 [agent-harness-evaluation](docs/agent-harness-evaluation.md)，落位见 [v0.1.1011](docs/roadmap/v0.1.1011.md)–[v0.1.1018](docs/roadmap/v0.1.1018.md) 与 [v0.1.1022](docs/roadmap/v0.1.1022.md)。
 - 重启该议题时按 [AGENTS.md §3.6](AGENTS.md) 重新检索；fork `master` 当前为 `2df14d7`，不等于候选 `d214843`，任何接入都需先固定到具体提交 SHA。
 
 ## 规划真相源
@@ -55,4 +58,5 @@
   docs/roadmap/v0.1.xxxx.md             版本目标、承接缺口与边界
   docs/herdr-core-evaluation.md         外部项目复用评估（herdr-core）
   docs/workflow-canvas-evaluation.md    外部项目复用评估（可视化工作流画布）
+  docs/agent-harness-evaluation.md      开源 AgentHarness 调研与版本落位
 ```
