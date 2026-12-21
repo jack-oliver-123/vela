@@ -408,6 +408,13 @@ pub fn probe(
 
 pub fn run_fixture() -> Result<()> {
     let fail_load = std::env::args().any(|arg| arg == "--fail-load");
+    // Each turn spawns a fresh adapter process, so "fail initialize after
+    // the first turn" is keyed on a marker in the working directory: the
+    // first initialize in a directory succeeds and leaves the marker, any
+    // later initialize there fails. Probe runs use a throwaway directory,
+    // so probing stays green while a queued turn's adapter cannot start.
+    let fail_initialize_after_first =
+        std::env::args().any(|arg| arg == "--fail-initialize-after-first");
     let supports_system = !std::env::args().any(|arg| arg == "--no-system");
     let stdin = std::io::stdin();
     let mut replies = stdin.lock().lines();
@@ -416,6 +423,25 @@ pub fn run_fixture() -> Result<()> {
         let message: Value = serde_json::from_str(&line?)?;
         let id = message["id"].clone();
         match message["method"].as_str() {
+            Some("initialize") if fail_initialize_after_first => {
+                let marker = Path::new("vela-acp-fixture-initialized");
+                if marker.exists() {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"fixture initialize failed"}})
+                    );
+                } else {
+                    std::fs::write(marker, "initialized")?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,
+                            "agentInfo":{"name":"vela-fixture-acp","version":"1"},
+                            "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"systemPrompt":supports_system,"resume":{}}}
+                        }})
+                    );
+                }
+            }
             Some("initialize") => println!(
                 "{}",
                 json!({"jsonrpc":"2.0","id":id,"result":{
@@ -628,12 +654,17 @@ impl crate::Work for AcpWork {
         true
     }
 
-    fn follow_up(&mut self, turn: &str, text: &str) -> Result<()> {
+    fn follow_up(&mut self, turn: &str, text: &str) -> Result<crate::FollowUpDelivery> {
+        // Local channel handoff only: the adapter process for this turn has
+        // not started yet, so delivery is confirmed in `run` once
+        // `session/prompt` is actually written. If startup or initialize
+        // fails first, the queue settles the prompt as delivery-unknown
+        // instead of showing it as sent.
         self.next
             .as_ref()
             .context("ACP 尚未启动")?
             .send((turn.into(), text.into()))?;
-        Ok(())
+        Ok(crate::FollowUpDelivery::Pending)
     }
 
     fn cancel(&mut self) {
@@ -807,6 +838,9 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         "jsonrpc":"2.0","id":id,"method":"session/prompt",
         "params":{"sessionId":session_id,"prompt":[{"type":"text","text":text}]}
     }))?;
+    // The prompt has reached the adapter; only now may a queued follow-up
+    // be recorded as a sent user message.
+    core.confirm_prompt_delivery(task, turn)?;
     let deadline = Instant::now() + Duration::from_secs(300);
     // Start instant per external tool call, so `tool.result` can carry a
     // real `durationMs` (including any permission-approval wait, matching

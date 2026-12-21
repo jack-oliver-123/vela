@@ -49,7 +49,7 @@ use workspace::{git, Config, Ports};
 pub use acp::run_fixture;
 pub use agent::run_mock_agent;
 pub use evidence::EvidenceEntry;
-pub use jobs::{verify, Work};
+pub use jobs::{verify, FollowUpDelivery, Work};
 pub use mcp::run_fixture as run_mcp_fixture;
 pub use terminal::process_alive;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1911,6 +1911,24 @@ impl Core {
             "当前执行不支持排队"
         );
         entry.queued.push(self, task, text.trim())
+    }
+
+    /// Confirm that a dispatching queued prompt was actually transmitted to
+    /// the engine, so it may be recorded as a sent user message. Workers
+    /// whose `follow_up` only hands the prompt to a local channel call this
+    /// at the real transmission point (ACP: after `session/prompt` is
+    /// written; kernel: once the turn request is assembled for the model).
+    /// A stale turn, a stopped task, or an already settled prompt is a
+    /// no-op, so a late confirmation never resurrects a settled prompt.
+    pub(crate) fn confirm_prompt_delivery(&self, task: &str, turn: &str) -> Result<()> {
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        else {
+            return Ok(());
+        };
+        entry.queued.confirm(self, task, turn)
     }
 
     fn complete(self: &Arc<Self>, task: &str, turn: &str) -> Result<Option<String>> {
@@ -4216,6 +4234,16 @@ verify:
             .map(|event| event.data["chunk"].as_str().unwrap())
             .collect();
         assert_eq!(replies, ["收到：排队第一条", "收到：排队第二条"]);
+        // Successfully transmitted queued prompts are recorded as sent
+        // exactly once each.
+        let sent: Vec<_> = core
+            .events(&task, request.seq)
+            .unwrap()
+            .iter()
+            .filter(|event| event.data["queued"] == true)
+            .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(sent, ["排队第一条", "排队第二条"]);
         let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("cmd.exe");
@@ -4226,6 +4254,59 @@ verify:
         assert!(core
             .create_with_engine(&repo_id, "bad", false, Some(&bad))
             .is_err());
+    }
+
+    #[test]
+    fn acp_queued_follow_up_is_not_sent_when_adapter_fails_to_initialize() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::desktop().unwrap();
+        // The adapter initializes for the first turn, then fails to
+        // initialize for the queued turn's fresh process.
+        let engine = core
+            .add_engine(
+                "fixture",
+                &fixture,
+                &[
+                    "--acp-fixture".into(),
+                    "--fail-initialize-after-first".into(),
+                ],
+            )
+            .unwrap();
+        core.probe_engine(&engine).unwrap();
+        let task = core
+            .create_with_engine(&repo_id, "ACP 排队失败", false, Some(&engine))
+            .unwrap();
+        core.prompt(&task, "写文件").unwrap();
+        let request = wait_event(&core, &task, "permission.request");
+        core.queue(&task, "排队追问").unwrap();
+        core.queue(&task, "排队第二条").unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        // The queued turn's adapter cannot initialize: the follow-up must
+        // settle as delivery-unknown, never as a sent user message, and
+        // the still-queued second prompt is cancelled.
+        wait_event_after(&core, &task, request.seq, "prompt.delivery_unknown");
+        wait(&core, &task);
+        let events = core.events(&task, request.seq).unwrap();
+        assert!(
+            !events.iter().any(|event| event.data["queued"] == true),
+            "未送达的追问不得写入已发送对话：{events:?}"
+        );
+        let unknown: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "prompt.delivery_unknown")
+            .map(|event| event.data["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(unknown, ["排队追问"]);
+        let cancelled: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "prompt.cancelled")
+            .map(|event| event.data["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(cancelled, ["排队第二条"]);
     }
 
     #[test]
@@ -4573,11 +4654,13 @@ verify:
             fn accepts_follow_up(&self) -> bool {
                 true
             }
-            fn follow_up(&mut self, _turn: &str, text: &str) -> Result<()> {
+            fn follow_up(&mut self, _turn: &str, text: &str) -> Result<FollowUpDelivery> {
                 assert_eq!(text, "第一条");
                 self.attempts.fetch_add(1, Ordering::Relaxed);
                 ensure!(!self.fail, "交接失败");
-                Ok(())
+                // Local handoff only; nobody confirms transmission, so the
+                // prompt must never be recorded as sent.
+                Ok(FollowUpDelivery::Pending)
             }
             fn cancel(&mut self) {}
             fn join(self) {}
@@ -4601,22 +4684,20 @@ verify:
             let turn = core.active_turn(&key).unwrap();
             core.queue(&key, "第一条").unwrap();
             core.queue(&key, "第二条").unwrap();
-            core.db()
-                .unwrap()
-                .execute_batch(
-                    "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON events
-                 WHEN NEW.kind='message.delta' AND json_extract(NEW.payload_json,'$.queued')=1
-                 BEGIN SELECT RAISE(ABORT, 'receipt failed'); END;",
-                )
-                .unwrap();
-            let error = core.complete(&key, &turn).unwrap_err();
-            assert!(error.to_string().contains(if fail {
-                "交接失败"
-            } else {
-                "receipt failed"
-            }));
             if fail {
+                let error = core.complete(&key, &turn).unwrap_err();
+                assert!(error.to_string().contains("交接失败"));
                 core.stop(&key).unwrap();
+            } else {
+                // Handoff entered the local channel but was never confirmed
+                // as transmitted: no sent user message may appear, and a
+                // restart settles it as delivery-unknown below.
+                assert!(core.complete(&key, &turn).unwrap().is_some());
+                let events = core.events(&key, 0).unwrap();
+                assert!(events
+                    .iter()
+                    .any(|event| event.kind == "prompt.dispatching"));
+                assert!(!events.iter().any(|event| event.data["queued"] == true));
             }
             drop(core);
             for _ in 0..2 {
@@ -4638,6 +4719,65 @@ verify:
                 assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
             }
         }
+    }
+
+    #[test]
+    fn queue_pending_handoff_confirms_once_and_settles_unknown_before_confirmation() {
+        struct Pending;
+        impl Work for Pending {
+            fn accepts_follow_up(&self) -> bool {
+                true
+            }
+            fn follow_up(&mut self, _turn: &str, _text: &str) -> Result<FollowUpDelivery> {
+                Ok(FollowUpDelivery::Pending)
+            }
+            fn cancel(&mut self) {}
+            fn join(self) {}
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let key = core.create(&repo_id, "排队确认", false).unwrap();
+        core.start(&key, Box::new(Pending)).unwrap();
+        let turn = core.active_turn(&key).unwrap();
+        core.queue(&key, "第一条").unwrap();
+        core.queue(&key, "第二条").unwrap();
+        let sent = |core: &Core| {
+            core.events(&key, 0)
+                .unwrap()
+                .iter()
+                .filter(|event| event.data["queued"] == true)
+                .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // Dispatch alone (local handoff) records nothing as sent.
+        let next = core.complete(&key, &turn).unwrap().unwrap();
+        assert!(sent(&core).is_empty());
+        // Confirmation records it exactly once; repeats and stale turns
+        // write nothing.
+        core.confirm_prompt_delivery(&key, &next).unwrap();
+        core.confirm_prompt_delivery(&key, &next).unwrap();
+        core.confirm_prompt_delivery(&key, &turn).unwrap();
+        assert_eq!(sent(&core), ["第一条"]);
+
+        // The next prompt settles as delivery-unknown when stopped before
+        // confirmation, and a late confirmation cannot resurrect it.
+        let following = core.complete(&key, &next).unwrap().unwrap();
+        assert_eq!(sent(&core), ["第一条"]);
+        core.stop(&key).unwrap();
+        core.confirm_prompt_delivery(&key, &following).unwrap();
+        assert_eq!(sent(&core), ["第一条"]);
+        let events = core.events(&key, 0).unwrap();
+        let unknown: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "prompt.delivery_unknown")
+            .map(|event| event.data["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(unknown, ["第二条"]);
+        assert!(!events.iter().any(|event| event.kind == "prompt.cancelled"));
     }
 
     #[test]

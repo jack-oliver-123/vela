@@ -696,12 +696,15 @@ impl crate::Work for KernelWork {
     fn accepts_follow_up(&self) -> bool {
         true
     }
-    fn follow_up(&mut self, turn: &str, text: &str) -> Result<()> {
+    fn follow_up(&mut self, turn: &str, text: &str) -> Result<crate::FollowUpDelivery> {
+        // Local channel handoff only: delivery is confirmed in `Turn::run`
+        // once the turn request is assembled, so a setup failure before
+        // that settles as delivery-unknown instead of a sent user message.
         self.next
             .as_ref()
             .context("内核尚未启动")?
             .send((turn.into(), text.into()))?;
-        Ok(())
+        Ok(crate::FollowUpDelivery::Pending)
     }
     fn cancel(&mut self) {
         self.control.cancel();
@@ -906,6 +909,9 @@ impl Turn<'_> {
             ..Default::default()
         };
         core.event(task, "kernel.context", json!({"turnId":turn,"messages":messages.len(),"history":history_len,"mode":if local.is_some() {"command"} else if model.is_some() {"model"} else {"local"},"tools":tools.iter().map(|tool|&tool.name).collect::<Vec<_>>() }))?;
+        // The request (including this turn's text) is assembled and about
+        // to execute; only now may a queued follow-up be recorded as sent.
+        core.confirm_prompt_delivery(task, turn)?;
         let answer = if local == Some("mcp") {
             self.local_mcp(text, &repo.id)?
         } else if let Some(command) = local {

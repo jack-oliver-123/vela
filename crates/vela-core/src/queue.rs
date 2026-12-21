@@ -1,4 +1,4 @@
-use super::{append, id, Core, Work};
+use super::{append, id, Core, FollowUpDelivery, Work};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::json;
@@ -42,11 +42,42 @@ impl FollowUps {
             json!({"queueId":prompt.id,"text":prompt.text}),
         )?;
         prompt.dispatching = true;
-        work.follow_up(&prompt.id, &prompt.text)?;
+        let (id, text) = (prompt.id.clone(), prompt.text.clone());
+        // Only a synchronously confirmed handoff may be recorded as sent.
+        // A pending handoff stays at the front in the dispatching state:
+        // the worker confirms real transmission through `confirm`, and any
+        // settle before that reports delivery-unknown instead of a sent
+        // user message the engine may never have received.
+        if work.follow_up(&id, &text)? == FollowUpDelivery::Confirmed {
+            core.event(
+                task,
+                "message.delta",
+                json!({
+                    "role":"user", "chunk":text, "turnId":id, "queueId":id, "queued":true
+                }),
+            )?;
+            self.0.pop_front();
+        }
+        Ok(Some(id))
+    }
+
+    /// Record a dispatching prompt as sent once the engine worker confirms
+    /// the prompt was actually transmitted. Idempotent: a prompt that was
+    /// already confirmed or settled (cancelled / delivery-unknown) is not
+    /// in the queue anymore, so a late confirmation writes nothing.
+    pub(super) fn confirm(&mut self, core: &Core, task: &str, turn: &str) -> Result<()> {
+        let Some(prompt) = self
+            .0
+            .front()
+            .filter(|prompt| prompt.dispatching && prompt.id == turn)
+        else {
+            return Ok(());
+        };
         core.event(task, "message.delta", json!({
             "role":"user", "chunk":prompt.text, "turnId":prompt.id, "queueId":prompt.id, "queued":true
         }))?;
-        Ok(self.0.pop_front().map(|sent| sent.id))
+        self.0.pop_front();
+        Ok(())
     }
 
     pub(super) fn settle(&self, db: &Connection, task: &str, reason: &str) -> Result<()> {
