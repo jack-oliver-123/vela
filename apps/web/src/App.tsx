@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
-import { launchSession, previewForRepository } from './lib/sessionLaunch';
+import { launchSession } from './lib/sessionLaunch';
+import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from './lib/configPreview';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, type RefreshOutcome } from './lib/operationSync';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
 import { retainedTaskSelection } from './lib/taskNavigation';
@@ -54,7 +55,9 @@ export default function App() {
     taskKey: string;
     state: TranscriptState;
   } | null>(null);
-  const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
+  const [preview, setPreview] = useState<ConfigPreviewState | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewReload, setPreviewReload] = useState(0);
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
   const [syncError, setSyncError] = useState('');
@@ -168,24 +171,21 @@ export default function App() {
     const repoId = previewRepoId;
     if (!repoId) {
       setPreview(null);
+      setPreviewLoading(false);
       return;
     }
     let cancelled = false;
-    api
-      .preview(repoId)
-      .then(([hash, config]) => {
-        if (!cancelled) setPreview({ repoId, hash, config });
-      })
-      .catch((cause) => {
-        if (!cancelled) {
-          setPreview(null);
-          setError(String(cause));
-        }
-      });
+    setPreviewLoading(true);
+    readConfigPreview(repoId, (id) => api.preview(id)).then((state) => {
+      if (!cancelled) {
+        setPreview(state);
+        setPreviewLoading(false);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [previewRepoId, env?.home, env?.environment]);
+  }, [previewRepoId, previewReload, env?.home, env?.environment]);
 
   useEffect(() => {
     const taskId = selectedTaskId;
@@ -350,10 +350,13 @@ export default function App() {
       setSelectedRepoId(id);
     });
 
-  const selectedPreview = previewForRepository(preview, selectedRepoId);
+  const selectedPreviewState = configPreviewForRepository(preview, selectedRepoId);
+  const selectedPreview = selectedPreviewState?.status === 'ready' ? selectedPreviewState : null;
+  const reloadPreview = () => setPreviewReload((value) => value + 1);
   const trust = () => {
-    if (!selectedRepoId || !selectedPreview) return;
-    run(() => api.trust(selectedRepoId, selectedPreview.hash));
+    if (!selectedPreview) return;
+    // 摘要已变化被后端拒绝时自动重读预览供用户查看新配置，但不自动信任。
+    run(() => trustConfigPreview(selectedPreviewState, (repoId, hash) => api.trust(repoId, hash), reloadPreview));
   };
 
   const createTask = async (text: string, managed: boolean, baseRef?: string) => {
@@ -575,6 +578,9 @@ export default function App() {
           selectedRepoId={selectedRepoId}
           selectedEngineId={selectedEngineId}
           preview={selectedPreview}
+          previewError={selectedPreviewState?.status === 'failed' ? selectedPreviewState.error : null}
+          previewLoading={previewLoading}
+          onReloadPreview={reloadPreview}
           busy={busy}
           error={error}
           onSelectRepo={setSelectedRepoId}
