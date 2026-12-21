@@ -99,10 +99,11 @@ jobs:
           test -f "$folder/vela-wsl"
           test ! -e "$folder/node.exe"
           VELA_HOME="$RUNNER_TEMP/vela-release-doctor" "$folder/Vela.exe" --doctor-json > /dev/null || exit 1
-          case "$GITHUB_REF_NAME" in
-            v*-native-preview.*) cargo +nightly run --locked -p xtask -- smoke-native-preview "$folder" ;;
-            *) "$folder/vela-native.exe" doctor ;;
-          esac
+          # Every tag smokes the same way: a fresh runner has an empty
+          # profile, so running doctor bare always exits 1 on the
+          # unconfigured ACP/MCP/login checks. The xtask smoke asserts
+          # that exact empty-profile outcome instead of requiring exit 0.
+          cargo +nightly run --locked -p xtask -- smoke-native-preview "$folder"
       - name: Upload portable zip for publish
         uses: actions/upload-artifact@v4
         with:
