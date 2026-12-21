@@ -27,6 +27,8 @@ interface ChatViewProps {
   task: Task;
   transcript: TranscriptState;
   busy: boolean;
+  /** 当前审批 request 的决定已发出，审批卡锁定防重复决定（issue #90）。 */
+  approvalLocked: boolean;
   reviewOpen: boolean;
   text: string;
   draftAvailable: boolean;
@@ -102,12 +104,15 @@ function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> })
 
 function ApprovalCard({
   approval,
+  disabled,
   onDecide,
 }: {
   approval: Approval;
+  disabled: boolean;
   onDecide: (request: string, choice: string) => void;
 }) {
   const handleKey = (event: React.KeyboardEvent) => {
+    if (disabled) return;
     const choice = approvalShortcut(event);
     if (!choice) return;
     event.preventDefault();
@@ -131,13 +136,14 @@ function ApprovalCard({
       <div className="mt-2 whitespace-pre-wrap break-all font-mono text-xs text-foreground">{approvalTarget(approval.target)}</div>
       <div className="mt-1 break-words text-xs leading-relaxed text-foreground">{approval.reason}</div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button size="sm" onClick={() => onDecide(approval.request, 'allow_once')}>
+        <Button size="sm" disabled={disabled} onClick={() => onDecide(approval.request, 'allow_once')}>
           允许一次
         </Button>
         {approval.session && (
           <Button
             size="sm"
             variant="secondary"
+            disabled={disabled}
             onClick={() => onDecide(approval.request, 'allow_session')}
           >
             本次会话允许
@@ -147,6 +153,7 @@ function ApprovalCard({
           size="sm"
           variant="secondary"
           className="text-danger"
+          disabled={disabled}
           onClick={() => onDecide(approval.request, 'deny')}
         >
           拒绝
@@ -212,6 +219,7 @@ export function ChatView({
   task,
   transcript,
   busy,
+  approvalLocked,
   reviewOpen,
   text,
   draftAvailable,
@@ -305,6 +313,7 @@ export function ChatView({
           <Button
             variant="ghost"
             size="sm"
+            disabled={busy}
             onClick={() => {
               if (window.confirm('归档这个任务？')) onArchive();
             }}
@@ -327,7 +336,7 @@ export function ChatView({
       {lifecycleError && (
         <div className="flex shrink-0 items-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
           <p role="alert" className="min-w-0 flex-1 break-words">{lifecycleError}</p>
-          {onRefreshLifecycle && <Button size="sm" variant="ghost" onClick={onRefreshLifecycle}>重新读取任务</Button>}
+          {onRefreshLifecycle && <Button size="sm" variant="ghost" disabled={busy} onClick={onRefreshLifecycle}>重新读取任务</Button>}
         </div>
       )}
 
@@ -349,7 +358,7 @@ export function ChatView({
             <RowView key={index} row={row} />
           ))}
           {transcript.approval && (
-            <ApprovalCard approval={transcript.approval} onDecide={onDecide} />
+            <ApprovalCard approval={transcript.approval} disabled={busy || approvalLocked} onDecide={onDecide} />
           )}
         </div>
       </div>
@@ -435,7 +444,7 @@ export function ChatView({
                 </>
               )}
               {running && (
-                <Button size="sm" variant="secondary" className="ml-auto text-danger" onClick={onStop}>
+                <Button size="sm" variant="secondary" className="ml-auto text-danger" disabled={busy} onClick={onStop}>
                   <CircleStop size={13} strokeWidth={1.6} />
                   停止
                 </Button>
