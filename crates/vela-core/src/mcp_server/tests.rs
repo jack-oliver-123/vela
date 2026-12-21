@@ -340,3 +340,66 @@ fn desktop_offline_rejects_writes_but_keeps_read_only_tools() -> Result<()> {
     assert_eq!(audit, "error,read_only");
     Ok(())
 }
+
+#[test]
+fn prompt_send_intent_audit_gates_dispatch_and_key_dedupes_retry() -> Result<()> {
+    use crate::{bridge::Endpoint, mcp_pipe::Server};
+    let (home, _repo, core, task) = fixture();
+    let _server = Server::start(home.path(), Arc::new(Endpoint::Local(core.clone())))?;
+    core.set_policy("mcp:*", "Allow", "测试")?;
+    let send = |text: &str, key: &str| {
+        invoke(
+            home.path(),
+            Some("test"),
+            "prompt_send",
+            json!({"task":task,"text":text,"idempotencyKey":key}),
+            true,
+        )
+    };
+    let user_messages = |core: &Core| {
+        core.events(&task, 0)
+            .unwrap()
+            .iter()
+            .filter(|event| event.data["role"] == "user")
+            .count()
+    };
+    // intent 审计写失败：不派发（issue #100，此前先执行后审计）。
+    core.db()?.execute_batch(
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'审计失败'); END",
+    )?;
+    let failure = send("/status", "key-intent").unwrap_err();
+    assert!(
+        failure.message.contains("审计写入失败"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(user_messages(&core), 0, "审计失败不得已派发");
+    core.db()?.execute_batch("DROP TRIGGER fail_audit")?;
+    // 收口更新失败：intent 行保留、结果未知，同键重试回放首次结果不重复派发。
+    core.db()?.execute_batch(
+        "CREATE TRIGGER fail_finalize BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT,'收口失败'); END",
+    )?;
+    let failure = send("/status", "key-retry").unwrap_err();
+    assert!(failure.message.contains("结果未知"), "{}", failure.message);
+    assert!(failure.message.contains("key-retry"), "{}", failure.message);
+    assert_eq!(user_messages(&core), 1);
+    let db = open_read_only(home.path())?;
+    let intent: i64 = db.query_row(
+        "SELECT COUNT(*) FROM audit_logs WHERE policy_decision='intent'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(intent, 1, "收口失败应保留 intent 审计行");
+    drop(db);
+    core.db()?.execute_batch("DROP TRIGGER fail_finalize")?;
+    let replay = send("/status", "key-retry")?.structured_content.unwrap();
+    assert_eq!(replay["status"], "dispatched");
+    assert_eq!(replay["idempotencyKey"], "key-retry");
+    assert_eq!(user_messages(&core), 1, "同键重试不得重复派发");
+    // 同键不同内容拒绝复用；换键是新指令。
+    let conflict = send("另一条", "key-retry")?;
+    assert_eq!(conflict.is_error, Some(true));
+    assert!(serde_json::to_string(&conflict)?.contains("拒绝复用"));
+    assert_eq!(user_messages(&core), 1);
+    Ok(())
+}

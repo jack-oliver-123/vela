@@ -60,8 +60,8 @@ pub fn tools(allow_write: bool) -> Vec<ToolDef> {
     if allow_write {
         tools.push(ToolDef {
             name: "prompt_send",
-            description: "向已唤醒的空闲任务发送指令。pending_approval 时按 reqId 通过 approvals_list 和 events_query 追踪审批与执行，不要重复发送。",
-            schema: json!({"type":"object","properties":{"task":task,"text":{"type":"string","minLength":1}},"required":["task","text"],"additionalProperties":false}),
+            description: "向已唤醒的空闲任务发送指令。pending_approval 时按 reqId 通过 approvals_list 和 events_query 追踪审批与执行，不要重复发送。超时或结果未知时以同一 idempotencyKey 重试确认，服务端对重复键去重，不会重复派发；换键重试视为新指令。",
+            schema: json!({"type":"object","properties":{"task":task,"text":{"type":"string","minLength":1},"idempotencyKey":{"type":"string","minLength":1,"maxLength":128,"description":"幂等键；不传时服务端生成并在结果中返回，超时重试必须复用同一键"}},"required":["task","text"],"additionalProperties":false}),
         });
     }
     tools
@@ -194,16 +194,19 @@ fn approvals_list(db: &Connection, args: &Value) -> Result<Value> {
     Ok(json!({"approvals":approvals}))
 }
 
-fn execute(home: &Path, name: &str, args: &Value) -> Result<Value> {
+fn execute(home: &Path, name: &str, args: &Value, key: Option<&str>) -> Result<Value> {
     if name == "prompt_send" {
         #[cfg(windows)]
         {
             let task = task_arg(args)?;
             let text = args["text"].as_str().context("缺少指令文本")?;
-            return Ok(serde_json::to_value(crate::mcp_pipe::send(
-                home, task, text,
-            )?)?);
+            let key = key.context("缺少幂等键")?;
+            let mut value = serde_json::to_value(crate::mcp_pipe::send(home, task, text, key)?)?;
+            value["idempotencyKey"] = json!(key);
+            return Ok(value);
         }
+        #[cfg(not(windows))]
+        let _ = key;
         #[cfg(not(windows))]
         bail!("请在 Windows 上启动 Vela 桌面端并运行 vela-mcp");
     }
@@ -230,21 +233,25 @@ fn execute(home: &Path, name: &str, args: &Value) -> Result<Value> {
 }
 
 /// Only this connection can write. Never create or migrate a missing profile.
-fn audit(
-    home: &Path,
-    client: Option<&str>,
-    name: &str,
-    args: &Value,
-    result: Option<&rmcp::model::CallToolResult>,
-    elapsed: Duration,
-) -> Result<()> {
+fn audit_db(home: &Path) -> Result<Connection> {
     let path = crate::workspace::safe_path(home, "native.db")?;
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
+fn audit_fields(
+    client: Option<&str>,
+    name: &str,
+    args: &Value,
+    key: Option<&str>,
+    result: Option<&rmcp::model::CallToolResult>,
+) -> (String, Value, &'static str, bool) {
     let task = args["task"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or(NO_TASK);
+        .unwrap_or(NO_TASK)
+        .to_owned();
     // Client names are self-reported metadata, never an authorization decision.
     let mut target = json!({"caller":client, "transport":"stdio", "pid":std::process::id(),
         "tool":name, "task":task});
@@ -254,6 +261,7 @@ fn audit(
             .and_then(|value| value.structured_content.as_ref())
             .unwrap_or(&Value::Null);
         target["textLength"] = json!(args["text"].as_str().map(|text| text.chars().count()));
+        target["idempotencyKey"] = json!(key);
         target["rule"] = data["ruleName"].clone();
         target["reason"] = data["reason"].clone();
         target["reqId"] = data["reqId"].clone();
@@ -268,12 +276,60 @@ fn audit(
         target["step"] = args["step"].clone();
         "read_only"
     };
+    (task, target, decision, ok)
+}
+
+fn audit(
+    home: &Path,
+    client: Option<&str>,
+    name: &str,
+    args: &Value,
+    key: Option<&str>,
+    result: Option<&rmcp::model::CallToolResult>,
+    elapsed: Duration,
+) -> Result<()> {
+    let db = audit_db(home)?;
+    let (task, target, decision, ok) = audit_fields(client, name, args, key, result);
     let written = db.execute(
         "INSERT INTO audit_logs(task_id,session_id,action_type,command_or_target,policy_decision,exit_code,duration_ms,created_at)
          VALUES(?1,COALESCE((SELECT id FROM sessions WHERE task_id=?1 ORDER BY created_at DESC LIMIT 1),?2),?3,?4,?5,?6,?7,?8)",
         rusqlite::params![task, NO_TASK, name, target.to_string(), decision, i32::from(!ok), elapsed.as_millis() as u64, crate::now()],
     )?;
     ensure!(written == 1, "未写入工具审计记录");
+    Ok(())
+}
+
+/// prompt_send 的副作用（派发/建待审）发生前先落 intent 审计行（issue #100）：
+/// intent 写失败就不执行；执行后收口更新同一行，收口失败时 intent 行仍在，
+/// 调用方按结果未知以同一幂等键重试确认，不会无审计派发。
+fn audit_intent(home: &Path, client: Option<&str>, args: &Value, key: &str) -> Result<i64> {
+    let db = audit_db(home)?;
+    let (task, target, _, _) = audit_fields(client, "prompt_send", args, Some(key), None);
+    let written = db.execute(
+        "INSERT INTO audit_logs(task_id,session_id,action_type,command_or_target,policy_decision,exit_code,duration_ms,created_at)
+         VALUES(?1,COALESCE((SELECT id FROM sessions WHERE task_id=?1 ORDER BY created_at DESC LIMIT 1),?2),'prompt_send',?3,'intent',0,0,?4)",
+        rusqlite::params![task, NO_TASK, target.to_string(), crate::now()],
+    )?;
+    ensure!(written == 1, "未写入工具审计记录");
+    Ok(db.last_insert_rowid())
+}
+
+fn audit_finalize(
+    home: &Path,
+    id: i64,
+    client: Option<&str>,
+    args: &Value,
+    key: &str,
+    result: Option<&rmcp::model::CallToolResult>,
+    elapsed: Duration,
+) -> Result<()> {
+    let db = audit_db(home)?;
+    let (_, target, decision, ok) = audit_fields(client, "prompt_send", args, Some(key), result);
+    let written = db.execute(
+        "UPDATE audit_logs SET command_or_target=?1,policy_decision=?2,exit_code=?3,duration_ms=?4 WHERE id=?5",
+        rusqlite::params![target.to_string(), decision, i32::from(!ok), elapsed.as_millis() as u64, id],
+    )?;
+    ensure!(written == 1, "未更新工具审计记录");
     Ok(())
 }
 
@@ -290,26 +346,66 @@ pub fn invoke(
         ErrorData,
     };
     let started = Instant::now();
-    let result = match tools(allow_write)
+    let def = tools(allow_write)
         .into_iter()
-        .find(|tool| tool.name == name)
-    {
+        .find(|tool| tool.name == name);
+    let args_valid = def.as_ref().is_some_and(|def| {
+        args.as_object().is_some_and(|obj| {
+            obj.keys()
+                .all(|key| def.schema["properties"].get(key).is_some())
+        })
+    });
+    let supplied_key = args.get("idempotencyKey");
+    let key_valid = name != "prompt_send"
+        || supplied_key.is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|key| !key.is_empty() && key.chars().count() <= 128)
+        });
+    if name == "prompt_send" && args_valid && key_valid {
+        let key = supplied_key
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        // 审计先行：intent 落库失败时不派发（issue #100）。
+        let intent = audit_intent(home, client, &args, &key).map_err(|error| {
+            ErrorData::internal_error(format!("审计写入失败，未派发：{error}"), None)
+        })?;
+        let result = match execute(home, name, &args, Some(&key)) {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{error:#}"
+            ))])),
+        };
+        audit_finalize(
+            home,
+            intent,
+            client,
+            &args,
+            &key,
+            result.as_ref().ok(),
+            started.elapsed(),
+        )
+        .map_err(|error| {
+            ErrorData::internal_error(
+                format!(
+                    "审计收口失败（intent 已记录，结果未知；请以同一 idempotencyKey={key} 重试确认，不要换键重复发送）：{error}"
+                ),
+                None,
+            )
+        })?;
+        return result;
+    }
+    let result = match def {
         None => Err(ErrorData::invalid_params(
             format!("未注册工具：{name}"),
             None,
         )),
-        Some(def)
-            if !args.as_object().is_some_and(|obj| {
-                obj.keys()
-                    .all(|key| def.schema["properties"].get(key).is_some())
-            }) =>
-        {
-            Err(ErrorData::invalid_params(
-                "工具参数无效或包含未知字段",
-                None,
-            ))
-        }
-        Some(_) => match execute(home, name, &args) {
+        Some(_) if !args_valid || !key_valid => Err(ErrorData::invalid_params(
+            "工具参数无效或包含未知字段",
+            None,
+        )),
+        Some(_) => match execute(home, name, &args, None) {
             Ok(value) => Ok(CallToolResult::structured(value)),
             Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "{error:#}"
@@ -321,6 +417,7 @@ pub fn invoke(
         client,
         name,
         &args,
+        None,
         result.as_ref().ok(),
         started.elapsed(),
     )
@@ -333,7 +430,7 @@ fn skill_text() -> String {
     for tool in tools(false) {
         body.push_str(&format!("- `{}` {}\n", tool.name, tool.description));
     }
-    body.push_str("\n## 可选写入\n\n仅在显式启用 `vela-mcp.exe serve --allow-write` 且桌面端运行时，使用 `prompt_send`，参数为 `{\"task\":\"任务 ID\",\"text\":\"指令\"}`。只向已唤醒的空闲任务发送指令。\n\n返回 `pending_approval` 时，用 `approvals_list` 按 `reqId` 查看待审项，再用 `events_query` 追踪审批决定和回复。批准后自动派发，不要重复发送。`dispatched` 表示已派发，`denied` 表示策略拒绝。\n");
+    body.push_str("\n## 可选写入\n\n仅在显式启用 `vela-mcp.exe serve --allow-write` 且桌面端运行时，使用 `prompt_send`，参数为 `{\"task\":\"任务 ID\",\"text\":\"指令\"}`。只向已唤醒的空闲任务发送指令。\n\n返回 `pending_approval` 时，用 `approvals_list` 按 `reqId` 查看待审项，再用 `events_query` 追踪审批决定和回复。批准后自动派发，不要重复发送。`dispatched` 表示已派发，`denied` 表示策略拒绝。超时或结果未知时以同一 `idempotencyKey` 重试确认（不传时结果中返回服务端生成的键），服务端对重复键去重；换键重试会被当作新指令重复派发。\n");
     let digest = Sha256::digest(body.as_bytes());
     format!("---\nname: vela\ndescription: 查询 Vela 本机任务、事件、差异、验收证据及待审项\nversion: '{VERSION}'\nsource: generated\ntrust: product-builtin\nsha256: '{digest:x}'\n---\n{body}")
 }

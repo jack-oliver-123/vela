@@ -2,13 +2,14 @@ use crate::{bridge::Endpoint, PromptDispatchResult};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     ffi::{c_void, CStr},
     io,
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::Path,
     ptr::null_mut,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -39,6 +40,82 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 struct Request {
     task: String,
     text: String,
+    /// 幂等键（issue #100）：客户端超时后以同一键重试，服务端返回首次结果，
+    /// 不重复派发。旧客户端不带键时不去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+/// 已完成结果保留时长与上限：足够覆盖超时重试，又不无限增长。
+const DEDUPE_TTL: Duration = Duration::from_secs(3600);
+const DEDUPE_MAX: usize = 1024;
+
+enum DedupeEntry {
+    InFlight(String),
+    Done(String, Response, Instant),
+}
+
+type Dedupe = Arc<Mutex<HashMap<String, DedupeEntry>>>;
+
+enum Claim {
+    /// 首次见到该键，调用方负责派发并回填结果。
+    Fresh,
+    /// 同键同内容已完成，返回首次结果。
+    Replay(Response),
+    /// 同键同内容仍在处理，结果未知，稍后以同一键重试。
+    InFlight,
+    /// 同键不同内容，拒绝。
+    Conflict,
+}
+
+fn request_digest(request: &Request) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(request.task.as_bytes());
+    hasher.update([0]);
+    hasher.update(request.text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn claim(dedupe: &Dedupe, key: &str, digest: &str) -> Claim {
+    let mut map = dedupe.lock().unwrap_or_else(|error| error.into_inner());
+    let now = Instant::now();
+    map.retain(|_, entry| match entry {
+        DedupeEntry::Done(_, _, at) => now.duration_since(*at) < DEDUPE_TTL,
+        DedupeEntry::InFlight(_) => true,
+    });
+    match map.get(key) {
+        Some(DedupeEntry::Done(seen, response, _)) if seen == digest => {
+            Claim::Replay(response.clone())
+        }
+        Some(DedupeEntry::InFlight(seen)) if seen == digest => Claim::InFlight,
+        Some(_) => Claim::Conflict,
+        None => {
+            if map.len() >= DEDUPE_MAX {
+                // 只淘汰最旧的已完成项；在途项不淘汰，否则会重复派发。
+                if let Some(oldest) = map
+                    .iter()
+                    .filter_map(|(key, entry)| match entry {
+                        DedupeEntry::Done(_, _, at) => Some((key.clone(), *at)),
+                        DedupeEntry::InFlight(_) => None,
+                    })
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(key, _)| key)
+                {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(key.to_owned(), DedupeEntry::InFlight(digest.to_owned()));
+            Claim::Fresh
+        }
+    }
+}
+
+fn complete(dedupe: &Dedupe, key: &str, digest: String, response: &Response) {
+    let mut map = dedupe.lock().unwrap_or_else(|error| error.into_inner());
+    map.insert(
+        key.to_owned(),
+        DedupeEntry::Done(digest, response.clone(), Instant::now()),
+    );
 }
 
 type Response = Result<PromptDispatchResult, String>;
@@ -136,15 +213,49 @@ async fn write_frame(
     Ok(())
 }
 
-async fn handle(mut pipe: NamedPipeServer, endpoint: watch::Receiver<Arc<Endpoint>>) -> Result<()> {
+async fn handle(
+    mut pipe: NamedPipeServer,
+    endpoint: watch::Receiver<Arc<Endpoint>>,
+    dedupe: Dedupe,
+) -> Result<()> {
     let request: Request = read_frame(&mut pipe).await?;
+    let digest = request_digest(&request);
+    let response: Response = match &request.key {
+        Some(key) => match claim(&dedupe, key, &digest) {
+            Claim::Replay(response) => response,
+            Claim::InFlight => Err(
+                "相同 idempotencyKey 正在处理中，结果未知；请稍后以同一键重试确认，不要换键重复发送"
+                    .into(),
+            ),
+            Claim::Conflict => {
+                Err("idempotencyKey 已用于不同的任务或指令内容，拒绝复用".into())
+            }
+            Claim::Fresh => {
+                let response = dispatch(&endpoint, &request).await;
+                complete(&dedupe, key, digest, &response);
+                response
+            }
+        },
+        None => dispatch(&endpoint, &request).await,
+    };
+    write_frame(pipe, &response).await
+}
+
+async fn dispatch(endpoint: &watch::Receiver<Arc<Endpoint>>, request: &Request) -> Response {
     let core = endpoint.borrow().clone();
-    let response: Response = tokio::task::spawn_blocking(move || {
-        core.prompt_from_mcp(&request.task, &request.text)
+    let task = request.task.clone();
+    let text = request.text.clone();
+    // spawn_blocking 无超时且不可取消：客户端超时不代表未派发（issue #100），
+    // 靠幂等键去重与「结果未知」语义兜底，而不是假装失败。
+    match tokio::task::spawn_blocking(move || {
+        core.prompt_from_mcp(&task, &text)
             .map_err(|error| format!("{error:#}"))
     })
-    .await?;
-    write_frame(pipe, &response).await
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => Err(format!("派发任务异常：{error}")),
+    }
 }
 
 pub struct Server {
@@ -165,6 +276,7 @@ impl Server {
             instance(&name, &sddl, true)?
         };
         let (endpoint, current) = watch::channel(endpoint);
+        let dedupe: Dedupe = Arc::new(Mutex::new(HashMap::new()));
         runtime.spawn(async move {
             loop {
                 if let Err(error) = listener.connect().await {
@@ -180,8 +292,9 @@ impl Server {
                 };
                 let pipe = std::mem::replace(&mut listener, next);
                 let endpoint = current.clone();
+                let dedupe = dedupe.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle(pipe, endpoint).await {
+                    if let Err(error) = handle(pipe, endpoint, dedupe).await {
                         eprintln!("MCP 管道通信失败：{error:#}");
                     }
                 });
@@ -198,11 +311,12 @@ impl Server {
     }
 }
 
-pub(crate) fn send(home: &Path, task: &str, text: &str) -> Result<PromptDispatchResult> {
+pub(crate) fn send(home: &Path, task: &str, text: &str, key: &str) -> Result<PromptDispatchResult> {
     let name = pipe_name(home)?;
     let request = Request {
         task: task.into(),
         text: text.into(),
+        key: Some(key.into()),
     };
     Builder::new_current_thread()
         .enable_all()
@@ -228,9 +342,21 @@ pub(crate) fn send(home: &Path, task: &str, text: &str) -> Result<PromptDispatch
             .await
             .context("连接 Vela 桌面端超时")??;
             write_frame(&mut pipe, &request).await?;
-            read_frame::<Response>(pipe)
-                .await?
-                .map_err(anyhow::Error::msg)
+            // 请求已写出后超时：服务端可能已派发，结果未知而非失败（issue #100）。
+            let response = read_frame::<Response>(pipe).await.map_err(|error| {
+                if error
+                    .downcast_ref::<tokio::time::error::Elapsed>()
+                    .is_some()
+                {
+                    anyhow::anyhow!(
+                        "等待桌面端响应超时，结果未知（可能已派发）；请以同一 idempotencyKey={} 重试确认，不要换键重复发送",
+                        request.key.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    error
+                }
+            })?;
+            response.map_err(anyhow::Error::msg)
         })
 }
 
@@ -276,6 +402,28 @@ mod tests {
             assert_eq!((*acl).AceCount, 3);
         }
         Ok(())
+    }
+
+    #[test]
+    fn dedupe_replays_same_key_and_rejects_conflicting_reuse() {
+        let dedupe: Dedupe = Arc::new(Mutex::new(HashMap::new()));
+        assert!(matches!(claim(&dedupe, "k1", "d1"), Claim::Fresh));
+        assert!(matches!(claim(&dedupe, "k1", "d1"), Claim::InFlight));
+        assert!(matches!(claim(&dedupe, "k1", "d2"), Claim::Conflict));
+        complete(
+            &dedupe,
+            "k1",
+            "d1".into(),
+            &Ok(PromptDispatchResult::Dispatched { turn: "t1".into() }),
+        );
+        match claim(&dedupe, "k1", "d1") {
+            Claim::Replay(Ok(PromptDispatchResult::Dispatched { turn })) => {
+                assert_eq!(turn, "t1");
+            }
+            _ => panic!("同键同内容应回放首次结果"),
+        }
+        assert!(matches!(claim(&dedupe, "k1", "d2"), Claim::Conflict));
+        assert!(matches!(claim(&dedupe, "k2", "d1"), Claim::Fresh));
     }
 
     #[tokio::test]

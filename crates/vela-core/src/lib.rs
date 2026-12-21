@@ -185,7 +185,7 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
     })
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PromptDispatchResult {
     Dispatched {
