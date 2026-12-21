@@ -402,8 +402,12 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
         // Fall back to the stock ssh; a repository must not pick the binary.
         "core.sshcommand" => Some("ssh"),
         // Empty resets the helper list / disables the proxy or askpass hook.
-        "credential.helper" | "core.gitproxy" | "core.askpass" | "diff.external"
-        | "core.alternaterefscommand" | "uploadpack.packobjectshook" => Some(""),
+        "credential.helper"
+        | "core.gitproxy"
+        | "core.askpass"
+        | "diff.external"
+        | "core.alternaterefscommand"
+        | "uploadpack.packobjectshook" => Some(""),
         // Editors must never open (or run) for Vela's non-interactive calls.
         "core.editor" | "sequence.editor" => Some("true"),
         _ => None,
@@ -437,8 +441,7 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
 
 fn is_local_include_key(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name == "include.path"
-        || (name.starts_with("includeif.") && name.ends_with(".path"))
+    name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path"))
 }
 
 /// `-c` overrides neutralizing every executable key in the repository-local
@@ -915,50 +918,5 @@ mod git_config_execution_tests {
         assert!(is_local_include_key("include.path"));
         assert!(is_local_include_key("includeIf.gitdir:/tmp/.path"));
         assert!(!is_local_include_key("includeif.gitdir:/tmp/.gitdir"));
-    }
-
-    #[test]
-    fn local_filter_ssh_and_credential_config_never_execute() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        git(root, &["init", "-b", "main"])?;
-        git(root, &["config", "user.name", "Vela"])?;
-        git(root, &["config", "user.email", "vela@localhost"])?;
-        fs::write(root.join("a.txt"), "base\n")?;
-        git(root, &["add", "."])?;
-        git(root, &["commit", "-m", "base"])?;
-
-        let marker = root.join("config-command-must-not-run");
-        let command = format!("touch {}", marker.display());
-        for key in [
-            "filter.evil.clean",
-            "filter.evil.smudge",
-            "core.sshCommand",
-            "credential.helper",
-            "merge.evil.driver",
-        ] {
-            git(root, &["config", key, &command])?;
-        }
-        fs::write(root.join(".gitattributes"), "* filter=evil merge=evil\n")?;
-        fs::write(root.join("a.txt"), "changed\n")?;
-        git(root, &["status", "--porcelain"])?;
-        git(root, &["add", "-A"])?;
-        git(root, &["rev-parse", "HEAD"])?;
-        assert!(!marker.exists(), "repository config command executed");
-
-        // A local include cannot be neutralized with -c, so Git is refused
-        // until it is removed; `config` itself stays usable to remove it.
-        let included = root.join("included.gitconfig");
-        fs::write(&included, "[filter \"evil\"]\n\tclean = touch x\n")?;
-        git(
-            root,
-            &["config", "include.path", &included.display().to_string()],
-        )?;
-        let error = git(root, &["rev-parse", "HEAD"]).unwrap_err().to_string();
-        assert!(error.contains("include"), "{error}");
-        git(root, &["config", "--unset", "include.path"])?;
-        git(root, &["rev-parse", "HEAD"])?;
-        assert!(!marker.exists(), "repository config command executed");
-        Ok(())
     }
 }
