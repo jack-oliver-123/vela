@@ -216,11 +216,48 @@ fn read_agents(cwd: &Path) -> Result<String> {
     if !path.try_exists()? {
         return Ok(String::new());
     }
-    ensure!(
-        path.metadata()?.len() <= 256 * 1024,
-        "AGENTS.md 超过大小限制"
-    );
-    Ok(fs::read_to_string(path)?)
+    let bytes = read_regular_bytes(&path, 256 * 1024, "AGENTS.md 超过大小限制")?;
+    String::from_utf8(bytes).context("AGENTS.md 不是 UTF-8 文本")
+}
+
+/// 只读普通文件且不超过 `max_bytes`（issue #124）：FIFO 长度为 0、
+/// 设备文件长度不可信，只查长度就打开读取会永久阻塞。先查路径
+/// 类型，打开后再查句柄类型，防校验与打开之间被换成特殊文件；
+/// Linux 以 `O_NONBLOCK` 打开，换成 FIFO 也不会阻塞在打开上。
+/// 读取本身同样封顶，文件在读取中变大也不能无界读入。
+pub(super) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let metadata = path.metadata()?;
+    ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
+    ensure!(metadata.len() <= max_bytes, "{too_large}");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
+    ensure!(metadata.len() <= max_bytes, "{too_large}");
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max_bytes, "{too_large}");
+    Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn read_agents_rejects_fifo_without_blocking() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(root.path().join("AGENTS.md"))
+        .status()?;
+    assert!(status.success(), "mkfifo failed");
+    let error = read_agents(root.path()).unwrap_err();
+    assert!(error.to_string().contains("普通文件"), "{error}");
+    Ok(())
 }
 
 pub fn append_dynamic(mut messages: Vec<Message>, text: &str) -> Vec<Message> {
@@ -797,6 +834,7 @@ impl crate::Work for KernelWork {
                 task: &task,
                 turn: &turn,
                 cwd: &cwd,
+                control: Some(&control),
             };
             let result = current
                 .run(&text, model.as_ref(), &control)
@@ -852,9 +890,20 @@ struct Turn<'a> {
     task: &'a str,
     turn: &'a str,
     cwd: &'a Path,
+    /// 取消信号（issue #124）：长扫描工具定期检查。真实轮次必有；
+    /// 测试里手工构造的 Turn 可为 None，此时不视为取消。
+    control: Option<&'a model::Control>,
 }
 
 impl Turn<'_> {
+    /// 本轮是否已被取消：停止先移除 active 轮次再调
+    /// `Control::cancel`，任一信号出现即视为取消。
+    fn cancelled(&self) -> bool {
+        self.control.is_some_and(|control| {
+            control.cancelled() || self.core.active_turn(self.task).as_deref() != Some(self.turn)
+        })
+    }
+
     fn chunk(&self, text: &str) -> Result<()> {
         self.core
             .agent_update(self.task, self.turn, &json!({"type":"chunk","text":text}))

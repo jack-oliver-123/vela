@@ -21,6 +21,7 @@ fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
         task: &task,
         turn: &turn,
         cwd: &cwd,
+        control: None,
     })
 }
 
@@ -666,6 +667,7 @@ fn approval_session_is_exact_and_policy_wins_even_after_grant() -> Result<()> {
             cwd: turn.cwd,
             turn: "second",
             task: &other,
+            control: None,
         };
         let error = second
             .tool_with_timeout("vela_create", &args, Duration::ZERO)
