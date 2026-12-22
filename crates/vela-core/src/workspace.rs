@@ -387,7 +387,151 @@ pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
     git_impl(path, args, None, true)
 }
 
+/// Neutralizing `-c` value for a repository-local config key that names a
+/// command Git may run, or `None` when the key is not an execution surface.
+/// `-c` keys do not support wildcards, so named drivers (filter/merge/diff)
+/// must be enumerated from the local config and overridden one by one.
+/// Only local/worktree scope is neutralized: the user's global config (for
+/// example a globally installed LFS filter or credential manager) is their
+/// own trusted configuration and stays in effect.
+fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let exact = match name.as_str() {
+        // Identity filter/diff text conversion; never the configured command.
+        "core.pager" | "interactive.difffilter" => Some("cat"),
+        // Fall back to the stock ssh; a repository must not pick the binary.
+        "core.sshcommand" => Some("ssh"),
+        // Empty resets the helper list / disables the proxy or askpass hook.
+        "credential.helper"
+        | "core.gitproxy"
+        | "core.askpass"
+        | "diff.external"
+        | "core.alternaterefscommand"
+        | "uploadpack.packobjectshook" => Some(""),
+        // Editors must never open (or run) for Vela's non-interactive calls.
+        "core.editor" | "sequence.editor" => Some("true"),
+        _ => None,
+    };
+    if exact.is_some() {
+        return exact;
+    }
+    let (section, rest) = name.split_once('.')?;
+    let key = rest.rsplit('.').next()?;
+    match (section, key) {
+        // filter.<name>.clean/smudge/process/required: identity via cat.
+        // A process filter speaking no protocol fails closed instead of
+        // running the configured command.
+        ("filter", _) => Some("cat"),
+        // A merge driver that fails leaves a conflict instead of silently
+        // producing a wrong merge or running the configured command.
+        ("merge", "driver") => Some("false"),
+        ("diff", "textconv") => Some("cat"),
+        ("diff", "command") => Some(""),
+        ("difftool", "cmd") | ("mergetool", "cmd") => Some("false"),
+        ("credential", "helper") => Some(""),
+        ("pager", _) => Some("cat"),
+        ("gpg", "program") => Some("false"),
+        ("submodule", "update") => Some("none"),
+        ("tar", "command") => Some("false"),
+        ("remote", "vcs") => Some(""),
+        ("browser", "cmd") | ("man", "cmd") => Some("false"),
+        _ => None,
+    }
+}
+
+fn is_local_include_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path"))
+}
+
+/// `-c` overrides neutralizing every executable key in the repository-local
+/// (and per-worktree) config. Listing config names runs no configured
+/// command. Includes cannot be undone with `-c` (the included file is read
+/// before command-scope config), so a local include is refused outright.
+fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
+    let mut scopes = vec!["--local"];
+    let local_names = git_raw(
+        path,
+        &["config", "--local", "--null", "--name-only", "--list"],
+        None,
+        true,
+        &[],
+    )?;
+    if local_names
+        .split_terminator('\0')
+        .any(|name| name.eq_ignore_ascii_case("extensions.worktreeconfig"))
+    {
+        // `--bool` so a bare `worktreeConfig` key (no `= value`) reads as
+        // true, matching Git; a plain `--get` returns "" for it and would
+        // skip the worktree scope. An explicit empty value reads as false,
+        // and an invalid value errors out (fail closed).
+        let value = git_raw(
+            path,
+            &[
+                "config",
+                "--local",
+                "--bool",
+                "--get",
+                "extensions.worktreeconfig",
+            ],
+            None,
+            true,
+            &[],
+        )?;
+        if value.trim() == "true" {
+            scopes.push("--worktree");
+        }
+    }
+    let mut overrides = Vec::new();
+    for scope in scopes {
+        let names = if scope == "--local" {
+            local_names.clone()
+        } else {
+            git_raw(
+                path,
+                &["config", scope, "--null", "--name-only", "--list"],
+                None,
+                true,
+                &[],
+            )?
+        };
+        for name in names.split_terminator('\0') {
+            if is_local_include_key(name) {
+                bail!(
+                    "仓库本地 Git 配置包含 include（{name}），Vela 已拒绝运行 Git，以免被包含的配置在审批前执行命令；请移除该 include，或把你自己的配置移到全局 Git 配置后重试"
+                );
+            }
+            if let Some(value) = executable_config_neutralizer(name) {
+                overrides.push(format!("{name}={value}"));
+            }
+        }
+    }
+    overrides.sort();
+    overrides.dedup();
+    Ok(overrides)
+}
+
 fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
+    // `config` only reads/writes config values and `init` may run before a
+    // repository exists; neither executes configured commands. Every other
+    // command first neutralizes the repository-local execution surface so
+    // status/add/checkout/rebase/push cannot run repository commands
+    // before the user approves anything.
+    let neutralizers = if matches!(args.first(), Some(&"config" | &"init")) {
+        Vec::new()
+    } else {
+        local_config_neutralizers(path)?
+    };
+    git_raw(path, args, index, readonly, &neutralizers)
+}
+
+fn git_raw(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+) -> Result<String> {
     let mut child = job(path, "run")?;
     for key in [
         "GIT_DIR",
@@ -410,9 +554,26 @@ fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) ->
             "color.ui=false",
             "-c",
             "protocol.ext.allow=never",
+            // Vela's own commits are never signed by a configured program,
+            // signatures are never verified through one, and operations
+            // never recurse into submodules (whose own local config would
+            // otherwise become an execution surface).
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "status.submoduleSummary=false",
         ])
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    for neutralizer in neutralizers {
+        child.args(["-c", neutralizer]);
+    }
+    child.args(args);
     if readonly {
         child
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -790,6 +951,42 @@ mod checkpoint_path_tests {
         }
         #[cfg(windows)]
         assert!(would_replace_ignored("CACHE/LOGS", &target));
+    }
+}
+
+#[cfg(test)]
+mod git_config_execution_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_repository_local_execution_keys() {
+        for (name, expected) in [
+            ("filter.evil.clean", Some("cat")),
+            ("filter.evil.process", Some("cat")),
+            ("merge.evil.driver", Some("false")),
+            ("diff.evil.textconv", Some("cat")),
+            ("diff.external", Some("")),
+            ("credential.helper", Some("")),
+            ("credential.https://github.com.helper", Some("")),
+            ("core.sshCommand", Some("ssh")),
+            ("core.gitProxy", Some("")),
+            ("core.askPass", Some("")),
+            ("core.pager", Some("cat")),
+            ("pager.log", Some("cat")),
+            ("gpg.openpgp.program", Some("false")),
+            ("submodule.evil.update", Some("none")),
+            ("remote.origin.vcs", Some("")),
+            ("user.name", None),
+            ("remote.origin.url", None),
+            ("alias.st", None),
+            ("core.autocrlf", None),
+            ("merge.conflictStyle", None),
+        ] {
+            assert_eq!(executable_config_neutralizer(name), expected, "{name}");
+        }
+        assert!(is_local_include_key("include.path"));
+        assert!(is_local_include_key("includeIf.gitdir:/tmp/.path"));
+        assert!(!is_local_include_key("includeif.gitdir:/tmp/.gitdir"));
     }
 }
 
