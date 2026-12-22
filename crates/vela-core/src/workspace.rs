@@ -1708,7 +1708,10 @@ mod review_diff_tests {
         fs::write(dir.path().join("main.txt"), "later\n")?;
         fs::write(dir.path().join(".env"), "TOKEN=current-secret\n")?;
         checkpoint(dir.path(), reference, true)?;
-        assert_eq!(fs::read_to_string(dir.path().join("main.txt"))?, "checkpoint\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?,
+            "checkpoint\n"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join(".env"))?,
             "TOKEN=current-secret\n"

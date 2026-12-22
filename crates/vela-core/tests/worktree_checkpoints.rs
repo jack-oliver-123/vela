@@ -275,12 +275,12 @@ fn diff_and_checkpoint_never_carry_protected_content() -> Result<()> {
 
     // Checkpoint refs must not retain protected content.
     let reference = core.checkpoint(&id, false)?;
-    let names = git(
-        &task.path,
-        &["ls-tree", "-r", "--name-only", &reference],
-    )?;
+    let names = git(&task.path, &["ls-tree", "-r", "--name-only", &reference])?;
     assert!(!names.lines().any(|name| name == ".env"), "{names}");
-    assert!(!names.lines().any(|name| name == "sub/server.pem"), "{names}");
+    assert!(
+        !names.lines().any(|name| name == "sub/server.pem"),
+        "{names}"
+    );
     assert_eq!(
         git(&task.path, &["show", &format!("{reference}:tracked.txt")])?,
         "checkpoint"
