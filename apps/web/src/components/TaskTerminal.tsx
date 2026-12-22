@@ -1,7 +1,14 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { TerminalSquare } from 'lucide-react';
 import { api } from '../lib/api';
-import { parseTerminalFrame, unavailableTerminalFrameCommand, type TerminalSpan } from '../lib/terminalFrame';
+import {
+  TERMINAL_POLL_MS,
+  isTerminalFrameParseError,
+  parseTerminalFrame,
+  terminalFrameRetryDelayMs,
+  unavailableTerminalFrameCommand,
+  type TerminalSpan,
+} from '../lib/terminalFrame';
 import { terminalKey, terminalTextRejection } from '../lib/terminalInput';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
@@ -40,15 +47,37 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     let cancelled = false;
     let timer: number | undefined;
     let useFrame = true;
+    let frameParseFailures = 0;
+    let nextFrameAttemptAt = 0;
     const poll = async () => {
       try {
         let frame: TerminalSpan[][] | null = null;
-        if (useFrame) {
+        if (useFrame && Date.now() >= nextFrameAttemptAt) {
+          let raw: unknown;
+          let frameUnavailable = false;
           try {
-            frame = parseTerminalFrame(await api.terminalFrame(taskId));
+            raw = await api.terminalFrame(taskId);
           } catch (error) {
+            // Only a missing frame command degrades permanently; real
+            // connection/command errors stay visible as read errors.
             if (!unavailableTerminalFrameCommand(error)) throw error;
             useFrame = false;
+            frameUnavailable = true;
+          }
+          if (!frameUnavailable) {
+            try {
+              frame = parseTerminalFrame(raw);
+              frameParseFailures = 0;
+              nextFrameAttemptAt = 0;
+            } catch (error) {
+              if (!isTerminalFrameParseError(error)) throw error;
+              // Malformed frame: fall back to the snapshot below and back
+              // off frame retries instead of re-fetching the same bad
+              // frame every poll. Snapshot polling keeps its cadence.
+              frameParseFailures += 1;
+              nextFrameAttemptAt = Date.now() + terminalFrameRetryDelayMs(frameParseFailures);
+              frame = null;
+            }
           }
         }
         if (cancelled) return;
@@ -60,7 +89,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       } catch (error) {
         if (!cancelled) setReadError(String(error));
       } finally {
-        if (!cancelled) timer = window.setTimeout(poll, 350);
+        if (!cancelled) timer = window.setTimeout(poll, TERMINAL_POLL_MS);
       }
     };
     void poll();
