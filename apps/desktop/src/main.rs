@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod github_checks;
+mod startup_error;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -1065,10 +1066,12 @@ fn main() {
     let home = match vela_core::home() {
         Ok(home) => home,
         Err(error) => {
-            eprintln!("Vela 无法启动：{error:#}");
+            // GUI 子系统下没有控制台：写日志并弹原生对话框，不能只 eprintln。
+            startup_error::report_startup_failure(&format!("{error:#}"), None);
             std::process::exit(1);
         }
     };
+    let home_for_error = home.clone();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore(app);
@@ -1157,7 +1160,10 @@ fn main() {
         })
         .run(tauri::generate_context!());
     if let Err(error) = result {
-        eprintln!("Vela 无法启动：{error:#}");
+        startup_error::report_startup_failure(
+            &format!("{error:#}"),
+            Some(home_for_error.as_path()),
+        );
         std::process::exit(1);
     }
 }

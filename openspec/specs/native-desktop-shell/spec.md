@@ -144,3 +144,22 @@ Tauri 桌面 SHALL 提供单实例、托盘图标、关闭隐藏到托盘、托�
 
 - **WHEN** 选中任务尚未进入列表且快照刷新仍在进行
 - **THEN** 界面显示载入中，并可返回首页，不被误报为载入失败
+
+### Requirement: 启动失败对用户可见且留日志
+
+桌面端启动失败（home 解析失败或 Tauri Builder/setup 失败）SHALL 把错误追加写入日志文件（优先 Vela home 下 `startup-error.log`，home 未知或写入失败时退到系统临时目录），并在 Windows 上弹原生对话框显示错误与日志路径，MUST NOT 只向 stderr 输出——release 是 GUI 子系统，用户看不到控制台。日志文件 SHALL 有大小上限，超限时下次写入先截断；对话框中的错误文本 SHALL 截断到可读长度，完整错误保留在日志中。
+
+#### Scenario: home 解析失败
+
+- **WHEN** 用户主目录缺失等原因使 home 解析失败
+- **THEN** 错误写入临时目录日志并弹出对话框说明错误与日志路径，进程以非零码退出，不再是双击无反应
+
+#### Scenario: Builder 或 setup 失败
+
+- **WHEN** Tauri Builder 运行或 setup（如核心打开失败）返回错误
+- **THEN** 错误追加到 home 下 `startup-error.log` 并弹出对话框显示错误与该日志路径
+
+#### Scenario: 日志也写不进去
+
+- **WHEN** home 与临时目录都无法写入日志
+- **THEN** 对话框仍显示错误本身，并注明日志文件也无法写入
