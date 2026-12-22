@@ -54,7 +54,7 @@
 
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
@@ -74,3 +74,12 @@
 
 - **WHEN** 三处版本号完全一致
 - **THEN** `xtask check-versions` 通过，Release preflight 继续校验标签与该版本匹配
+
+### Requirement: linux-core job 实际执行 vela-wsl 烟雾
+
+发布工作流的 `linux-core` job 构建 `vela-wsl` 后 SHALL 实际执行 `./target/release/vela-wsl --version` 并断言输出恰为 `vela-wsl <workspace 版本>`；Windows job 无法执行 Linux ELF，其 `test -f` 存在性检查 MUST NOT 作为 vela-wsl 的唯一烟雾。`xtask check-release-workflow` MUST 守护该执行步骤存在。
+
+#### Scenario: vela-wsl 构建产物不可运行或版本不符
+
+- **WHEN** linux-core 构建出的 `vela-wsl` 无法执行或 `--version` 输出与 workspace 版本不一致
+- **THEN** 发布工作流在打包与发布之前失败

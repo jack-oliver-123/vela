@@ -43,6 +43,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release --locked -p vela-core
       - run: cargo build --release --locked -p vela-core --bin vela-wsl
+      # The Windows job cannot execute this Linux ELF, so smoke it here:
+      # it must run and report exactly the workspace version. Packaging
+      # additionally validates the ELF header/architecture/version stamp
+      # in xtask build-portable before the file enters the portable zip.
+      - name: Smoke test vela-wsl --version
+        run: |
+          set -euo pipefail
+          version="$(cargo run --quiet --locked -p xtask -- version)"
+          output="$(./target/release/vela-wsl --version)"
+          test "$output" = "vela-wsl $version"
       - uses: actions/upload-artifact@v4
         with:
           name: vela-wsl
