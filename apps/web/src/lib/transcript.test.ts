@@ -344,6 +344,70 @@ describe('parseDiff', () => {
     expect(lines[3]).toMatchObject({ kind: '+', old: null, new: 1 });
     expect(lines[4]).toMatchObject({ kind: ' ', old: 2, new: 2 });
   });
+
+  it('treats +++/--- inside a hunk as content, not file headers', () => {
+    const lines = parseDiff([
+      'diff --git a/a.txt b/a.txt',
+      '--- a/a.txt',
+      '+++ b/a.txt',
+      '@@ -10,3 +20,3 @@',
+      '--- a/fake',
+      '+++ b/fake',
+      ' same',
+      'diff --git a/b.txt b/b.txt',
+      '--- a/b.txt',
+      '+++ b/b.txt',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+    ].join('\n'));
+    // The real ---/+++ headers carry no line numbers.
+    expect(lines[1]).toMatchObject({ kind: ' ', old: null, new: null, path: 'a.txt' });
+    expect(lines[2]).toMatchObject({ kind: ' ', old: null, new: null, path: 'a.txt' });
+    // Content lines whose text starts with -- / ++ keep their kind and numbers,
+    // and the following context line is not shifted.
+    expect(lines[4]).toMatchObject({ kind: '-', old: 10, new: null, path: 'a.txt' });
+    expect(lines[5]).toMatchObject({ kind: '+', old: null, new: 20, path: 'a.txt' });
+    expect(lines[6]).toMatchObject({ kind: ' ', old: 11, new: 21 });
+    // After the hunk counts are exhausted, the next file's headers are headers again.
+    expect(lines[8]).toMatchObject({ kind: ' ', old: null, new: null, path: 'b.txt' });
+    expect(lines[9]).toMatchObject({ kind: ' ', old: null, new: null, path: 'b.txt' });
+    expect(lines[11]).toMatchObject({ kind: '-', old: 1, new: null });
+    expect(lines[12]).toMatchObject({ kind: '+', old: null, new: 1 });
+  });
+
+  it('does not let the no-newline sentinel consume a line number', () => {
+    const lines = parseDiff([
+      'diff --git a/a.txt b/a.txt',
+      '@@ -1,2 +1,2 @@',
+      '-old',
+      '\\ No newline at end of file',
+      '+new',
+      ' same',
+    ].join('\n'));
+    expect(lines[3]).toMatchObject({ kind: ' ', old: null, new: null });
+    expect(lines[4]).toMatchObject({ kind: '+', old: null, new: 1 });
+    expect(lines[5]).toMatchObject({ kind: ' ', old: 2, new: 2 });
+  });
+
+  it('decodes Git-quoted paths instead of only stripping the quotes', () => {
+    const lines = parseDiff([
+      'diff --git "a/tab\\tfile" "b/tab\\tfile"',
+      '--- "a/tab\\tfile"',
+      '+++ "b/tab\\tfile"',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git "a/\\344\\270\\255\\346\\226\\207.txt" "b/\\344\\270\\255\\346\\226\\207.txt"',
+      '@@ -1 +1 @@',
+      '+new',
+    ].join('\n'));
+    expect(lines[0]).toMatchObject({ kind: 'file', path: 'tab\tfile' });
+    expect(lines[4]).toMatchObject({ kind: '-', path: 'tab\tfile' });
+    expect(lines[5]).toMatchObject({ kind: '+', path: 'tab\tfile' });
+    expect(lines[6]).toMatchObject({ kind: 'file', path: '中文.txt' });
+    expect(lines[8]).toMatchObject({ kind: '+', path: '中文.txt' });
+  });
 });
 
 it('keeps approval content metadata from the request event', () => {
