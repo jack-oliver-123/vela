@@ -107,7 +107,10 @@ fn killing_the_supervisor_kills_the_direct_child() -> Result<()> {
 fn descendant_that_left_the_process_group_is_cleaned_up() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let pid_file = temp.path().join("child.pid");
-    let script = format!("setsid sleep 120 & echo $! > '{}'; wait", pid_file.display());
+    let script = format!(
+        "setsid sleep 120 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
     let (mut supervisor, descendant) = start_supervisor(&script, &pid_file)?;
     signal(supervisor.id() as i32, libc::SIGTERM);
     let code = wait_exit(&mut supervisor);
