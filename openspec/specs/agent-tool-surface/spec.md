@@ -83,3 +83,17 @@ Vela SHALL 提供 `vela-mcp` stdio MCP Server 二进制，默认关闭且仅由�
 
 - **WHEN** 同一 `idempotencyKey` 被用于不同的任务或指令内容
 - **THEN** 拒绝该调用，不派发
+
+### Requirement: prompt_send 管道服务端身份校验
+
+桌面端命名管道名 SHALL 包含每次启动随机生成的成分，并经 VELA_HOME 内仅当前用户可读的文件传递给 `vela-mcp`；MUST NOT 只按 home 路径可预测派生，随机成分缺失或无效时客户端 MUST NOT 回退到可预测管道名。`vela-mcp` 连接后、写出指令前 SHALL 校验管道服务端进程属于当前用户，无法确认或不属于当前用户时 MUST 拒绝发送且不写出指令内容。同一 VELA_HOME 同时只允许一个桌面端管道服务端。
+
+#### Scenario: 预占管道截获被拒绝
+
+- **WHEN** 其他用户的本地进程预占了按 home 路径可预测的管道名
+- **THEN** `vela-mcp` 不连接该管道、不发送指令内容
+
+#### Scenario: 服务端身份不符
+
+- **WHEN** 已连接管道的服务端进程不属于当前用户或身份无法确认
+- **THEN** `prompt_send` 返回错误，指令未写出、未派发
