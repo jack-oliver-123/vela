@@ -23,12 +23,11 @@ fn fixture(config: &str) -> Result<(tempfile::TempDir, tempfile::TempDir, Arc<Co
     GIT_FIXTURE_ENV.call_once(|| {
         // Vela clears GIT_CONFIG_* from git children, so isolate the
         // global config through an empty HOME (whitelisted) instead.
-        let home = std::env::temp_dir().join(format!(
-            "vela-git-fixture-home-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("vela-git-fixture-home-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", &home);
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
         std::env::set_var("GIT_CONFIG_COUNT", "0");

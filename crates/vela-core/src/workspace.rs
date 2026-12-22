@@ -487,6 +487,10 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "XDG_DATA_HOME",
     "GH_CONFIG_DIR",
     "GLAB_CONFIG_DIR",
+    // Boolean only: lets the user (and test fixtures) switch off the
+    // system gitconfig. Unlike GIT_CONFIG_GLOBAL/SYSTEM it names no file
+    // and cannot pick a command, so it is not an execution surface.
+    "GIT_CONFIG_NOSYSTEM",
     // Identity and temp locations.
     "USERNAME",
     "USER",
@@ -541,9 +545,7 @@ fn child_env_allowed(name: &str) -> bool {
 /// after the clear, so call this first and layer explicit values on top.
 pub(crate) fn sanitize_child_env(command: &mut Command) {
     let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| {
-            name.to_str().is_some_and(child_env_allowed)
-        })
+        .filter(|(name, _)| name.to_str().is_some_and(child_env_allowed))
         .collect();
     command.env_clear();
     command.envs(kept);
@@ -805,7 +807,6 @@ fn git_raw(
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_NOSYSTEM",
         "GIT_TEMPLATE_DIR",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
