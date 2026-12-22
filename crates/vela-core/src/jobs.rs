@@ -637,7 +637,7 @@ mod tests {
         // instead of spinning in the drain loop.
         #[cfg(windows)]
         let script =
-            "echo hello & start /b cmd /c \"for /L %i in (1,1,2000000) do @echo floodfloodflood\"";
+            "echo hello & start /b cmd /s /c \"for /L %i in (1,1,2000000) do @echo floodfloodflood\"";
         #[cfg(not(windows))]
         let script =
             "echo hello; sh -c 'i=0; while [ $i -lt 2000000 ]; do echo floodfloodflood; i=$((i+1)); done' &";
