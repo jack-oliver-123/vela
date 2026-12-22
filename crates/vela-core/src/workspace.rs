@@ -1144,8 +1144,8 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     let temp = dir.path().join("index");
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
-    run(&["add", "-A"])?;
     if restore {
+        run(&["add", "-A"])?;
         // Protected files are not checkpoint-managed (issue #120): build
         // the effective tree from the checkpoint but with the current
         // worktree's protected entries, so restore neither resurrects a
@@ -1166,11 +1166,32 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         run(&["add", "-A"])?;
         run(&["read-tree", "-m", "-u", &effective])?;
     } else {
-        // Never store protected content in a checkpoint ref (issue #120):
-        // untracked protected files are dropped from the snapshot, and
-        // tracked ones are pinned to their HEAD version, which is already
-        // in repository history. Restore preserves current protected
+        // Never store protected content in a checkpoint (issue #120):
+        // exclude protected paths from the add itself so their blobs are
+        // not even written as dangling objects. The index starts at
+        // HEAD, so tracked protected files stay pinned to their HEAD
+        // version (already in repository history) and untracked ones
+        // never enter the snapshot. Restore preserves current protected
         // files, so nothing is lost by not snapshotting them.
+        let candidates = run(&[
+            "ls-files",
+            "--modified",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        let specs: Vec<String> = candidates
+            .split_terminator('\0')
+            .filter(|path| protected_path(path))
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        ensure!(
+            specs.iter().map(String::len).sum::<usize>() <= 12000,
+            "受保护文件过多，拒绝创建 Checkpoint，请先把它们加入 .gitignore"
+        );
+        let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
+        args.extend(specs.iter().map(String::as_str));
+        run(&args)?;
         let head_protected: Vec<_> = tree_entries(&run, "HEAD")?
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
