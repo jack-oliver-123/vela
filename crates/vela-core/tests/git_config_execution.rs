@@ -4,8 +4,7 @@ use anyhow::Result;
 use std::{fs, sync::Once};
 use vela_core::workspace::git;
 
-#[test]
-fn local_filter_ssh_and_credential_config_never_execute() -> Result<()> {
+fn fixture_env() {
     static GIT_FIXTURE_ENV: Once = Once::new();
     GIT_FIXTURE_ENV.call_once(|| {
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
@@ -16,6 +15,11 @@ fn local_filter_ssh_and_credential_config_never_execute() -> Result<()> {
             std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
         }
     });
+}
+
+#[test]
+fn local_filter_ssh_and_credential_config_never_execute() -> Result<()> {
+    fixture_env();
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     git(root, &["init", "-b", "main"])?;
@@ -56,5 +60,36 @@ fn local_filter_ssh_and_credential_config_never_execute() -> Result<()> {
     git(root, &["config", "--unset", "include.path"])?;
     git(root, &["rev-parse", "HEAD"])?;
     assert!(!marker.exists(), "repository config command executed");
+    Ok(())
+}
+
+#[test]
+fn bare_worktree_config_key_still_neutralizes_worktree_scope() -> Result<()> {
+    fixture_env();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-b", "main"])?;
+    git(root, &["config", "user.name", "Vela"])?;
+    git(root, &["config", "user.email", "vela@localhost"])?;
+    fs::write(root.join("a.txt"), "base\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-m", "base"])?;
+
+    // Bare `worktreeConfig` (no `= value`) means true to Git, so
+    // `.git/config.worktree` is read; its filter must still be neutralized.
+    let marker = root.join("worktree-config-command-must-not-run");
+    let command = format!("touch {}", marker.display());
+    let mut config = fs::read_to_string(root.join(".git").join("config"))?;
+    config.push_str("[extensions]\n\tworktreeConfig\n");
+    fs::write(root.join(".git").join("config"), config)?;
+    fs::write(
+        root.join(".git").join("config.worktree"),
+        format!("[filter \"evil\"]\n\tclean = {command}\n\tsmudge = {command}\n"),
+    )?;
+    fs::write(root.join(".gitattributes"), "* filter=evil\n")?;
+    fs::write(root.join("a.txt"), "changed\n")?;
+    git(root, &["status", "--porcelain"])?;
+    git(root, &["add", "-A"])?;
+    assert!(!marker.exists(), "worktree config command executed");
     Ok(())
 }
