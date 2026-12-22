@@ -466,7 +466,17 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "COMSPEC",
     "OS",
     "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
     "NUMBER_OF_PROCESSORS",
+    // Windows shell basics: cmd/PowerShell and .NET tools fail to start
+    // or load modules without these path-like variables.
+    "SystemDrive",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "DriverData",
+    "PSModulePath",
     // Home/profile locations tools read their own config and stored
     // credentials from.
     "HOME",
