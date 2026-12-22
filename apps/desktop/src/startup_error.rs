@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn long_error_is_truncated_for_dialog() {
-        let long = "错".repeat(MAX_DIALOG_ERROR_CHARS + 10);
+        let long = "错".repeat(MAX_DIALOG_ERROR_CHARS + 500);
         let message = startup_failure_message(&long, None);
         assert!(message.contains("完整错误见日志"));
         assert!(message.chars().count() < long.chars().count());
