@@ -37,7 +37,7 @@ pub(super) fn validate(
         if let Some(path) = arguments.get("relative_path") {
             let path = path.as_str().context("Serena 路径必须为字符串")?;
             if !matches!(path, "" | ".") {
-                crate::kernel::safe_path(cwd, path)?;
+                crate::kernel::safe_read_path(cwd, path)?;
             }
         }
     }
@@ -72,7 +72,7 @@ impl Process {
                     "projects":[],
                     "project_serena_folder_location":dir.join("project"),
                     "trusted_project_path_patterns":[],
-                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".vela.local.yaml", "*.key", "*.pem", "auth.json", "credentials.json", "node_modules", "target"]
+                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".vela.local.yaml", ".vela.yaml", ".vela.yml", ".vela", "*.key", "*.pem", "auth.json", "credentials.json", "node_modules", "target"]
                 });
                 std::fs::write(
                     dir.join("serena_config.yml"),

@@ -256,6 +256,27 @@ pub(super) fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
     crate::workspace::safe_path(root, relative)
 }
 
+/// 模型读取路径：除受保护文件外，仓库配置与钩子原文也不回传模型
+/// （issue #107，与 `/hooks` 不回显命令的边界一致）。写入仍走
+/// `safe_path` + 敏感路径逐次审批（issue #95），不因此被硬禁。
+pub(super) fn safe_read_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    ensure!(
+        !relative.split(['/', '\\']).any(hidden_from_model),
+        "受保护的文件"
+    );
+    crate::workspace::safe_path(root, relative)
+}
+
+/// 对模型隐藏的单个路径段：受保护文件，以及 `.vela.yaml`/`.vela.yml`
+/// 配置与 `.vela/` 目录（含钩子命令与隔离环境声明）。
+pub(crate) fn hidden_from_model(name: &str) -> bool {
+    protected(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            ".vela.yaml" | ".vela.yml" | ".vela"
+        )
+}
+
 pub(crate) fn protected(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
@@ -342,7 +363,7 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
     match file_tool(name) {
         Some(FileTool::ReadFile) => {
             let path = args["path"].as_str().context("缺少 path")?;
-            let path = safe_path(root, path)?;
+            let path = safe_read_path(root, path)?;
             ensure!(path.metadata()?.len() <= 1_048_576, "文件过大");
             let text = fs::read_to_string(path)?;
             // Result-level truncation is reported by the tool itself;
@@ -374,7 +395,7 @@ pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
                     let filename = entry.file_name().to_string_lossy().to_string();
                     let path = entry.path();
                     let metadata = entry.metadata()?;
-                    if protected(&filename) || crate::workspace::linked(&metadata) {
+                    if hidden_from_model(&filename) || crate::workspace::linked(&metadata) {
                         continue;
                     }
                     if metadata.is_dir() {

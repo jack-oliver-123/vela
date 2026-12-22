@@ -2111,3 +2111,41 @@ fn sensitive_write_paths_cover_instructions_hooks_and_ci() {
         assert!(!sensitive_write_path(path), "{path}");
     }
 }
+
+#[test]
+fn model_reads_hide_vela_config_and_hooks_but_writes_stay_approvable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    fs::write(root.path().join(".vela.yaml"), "hooks: secret-cmd\n")?;
+    fs::create_dir_all(root.path().join(".vela/hooks"))?;
+    fs::write(root.path().join(".vela/hooks/pre.sh"), "secret-cmd\n")?;
+    fs::create_dir_all(root.path().join("sub"))?;
+    fs::write(root.path().join("sub/.vela.yml"), "secret-cmd\n")?;
+    fs::write(root.path().join("README.md"), "hello\n")?;
+    for path in [
+        ".vela.yaml",
+        ".VELA.YAML",
+        ".vela/hooks/pre.sh",
+        "sub/.vela.yml",
+        "sub\\.vela\\hooks\\pre.sh",
+    ] {
+        assert!(
+            run_tool(root.path(), "read_file", &json!({"path": path})).is_err(),
+            "{path}"
+        );
+    }
+    let glob = run_tool(root.path(), "glob", &json!({"pattern": "*"}))?;
+    let files = glob["files"].as_array().unwrap();
+    assert!(files.iter().any(|file| file == "README.md"), "{glob}");
+    assert!(
+        files
+            .iter()
+            .all(|file| !file.as_str().unwrap().contains(".vela")),
+        "{glob}"
+    );
+    let grep = run_tool(root.path(), "grep", &json!({"query": "secret-cmd"}))?;
+    assert_eq!(grep["matches"].as_array().unwrap().len(), 0, "{grep}");
+    // 写入不被硬禁：仍由敏感路径逐次审批把关（issue #95）。
+    assert!(safe_path(root.path(), ".vela.yaml").is_ok());
+    assert!(sensitive_write_path(".vela.yaml"));
+    Ok(())
+}
