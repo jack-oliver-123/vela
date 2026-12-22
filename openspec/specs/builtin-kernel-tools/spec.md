@@ -121,3 +121,12 @@ TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose
 
 - **WHEN** 模型以 `read_file` 读取 `.vela.yaml` 或 `.vela/hooks/` 下文件，或以 `glob`/`grep` 扫描工作树
 - **THEN** 读取被拒绝且不返回内容，扫描结果不包含这些路径与命中
+
+### Requirement: Diff 不带出受保护与仓库配置内容
+
+任务 Diff（桌面端与 `vela_diff` 共用同一生成路径）MUST 排除受保护文件与仓库配置/钩子路径（`.vela.yaml`、`.vela.yml`、`.vela/`）的变更内容，只注明被隐藏的文件名；受保护文件改名到无害名称时，改名前后两侧 MUST 一并隐藏。普通文件变更照常呈现。
+
+#### Scenario: Diff 含凭据文件变更
+
+- **WHEN** 变更包含未跟踪的 `.env` 与普通文件修改并请求 Diff
+- **THEN** Diff 只含普通文件内容与被隐藏文件名说明，不含 `.env` 内容

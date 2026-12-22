@@ -982,6 +982,113 @@ fn would_replace_ignored(path: &str, restored_paths: &BTreeSet<String>) -> bool 
         .is_some_and(|candidate| candidate.starts_with(&prefix))
 }
 
+/// Any path segment on the credential denylist (issue #120).
+fn protected_path(path: &str) -> bool {
+    path.split('/').any(crate::kernel::protected)
+}
+
+/// Protected paths plus repository config/hooks the model must not read
+/// (issues #107/#120); used for model-facing diffs.
+fn hidden_path(path: &str) -> bool {
+    path.split('/').any(crate::kernel::hidden_from_model)
+}
+
+/// Run `prefix` plus literal pathspecs for `paths`, chunked so a long
+/// file list cannot exceed the Windows command-line limit.
+fn run_literal_paths<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    prefix: &[&str],
+    paths: &[String],
+) -> Result<()> {
+    let mut chunk: Vec<String> = Vec::new();
+    let mut chunk_len = 0usize;
+    let flush = |chunk: &mut Vec<String>| -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.push("--");
+        args.extend(chunk.iter().map(String::as_str));
+        run(&args)?;
+        chunk.clear();
+        Ok(())
+    };
+    for path in paths {
+        let spec = format!(":(literal){path}");
+        if !chunk.is_empty() && (chunk.len() >= 100 || chunk_len + spec.len() > 6000) {
+            flush(&mut chunk)?;
+            chunk_len = 0;
+        }
+        chunk_len += spec.len();
+        chunk.push(spec);
+    }
+    flush(&mut chunk)
+}
+
+/// Index entries as (mode, oid, path); unmerged entries are rejected so
+/// callers never silently drop a conflict stage.
+fn index_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+) -> Result<Vec<(String, String, String)>> {
+    let listing = run(&["ls-files", "-s", "-z"])?;
+    let mut entries = Vec::new();
+    for entry in listing.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').context("索引清单不完整")?;
+        let mut fields = meta.split(' ');
+        let (mode, oid, stage) = (
+            fields.next().context("索引清单不完整")?,
+            fields.next().context("索引清单不完整")?,
+            fields.next().context("索引清单不完整")?,
+        );
+        ensure!(stage == "0", "存在未合并的索引条目：{path}");
+        entries.push((mode.to_owned(), oid.to_owned(), path.to_owned()));
+    }
+    Ok(entries)
+}
+
+/// Tree entries as (mode, oid, path) for a tree-ish.
+fn tree_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    treeish: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let listing = run(&["ls-tree", "-r", "-z", treeish])?;
+    let mut entries = Vec::new();
+    for entry in listing.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').context("树清单不完整")?;
+        let mut fields = meta.split(' ');
+        let (mode, _kind, oid) = (
+            fields.next().context("树清单不完整")?,
+            fields.next().context("树清单不完整")?,
+            fields.next().context("树清单不完整")?,
+        );
+        entries.push((mode.to_owned(), oid.to_owned(), path.to_owned()));
+    }
+    Ok(entries)
+}
+
+/// Replace the index's protected entries with exactly `keep`: remove every
+/// protected entry, then re-add the kept ones by oid. Worktree files are
+/// never touched (temp index only).
+fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    keep: &[(String, String, String)],
+) -> Result<()> {
+    let current: Vec<String> = index_entries(run)?
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .filter(|path| protected_path(path))
+        .collect();
+    run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
+    for chunk in keep.chunks(50) {
+        let mut args: Vec<&str> = vec!["update-index", "--add"];
+        for (mode, oid, path) in chunk {
+            args.extend(["--cacheinfo", mode, oid, path]);
+        }
+        run(&args)?;
+    }
+    Ok(())
+}
+
 fn checked_restore_tree(
     reference: &str,
     run: impl Fn(&[&str]) -> Result<String>,
@@ -992,10 +1099,13 @@ fn checked_restore_tree(
     );
     // Git can overwrite ignored files even in merge mode. They are not
     // present in the safety snapshot, so reject exact and file/dir overlaps.
+    // Protected paths are exempt: restore preserves the current protected
+    // files instead of applying the checkpoint's copies (issue #120).
     let tree = run(&["rev-parse", "--verify", &format!("{reference}^{{tree}}")])?;
     let paths = run(&["ls-tree", "-r", "--name-only", "-z", &tree])?;
     let restored_paths = paths
         .split_terminator('\0')
+        .filter(|path| !protected_path(path))
         .map(worktree_path_key)
         .collect();
     let ignored = run(&[
@@ -1036,14 +1146,59 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-A"])?;
     if restore {
-        let tree = checked_restore_tree(reference, run)?;
-        run(&["read-tree", "-m", "-u", &tree])?;
+        // Protected files are not checkpoint-managed (issue #120): build
+        // the effective tree from the checkpoint but with the current
+        // worktree's protected entries, so restore neither resurrects a
+        // deleted secret from an old checkpoint nor deletes/overwrites
+        // the current one.
+        let current_protected: Vec<_> = index_entries(&run)?
+            .into_iter()
+            .filter(|(_, _, path)| protected_path(path))
+            .collect();
+        let tree = checked_restore_tree(reference, &run)?;
+        run(&["read-tree", &tree])?;
+        set_protected_index_entries(&run, &current_protected)?;
+        let effective = run(&["write-tree"])?;
+        // Reset the temp index to the current worktree so read-tree -m -u
+        // computes the real update; protected entries match on both sides
+        // and stay untouched.
+        run(&["read-tree", "HEAD"])?;
+        run(&["add", "-A"])?;
+        run(&["read-tree", "-m", "-u", &effective])?;
     } else {
+        // Never store protected content in a checkpoint ref (issue #120):
+        // untracked protected files are dropped from the snapshot, and
+        // tracked ones are pinned to their HEAD version, which is already
+        // in repository history. Restore preserves current protected
+        // files, so nothing is lost by not snapshotting them.
+        let head_protected: Vec<_> = tree_entries(&run, "HEAD")?
+            .into_iter()
+            .filter(|(_, _, path)| protected_path(path))
+            .collect();
+        set_protected_index_entries(&run, &head_protected)?;
         let tree = run(&["write-tree"])?;
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
         run(&["update-ref", reference, &commit])?;
     }
     Ok(())
+}
+
+/// Parse `diff --name-status -z` output into (code, paths) entries;
+/// renames/copies carry both paths.
+fn name_status_entries(status: &str) -> Result<Vec<(String, Vec<String>)>> {
+    let mut fields = status.split_terminator('\0');
+    let mut entries = Vec::new();
+    while let Some(code) = fields.next() {
+        let first = fields.next().context("Diff 文件清单不完整")?;
+        let paths = if code.starts_with(['R', 'C']) {
+            let second = fields.next().context("Diff 文件清单不完整")?;
+            vec![first.to_owned(), second.to_owned()]
+        } else {
+            vec![first.to_owned()]
+        };
+        entries.push((code.to_owned(), paths));
+    }
+    Ok(entries)
 }
 
 pub fn diff(path: &Path, base: &str) -> Result<String> {
@@ -1052,7 +1207,62 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-N", "--all"])?;
-    run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])
+    // Protected and repository-config content must not leave through a
+    // diff (issue #120; vela_diff is model-facing and cross-task). Rename
+    // detection is forced on so a protected file renamed to a harmless
+    // name is still caught, and both sides are excluded.
+    let status = run(&["diff", "--name-status", "-z", "--find-renames", base, "--"])?;
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+    for (_, paths) in name_status_entries(&status)? {
+        if paths.iter().any(|path| hidden_path(path)) {
+            excluded.extend(paths);
+        }
+    }
+    if excluded.is_empty() {
+        return run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            base,
+            "--",
+        ]);
+    }
+    let specs: Vec<String> = excluded
+        .iter()
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    ensure!(
+        specs.iter().map(String::len).sum::<usize>() <= 12000,
+        "受保护文件过多（{} 个），拒绝生成 Diff，请先把它们加入 .gitignore 或移出变更",
+        excluded.len()
+    );
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        base,
+        "--",
+        ".",
+    ];
+    args.extend(specs.iter().map(String::as_str));
+    let mut diff = run(&args)?;
+    if !diff.is_empty() && !diff.ends_with('\n') {
+        diff.push('\n');
+    }
+    let listed: Vec<String> = excluded.iter().take(50).map(|p| display_path(p)).collect();
+    let suffix = if excluded.len() > listed.len() {
+        format!(" 等 {} 个文件", excluded.len())
+    } else {
+        String::new()
+    };
+    diff.push_str(&format!(
+        "[已隐藏受保护或仓库配置文件的变更内容：{}{}]\n",
+        listed.join("、"),
+        suffix
+    ));
+    Ok(diff)
 }
 
 /// Diff prepared for the read-only model review (issue #98). The file list
@@ -1078,26 +1288,20 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-N", "--all"])?;
-    // --name-status -z: "M\0path\0", renames/copies carry both paths
-    // ("R100\0old\0new\0"), so a protected file renamed to a harmless
-    // name is still caught.
-    let status = run(&["diff", "--name-status", "-z", base, "--"])?;
-    let mut fields = status.split_terminator('\0');
+    // --name-status -z with rename detection forced on: renames carry
+    // both paths, so a protected file renamed to a harmless name is
+    // still caught regardless of the user's diff.renames config.
+    let status = run(&["diff", "--name-status", "-z", "--find-renames", base, "--"])?;
     let mut files = Vec::new();
     let mut protected_files = Vec::new();
-    while let Some(code) = fields.next() {
-        let first = fields.next().context("Diff 文件清单不完整")?;
-        let (display, paths): (String, Vec<&str>) = if code.starts_with(['R', 'C']) {
-            let second = fields.next().context("Diff 文件清单不完整")?;
-            (
-                format!("{} \u{2192} {}", display_path(first), display_path(second)),
-                vec![first, second],
-            )
-        } else {
-            (display_path(first), vec![first])
-        };
-        for name in paths {
-            if name.split('/').any(crate::kernel::protected) {
+    for (_, paths) in name_status_entries(&status)? {
+        let display = paths
+            .iter()
+            .map(|path| display_path(path))
+            .collect::<Vec<_>>()
+            .join(" \u{2192} ");
+        for name in &paths {
+            if protected_path(name) {
                 protected_files.push(display_path(name));
             }
         }
@@ -1108,7 +1312,14 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
         "待审查变更包含受保护文件，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
         protected_files.join("、")
     );
-    let diff = run(&["diff", "--no-ext-diff", "--no-textconv", base, "--"])?;
+    let diff = run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        base,
+        "--",
+    ])?;
     let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
     Ok(ReviewDiff {
         files,
@@ -1443,6 +1654,69 @@ mod review_diff_tests {
         let error = review_diff(dir.path(), &base).err().unwrap().to_string();
         assert!(error.contains("server.pem"), "{error}");
         assert!(!error.contains("key-material"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_hides_protected_renamed_or_modified_files() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".env"), "TOKEN=old-secret\n")?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        // Modified tracked protected file plus an ordinary change.
+        fs::write(dir.path().join(".env"), "TOKEN=new-secret\n")?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(text.contains("+changed"), "{text}");
+        assert!(!text.contains("new-secret"), "{text}");
+        assert!(!text.contains("old-secret"), "{text}");
+        assert!(text.contains(".env"), "{text}");
+        // Renamed to a harmless name: both sides stay hidden.
+        fs::rename(dir.path().join(".env"), dir.path().join("notes.txt"))?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("new-secret"), "{text}");
+        assert!(!text.contains("old-secret"), "{text}");
+        assert!(text.contains("notes.txt"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_pins_tracked_protected_to_head_and_restore_preserves_current() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".env"), "TOKEN=head-secret\n")?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env"])?;
+        fs::write(dir.path().join(".env"), "TOKEN=worktree-secret\n")?;
+        fs::write(dir.path().join("credentials.json"), "untracked-secret")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // Tracked protected file is pinned to HEAD; untracked is absent.
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:.env")])?,
+            "TOKEN=head-secret"
+        );
+        assert!(git(
+            dir.path(),
+            &["show", &format!("{reference}:credentials.json")]
+        )
+        .is_err());
+        // Restore reverts ordinary files, keeps current protected files.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        fs::write(dir.path().join(".env"), "TOKEN=current-secret\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(fs::read_to_string(dir.path().join("main.txt"))?, "checkpoint\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env"))?,
+            "TOKEN=current-secret\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("credentials.json"))?,
+            "untracked-secret"
+        );
         Ok(())
     }
 
