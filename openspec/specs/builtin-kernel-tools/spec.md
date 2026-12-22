@@ -130,3 +130,12 @@ TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose
 
 - **WHEN** 变更包含未跟踪的 `.env` 与普通文件修改并请求 Diff
 - **THEN** Diff 只含普通文件内容与被隐藏文件名说明，不含 `.env` 内容
+
+### Requirement: 受保护路径名单覆盖常见凭据与备份变体
+
+受保护路径判定（模型文件工具、Diff、Checkpoint、审查共用）MUST 覆盖常见凭据目录（`.kube`、`.gnupg`、`.docker`、`.azure`、`.claude` 等）与文件（`.netrc`、`.git-credentials`、`.pypirc`、`.pgpass`、裸 `credentials`、`id_ecdsa`/`id_dsa`、`*.pfx`/`*.p12`/`*.keystore` 等），并 MUST 按词干与备份后缀变体匹配：`credentials.*`/`credentials-*`、SSH 私钥词干变体、以及 `.bak`/`.old`/`.txt`/`~`/编号等备份后缀叠加的变体（如 `credentials.json.bak`、`id_rsa.txt`）与原名同等受保护，大小写不敏感。
+
+#### Scenario: 模型尝试读取凭据备份变体
+
+- **WHEN** 模型以 `read_file` 读取 `credentials.json.bak` 或 `.kube/config`，或以 `glob`/`grep` 扫描含此类文件的工作树
+- **THEN** 读取被拒绝且不返回内容，扫描结果不包含这些路径与命中

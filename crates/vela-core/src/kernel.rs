@@ -274,32 +274,99 @@ pub(super) fn safe_read_path(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 /// 对模型隐藏的单个路径段：受保护文件，以及 `.vela.yaml`/`.vela.yml`
-/// 配置与 `.vela/` 目录（含钩子命令与隔离环境声明）。
+/// 配置与 `.vela/` 目录（含钩子命令与隔离环境声明，备份后缀变体同样隐藏）。
 pub(crate) fn hidden_from_model(name: &str) -> bool {
     protected(name)
         || matches!(
-            name.to_ascii_lowercase().as_str(),
+            strip_backup_suffixes(&normalize_segment(name)),
             ".vela.yaml" | ".vela.yml" | ".vela"
         )
 }
 
-pub(crate) fn protected(name: &str) -> bool {
+/// 路径段归一化：大小写不敏感，Windows 尾随点/空格与 NTFS 备用数据流
+/// （`name:stream`）不改变实际指向的文件，判定前一并去掉。
+fn normalize_segment(name: &str) -> String {
     let name = name.to_ascii_lowercase();
+    let name = name.split(':').next().unwrap_or_default();
+    name.trim_end_matches(['.', ' ']).to_owned()
+}
+
+/// 反复剥掉备份/副本后缀（`credentials.json.bak`、`id_rsa.txt`、
+/// `auth.json~`、`auth.json.1`），使变体仍按原名判定（issue #123）。
+fn strip_backup_suffixes(name: &str) -> &str {
+    let mut name = name;
+    loop {
+        let stripped = name.strip_suffix('~').or_else(|| {
+            [
+                ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp",
+                ".txt", ".copy",
+            ]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+        });
+        if let Some(stripped) = stripped {
+            name = stripped;
+            continue;
+        }
+        // 编号备份：`auth.json.1`、`credentials.json.2024`。
+        let numbered = name.rsplit_once('.').filter(|(stem, digits)| {
+            !stem.is_empty()
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if let Some((stem, _)) = numbered {
+            name = stem;
+            continue;
+        }
+        return name;
+    }
+}
+
+fn protected_base(name: &str) -> bool {
     matches!(
-        name.as_str(),
+        name,
         ".git"
             | ".ssh"
             | ".aws"
             | ".codex"
+            | ".kube"
+            | ".gnupg"
+            | ".docker"
+            | ".azure"
+            | ".claude"
             | ".npmrc"
+            | ".netrc"
+            | ".git-credentials"
+            | ".pypirc"
+            | ".pgpass"
             | "auth.json"
-            | "credentials.json"
-            | "id_rsa"
-            | "id_ed25519"
+            | "credential"
+            | "credentials"
             | ".vela.local.yaml"
     ) || name.starts_with(".env")
-        || name.ends_with(".key")
-        || name.ends_with(".pem")
+        || [".key", ".pem", ".pfx", ".p12", ".keystore"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        // 凭据词干的任意扩展名/分隔变体：credentials.yaml、credentials-prod.json。
+        || ["credential", "credentials"].iter().any(|stem| {
+            name.strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with(['.', '-', '_']))
+        })
+        // SSH 私钥词干变体：id_rsa.pub、id_ed25519-old、id_ecdsa2。
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|stem| {
+                name.strip_prefix(stem).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(['.', '-', '_'])
+                        || rest.starts_with(|ch: char| ch.is_ascii_digit())
+                })
+            })
+}
+
+pub(crate) fn protected(name: &str) -> bool {
+    let name = normalize_segment(name);
+    protected_base(&name) || protected_base(strip_backup_suffixes(&name))
 }
 
 #[cfg(test)]
