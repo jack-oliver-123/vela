@@ -37,7 +37,7 @@ pub(super) fn validate(
         if let Some(path) = arguments.get("relative_path") {
             let path = path.as_str().context("Serena 路径必须为字符串")?;
             if !matches!(path, "" | ".") {
-                crate::kernel::safe_path(cwd, path)?;
+                crate::kernel::safe_read_path(cwd, path)?;
             }
         }
     }

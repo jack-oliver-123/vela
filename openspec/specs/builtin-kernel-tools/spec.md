@@ -112,3 +112,12 @@ TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose
 - **WHEN** 用户在待审期间停止任务
 - **THEN** 撤销与该调用唯一的失败结果一起提交，旧轮次不重复写结果，任务不留在运行态
 
+
+### Requirement: 仓库配置与钩子原文不对模型暴露
+
+内置内核文件工具与 Serena 只读检索的路径校验 MUST 拒绝读取 `.vela.yaml`、`.vela.yml` 与 `.vela/` 目录下任意文件（含嵌套子目录与大小写变体），`glob`/`grep` 扫描 MUST 跳过这些路径，与 `/hooks` 不回显钩子命令的边界一致。写入这些路径不因此被硬禁，仍按敏感路径逐次审批（见 approval-policy）。
+
+#### Scenario: 模型尝试读取配置或钩子
+
+- **WHEN** 模型以 `read_file` 读取 `.vela.yaml` 或 `.vela/hooks/` 下文件，或以 `glob`/`grep` 扫描工作树
+- **THEN** 读取被拒绝且不返回内容，扫描结果不包含这些路径与命中
