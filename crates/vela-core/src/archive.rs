@@ -1,5 +1,5 @@
 use super::{git, port_open, transition, workspace, Core, Task};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path, time::Duration};
@@ -66,6 +66,17 @@ fn directory_has_local_content(path: &Path) -> Result<bool> {
 
 impl Core {
     pub fn archive(&self, key: &str) -> Result<()> {
+        // Wait for the task's ports to close before taking
+        // `workspace_lock`, so the sleep cannot starve stop or other
+        // workspace operations; rechecked under the lock below.
+        if let Ok(task) = self.task(key) {
+            for _ in 0..10 {
+                if !task.ports.values().any(port_open) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "请先停止任务");
@@ -109,15 +120,10 @@ impl Core {
                 String::new()
             }
         );
-        for attempt in 0..=10 {
-            if !task.ports.values().any(port_open) {
-                break;
-            }
-            if attempt == 10 {
-                bail!("任务端口仍被占用，未删除工作树");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        ensure!(
+            !task.ports.values().any(port_open),
+            "任务端口仍被占用，未删除工作树"
+        );
         let head = git(&task.path, &["rev-parse", "HEAD"])?;
         self.event(
             key,

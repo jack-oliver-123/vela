@@ -632,6 +632,24 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("工作区锁异常"))
     }
+    /// Try to take `workspace_lock` for up to `wait`; `None` means another
+    /// operation (possibly a long git/gh run) still holds it. Used by
+    /// interrupt so stop is not starved behind that operation.
+    fn workspace_lock_try(&self, wait: Duration) -> Option<MutexGuard<'_, ()>> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.workspace_lock.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
     pub(crate) fn memory_warning(
         &self,
         task: &str,
@@ -1596,12 +1614,49 @@ impl Core {
         kind: &str,
         reason: &str,
     ) -> Result<()> {
-        let _guard = self.workspace_lock()?;
+        // Stop must not be starved by a long workspace operation holding
+        // `workspace_lock` (e.g. a network push). If the lock is not free
+        // promptly, cancel the engine/MCP first — that is the actual
+        // stop — then take the lock for the bookkeeping below. Holders
+        // are themselves bounded (git/gh deadlines), so the wait ends.
+        let mut guard = self.workspace_lock_try(Duration::from_millis(500));
+        let mut pre_cancelled_turn: Option<String> = None;
+        if guard.is_none() {
+            let taken = {
+                let mut active = self.active()?;
+                match active.get_mut(task) {
+                    Some(entry) if turn.is_none_or(|expected| entry.turn == expected) => {
+                        pre_cancelled_turn = Some(entry.turn.clone());
+                        (entry.work.take(), entry.mcp.take())
+                    }
+                    _ => (None, None),
+                }
+            };
+            if let Some(child) = taken.1 {
+                if let Ok(mut child) = child.lock() {
+                    workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
+                }
+            }
+            if let Some(mut work) = taken.0 {
+                work.cancel();
+            }
+            guard = Some(self.workspace_lock()?);
+        }
+        let guard = guard.expect("workspace lock held");
         let mut active = self.active()?;
         if turn
             .is_some_and(|expected| !active.get(task).is_some_and(|entry| entry.turn == expected))
         {
             return Ok(());
+        }
+        // The pre-cancelled turn may already have settled and been
+        // removed (or replaced by a newer turn) while we waited for the
+        // lock; that stop already took effect.
+        if let Some(cancelled) = &pre_cancelled_turn {
+            match active.get(task) {
+                Some(entry) if &entry.turn == cancelled => {}
+                _ => return Ok(()),
+            }
         }
         let entry = active.get_mut(task).context("任务未运行")?;
         let entry_turn = entry.turn.clone();
@@ -1680,12 +1735,14 @@ impl Core {
         drop(active);
         drop(entry.pending);
         self.changed();
+        // Release the workspace lock before process teardown: an MCP
+        // server ignoring SIGTERM must not keep holding it (and thereby
+        // block every other workspace operation) while we wait.
+        drop(guard);
         if let Some(child) = entry.mcp {
-            let mut child = child
-                .lock()
-                .map_err(|_| anyhow::anyhow!("MCP 进程锁异常"))?;
-            let _ = workspace::terminate(&mut child);
-            child.wait()?;
+            if let Ok(mut child) = child.lock() {
+                workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
+            }
         }
         if let Some(mut work) = entry.work {
             work.cancel();
@@ -5596,6 +5653,33 @@ verify:
         assert!(core.events(&task, 0).unwrap().iter().any(|event| {
             event.kind == "terminal.closed" && event.data["reason"] == "已停止"
         }));
+    }
+
+    #[test]
+    fn stop_cancels_the_engine_even_while_the_workspace_lock_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "锁争用停止", false).unwrap();
+        let (cancel, cancelled) = std::sync::mpsc::channel();
+        let (stopped, ack) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, ack)))
+            .unwrap();
+        // Simulate a long workspace operation (e.g. a network push)
+        // holding the lock: the engine must still be cancelled promptly,
+        // with only the bookkeeping waiting for the lock.
+        let guard = core.workspace_lock().unwrap();
+        let worker = core.clone();
+        let stop_task = task.clone();
+        let stop = std::thread::spawn(move || worker.stop(&stop_task));
+        cancelled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("engine cancelled despite the held workspace lock");
+        stopped.send(()).unwrap();
+        drop(guard);
+        stop.join().unwrap().unwrap();
+        assert_eq!(core.task(&task).unwrap().state, "READY_FOR_REVIEW");
     }
 
     #[test]

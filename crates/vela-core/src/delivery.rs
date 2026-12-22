@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
-    process::Stdio,
     sync::{mpsc, Arc},
     time::Duration,
 };
@@ -315,11 +314,16 @@ impl Core {
                 .env("GITLAB_HOST", host);
             format!("https://{host}/{repo}/-/merge_requests/")
         };
-        let output = command
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::null())
-            .output()
-            .context("已推送，无法启动 gh/glab")?;
+        command.env("GH_PROMPT_DISABLED", "1");
+        // Bounded run: gh/glab talks to the network and must not hang
+        // (holding `workspace_lock`) or buffer output without limit.
+        let output = workspace::run_bounded(
+            &mut command,
+            Duration::from_secs(180),
+            1024 * 1024,
+            256 * 1024,
+        )
+        .context("已推送，创建草稿失败")?;
         ensure!(
             output.status.success(),
             "已推送，创建草稿失败：{}",

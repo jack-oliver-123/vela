@@ -39,3 +39,22 @@ TBD - created by archiving change v0-1-1003-native-desktop. Update Purpose after
 
 - **WHEN** 任务停在 `NEEDS_YOU` 等待批准且审批未裁决，进程重启
 - **THEN** 审批以拒绝结算，任务翻为 `READY_FOR_REVIEW` 并显示中断原因
+
+### Requirement: 停止不被工作区锁饿死，子进程有界
+
+核心 SHALL 保证停止任务不被持有 `workspace_lock` 的长操作无限期饿死：锁争用超过短暂等待时，SHALL 先取消引擎与 MCP 进程，再取锁完成状态结算。核心调用的 git/gh 子进程 SHALL 有执行期限与输出上限（网络子命令期限更长），超时或 stdout 超限 SHALL 终止子进程并明确报错，stderr SHALL 截断排空而非无界缓冲。停止/取消路径等待子进程退出 SHALL 有界：终止后宽限内未退出 SHALL 强杀，再宽限后放弃等待，不得无界 `wait`，且进程回收期间 MUST NOT 继续持有 `workspace_lock`。
+
+#### Scenario: 长 push 持有锁时停止仍生效
+
+- **WHEN** 某工作区操作持有 `workspace_lock` 执行长 git/gh 操作，用户停止正在运行的任务
+- **THEN** 引擎与 MCP 进程被立即取消，状态结算在锁释放后完成，停止不被无限期阻塞
+
+#### Scenario: git 挂死或输出无界
+
+- **WHEN** git/gh 子进程超过期限未结束，或 stdout 超过上限
+- **THEN** 子进程被终止，调用方收到明确的超时/超限错误，内存不被无界输出撑爆
+
+#### Scenario: MCP 忽略终止信号
+
+- **WHEN** 停止任务时 MCP 进程忽略终止信号
+- **THEN** 宽限后强杀并有界等待，停止流程与 `workspace_lock` 不被无限期占用

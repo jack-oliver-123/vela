@@ -186,8 +186,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = crate::workspace::terminate(&mut child);
-            let _ = child.wait();
+            crate::workspace::terminate_and_wait(&mut child, std::time::Duration::from_secs(5));
         }
         for reader in self.readers.drain(..) {
             let _ = reader.join();
@@ -213,8 +212,7 @@ impl Handle {
             );
         }
         if let Ok(mut child) = self.child.lock() {
-            let _ = crate::workspace::terminate(&mut child);
-            let _ = child.wait();
+            crate::workspace::terminate_and_wait(&mut child, std::time::Duration::from_secs(5));
         }
     }
 }

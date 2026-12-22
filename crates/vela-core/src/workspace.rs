@@ -6,9 +6,15 @@ use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) fn linked(meta: &fs::Metadata) -> bool {
@@ -36,6 +42,147 @@ pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> 
         }
         Ok(())
     }
+}
+
+/// Terminate `child`, wait up to `grace` for it to exit, then force-kill
+/// and wait up to `grace` again. Returns whether the child was reaped.
+/// Never waits unboundedly: a process ignoring SIGTERM must not be able to
+/// hang stop/cancel (and, through `workspace_lock`, every other workspace
+/// operation) forever.
+pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duration) -> bool {
+    fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return false,
+            }
+        }
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return true;
+    }
+    let _ = terminate(child);
+    if wait_bounded(child, grace) {
+        return true;
+    }
+    let _ = child.kill();
+    wait_bounded(child, grace)
+}
+
+pub(crate) struct BoundedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Run `command` with a hard deadline and bounded captured output.
+///
+/// stdout beyond `stdout_cap` kills the child and errors instead of
+/// buffering without limit; stderr is truncated at `stderr_cap` and
+/// drained (progress output must not block or OOM the caller). On timeout
+/// the child is killed. Reader threads are only awaited for a short
+/// grace after exit, so a descendant holding a pipe cannot hang the
+/// caller; output collected by then is what is returned.
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<BoundedOutput> {
+    fn reader(
+        mut pipe: impl Read + Send + 'static,
+        cap: usize,
+    ) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (sink, over, finished) = (buffer.clone(), overflow.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if let Ok(mut kept) = sink.lock() {
+                            let room = cap.saturating_sub(kept.len());
+                            if read > room {
+                                over.store(true, Ordering::Release);
+                            }
+                            kept.extend_from_slice(&chunk[..read.min(room)]);
+                        }
+                    }
+                }
+            }
+            finished.store(true, Ordering::Release);
+        });
+        (buffer, overflow, done)
+    }
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let (stdout, stdout_overflow, stdout_done) =
+        reader(child.stdout.take().expect("stdout piped"), stdout_cap);
+    let (stderr, _stderr_overflow, stderr_done) =
+        reader(child.stderr.take().expect("stderr piped"), stderr_cap);
+    let deadline = Instant::now() + timeout;
+    let mut failure: Option<String> = None;
+    let status = 'wait: loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None => {
+                if stdout_overflow.load(Ordering::Acquire) {
+                    failure = Some(format!(
+                        "输出超过上限（{} MiB），已终止",
+                        stdout_cap / (1024 * 1024)
+                    ));
+                } else if Instant::now() >= deadline {
+                    failure = Some(format!("执行超过 {} 秒未结束，已终止", timeout.as_secs()));
+                }
+                if failure.is_some() {
+                    let _ = child.kill();
+                    // Bounded reap: even SIGKILL delivery must not hang us.
+                    let reap_deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break 'wait Some(status),
+                            Ok(None) if Instant::now() < reap_deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            _ => break 'wait None,
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    // Give readers a short grace to drain what the child already wrote;
+    // a descendant still holding a pipe must not block the caller.
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_deadline
+        && !(stdout_done.load(Ordering::Acquire) && stderr_done.load(Ordering::Acquire))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(failure) = failure {
+        bail!("{failure}");
+    }
+    let status = status.context("子进程状态未知")?;
+    if stdout_overflow.load(Ordering::Acquire) {
+        bail!("输出超过上限（{} MiB），已终止", stdout_cap / (1024 * 1024));
+    }
+    Ok(BoundedOutput {
+        status,
+        stdout: stdout.lock().map(|kept| kept.clone()).unwrap_or_default(),
+        stderr: stderr.lock().map(|kept| kept.clone()).unwrap_or_default(),
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -588,7 +735,20 @@ fn git_raw(
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
     }
-    let output = child.output()?;
+    // Bounded run: a hung git (network push, credential helper) or an
+    // unbounded diff must not hold `workspace_lock` — and thereby starve
+    // stop — forever, nor buffer output without limit. Network
+    // subcommands get a longer deadline than local ones.
+    let timeout = if matches!(
+        args.first(),
+        Some(&"push" | &"fetch" | &"pull" | &"clone" | &"ls-remote")
+    ) {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(180)
+    };
+    let output = run_bounded(&mut child, timeout, 64 * 1024 * 1024, 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))?;
     if !output.status.success() {
         bail!(
             "Git {}：{}",
@@ -921,6 +1081,85 @@ pub(crate) fn commit(task: &crate::Task, preview: &CommitPreview, message: &str)
     )
     .with_context(|| format!("已提交 {oid}，但暂存区发生变化，请检查 git status"))?;
     Ok(oid)
+}
+
+#[cfg(test)]
+mod bounded_run_tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("cmd");
+            command.args(["/C", script]);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        }
+    }
+
+    #[test]
+    fn run_bounded_kills_a_hung_child_at_the_deadline() {
+        let mut command = shell(if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        });
+        let started = Instant::now();
+        let error = run_bounded(&mut command, Duration::from_millis(300), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
+        assert!(error.to_string().contains("已终止"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn run_bounded_rejects_stdout_over_the_cap() {
+        // ~2 MiB of stdout against a 1 MiB cap.
+        let mut command = shell(if cfg!(windows) {
+            "for /L %i in (1,1,30000) do @echo 0123456789012345678901234567890123456789012345678901234567890123"
+        } else {
+            "i=0; while [ $i -lt 30000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123; i=$((i+1)); done"
+        });
+        let error = run_bounded(&mut command, Duration::from_secs(30), 1024 * 1024, 1024)
+            .err()
+            .expect("oversized stdout must be rejected");
+        assert!(error.to_string().contains("超过上限"), "{error}");
+    }
+
+    #[test]
+    fn run_bounded_truncates_stderr_without_failing() {
+        let mut command = shell(if cfg!(windows) {
+            "for /L %i in (1,1,3000) do @echo 0123456789012345678901234567890123456789012345678901234567890123 1>&2 & echo done"
+        } else {
+            "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123 >&2; i=$((i+1)); done; echo done"
+        });
+        let output = run_bounded(&mut command, Duration::from_secs(30), 1024 * 1024, 4096)
+            .expect("stderr overflow truncates, not fails");
+        assert!(output.status.success());
+        assert_eq!(output.stderr.len(), 4096);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+    }
+
+    #[test]
+    fn terminate_and_wait_reaps_a_child_ignoring_termination() {
+        // On Linux the child ignores SIGTERM, so only the force-kill
+        // after the grace period reaps it; on Windows terminate is
+        // already a kill. Either way the wait is bounded.
+        let mut command = shell(if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "trap '' TERM; sleep 30"
+        });
+        let mut child = command.spawn().expect("spawn");
+        let started = Instant::now();
+        assert!(terminate_and_wait(&mut child, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }
 
 #[cfg(test)]
