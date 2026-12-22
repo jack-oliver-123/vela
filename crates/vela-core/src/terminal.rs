@@ -1,23 +1,29 @@
 use crate::{workspace, Core};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use vt100::Parser;
 
+/// helper 必须在此期限内输出首行启动响应，否则视为挂起并回收子进程。
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// helper 首行启动响应的长度上限（字节），超限视为协议异常。
+const MAX_STARTUP_LINE: usize = 64 * 1024;
+
 pub struct Terminal {
     pid: u32,
-    stdin: Mutex<ChildStdin>,
+    stdin: Option<Mutex<ChildStdin>>,
     parser: Arc<Mutex<Parser>>,
-    child: Child,
-    reader: JoinHandle<()>,
-    errors: JoinHandle<()>,
+    child: Option<Child>,
+    reader: Option<JoinHandle<()>>,
+    errors: Option<JoinHandle<()>>,
 }
 
 impl Terminal {
@@ -51,17 +57,33 @@ impl Terminal {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().context("无法启动终端")?;
-        let stdin = child.stdin.take().context("终端输入不可用")?;
-        let stdout = BufReader::new(child.stdout.take().context("终端输出不可用")?);
-        let stderr = child.stderr.take().context("终端错误输出不可用")?;
-        let mut stdout = stdout;
-        let mut line = String::new();
-        stdout.read_line(&mut line)?;
-        let info: serde_json::Value = serde_json::from_str(&line).context("终端启动响应无效")?;
-        let pid = info["pid"].as_u64().context("终端缺少进程编号")? as u32;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            reap(&mut child);
+            bail!("终端管道不可用");
+        };
+        // 先排空 stderr，避免 helper 在输出首行前因 stderr 管道写满而阻塞。
+        let errors = thread::spawn(move || drain(stderr));
+        let stdout = BufReader::new(stdout);
+        let (line, stdout) = match read_startup_line(stdout, STARTUP_TIMEOUT) {
+            Ok(startup) => startup,
+            Err(error) => {
+                reap(&mut child);
+                return Err(error);
+            }
+        };
+        let pid = match parse_pid(&line) {
+            Ok(pid) => pid,
+            Err(error) => {
+                reap(&mut child);
+                return Err(error);
+            }
+        };
         let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 2000)));
         let output = parser.clone();
         let reader = thread::spawn(move || {
+            let mut stdout = stdout;
             let mut buffer = [0u8; 8192];
             while let Ok(count) = stdout.read(&mut buffer) {
                 if count == 0 {
@@ -72,14 +94,13 @@ impl Terminal {
                 }
             }
         });
-        let errors = thread::spawn(move || drain(stderr));
         Ok(Self {
             pid,
-            stdin: Mutex::new(stdin),
+            stdin: Some(Mutex::new(stdin)),
             parser,
-            child,
-            reader,
-            errors,
+            child: Some(child),
+            reader: Some(reader),
+            errors: Some(errors),
         })
     }
 
@@ -87,10 +108,14 @@ impl Terminal {
         self.pid
     }
 
+    fn input(&self) -> Result<&Mutex<ChildStdin>> {
+        self.stdin.as_ref().context("终端已关闭")
+    }
+
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
         let message = json!({"data":base64::engine::general_purpose::STANDARD.encode(bytes)});
         let mut input = self
-            .stdin
+            .input()?
             .lock()
             .map_err(|_| anyhow::anyhow!("终端输入锁异常"))?;
         writeln!(input, "{message}")?;
@@ -110,7 +135,7 @@ impl Terminal {
             .set_size(rows, cols);
         let message = json!({"resize":true,"rows":rows,"cols":cols});
         let mut input = self
-            .stdin
+            .input()?
             .lock()
             .map_err(|_| anyhow::anyhow!("终端输入锁异常"))?;
         writeln!(input, "{message}")?;
@@ -144,13 +169,70 @@ impl Terminal {
     }
 
     pub fn close(mut self) {
-        let _ = self.stdin.get_mut().map(|input| input.write_all(b"\x03"));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        drop(self.stdin);
-        let _ = self.reader.join();
-        let _ = self.errors.join();
+        if let Some(stdin) = self.stdin.take() {
+            let _ = stdin.into_inner().map(|mut input| input.write_all(b"\x03"));
+        }
+        if let Some(mut child) = self.child.take() {
+            reap(&mut child);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(errors) = self.errors.take() {
+            let _ = errors.join();
+        }
     }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // 任何未走 close() 的释放路径（启动后写事件失败、竞态下被丢弃等）
+        // 都必须回收 helper，避免 helper 与其 shell 成为孤儿。kill 失败
+        // （进程已退出）忽略；读线程随管道关闭自行退出，不在此 join 以免
+        // 孙进程仍持有管道时阻塞释放方。
+        if let Some(mut child) = self.child.take() {
+            reap(&mut child);
+        }
+    }
+}
+
+fn reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 带超时与长度上限地读取 helper 首行启动响应。读取在独立线程进行，
+/// 超时后调用方 kill 子进程即可让该线程随管道关闭退出；成功时原样
+/// 交还 reader，保留其已缓冲的首行之后的终端输出。
+fn read_startup_line<R>(mut reader: R, timeout: Duration) -> Result<(String, R)>
+where
+    R: BufRead + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = (&mut reader)
+            .take(MAX_STARTUP_LINE as u64 + 1)
+            .read_line(&mut line)
+            .map(|_| line);
+        let _ = sender.send((result, reader));
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok((Ok(line), reader)) => {
+            ensure!(!line.is_empty(), "终端启动响应为空");
+            ensure!(line.len() <= MAX_STARTUP_LINE, "终端启动响应过长");
+            Ok((line, reader))
+        }
+        Ok((Err(error), _)) => Err(error).context("读取终端启动响应失败"),
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!("终端启动超时"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("终端启动响应中断"),
+    }
+}
+
+fn parse_pid(line: &str) -> Result<u32> {
+    let info: serde_json::Value = serde_json::from_str(line).context("终端启动响应无效")?;
+    let pid = info["pid"].as_u64().context("终端缺少进程编号")?;
+    u32::try_from(pid).context("终端进程编号超出范围")
 }
 
 fn drain(mut pipe: impl Read) {
@@ -165,4 +247,99 @@ pub fn process_alive(pid: u32) -> bool {
         .output();
     output
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    #[test]
+    fn parse_pid_accepts_u32_and_rejects_overflow_or_missing() {
+        assert_eq!(parse_pid("{\"pid\":42}\n").unwrap(), 42);
+        assert_eq!(
+            parse_pid(&format!("{{\"pid\":{}}}", u32::MAX)).unwrap(),
+            u32::MAX
+        );
+        let overflow = format!("{{\"pid\":{}}}", u64::from(u32::MAX) + 1);
+        assert!(parse_pid(&overflow).is_err());
+        assert!(parse_pid("{}").is_err());
+        assert!(parse_pid("not json").is_err());
+    }
+
+    #[test]
+    fn startup_line_is_bounded_and_preserves_buffered_output() {
+        let reader = Cursor::new(b"{\"pid\":7}\nshell-output".to_vec());
+        let (line, mut reader) = read_startup_line(reader, Duration::from_secs(5)).unwrap();
+        assert_eq!(line, "{\"pid\":7}\n");
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "shell-output");
+
+        let oversized = Cursor::new(vec![b'x'; MAX_STARTUP_LINE + 1]);
+        assert!(read_startup_line(oversized, Duration::from_secs(5)).is_err());
+
+        let empty = Cursor::new(Vec::new());
+        assert!(read_startup_line(empty, Duration::from_secs(5)).is_err());
+    }
+
+    struct BlockingReader(mpsc::Receiver<()>);
+
+    impl Read for BlockingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    impl BufRead for BlockingReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let _ = self.0.recv();
+            Ok(&[])
+        }
+
+        fn consume(&mut self, _amount: usize) {}
+    }
+
+    #[test]
+    fn startup_line_times_out_when_helper_hangs() {
+        let (release, receiver) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let result = read_startup_line(BlockingReader(receiver), Duration::from_millis(50));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
+    }
+
+    #[test]
+    fn drop_kills_child_process() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let terminal = Terminal {
+            pid,
+            stdin: Some(Mutex::new(stdin)),
+            parser: Arc::new(Mutex::new(Parser::new(20, 80, 2000))),
+            child: Some(child),
+            reader: Some(thread::spawn(move || drain(stdout))),
+            errors: Some(thread::spawn(move || drain(stderr))),
+        };
+        assert!(process_alive(pid));
+        drop(terminal);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) {
+            assert!(Instant::now() < deadline, "Drop 后子进程仍存活：{pid}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

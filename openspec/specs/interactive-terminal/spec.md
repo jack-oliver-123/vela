@@ -30,3 +30,17 @@ TBD - created by archiving change v0-1-1004-native-multitask. Update Purpose aft
 
 - **WHEN** 用户粘贴或键入单行命令，并按 Ctrl+C、回车或光标键
 - **THEN** 单行文本正常发送，键盘控制序列即时转发
+
+### Requirement: 终端打开不阻塞核心且失败不留孤儿进程
+
+终端打开 SHALL NOT 在持有工作区锁或终端表锁时等待 helper 启动响应；helper 首行启动响应的读取 MUST 有超时与长度上限。启动超时、响应超限/无效、进程编号超出 u32 范围、写打开事件失败或打开期间任务状态变化导致放弃插入时，系统 MUST 回收已启动的 helper 及其 shell，不得留下孤儿进程。终端对象被释放而未经正常关闭时 MUST 回收其子进程。
+
+#### Scenario: helper 挂起不楔死核心操作
+
+- **WHEN** helper 启动后迟迟不输出首行启动响应
+- **THEN** 打开在超时后报错并回收 helper，期间 stop/archive/checkpoint 等操作不被终端打开阻塞
+
+#### Scenario: 启动失败或竞态放弃不留孤儿
+
+- **WHEN** helper 首行响应超限/无效、进程编号超出范围，或打开期间任务被归档/休眠、并发打开已先成功
+- **THEN** 本次已启动的 helper 与 shell 被回收，不残留孤儿进程
