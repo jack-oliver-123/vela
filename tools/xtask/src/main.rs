@@ -45,6 +45,7 @@ fn run() -> Result<()> {
         "version" => println!("{}", workspace_version()?),
         "check-docs-links" => check_docs_links()?,
         "check-release-workflow" => check_release_workflow()?,
+        "check-versions" => check_versions()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -63,6 +64,7 @@ fn print_help() {
     println!("  version");
     println!("  check-docs-links");
     println!("  check-release-workflow");
+    println!("  check-versions");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -81,6 +83,10 @@ fn workspace_root() -> Result<PathBuf> {
 
 fn workspace_version() -> Result<String> {
     let text = fs::read_to_string(workspace_root()?.join("Cargo.toml"))?;
+    parse_workspace_version(&text)
+}
+
+fn parse_workspace_version(text: &str) -> Result<String> {
     let mut in_workspace_package = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -91,14 +97,72 @@ fn workspace_version() -> Result<String> {
         if !in_workspace_package {
             continue;
         }
-        if let Some(value) = trimmed.strip_prefix("version = \"") {
-            return Ok(value
-                .strip_suffix('"')
-                .context("workspace version is missing its closing quote")?
-                .to_owned());
+        let Some(rest) = trimmed.strip_prefix("version") else {
+            continue;
+        };
+        // Reject lookalike keys such as `versioned = "..."`.
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let quoted = (value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
+            || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2);
+        if !quoted {
+            bail!("Cargo.toml [workspace.package] version is not a quoted string: {value}");
         }
+        let version = &value[1..value.len() - 1];
+        if version.is_empty() {
+            bail!("Cargo.toml [workspace.package] version is empty");
+        }
+        return Ok(version.to_owned());
     }
     bail!("Cargo.toml has no [workspace.package] version")
+}
+
+fn json_version(text: &str, label: &str) -> Result<String> {
+    let value: Value =
+        serde_json::from_str(text).with_context(|| format!("parse {label} as JSON"))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{label} has no string \"version\" field"))?;
+    if version.is_empty() {
+        bail!("{label} \"version\" field is empty");
+    }
+    Ok(version.to_owned())
+}
+
+/// The version is written in three places (Cargo workspace, Tauri config,
+/// web package.json) but the release preflight only ever read Cargo.toml,
+/// so a missed bump shipped a package whose parts disagreed on its own
+/// version. Fail loudly listing all three values instead.
+fn check_versions_text(cargo_toml: &str, tauri_conf: &str, web_package: &str) -> Result<String> {
+    let cargo = parse_workspace_version(cargo_toml)?;
+    let tauri = json_version(tauri_conf, "apps/desktop/tauri.conf.json")?;
+    let web = json_version(web_package, "apps/web/package.json")?;
+    if cargo != tauri || cargo != web {
+        bail!(
+            "version mismatch: Cargo.toml [workspace.package] = {cargo}, \
+             apps/desktop/tauri.conf.json = {tauri}, \
+             apps/web/package.json = {web}; all three must be identical"
+        );
+    }
+    Ok(cargo)
+}
+
+fn check_versions() -> Result<()> {
+    let root = workspace_root()?;
+    let read = |relative: &str| -> Result<String> {
+        let path = root.join(relative);
+        fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+    };
+    let version = check_versions_text(
+        &read("Cargo.toml")?,
+        &read("apps/desktop/tauri.conf.json")?,
+        &read("apps/web/package.json")?,
+    )?;
+    println!("versions consistent: {version}");
+    Ok(())
 }
 
 fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
@@ -306,6 +370,15 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     }
     if lines.iter().any(|line| line.contains("*-native-preview")) {
         bail!("release.yml smoke must not depend on a native-preview tag name");
+    }
+
+    // The preflight must verify all three version declarations agree;
+    // reading only Cargo.toml let a missed Tauri/web bump ship silently.
+    if !lines.iter().any(|line| line.contains("check-versions")) {
+        bail!(
+            "release.yml preflight must run xtask check-versions so Cargo.toml, \
+             tauri.conf.json and apps/web/package.json versions cannot drift"
+        );
     }
 
     // Only the exact version label is a formal release; any "-<suffix>"
@@ -939,7 +1012,7 @@ mod tests {
         assert_eq!(slugify("`Code` 标题"), "code-标题");
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -1006,6 +1079,70 @@ mod tests {
             1,
         );
         assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_version_consistency_check() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: cargo run -p xtask -- check-versions\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    const CARGO_TOML_OK: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.1.1010\"\nedition = \"2021\"\n";
+
+    #[test]
+    fn versions_check_accepts_consistent_versions() -> Result<()> {
+        let version = check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.1.1010\"}",
+            "{\"name\": \"@vela/web\", \"version\": \"0.1.1010\"}",
+        )?;
+        assert_eq!(version, "0.1.1010");
+        Ok(())
+    }
+
+    #[test]
+    fn versions_check_rejects_stale_tauri_version() {
+        let error = check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.1.1009\"}",
+            "{\"version\": \"0.1.1010\"}",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("0.1.1010"), "{error}");
+        assert!(error.contains("0.1.1009"), "{error}");
+    }
+
+    #[test]
+    fn versions_check_rejects_stale_web_version() {
+        assert!(check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.1.1010\"}",
+            "{\"version\": \"0.1.1008\"}",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn versions_check_rejects_missing_version_fields() {
+        assert!(check_versions_text(CARGO_TOML_OK, "{}", "{\"version\": \"0.1.1010\"}").is_err());
+        assert!(check_versions_text(
+            "[workspace.package]\nedition = \"2021\"\n",
+            "{\"version\": \"0.1.1010\"}",
+            "{\"version\": \"0.1.1010\"}",
+        )
+        .is_err());
+        // A version under another table is not the workspace version.
+        assert!(check_versions_text(
+            "[package]\nversion = \"0.1.1010\"\n",
+            "{\"version\": \"0.1.1010\"}",
+            "{\"version\": \"0.1.1010\"}",
+        )
+        .is_err());
     }
 
     #[test]
