@@ -41,3 +41,10 @@ test('does not invent branch, remote verification or a passing result without ev
   expect(result).toContain('暂无步骤记录');
   expect(result).not.toMatch(/private|token-in-branch/);
 });
+
+test('counts timeout and cancelled separately instead of hiding them in other', () => {
+  const summary = deliverySummary(task, '', [
+    step('new', 'passed'), step('new', 'timeout'), step('new', 'cancelled'),
+  ]);
+  expect(summary).toContain('通过 1 项、失败 0 项、进行中 0 项、跳过 0 项、超时 1 项、已取消 1 项、其他 0 项');
+});

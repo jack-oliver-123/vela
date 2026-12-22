@@ -37,7 +37,9 @@ export function deliverySummary(
   const failed = count('failed');
   const running = count('running');
   const skipped = count('skipped');
-  const other = rows.length - passed - failed - running - skipped;
+  const timeout = count('timeout');
+  const cancelled = count('cancelled');
+  const other = rows.length - passed - failed - running - skipped - timeout - cancelled;
   const identifier = /^(?:[0-9a-f]{8}|[0-9a-f]{32})$/.test(task.id) ? `\`${task.id}\`` : '未显示';
   const branch = task.managed && /^vela\/task-(?:[0-9a-f]{8}|[0-9a-f]{32})$/.test(task.branch)
     ? `\`${task.branch}\``
@@ -48,7 +50,7 @@ export function deliverySummary(
     `- 分支：${branch}`,
     `- 本地改动：${files} 个文件（相对任务基线，含未提交改动）`,
     rows.length
-      ? `- 最近一次本地验收，已记录步骤：通过 ${passed} 项、失败 ${failed} 项、进行中 ${running} 项、跳过 ${skipped} 项、其他 ${other} 项（未核对是否对应当前改动）`
+      ? `- 最近一次本地验收，已记录步骤：通过 ${passed} 项、失败 ${failed} 项、进行中 ${running} 项、跳过 ${skipped} 项、超时 ${timeout} 项、已取消 ${cancelled} 项、其他 ${other} 项（未核对是否对应当前改动）`
       : '- 本地验收：暂无步骤记录',
     remoteLine(remote),
   ].join('\n');

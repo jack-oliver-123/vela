@@ -59,3 +59,17 @@ TBD - created by archiving change v0-1-1002-web-closure. Update Purpose after ar
 
 - **WHEN** 验收超时或被停止，终止后进程在宽限内仍未退出
 - **THEN** 系统强制终止并有界等待，仍未退出时放弃等待并在日志中说明，停止操作返回
+
+### Requirement: 验收状态展示与 core 对齐，不假绿
+
+界面与交付摘要 SHALL 识别 core 的全部验收状态（running/passed/failed/skipped/timeout/cancelled）；只有 passed SHALL 显示为成功（绿色），timeout MUST 显示为失败类，cancelled/skipped/未知状态 MUST NOT 显示为成功。交付摘要 MUST 单独计数 timeout 与 cancelled，不得并入「其他」掩盖。
+
+#### Scenario: 超时步骤不显示绿勾
+
+- **WHEN** 验收步骤状态为 timeout 且无退出码
+- **THEN** 聊天验收行显示超时且为失败类样式，交付摘要单独计入超时项
+
+#### Scenario: 取消步骤不计入其他
+
+- **WHEN** 最近一次验收含 cancelled 步骤
+- **THEN** 交付摘要单独计入已取消项，验收行不显示成功
