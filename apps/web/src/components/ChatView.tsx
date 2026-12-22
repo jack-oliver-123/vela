@@ -6,6 +6,7 @@ import {
   Archive,
   CheckCircle2,
   ChevronRight,
+  Circle,
   CircleStop,
   GitBranch,
   Loader2,
@@ -23,6 +24,7 @@ import { Textarea } from './ui/input';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
 import type { HandoffPlacement } from '../lib/sessionHandoff';
+import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 
 interface ChatViewProps {
   task: Task;
@@ -63,7 +65,8 @@ interface ChatViewProps {
 }
 
 function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
-  const failed = row.status === 'failed' || (row.exit !== null && row.exit !== 0);
+  const tone = verifyStatusTone(row.status, row.exit);
+  const failed = tone === 'danger';
   return (
     <div
       className={cn(
@@ -74,14 +77,17 @@ function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> })
       )}
     >
       <div className="flex items-center gap-2">
-        {row.status === 'running' ? (
+        {tone === 'running' ? (
           <Loader2 size={13} className="animate-spin text-info" />
-        ) : failed ? (
+        ) : tone === 'danger' ? (
           <XCircle size={13} className="text-danger" />
-        ) : (
+        ) : tone === 'success' ? (
           <CheckCircle2 size={13} className="text-success" />
+        ) : (
+          <Circle size={13} className="text-muted-foreground" />
         )}
         <span className="font-medium text-foreground">{row.name}</span>
+        <Badge variant="outline">{verifyStatusLabel(row.status)}</Badge>
         <span className="text-muted-foreground">{row.tier}</span>
         {row.hook && <Badge variant="outline">hook</Badge>}
         {row.optional && <Badge variant="outline">可选</Badge>}

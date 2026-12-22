@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 import { LatestReviewRequest } from '../lib/review-diff';
 import type { EvidenceEntry } from '../lib/types';
 import { verifyRuns, type VerifyRow } from '../lib/verify-history';
+import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 
@@ -33,18 +34,6 @@ export function VerifyHistory({ taskId, rows, selected, onSelect }: VerifyHistor
       <VerifyRun key={active.id} taskId={taskId} rows={active.steps} />
     </>
   );
-}
-
-function verifyStatus(status: string) {
-  switch (status) {
-    case 'running': return '进行中';
-    case 'failed': return '失败';
-    case 'timeout': return '超时';
-    case 'passed': return '通过';
-    case 'skipped': return '已跳过';
-    case 'cancelled': return '已取消';
-    default: return '状态未知';
-  }
 }
 
 function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
@@ -109,17 +98,17 @@ function VerifyRun({ taskId, rows }: { taskId: string; rows: VerifyRow[] }) {
           className="mb-2 rounded-[var(--radius-md)] border border-border bg-card p-2.5 text-xs"
         >
           <div className="flex items-center gap-1.5">
-            {row.status === 'running' ? (
+            {verifyStatusTone(row.status, row.exit) === 'running' ? (
               <RefreshCw aria-hidden size={12} className="animate-spin text-info" />
-            ) : row.status === 'failed' || row.status === 'timeout' ? (
+            ) : verifyStatusTone(row.status, row.exit) === 'danger' ? (
               <XCircle aria-hidden size={12} className="text-danger" />
-            ) : row.status === 'passed' ? (
+            ) : verifyStatusTone(row.status, row.exit) === 'success' ? (
               <CheckCircle2 aria-hidden size={12} className="text-success" />
             ) : (
               <Circle aria-hidden size={12} className="text-muted-foreground" />
             )}
             <span className="font-medium">{row.name}</span>
-            <Badge variant="outline">{verifyStatus(row.status)}</Badge>
+            <Badge variant="outline">{verifyStatusLabel(row.status)}</Badge>
             <span className="ml-auto text-muted-foreground">
               {row.duration ? `${(row.duration / 1000).toFixed(1)}s` : ''}
             </span>
