@@ -58,3 +58,17 @@ TBD - created by archiving change v0-1-1003-native-desktop. Update Purpose after
 
 - **WHEN** 停止任务时 MCP 进程忽略终止信号
 - **THEN** 宽限后强杀并有界等待，停止流程与 `workspace_lock` 不被无限期占用
+
+### Requirement: 子进程环境默认清除加白名单
+
+核心拉起的第三方子进程（ACP 适配器、MCP 服务器、模型命令、验收/钩子脚本、git/gh、终端 shell 与 doctor 登录态检查）SHALL NOT 继承桌面/核心进程的全部环境变量：启动前 SHALL 清除继承环境，只透传白名单内的操作系统基础变量（PATH、SystemRoot、HOME/USERPROFILE、APPDATA、TEMP、locale、代理与工具链家目录等路径类变量）。API key、token 等凭据变量与 `GIT_SSH_COMMAND`、`GIT_ASKPASS`、`GIT_CONFIG_*` 等执行面变量 MUST NOT 进入子进程。调用方为子进程显式设置的环境变量（任务环境、ACP/MCP 配置、Vela 自设的 GIT_* 值）SHALL 照常生效；工具落盘保存的登录态（git 凭据管理器、gh/glab 配置目录）不受影响，仅经环境变量传递的 token 不再流动。
+
+#### Scenario: 桌面环境含凭据时拉起适配器
+
+- **WHEN** 桌面进程环境含 API key/token 且核心拉起 ACP/MCP/验收/终端子进程
+- **THEN** 子进程环境不含这些凭据，只含白名单变量与调用方显式设置的值
+
+#### Scenario: 继承环境含 Git 执行面变量
+
+- **WHEN** 桌面进程环境含 `GIT_SSH_COMMAND` 或 `GIT_CONFIG_COUNT` 等变量且核心运行 git
+- **THEN** git 子进程不带这些变量，仓库与环境都不能借此指定 git 执行的命令

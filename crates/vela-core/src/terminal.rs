@@ -38,6 +38,9 @@ impl Terminal {
             workspace::Config::default()
         };
         let mut command = Command::new(workspace::helper()?);
+        // The terminal shell must not inherit desktop credentials; only
+        // the whitelist plus the explicit task environment below pass.
+        workspace::sanitize_child_env(&mut command);
         command
             .args([
                 "terminal",
@@ -241,7 +244,9 @@ fn drain(mut pipe: impl Read) {
 }
 
 pub fn process_alive(pid: u32) -> bool {
-    let output = Command::new("tasklist")
+    let mut command = Command::new("tasklist");
+    workspace::sanitize_child_env(&mut command);
+    let output = command
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .creation_flags(0x08000000)
         .output();

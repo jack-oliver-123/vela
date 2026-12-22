@@ -83,16 +83,29 @@ impl Process {
                     .env("UV_TOOL_DIR", home.join("uv-tools"))
                     .env("UV_PYTHON_DOWNLOADS", "never")
                     .env("UV_NO_PROGRESS", "1");
-                if std::env::var_os("UV_CACHE_DIR").is_none() {
-                    command.env("UV_CACHE_DIR", home.join("uv-cache"));
+                // job() cleared the inherited environment, so a configured
+                // cache location must be passed explicitly or replaced
+                // with the Vela-local default.
+                match std::env::var_os("UV_CACHE_DIR") {
+                    Some(cache) => {
+                        command.env("UV_CACHE_DIR", cache);
+                    }
+                    None => {
+                        command.env("UV_CACHE_DIR", home.join("uv-cache"));
+                    }
                 }
             } else {
-                if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none() {
-                    if let Some(cache) = std::env::var_os("LOCALAPPDATA") {
-                        command.env(
-                            "PLAYWRIGHT_BROWSERS_PATH",
-                            Path::new(&cache).join("ms-playwright"),
-                        );
+                match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+                    Some(browsers) => {
+                        command.env("PLAYWRIGHT_BROWSERS_PATH", browsers);
+                    }
+                    None => {
+                        if let Some(cache) = std::env::var_os("LOCALAPPDATA") {
+                            command.env(
+                                "PLAYWRIGHT_BROWSERS_PATH",
+                                Path::new(&cache).join("ms-playwright"),
+                            );
+                        }
                     }
                 }
                 command

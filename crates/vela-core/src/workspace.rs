@@ -446,6 +446,121 @@ pub fn helper() -> Result<PathBuf> {
     bail!("缺少同目录的 vela-native.exe，禁止在没有 Job Object 时运行")
 }
 
+/// Environment variables a child process may inherit from the desktop/core
+/// process. Everything else — API keys, tokens, `GIT_SSH_COMMAND`,
+/// `GIT_CONFIG_*` and other execution-surface variables that happen to sit
+/// in the parent environment — is dropped, so third-party adapters, MCP
+/// servers, verify scripts, git/gh and the terminal shell never receive
+/// desktop credentials by inheritance. Callers still pass the variables a
+/// child legitimately needs explicitly via `.env()`/`.envs()` (task
+/// environment, ACP/MCP profile values, `GIT_*` values Vela sets itself);
+/// those are applied after the clear and keep working. Auth that tools
+/// store on disk (git credential manager, gh/glab config under
+/// HOME/APPDATA) is unaffected; only env-carried tokens stop flowing.
+const CHILD_ENV_WHITELIST: &[&str] = &[
+    // Executable lookup and OS basics.
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "NUMBER_OF_PROCESSORS",
+    // Windows shell basics: cmd/PowerShell and .NET tools fail to start
+    // or load modules without these path-like variables.
+    "SystemDrive",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "DriverData",
+    "PSModulePath",
+    // Home/profile locations tools read their own config and stored
+    // credentials from.
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    // Boolean only: lets the user (and test fixtures) switch off the
+    // system gitconfig. Unlike GIT_CONFIG_GLOBAL/SYSTEM it names no file
+    // and cannot pick a command, so it is not an execution surface.
+    "GIT_CONFIG_NOSYSTEM",
+    // Identity and temp locations.
+    "USERNAME",
+    "USER",
+    "LOGNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    // Locale and terminal basics (LC_* is matched by prefix below).
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "SHELL",
+    // Display/session basics for tools that open a browser or agent.
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "SSH_AUTH_SOCK",
+    // Network egress configuration. Proxy variables may embed proxy
+    // credentials, but they are the configuration subprocesses need to
+    // reach the network at all; dropping them would break git/gh/adapter
+    // traffic behind a proxy.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    // Toolchain homes (paths only) so verify/build steps find the same
+    // toolchains the user configured.
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "JAVA_HOME",
+    "DOTNET_ROOT",
+    "GOPATH",
+];
+
+fn child_env_allowed(name: &str) -> bool {
+    // Windows environment names are case-insensitive, and proxy variables
+    // are conventionally lowercase on Unix; compare case-insensitively.
+    name.to_ascii_uppercase().starts_with("LC_")
+        || CHILD_ENV_WHITELIST
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+/// Clear the inherited environment of `command`, keeping only the
+/// whitelist above. Explicit `.env()` values set by the caller before or
+/// after this call are preserved by `Command` semantics only when set
+/// after the clear, so call this first and layer explicit values on top.
+pub(crate) fn sanitize_child_env(command: &mut Command) {
+    let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(name, _)| name.to_str().is_some_and(child_env_allowed))
+        .collect();
+    command.env_clear();
+    command.envs(kept);
+}
+
 pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
     #[cfg(windows)]
     let mut child = Command::new(helper()?);
@@ -458,6 +573,7 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
         command.arg("--job");
         command
     };
+    sanitize_child_env(&mut child);
     child
         .arg(mode)
         .arg(std::process::id().to_string())
@@ -680,11 +796,35 @@ fn git_raw(
     neutralizers: &[String],
 ) -> Result<String> {
     let mut child = job(path, "run")?;
+    // job() already cleared the inherited environment; remove these again
+    // explicitly so the git execution surface stays closed even if the
+    // whitelist grows: no inherited GIT_SSH_COMMAND/GIT_ASKPASS/
+    // GIT_CONFIG_*/GIT_EXTERNAL_DIFF may pick commands git runs.
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
         "GIT_INDEX_FILE",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_ASKPASS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_TEMPLATE_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_CURL",
     ] {
         child.env_remove(key);
     }
@@ -1304,6 +1444,61 @@ mod review_diff_tests {
         assert!(error.contains("server.pem"), "{error}");
         assert!(!error.contains("key-material"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn child_env_whitelist_drops_credentials_and_git_execution_surface() {
+        for allowed in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "SystemRoot",
+            "TEMP",
+            "LANG",
+            "LC_ALL",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(child_env_allowed(allowed), "{allowed} should pass");
+        }
+        for dropped in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_EXTERNAL_DIFF",
+            "VELA_TASK_BUDGET_USD",
+            "PYTHONPATH",
+            "NODE_OPTIONS",
+            "LD_PRELOAD",
+        ] {
+            assert!(!child_env_allowed(dropped), "{dropped} must be dropped");
+        }
+    }
+
+    #[test]
+    fn sanitize_child_env_keeps_only_whitelist_and_explicit_values() {
+        let mut command = Command::new("vela-env-probe");
+        sanitize_child_env(&mut command);
+        for (name, value) in command.get_envs() {
+            assert!(value.is_some(), "cleared entries must not linger");
+            let name = name.to_str().expect("whitelist names are UTF-8");
+            assert!(child_env_allowed(name), "{name} leaked to child env");
+        }
+        // Explicit caller values layered after the clear still apply.
+        command.env("VELA_TASK_ID", "task-1");
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == "VELA_TASK_ID" && value.is_some()));
     }
 
     #[test]

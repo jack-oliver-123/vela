@@ -72,7 +72,14 @@ impl Control {
             !self.cancelled.load(std::sync::atomic::Ordering::Acquire),
             "模型已取消"
         );
-        let mut child = crate::workspace::job_exec(cwd, &config.command, &config.args)?
+        let mut command = crate::workspace::job_exec(cwd, &config.command, &config.args)?;
+        // Test fixture only: the capture path is read by the fixture model
+        // process, and job() no longer inherits it from the parent env.
+        #[cfg(any(debug_assertions, test, feature = "test-fixture"))]
+        if let Some(capture) = std::env::var_os("VELA_KERNEL_FIXTURE_CAPTURE") {
+            command.env("VELA_KERNEL_FIXTURE_CAPTURE", capture);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
