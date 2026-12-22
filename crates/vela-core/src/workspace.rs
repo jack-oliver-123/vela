@@ -1155,7 +1155,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
             .collect();
-        let tree = checked_restore_tree(reference, &run)?;
+        let tree = checked_restore_tree(reference, run)?;
         run(&["read-tree", &tree])?;
         set_protected_index_entries(&run, &current_protected)?;
         let effective = run(&["write-tree"])?;
