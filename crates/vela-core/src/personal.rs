@@ -278,8 +278,7 @@ fn parse_rates(raw: Option<&str>) -> Result<Option<[f64; 3]>> {
 }
 
 pub(super) fn cost(usage: &TurnBudget) -> Result<Option<f64>> {
-    let rates = env::var_os("VELA_USD_PER_MILLION")
-        .map(|raw| raw.to_string_lossy().into_owned());
+    let rates = env::var_os("VELA_USD_PER_MILLION").map(|raw| raw.to_string_lossy().into_owned());
     let Some(rates) = parse_rates(rates.as_deref())? else {
         return Ok(None);
     };
@@ -295,10 +294,8 @@ pub(super) fn cost(usage: &TurnBudget) -> Result<Option<f64>> {
 }
 
 pub(super) fn check_budget(db: &Connection, task: &str) -> Result<()> {
-    let limit = env::var_os("VELA_TASK_BUDGET_USD")
-        .map(|raw| raw.to_string_lossy().into_owned());
-    let rates = env::var_os("VELA_USD_PER_MILLION")
-        .map(|raw| raw.to_string_lossy().into_owned());
+    let limit = env::var_os("VELA_TASK_BUDGET_USD").map(|raw| raw.to_string_lossy().into_owned());
+    let rates = env::var_os("VELA_USD_PER_MILLION").map(|raw| raw.to_string_lossy().into_owned());
     check_budget_with(db, task, limit.as_deref(), rates.as_deref())
 }
 
