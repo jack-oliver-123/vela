@@ -1,18 +1,19 @@
 # tool-system Specification
 
 ## Purpose
-工具注册表、分级标记、内置命令框架与工具结果可观测性：声明与分发经单一注册表与探针测试对齐，命令集中登记并给出明确空态，工具结果带截断与耗时分位数。工具门禁由 builtin-kernel-tools 与 approval-policy 约束。
+内核在同一注册条目中声明工具、标记权限并绑定执行函数。内置命令集中登记并给出明确空态，工具结果带截断标记与耗时分位数。工具门禁由 builtin-kernel-tools 与 approval-policy 约束。
 
 ## Requirements
 
-### Requirement: 工具注册表（声明与 handler 组路由）
+### Requirement: 工具注册表（声明与实现绑定）
 
-自研内核 SHALL 以单一注册表作为全部内置工具声明与 handler 组路由的唯一登记处：每个工具的声明（`name`、description、inputSchema、`risk`、`scope`）与其 handler 组路由 MUST 在注册表同一条目登记；模型可见的工具清单（`tools()` / `tools_for()`）MUST 从该注册表派生，`Turn::tool` MUST 先按注册表路由到 handler 组。handler 组内部逐工具的 `match` 臂本版保留——本要求不宣称单一入口分发，也不要求消除组内按名分发；新增工具 MUST 增加注册表条目并在所属 handler 组内补对应 `match` 臂。声明与分发不漂移的保证 MUST 由遍历注册表的探针测试提供：逐条目探活其分发路径，任一条目声明了却分发不到（例如忘加组内 `match` 臂）时测试 MUST 失败，MUST NOT 只靠名称集合比对或运行时才报错。重名注册 MUST 响亮失败（报错或测试期断言），MUST NOT 静默覆盖、自动加前缀或后写者胜。未注册的工具名 MUST NOT 出现在模型清单中，被调用时 MUST 返回未知工具错误且无副作用。
+自研内核 SHALL 以单一注册表登记全部内置工具。每个条目 MUST 将工具声明（`name`、description、inputSchema）与可执行的处理函数绑定，并从该绑定派生 `risk`、`scope` 和 handler 分组。模型可见的工具清单（`tools()` / `tools_for()`）MUST 从该注册表派生。`Turn::tool` MUST 使用查到的条目执行权限校验并调用其处理函数，MUST NOT 在组内再次按名称分发。重名注册 MUST 报错或触发测试断言，MUST NOT 静默覆盖、自动加前缀或后写者胜。未注册的工具名 MUST NOT 出现在模型清单中，被调用时 MUST 返回未知工具错误且无副作用。
 
-#### Scenario: 声明与分发经探针测试一致
+#### Scenario: 声明与实现同时注册
 
-- **WHEN** 探针测试枚举注册表全部条目、与模型可见工具清单逐一比对，并逐条目探活其 handler 组路由与组内分发
-- **THEN** 两者名称集合完全相同，每个条目都有 name、description、inputSchema、`risk` 与 `scope`，且每个已声明工具都能被分发到其处理逻辑，无「声明了调不动」或「能调没声明」的条目；故意漏加任一工具的组内 `match` 臂时该探针测试失败
+- **WHEN** 在已有 handler 组中新增工具
+- **THEN** 一个条目即可提供模型声明、策略标记和可执行实现，缺少处理函数的条目无法通过编译
+- **AND** 测试逐一比对可用条目与模型可见声明，并验证权限标记与绑定不一致时拒绝执行
 
 #### Scenario: 重名注册被拒绝
 
@@ -29,7 +30,7 @@
 - **WHEN** 仓库未受信任，或受信任但未启用任何 MCP 服务器
 - **THEN** 模型清单不含 `mcp_call`
 - **AND WHEN** 仓库受信任且启用了至少一个 MCP 服务器
-- **THEN** `mcp_call` 经同一注册表条目出现（声明与 handler 组路由同条目），其 Schema 的服务器枚举为已启用服务器的确定性排序列表
+- **THEN** `mcp_call` 经同一注册表条目出现（声明与实现绑定在同一条目），其 Schema 的服务器枚举为已启用服务器的确定性排序列表
 
 ### Requirement: 工具分级标记 risk 与 scope
 
@@ -148,7 +149,7 @@
 
 ### Requirement: vela_* 纳入注册表与 vela_create 不限量可观测
 
-6 个 `vela_*` 工具 SHALL 全部经注册表声明与 handler 组路由分发（组内 `match` 臂保留，探针测试防漂移），行为口径与 1007 轨道 I 一致（只读五件套的数据来源、分页与截断语义不变）。`vela_create` SHALL NOT 限制单 turn 建任务数量：它 MUST NOT 计入单 turn 有界工具调用上限，每次调用独立裁决、获准后执行（审批门禁见 `builtin-kernel-tools` 的建任务工具需求），MUST NOT 自动派发指令。其行为 MUST 可观测：每次调用写成对的 `tool.call` / `tool.result`（以 `callId` 对应），成功时 `tool.result` 状态为完成且结果含新建任务 ID（及仓库、引擎），调用次数可由事件流计数得出；失败时（如目标引擎未验证、槽位或端口耗尽）`tool.result` 状态为失败并含明确原因，MUST NOT 静默失败或部分创建后不留痕。
+6 个 `vela_*` 工具 SHALL 全部通过各自注册条目绑定的处理函数执行，行为口径与 1007 轨道 I 一致（只读五件套的数据来源、分页与截断语义不变）。`vela_create` SHALL NOT 限制单 turn 建任务数量：它 MUST NOT 计入单 turn 有界工具调用上限，每次调用独立裁决、获准后执行（审批门禁见 `builtin-kernel-tools` 的建任务工具需求），MUST NOT 自动派发指令。其行为 MUST 可观测：每次调用写成对的 `tool.call` / `tool.result`（以 `callId` 对应），成功时 `tool.result` 状态为完成且结果含新建任务 ID（及仓库、引擎），调用次数可由事件流计数得出；失败时（如目标引擎未验证、槽位或端口耗尽）`tool.result` 状态为失败并含明确原因，MUST NOT 静默失败或部分创建后不留痕。
 
 #### Scenario: 同一 turn 多次创建不受数量限制
 

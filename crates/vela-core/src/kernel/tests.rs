@@ -129,33 +129,6 @@ fn grants(core: &Core) -> Result<i64> {
 }
 
 #[test]
-fn catalog_exposes_only_workspace_and_task_tools() -> Result<()> {
-    let tools = tools();
-    let expected = [
-        "skill_read",
-        "memory_suggest",
-        "read_file",
-        "glob",
-        "grep",
-        "write_file",
-        "vela_tasks",
-        "vela_task",
-        "vela_events",
-        "vela_diff",
-        "vela_approvals",
-        "vela_create",
-    ];
-    assert_eq!(tools.len(), expected.len());
-    for name in expected {
-        let tool = tools.iter().find(|t| t.name == name).context(name)?;
-        assert!(!tool.description.is_empty());
-        assert_eq!(tool.schema["type"], "object");
-        assert!(tool.schema["properties"].is_object());
-    }
-    Ok(())
-}
-
-#[test]
 fn managed_tasks_have_optional_paths_and_no_automatic_prompt() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
@@ -348,19 +321,6 @@ fn successful_and_rejected_calls_have_paired_events() -> Result<()> {
             one(&events, "permission.decision")["decidedBy"],
             "operator_policy"
         );
-        Ok(())
-    })
-}
-
-#[test]
-fn approval_unknown_registry_combination_fails_closed() -> Result<()> {
-    with_turn(|turn| {
-        let mut entry = registry::lookup("read_file").copied().unwrap();
-        entry.risk = ToolRisk::Write;
-        let error = turn
-            .dispatch(&entry, &json!({"path":"README.md"}), "bad", Duration::ZERO)
-            .unwrap_err();
-        assert_eq!(error.to_string(), "未定义工具权限：read_file");
         Ok(())
     })
 }

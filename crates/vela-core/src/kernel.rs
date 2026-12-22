@@ -129,8 +129,14 @@ pub(super) fn tools_for(core: &Core, repo: &crate::Repository) -> Result<Vec<Too
         let mut servers = core.trusted(&repo.id)?.mcp_servers;
         servers.sort();
         if !servers.is_empty() {
-            let entry = registry::lookup("mcp_call").context("mcp_call 未注册")?;
-            tools.push(entry.spec(Some(&servers)));
+            tools.extend(
+                registry::registry()
+                    .iter()
+                    .filter(|entry| {
+                        entry.availability == registry::ToolAvailability::TrustedMcpServers
+                    })
+                    .map(|entry| entry.spec(Some(&servers))),
+            );
         }
     }
     Ok(tools)
@@ -296,161 +302,8 @@ pub(crate) fn protected(name: &str) -> bool {
         || name.ends_with(".pem")
 }
 
-/// Inner dispatch arms of the `File` handler group. `run_tool` matches
-/// exhaustively on this, so a variant without a body arm does not
-/// compile; a registry entry without a variant here fails the
-/// dispatch-coverage probe test in `registry`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileTool {
-    ReadFile,
-    Glob,
-    Grep,
-}
-
-fn file_tool(name: &str) -> Option<FileTool> {
-    match name {
-        "read_file" => Some(FileTool::ReadFile),
-        "glob" => Some(FileTool::Glob),
-        "grep" => Some(FileTool::Grep),
-        _ => None,
-    }
-}
-
-/// Inner dispatch arms of the `Vela` handler group; same contract as
-/// [`FileTool`], for `Turn::vela_tool`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VelaTool {
-    Tasks,
-    Task,
-    Events,
-    Diff,
-    Approvals,
-    Create,
-}
-
-fn vela_tool_kind(name: &str) -> Option<VelaTool> {
-    match name {
-        "vela_tasks" => Some(VelaTool::Tasks),
-        "vela_task" => Some(VelaTool::Task),
-        "vela_events" => Some(VelaTool::Events),
-        "vela_diff" => Some(VelaTool::Diff),
-        "vela_approvals" => Some(VelaTool::Approvals),
-        "vela_create" => Some(VelaTool::Create),
-        _ => None,
-    }
-}
-
-/// Side-effect-free dispatch probe: resolves `name` through the
-/// registry to its handler group and checks that an inner dispatch arm
-/// exists for it. `Write` / `Mcp` bodies implement exactly one tool
-/// each, so only that tool's name probes true; any other name routed
-/// there would be misrouted and must fail the probe instead.
-/// `Turn::tool` gates on this, so the probe cannot drift from real
-/// dispatch, and the registry test iterates it over every entry.
-fn dispatch_probe(name: &str) -> bool {
-    match registry::lookup(name).map(|entry| entry.handler) {
-        Some(registry::ToolHandler::File) => file_tool(name).is_some(),
-        Some(registry::ToolHandler::Vela) => vela_tool_kind(name).is_some(),
-        Some(registry::ToolHandler::Skill) => name == "skill_read",
-        Some(registry::ToolHandler::Memory) => name == "memory_suggest",
-        Some(registry::ToolHandler::Write) => name == "write_file",
-        Some(registry::ToolHandler::Mcp) => name == "mcp_call",
-        None => false,
-    }
-}
-
-pub(super) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
-    match file_tool(name) {
-        Some(FileTool::ReadFile) => {
-            let path = args["path"].as_str().context("缺少 path")?;
-            let path = safe_read_path(root, path)?;
-            ensure!(path.metadata()?.len() <= 1_048_576, "文件过大");
-            let text = fs::read_to_string(path)?;
-            // Result-level truncation is reported by the tool itself;
-            // exactly 100_000 chars is complete, not truncated.
-            let truncated = text.chars().count() > 100_000;
-            Ok(json!({"text":text.chars().take(100_000).collect::<String>(),"truncated":truncated}))
-        }
-        Some(kind @ (FileTool::Glob | FileTool::Grep)) => {
-            let pattern = args["pattern"].as_str().unwrap_or_default();
-            let query = args["query"].as_str().unwrap_or_default();
-            ensure!(
-                if kind == FileTool::Glob {
-                    !pattern.is_empty() && !pattern.contains("..") && !pattern.starts_with('/')
-                } else {
-                    !query.is_empty()
-                },
-                "无效模式"
-            );
-            let mut files = Vec::new();
-            let mut matches = Vec::new();
-            // Set when grep stops scanning a file at the 2000-line limit
-            // before EOF: further matches are possible, so the result
-            // lost content. Exactly 2000 lines is scanned in full.
-            let mut scan_truncated = false;
-            let mut stack = vec![root.to_path_buf()];
-            while let Some(dir) = stack.pop() {
-                for entry in fs::read_dir(dir)? {
-                    let entry = entry?;
-                    let filename = entry.file_name().to_string_lossy().to_string();
-                    let path = entry.path();
-                    let metadata = entry.metadata()?;
-                    if hidden_from_model(&filename) || crate::workspace::linked(&metadata) {
-                        continue;
-                    }
-                    if metadata.is_dir() {
-                        if filename != "target" && filename != "node_modules" {
-                            stack.push(path);
-                        }
-                    } else if kind == FileTool::Glob {
-                        if simple_match(pattern, &filename) {
-                            files.push(path.strip_prefix(root)?.to_string_lossy().to_string());
-                        }
-                    } else if metadata.len() <= 1_048_576 {
-                        let Ok(text) = String::from_utf8(fs::read(&path)?) else {
-                            continue;
-                        };
-                        let mut hits = 0;
-                        for (index, line) in text.lines().enumerate() {
-                            if index >= 2000 {
-                                scan_truncated = true;
-                                break;
-                            }
-                            if line.contains(query) {
-                                hits += 1;
-                            }
-                        }
-                        if hits > 0 {
-                            matches.push(json!({"path":path.strip_prefix(root)?.to_string_lossy(),"hits":hits}));
-                        }
-                    }
-                }
-            }
-            // Result-level truncation is reported by the tool itself;
-            // exactly 1000 entries is complete, not truncated.
-            if kind == FileTool::Glob {
-                files.sort();
-                let truncated = files.len() > 1000;
-                files.truncate(1000);
-                Ok(json!({"files":files,"truncated":truncated}))
-            } else {
-                matches.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
-                let truncated = scan_truncated || matches.len() > 1000;
-                matches.truncate(1000);
-                Ok(json!({"matches":matches,"truncated":truncated}))
-            }
-        }
-        None => bail!("未知内置工具：{name}"),
-    }
-}
-
-fn simple_match(pattern: &str, name: &str) -> bool {
-    let Some((prefix, suffix)) = pattern.split_once('*') else {
-        return pattern == name;
-    };
-    name.strip_prefix(prefix)
-        .is_some_and(|tail| tail.ends_with(suffix))
-}
+#[cfg(test)]
+pub(super) use registry::run_tool;
 
 pub struct KernelWork {
     text: String,
@@ -1320,19 +1173,11 @@ impl Turn<'_> {
             core.active_turn(self.task).as_deref() == Some(self.turn),
             "工具轮次已结束"
         );
-        let args_preview = if name == "skill_read" {
-            args["name"]
-                .as_str()
-                .filter(|name| crate::skills::valid_name(name))
-                .map_or(Value::Null, |name| json!(name))
-        } else if name == "memory_suggest" {
-            Value::Null
-        } else {
-            match name {
-                "vela_create" => args["title"].clone(),
-                _ if name.starts_with("vela_") => args["task"].clone(),
-                _ => args["path"].clone(),
-            }
+        let tool = registry::lookup(name);
+        let args_preview = match tool {
+            Some(entry) => entry.args_preview(args),
+            None if name.starts_with("vela_") => args["task"].clone(),
+            None => args["path"].clone(),
         };
         core.event(
             self.task,
@@ -1348,11 +1193,9 @@ impl Turn<'_> {
             ensure!(entry.kernel_tool.is_none(), "已有工具调用在执行");
             entry.kernel_tool = Some((call.clone(), started));
         }
-        let result = (|| {
-            ensure!(dispatch_probe(name), "未知内置工具：{name}");
-            let entry = registry::lookup(name).context("工具未注册")?;
-            self.dispatch(entry, args, &call, timeout)
-        })();
+        let result = tool
+            .with_context(|| format!("未知内置工具：{name}"))
+            .and_then(|entry| entry.dispatch(self, args, &call, timeout));
         // A pending call is settled by the cancellation transaction, including
         // when the wait itself failed before it could resolve the request.
         let mut active = core.active()?;
@@ -1378,14 +1221,16 @@ impl Turn<'_> {
         // lost content); `previewTruncated` covers only the event's
         // `outputPreview` being cut. See kernel::observability.
         let (preview, preview_truncated, truncated) =
-            if matches!(name, "skill_read" | "memory_suggest") {
+            if let Some(handler @ (ToolHandler::Skill | ToolHandler::Memory)) =
+                tool.map(|entry| entry.handler)
+            {
                 match &result {
                     Ok(value) => {
                         let bytes = value.get("text").and_then(Value::as_str).map_or_else(
                             || value.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                             |text| text.len() as u64,
                         );
-                        let state = if name == "memory_suggest" {
+                        let state = if handler == ToolHandler::Memory {
                             "pending"
                         } else {
                             "completed"
@@ -1411,315 +1256,6 @@ impl Turn<'_> {
             };
         core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
         result
-    }
-
-    fn dispatch(
-        &self,
-        entry: &ToolEntry,
-        args: &Value,
-        call: &str,
-        timeout: Duration,
-    ) -> Result<Value> {
-        use ToolHandler as Handler;
-        let name = entry.name;
-        match (entry.risk, entry.scope, entry.handler) {
-            (ToolRisk::Read, ToolScope::Workspace, Handler::File) => run_tool(self.cwd, name, args),
-            (ToolRisk::Read, ToolScope::Vela, Handler::Skill) => {
-                self.skill_read(args, call, timeout)
-            }
-            (ToolRisk::Write, ToolScope::Vela, Handler::Memory) => {
-                self.memory_suggest_tool(args, call, timeout)
-            }
-            (ToolRisk::Write, ToolScope::Workspace, Handler::Write) => {
-                let path = args["path"]
-                    .as_str()
-                    .context("缺少 path")?
-                    .replace('\\', "/");
-                let content = args["content"].as_str().context("缺少 content")?;
-                safe_path(self.cwd, &path)?;
-                let sensitive = sensitive_write_path(&path);
-                self.approve_detailed(
-                    call,
-                    &format!("kernel:write_file:{path}"),
-                    timeout,
-                    Some(crate::content_approval_detail(
-                        "write_file",
-                        content,
-                        sensitive,
-                    )),
-                    !sensitive,
-                )?;
-                self.write(&path, content)
-            }
-            (ToolRisk::Write, ToolScope::External, Handler::Mcp) => self.core.mcp_call(
-                self.task,
-                args["server"].as_str().context("缺少 MCP 服务")?,
-                args["tool"].as_str().context("缺少 MCP 工具")?,
-                &args["arguments"],
-            ),
-            (risk, ToolScope::Vela, Handler::Vela) => {
-                let kind = vela_tool_kind(name).context("未知内置工具")?;
-                ensure!(
-                    matches!(
-                        (risk, kind),
-                        (ToolRisk::Write, VelaTool::Create)
-                            | (
-                                ToolRisk::Read,
-                                VelaTool::Tasks
-                                    | VelaTool::Task
-                                    | VelaTool::Events
-                                    | VelaTool::Diff
-                                    | VelaTool::Approvals
-                            )
-                    ),
-                    "未定义工具权限：{name}"
-                );
-                ensure!(args.is_object(), "工具参数必须为 JSON 对象");
-                if kind == VelaTool::Create {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Create<'a> {
-                        title: &'a str,
-                        repo: Option<&'a str>,
-                        engine: Option<&'a str>,
-                    }
-                    let request = Create::deserialize(args)?;
-                    ensure!(!request.title.trim().is_empty(), "任务标题不能为空");
-                    let default_repo;
-                    let repo = match request.repo {
-                        Some(repo) => repo,
-                        None => {
-                            default_repo = self.core.task(self.task)?.repo;
-                            &default_repo
-                        }
-                    };
-                    let engine = request.engine.unwrap_or(ENGINE_ID);
-                    let key = serde_json::to_string(&[repo, engine, request.title])?;
-                    self.approve(call, &format!("kernel:vela_create:{key}"), timeout)?;
-                    self.create(repo, engine, request.title)
-                } else {
-                    self.vela_tool(kind, name, args, call, timeout)
-                }
-            }
-            _ => bail!("未定义工具权限：{name}"),
-        }
-    }
-
-    fn policy_approval(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
-        let policy = {
-            let db = self.core.db()?;
-            crate::matching_policy(&db, target)?
-        };
-        if policy.is_some_and(|(_, decision, _)| matches!(decision.as_str(), "Ask" | "Deny")) {
-            self.approve(call, target, timeout)?;
-        }
-        Ok(())
-    }
-
-    fn skill_read(&self, args: &Value, call: &str, timeout: Duration) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Input {
-            name: String,
-            path: Option<String>,
-        }
-        let input: Input = serde_json::from_value(args.clone()).context("技能读取参数无效")?;
-        ensure!(crate::skills::valid_name(&input.name), "技能名称无效");
-        let core = self.core;
-        let already = core.activated_digest(self.task, self.turn, &input.name)?;
-        if input.path.is_none() && already.is_none() {
-            let status = core
-                .skills(Some(self.task))?
-                .into_iter()
-                .find(|item| item.name == input.name)
-                .context("技能不存在")?;
-            ensure!(
-                !status.disable_model_invocation,
-                "技能仅支持显式调用：{}",
-                input.name
-            );
-            ensure!(
-                core.skill_was_disclosed(self.task, self.turn, &input.name)?,
-                "技能未在本轮目录中披露：{}",
-                input.name
-            );
-            ensure!(
-                status.valid,
-                "技能无效：{}",
-                status.reason.unwrap_or_default()
-            );
-            ensure!(
-                status.trusted,
-                "技能未信任：{}",
-                status.reason.unwrap_or_default()
-            );
-            ensure!(
-                status.enabled,
-                "技能已禁用：{}",
-                status.reason.unwrap_or_default()
-            );
-            ensure!(!status.external_only, "技能仅供外部安装：{}", input.name);
-        }
-        if input.path.is_some() {
-            ensure!(already.is_some(), "技能未在本轮激活：{}", input.name);
-        }
-        core.set_pending_skill(self.task, self.turn, Some(input.name.clone()))?;
-        let result = (|| {
-            let target = format!(
-                "kernel:skill_read:{}",
-                serde_json::to_string(&json!([input.name, input.path]))?
-            );
-            self.policy_approval(call, &target, timeout)?;
-            ensure!(
-                core.active_turn(self.task).as_deref() == Some(self.turn),
-                "工具轮次已结束"
-            );
-            core.check_turn_skills(self.task, self.turn, true)?;
-            if let Some(path) = input.path {
-                let digest = core
-                    .activated_digest(self.task, self.turn, &input.name)?
-                    .context("技能未在本轮激活")?;
-                return core.skill_content(self.task, &input.name, &digest, Some(&path));
-            }
-            if already.is_some() {
-                let digest = already.context("技能摘要缺失")?;
-                return core.skill_content(self.task, &input.name, &digest, None);
-            }
-            let (text, _) = core.activate_skill(self.task, self.turn, &input.name, "implicit")?;
-            Ok(json!({"text": text}))
-        })();
-        if let Ok(mut active) = core.active() {
-            if let Some(entry) = active
-                .get_mut(self.task)
-                .filter(|entry| entry.turn == self.turn)
-            {
-                entry.pending_skill = None;
-            }
-        }
-        result
-    }
-
-    fn memory_suggest_tool(&self, args: &Value, call: &str, timeout: Duration) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Input {
-            text: String,
-        }
-        let input: Input = serde_json::from_value(args.clone()).context("记忆建议参数无效")?;
-        let core = self.core;
-        ensure!(!input.text.trim().is_empty(), "记忆建议不能为空");
-        ensure!(input.text.len() <= 4096, "记忆建议不能超过 4096 字节");
-        ensure!(core.memory_enabled(self.task)?, "当前会话记忆已关闭");
-        ensure!(
-            core.memory_candidate(self.task, self.turn)?.is_none(),
-            "本轮已有记忆建议"
-        );
-        self.policy_approval(call, "kernel:memory_suggest", timeout)?;
-        ensure!(
-            core.active_turn(self.task).as_deref() == Some(self.turn),
-            "工具轮次已结束"
-        );
-        core.check_turn_skills(self.task, self.turn, true)?;
-        ensure!(core.memory_enabled(self.task)?, "当前会话记忆已关闭");
-        core.suggest_memory(self.task, self.turn, &input.text)?;
-        Ok(json!({"pending":true}))
-    }
-
-    fn vela_tool(
-        &self,
-        kind: VelaTool,
-        name: &str,
-        args: &Value,
-        call: &str,
-        timeout: Duration,
-    ) -> Result<Value> {
-        let core = self.core;
-        let task = || -> Result<&str> {
-            let id = args["task"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .context("缺少任务 ID")?;
-            if id != self.task {
-                self.approve(call, &format!("kernel:{name}:task:{id}"), timeout)?;
-            }
-            Ok(id)
-        };
-        match kind {
-            VelaTool::Tasks => {
-                let include_paths = match args.get("includePaths") {
-                    None => false,
-                    Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
-                };
-                let target = if include_paths {
-                    "kernel:vela_tasks:paths"
-                } else {
-                    "kernel:vela_tasks:summary"
-                };
-                self.approve(call, target, timeout)?;
-                let repos = core.repositories()?;
-                let mut tasks = Vec::new();
-                for entry in core.tasks()?.into_iter().filter(|entry| entry.managed) {
-                    let repo = repos
-                        .iter()
-                        .find(|repo| repo.id == entry.repo)
-                        .context("任务所属仓库不存在")?;
-                    let mut summary = json!({
-                        "id":entry.id, "title":entry.title, "state":entry.state,
-                        "repo":repo.id, "repoName":repo.name, "branch":entry.branch, "engine":entry.engine
-                    });
-                    if include_paths {
-                        summary["path"] = json!(entry.path);
-                    }
-                    tasks.push(summary);
-                }
-                Ok(json!({"tasks":tasks}))
-            }
-            VelaTool::Task => Ok(json!(core.task(task()?)?)),
-            VelaTool::Events => {
-                let cursor = match args.get("cursor") {
-                    None => 0,
-                    Some(value) => value
-                        .as_i64()
-                        .filter(|n| *n >= 0)
-                        .context("cursor 必须是非负整数")?,
-                };
-                let limit = match args.get("limit") {
-                    None => 200,
-                    Some(value) => value
-                        .as_u64()
-                        .context("limit 必须是非负整数")?
-                        .clamp(1, 500) as i64,
-                };
-                let id = task()?;
-                core.task(id)?;
-                let events = core.event_page(id, cursor, limit)?;
-                let next = events.last().map_or(cursor, |event| event.seq);
-                Ok(json!({"events":events, "nextCursor":next}))
-            }
-            VelaTool::Diff => {
-                const LIMIT: usize = 256 * 1024;
-                let mut diff = core.diff(task()?)?;
-                let truncated = diff.len() > LIMIT;
-                if truncated {
-                    diff.truncate(diff.floor_char_boundary(LIMIT));
-                }
-                Ok(json!({"diff":diff, "truncated":truncated}))
-            }
-            VelaTool::Approvals => {
-                let filter = if args.get("task").is_some() {
-                    Some(task()?)
-                } else {
-                    self.approve(call, "kernel:vela_approvals:all", timeout)?;
-                    None
-                };
-                let approvals: Vec<_> = crate::pending_requests(&*core.db()?, filter)?
-                    .into_iter()
-                    .map(|(task, data)| crate::approval_summary(&task, &data))
-                    .collect();
-                Ok(json!({"approvals":approvals}))
-            }
-            VelaTool::Create => bail!("未定义工具权限：{name}"),
-        }
     }
 
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
@@ -1782,35 +1318,6 @@ impl Turn<'_> {
             "工具轮次已结束"
         );
         Ok(())
-    }
-
-    fn create(&self, repo: &str, engine: &str, title: &str) -> Result<Value> {
-        let guard = self.core.workspace_lock()?;
-        ensure!(
-            self.core.active_turn(self.task).as_deref() == Some(self.turn),
-            "工具轮次已结束"
-        );
-        let id = self
-            .core
-            .create_with_engine_locked(&guard, repo, title, true, Some(engine))?;
-        Ok(json!({"task":id, "repo":repo, "engine":engine}))
-    }
-
-    fn write(&self, path: &str, content: &str) -> Result<Value> {
-        let _guard = self.core.workspace_lock()?;
-        ensure!(
-            self.core.active_turn(self.task).as_deref() == Some(self.turn),
-            "写入轮次已结束"
-        );
-        let current = self.core.task(self.task)?;
-        ensure!(current.path == self.cwd, "审批后任务目录已变化");
-        self.core.check_managed_task_directory(&current)?;
-        let target = safe_path(self.cwd, path)?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(target.parent().context("目标目录不存在")?)?;
-        std::io::Write::write_all(&mut temporary, content.as_bytes())?;
-        temporary.persist(&target)?;
-        Ok(json!({"path":path,"bytes":content.len()}))
     }
 }
 
