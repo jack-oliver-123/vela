@@ -31,7 +31,27 @@ test('navigates and filters actual worktree changes, including a spaced filename
 
 test('a quoted Git header cannot inherit the previous file name', () => {
   const { files } = groupReviewDiff('diff --git a/foo b/foo\ndiff --git "a/tab\\tfile" "b/tab\\tfile"');
-  expect(files.map((file) => file.path)).toEqual(['foo', 'tab\\tfile']);
+  // The quoted \t escape decodes to the real filename, tab included.
+  expect(files.map((file) => file.path)).toEqual(['foo', 'tab\tfile']);
+  expect(filterReviewFiles(files, 'tab\tfile')).toHaveLength(1);
+});
+
+test('hunk content starting with ++ or -- keeps its kind and line numbers', () => {
+  const { files } = groupReviewDiff([
+    'diff --git a/a.txt b/a.txt',
+    '--- a/a.txt',
+    '+++ b/a.txt',
+    '@@ -10,3 +20,3 @@',
+    '--- a/fake',
+    '+++ b/fake',
+    ' same',
+  ].join('\n'));
+  expect(files).toHaveLength(1);
+  expect(files[0].path).toBe('a.txt');
+  expect(files[0].lines.filter((line) => line.kind === '+' || line.kind === '-')
+    .map((line) => [line.kind, line.old, line.new]))
+    .toEqual([['-', 10, null], ['+', null, 20]]);
+  expect(files[0].lines.at(-1)).toMatchObject({ kind: ' ', old: 11, new: 21 });
 });
 
 test('only the latest live request can update the review', async () => {

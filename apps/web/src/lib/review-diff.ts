@@ -1,4 +1,4 @@
-import { parseDiff } from './transcript';
+import { decodeGitQuotedPath, parseDiff } from './transcript';
 
 type Line = ReturnType<typeof parseDiff>[number];
 
@@ -14,18 +14,15 @@ export function groupReviewDiff(diff: string) {
   let file: ReviewDiffFile | undefined;
   for (const line of lines) {
     if (line.kind === 'file') {
-      // Use the current header, not parser state left over from the previous file.
-      const header = line.text.slice('diff --git '.length);
-      const path = header.match(/ ("b\/.*")$/)?.[1]?.replace(/^"b\//, '').slice(0, -1)
-        ?? [...header.matchAll(/ b\//g)]
-          .map(({ index }) => [header.slice(2, index), header.slice(index + 3)] as const)
-          .find(([oldPath, newPath]) => oldPath === newPath)?.[1]
-        ?? header.match(/ b\/(.+)$/)?.[1]
-        ?? header;
+      // parseDiff already resolved this file's real path (decoding Git-quoted
+      // headers and refining from ---/+++/rename lines); fall back to the raw
+      // header only when it could not.
+      const path = line.path || line.text.slice('diff --git '.length);
       file = { id: files.length, path, lines: [] };
       files.push(file);
     } else if (file && line.kind === ' ' && line.text.startsWith('rename to ')) {
-      file.path = line.text.slice('rename to '.length);
+      const raw = line.text.slice('rename to '.length);
+      file.path = decodeGitQuotedPath(raw) ?? raw;
     }
     file?.lines.push(line);
   }
