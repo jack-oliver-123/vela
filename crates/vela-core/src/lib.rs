@@ -2920,8 +2920,9 @@ mod recovery_tests {
             "已结算 NEEDS_YOU 不得发中断消息或翻状态：{events:?}"
         );
         assert!(
-            events.iter().any(|event| event.kind == "prompt.cancelled"
-                && event.data["queueId"] == "q1"),
+            events
+                .iter()
+                .any(|event| event.kind == "prompt.cancelled" && event.data["queueId"] == "q1"),
             "未派出排队追问仍须结算：{events:?}"
         );
 
