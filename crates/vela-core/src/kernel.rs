@@ -309,11 +309,12 @@ fn strip_backup_suffixes(name: &str) -> &str {
             continue;
         }
         // 编号备份：`auth.json.1`、`credentials.json.2024`。
-        if let Some((stem, digits)) = name.rsplit_once('.')
-            && !stem.is_empty()
-            && !digits.is_empty()
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
-        {
+        let numbered = name.rsplit_once('.').filter(|(stem, digits)| {
+            !stem.is_empty()
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if let Some((stem, _)) = numbered {
             name = stem;
             continue;
         }
