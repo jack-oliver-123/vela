@@ -225,10 +225,12 @@ fn security_attributes(sddl: &[u16]) -> Result<(LocalMemory, SECURITY_ATTRIBUTES
 
 fn instance(name: &str, sddl: &[u16], first: bool) -> Result<NamedPipeServer> {
     let (_descriptor, mut attrs) = security_attributes(sddl)?;
-    Ok(ServerOptions::new()
-        .first_pipe_instance(first)
-        .reject_remote_clients(true)
-        .create_with_security_attributes_raw(name, std::ptr::from_mut(&mut attrs).cast())?)
+    Ok(unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(name, std::ptr::from_mut(&mut attrs).cast())?
+    })
 }
 
 /// 发布本次启动的管道随机成分：先删残留再以 CREATE_NEW + 用户 DACL 创建，
@@ -372,8 +374,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         // 先关句柄再删文件；只删自己发布的那份，不动后来实例的。
         drop(self.nonce_handle.take());
-        if fs::read_to_string(&self.nonce_file)
-            .is_ok_and(|contents| contents.trim() == self.nonce)
+        if fs::read_to_string(&self.nonce_file).is_ok_and(|contents| contents.trim() == self.nonce)
         {
             let _ = fs::remove_file(&self.nonce_file);
         }
