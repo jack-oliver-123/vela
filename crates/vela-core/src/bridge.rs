@@ -1,8 +1,4 @@
-use crate::{
-    workspace::CommitPreview, Core, Engine, Event, EvidenceEntry, IntegrationPreflight, McpServer,
-    MemorySave, MemoryStatus, Repository, SkillInstallPreview, SkillPreview, SkillStatus, Task,
-    VERSION,
-};
+use crate::{Core, VERSION};
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -19,24 +15,6 @@ const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
 /// Read budget for ordinary bridge calls.
 const CALL_TIMEOUT: Duration = Duration::from_secs(65);
-
-/// Per-operation read budget for a bridge call. The budget must cover the
-/// operation's own internal deadlines, otherwise a legitimate slow call is
-/// judged dead by the bridge first and the channel is lost with it:
-/// - `probe_engine`: ACP initialize/auth/session-new allow 10s each and the
-///   write probe another 90s (120s sequential worst case).
-/// - `probe_mcp`: MCP initialize allows 120s and tools/list another 30s
-///   (150s sequential worst case).
-///
-/// Both get a margin for process spawn and profile digest checks around the
-/// probe itself.
-fn call_timeout(method: &str) -> Duration {
-    match method {
-        "probe_engine" => Duration::from_secs(120 + 60),
-        "probe_mcp" => Duration::from_secs(150 + 60),
-        _ => CALL_TIMEOUT,
-    }
-}
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -106,10 +84,6 @@ pub struct Remote {
 }
 
 impl Remote {
-    fn call<T: serde::de::DeserializeOwned>(&self, method: &str, args: Value) -> Result<T> {
-        self.call_with_timeout(method, args, call_timeout(method))
-    }
-
     fn call_with_timeout<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -156,104 +130,144 @@ impl Remote {
     }
 }
 
-macro_rules! operations {
-    ($($method:ident ($($arg:ident: $input:ty => $owned:ty $(; $convert:ident)?),*) -> $output:ty;)*) => {
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BatchAction {
+    Read,
+    Start {
+        nodes: Vec<crate::task_graph::TaskGraphNode>,
+        parallel: usize,
+    },
+    Retry {
+        run: String,
+        revision: u64,
+        node: String,
+    },
+}
+
+impl Core {
+    fn batch_action(
+        self: &Arc<Self>,
+        action: BatchAction,
+    ) -> Result<Option<crate::verification_batch::VerificationBatch>> {
+        match action {
+            BatchAction::Read => self.verification_batch(),
+            BatchAction::Start { nodes, parallel } => {
+                self.run_verification_batch(nodes, parallel).map(Some)
+            }
+            BatchAction::Retry {
+                run,
+                revision,
+                node,
+            } => self
+                .retry_verification_batch(&run, revision, node)
+                .map(Some),
+        }
+    }
+}
+
+// WSL acknowledges verification once scheduled. Local callers wait for its result.
+fn schedule_verify(core: &Arc<Core>, task: String, tier: String) -> Result<()> {
+    core.task(&task)?;
+    let worker = core.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = crate::verify(worker.clone(), task.clone(), tier) {
+            if let Err(record) =
+                worker.event(&task, "verify.error", json!({"reason":error.to_string()}))
+            {
+                eprintln!("无法保存验收失败：{record}");
+            }
+        }
+    });
+    Ok(())
+}
+
+macro_rules! invoke_core {
+    (local verify, $core:ident, $method:ident, $task:expr, $tier:expr) => {
+        crate::verify($core.clone(), $task, $tier)
+    };
+    (server verify, $core:ident, $method:ident, $task:expr, $tier:expr) => {
+        schedule_verify($core, $task, $tier)
+    };
+    ($side:ident plain, $core:ident, $method:ident) => {
+        Ok::<_, anyhow::Error>($core.$method())
+    };
+    ($side:ident, $core:ident, $method:ident $(, $arg:expr)*) => {
+        $core.$method($($arg),*)
+    };
+}
+
+macro_rules! wire_name {
+    ($method:ident) => {
+        stringify!($method)
+    };
+    ($method:ident $alias:literal) => {
+        $alias
+    };
+}
+
+macro_rules! budget {
+    () => {
+        CALL_TIMEOUT
+    };
+    ($secs:literal) => {
+        Duration::from_secs($secs)
+    };
+}
+
+macro_rules! bridge_operations {
+    (remote { $($domain:ident {
+        $([$($cmd:ident)?] $method:ident ($($arg:ident: $input:ty => $owned:ty $(; $convert:ident)?),*) -> $output:ty
+            $(, mode $kind:ident)? $(, wire $alias:literal)? $(, timeout $secs:literal)?;)*
+    })* }
+    local { $($group:ident ($reason:literal $(, $platform:meta, $unsupported:literal)?) {
+        $([$command:ident] $local:ident ($($param:ident: $ty:ty => $transport:ty $(; $adapt:ident)?),*) -> $result:ty;)*
+    })* }) => {
         impl Endpoint {
-            $(pub fn $method(&self, $($arg: $input),*) -> Result<$output> {
+            $($(pub fn $method(&self, $($arg: $input),*) -> Result<$output> {
                 match self {
-                    Self::Local(core) => core.$method($($arg),*),
-                    Self::Wsl(remote) => remote.call(stringify!($method), json!(($($arg,)*))),
+                    Self::Local(core) => invoke_core!(local $($kind)?, core, $method $(, $arg)*),
+                    Self::Wsl(remote) => remote.call_with_timeout(
+                        wire_name!($method $($alias)?), json!(($($arg,)*)), budget!($($secs)?)
+                    ),
+                }
+            })*)*
+        }
+
+        $(
+        $(#[cfg($platform)])?
+        impl Endpoint {
+            $(pub fn $local(&self, $($param: $ty),*) -> Result<$result> {
+                match self {
+                    Self::Local(core) => core.$local($($param),*),
+                    Self::Wsl(_) => bail!($reason),
                 }
             })*
         }
+        )*
+
+        #[deny(unreachable_patterns)]
         fn dispatch(core: &Arc<Core>, request: Value) -> Result<Value> {
             use std::borrow::Borrow;
             let (method, args): (String, Value) = serde_json::from_value(request)?;
             match method.as_str() {
-                $(stringify!($method) => {
+                $($(wire_name!($method $($alias)?) => {
                     let ($($arg,)*): ($($owned,)*) = serde_json::from_value(args)?;
-                    Ok(serde_json::to_value(core.$method($($arg $(.$convert())?),*)?)?)
-                })*
-                "revision" => Ok(json!(core.revision())),
-                "templates" => Ok(json!(core.mcp_templates())),
-                "verify" => {
-                    let (task, tier): (String, String) = serde_json::from_value(args)?;
-                    core.task(&task)?;
-                    let worker = core.clone();
-                    std::thread::spawn(move || {
-                        if let Err(error) = crate::verify(worker.clone(), task.clone(), tier) {
-                            if let Err(record) = worker.event(&task, "verify.error", json!({"reason":error.to_string()})) {
-                                eprintln!("无法保存验收失败：{record}");
-                            }
-                        }
-                    });
-                    Ok(Value::Null)
-                }
+                    let result = invoke_core!(server $($kind)?, core, $method $(, $arg $(.$convert())? )*)?;
+                    Ok(serde_json::to_value(result)?)
+                })*)*
                 _ => bail!("不支持的核心操作"),
             }
         }
+
+        #[cfg(test)]
+        const WIRE_OPERATIONS: &[(&str, Duration)] = &[
+            $($((wire_name!($method $($alias)?), budget!($($secs)?)),)*)*
+        ];
     };
 }
 
-operations! {
-    repositories() -> Vec<Repository>;
-    tasks() -> Vec<Task>;
-    engines() -> Vec<Engine>;
-    mcp_servers() -> Vec<McpServer>;
-    events(task: &str => String; borrow, cursor: i64 => i64) -> Vec<Event>;
-    register(path: &Path => PathBuf; borrow) -> String;
-    preview(repo: &str => String; borrow) -> (String, String);
-    trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
-    create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
-    create_with_engine(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool, engine: Option<&str> => Option<String>; as_deref) -> String;
-    local_branch_refs(repo: &str => String; borrow) -> Vec<String>;
-    create_at_branch(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool, engine: Option<&str> => Option<String>; as_deref, base_ref: &str => String; borrow) -> String;
-    add_engine(name: &str => String; borrow, command: &Path => PathBuf; borrow, args: &[String] => Vec<String>; borrow) -> String;
-    remove_engine(id: &str => String; borrow) -> ();
-    probe_engine(id: &str => String; borrow) -> Engine;
-    add_mcp_template(preset: &str => String; borrow) -> String;
-    remove_mcp(id: &str => String; borrow) -> ();
-    probe_mcp(id: &str => String; borrow) -> McpServer;
-    policies() -> Vec<Value>;
-    set_policy(pattern: &str => String; borrow, decision: &str => String; borrow, reason: &str => String; borrow) -> String;
-    remove_policy(id: &str => String; borrow) -> ();
-    prompt(task: &str => String; borrow, text: &str => String; borrow) -> ();
-    prompt_from_mcp(task: &str => String; borrow, text: &str => String; borrow) -> crate::PromptDispatchResult;
-    steer(task: &str => String; borrow, text: &str => String; borrow) -> ();
-    queue(task: &str => String; borrow, text: &str => String; borrow) -> ();
-    stop(task: &str => String; borrow) -> ();
-    pending_approval(task: &str => String; borrow) -> Option<crate::Approval>;
-    decide(request: &str => String; borrow, choice: &str => String; borrow) -> ();
-    decide_builtin_chat(task: &str => String; borrow, turn: &str => String; borrow, request: &str => String; borrow, text: &str => String; borrow) -> ();
-    diff(task: &str => String; borrow) -> String;
-    preview_commit(task: &str => String; borrow) -> CommitPreview;
-    commit(preview: &CommitPreview => CommitPreview; borrow, message: &str => String; borrow) -> String;
-    checkpoint(task: &str => String; borrow, restore: bool => bool) -> String;
-    sleep(task: &str => String; borrow) -> ();
-    wake(task: &str => String; borrow) -> ();
-    archive(task: &str => String; borrow) -> ();
-    evidence(task: &str => String; borrow, run: &str => String; borrow, step: u64 => u64, name: &str => String; borrow) -> String;
-    evidence_index(task: &str => String; borrow, run: &str => String; borrow, step: u64 => u64) -> Vec<EvidenceEntry>;
-    repair(task: &str => String; borrow, run: &str => String; borrow) -> ();
-    integration_preflight(task: &str => String; borrow) -> IntegrationPreflight;
-    review_action(task: &str => String; borrow, action: &str => String; borrow) -> ();
-    today() -> String;
-    memory_enabled(task: &str => String; borrow) -> bool;
-    set_memory(task: &str => String; borrow, enabled: bool => bool) -> ();
-    memory_status(task: &str => String; borrow, project: bool => bool) -> MemoryStatus;
-    memory(task: &str => String; borrow, project: bool => bool) -> String;
-    save_memory(task: &str => String; borrow, project: bool => bool, expected: &str => String; borrow, content: &str => String; borrow) -> ();
-    memory_candidate(task: &str => String; borrow, turn: &str => String; borrow) -> Option<String>;
-    resolve_memory_candidate(task: &str => String; borrow, turn: &str => String; borrow, save: Option<MemorySave> => Option<MemorySave>) -> ();
-    skills(task: Option<&str> => Option<String>; as_deref) -> Vec<SkillStatus>;
-    preview_skill(name: &str => String; borrow) -> SkillPreview;
-    set_skill_enabled(task: Option<&str> => Option<String>; as_deref, name: &str => String; borrow, enabled: Option<bool> => Option<bool>) -> ();
-    trust_skill(task: &str => String; borrow, name: &str => String; borrow, digest: Option<&str> => Option<String>; as_deref) -> ();
-    generate_skill() -> ();
-    skill_feedback(task: &str => String; borrow, activation: i64 => i64, useful: bool => bool) -> ();
-    preview_skill_install(task: &str => String; borrow, name: &str => String; borrow, target: &str => String; borrow) -> SkillInstallPreview;
-    install_skill(task: &str => String; borrow, preview: SkillInstallPreview => SkillInstallPreview) -> String;
-}
+crate::operation_catalog!(bridge_operations);
 
 impl Endpoint {
     pub fn disconnected(&self) -> bool {
@@ -264,35 +278,6 @@ impl Endpoint {
                 Err(std::sync::TryLockError::WouldBlock) => false,
                 Err(std::sync::TryLockError::Poisoned(_)) => true,
             },
-        }
-    }
-
-    pub fn revision(&self) -> Result<u64> {
-        match self {
-            Self::Local(core) => Ok(core.revision()),
-            Self::Wsl(remote) => remote.call("revision", Value::Null),
-        }
-    }
-
-    pub fn mcp_templates(&self) -> Result<Vec<crate::McpTemplate>> {
-        match self {
-            Self::Local(core) => Ok(core.mcp_templates()),
-            Self::Wsl(remote) => remote.call("templates", Value::Null),
-        }
-    }
-
-    pub fn verify(&self, task: String, tier: String) -> Result<()> {
-        match self {
-            Self::Local(core) => crate::verify(core.clone(), task, tier),
-            Self::Wsl(remote) => remote.call("verify", json!([task, tier])),
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn windows(&self) -> Result<&Arc<Core>> {
-        match self {
-            Self::Local(core) => Ok(core),
-            Self::Wsl(_) => bail!("WSL 不支持 Windows ConPTY"),
         }
     }
 }
@@ -376,6 +361,67 @@ pub use windows::{connect, distributions, doctor, install_core, MissingCore};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_preserves_wire_names_and_local_boundaries() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let core = Core::open(home.path().into())?;
+        let endpoint = Endpoint::Local(core.clone());
+        assert_eq!(
+            dispatch(&core, json!(["revision", null]))?,
+            endpoint.revision()?
+        );
+        assert_eq!(
+            dispatch(&core, json!(["templates", null]))?,
+            json!(endpoint.mcp_templates()?)
+        );
+        assert!(endpoint.batch_action(BatchAction::Read)?.is_none());
+        for name in [
+            "mcp_templates",
+            "batch_action",
+            "verification_batch",
+            "terminal_open",
+        ] {
+            assert_eq!(
+                dispatch(&core, json!([name, null]))
+                    .unwrap_err()
+                    .to_string(),
+                "不支持的核心操作"
+            );
+        }
+        // Invalid tasks must fail before a remote verification worker is started.
+        let error = dispatch(&core, json!(["verify", ["missing", "quick"]])).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            core.task("missing").err().unwrap().to_string()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn local_only_calls_leave_the_remote_channel_untouched() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let endpoint = Endpoint::Wsl(Remote {
+            channel: Mutex::new(Some(client)),
+        });
+        let mut server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            assert_eq!(server.read()?, json!(["templates", null]));
+            server.send(&json!({"result": []}))?;
+            assert_eq!(
+                server.read()?,
+                json!(["evidence", ["task", "run", 2, "log"]])
+            );
+            server.send(&json!({"result": "ok"}))
+        });
+        let error = endpoint.batch_action(BatchAction::Read).err().unwrap();
+        assert_eq!(error.to_string(), "批量验收仅支持本地工作树");
+        assert!(endpoint.mcp_templates()?.is_empty());
+        assert_eq!(endpoint.evidence("task", "run", 2, "log")?, "ok");
+        worker.join().unwrap()
+    }
 
     #[cfg(windows)]
     #[test]
@@ -472,6 +518,13 @@ mod tests {
         // probe. MCP probe: 120s initialize + 30s tools/list. The bridge
         // budget must exceed both, or a legitimate slow probe is judged
         // dead by the bridge and takes the channel down with it.
+        let call_timeout = |name: &str| {
+            WIRE_OPERATIONS
+                .iter()
+                .find(|(method, _)| *method == name)
+                .unwrap()
+                .1
+        };
         assert!(call_timeout("probe_engine") > Duration::from_secs(120));
         assert!(call_timeout("probe_mcp") > Duration::from_secs(150));
         assert_eq!(call_timeout("revision"), CALL_TIMEOUT);
