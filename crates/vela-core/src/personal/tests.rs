@@ -771,3 +771,59 @@ fn v1011_acp_failed_load_uses_only_current_prompt_for_memory() -> Result<()> {
     assert!(!reply.contains("projects/"), "{reply}");
     Ok(())
 }
+
+#[test]
+fn budget_without_prices_fails_closed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let db = fixture.core.db()?;
+    let task = &fixture.task;
+    // No budget: missing prices only mean unknown cost, not an error.
+    check_budget_with(&db, task, None, None)?;
+    // Budget without prices could never trigger; it must fail loudly.
+    let err = check_budget_with(&db, task, Some("1.0"), None).unwrap_err();
+    assert!(err.to_string().contains("未配置"), "{err}");
+    // Malformed prices are rejected at dispatch, not after spending.
+    assert!(check_budget_with(&db, task, Some("1.0"), Some("oops")).is_err());
+    assert!(check_budget_with(&db, task, Some("1.0"), Some("[-1,0,0]")).is_err());
+    // Budget with valid prices and no usage passes.
+    check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
+    // A zero-token turn costs nothing even when its price was unknown.
+    db.execute(
+        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
+         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
+        rusqlite::params![
+            task,
+            json!({"input":0,"output":0,"estimatedCostUsd":null}).to_string()
+        ],
+    )?;
+    check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
+    // Past usage with unknown cost was recorded as 0, so the budget total
+    // cannot be trusted for this task even after prices are configured.
+    db.execute(
+        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
+         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
+        rusqlite::params![
+            task,
+            json!({"input":100,"output":10,"estimatedCostUsd":null}).to_string()
+        ],
+    )?;
+    let err = check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
+    assert!(err.to_string().contains("费用未知"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn budget_with_known_cost_still_triggers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let db = fixture.core.db()?;
+    db.execute(
+        "INSERT INTO usage_ledger(task_id,session_id,engine_id,model_id,\
+         fresh_input_tokens,cached_input_tokens,output_tokens,created_at,estimated_cost_usd) \
+         VALUES(?1,'session-'||?1,'kernel','model-jsonl',100,0,10,0,1.5)",
+        [&fixture.task],
+    )?;
+    let err = check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
+    assert!(err.to_string().contains("达到任务预算"), "{err}");
+    check_budget_with(&db, &fixture.task, Some("2.0"), Some("[3,0.3,15]"))?;
+    Ok(())
+}

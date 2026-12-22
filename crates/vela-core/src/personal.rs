@@ -264,19 +264,27 @@ fn render_hits(location: &str, hits: &[Hit<'_>]) -> Result<String> {
     Ok(out)
 }
 
+fn parse_rates(raw: Option<&str>) -> Result<Option<[f64; 3]>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let rates: [f64; 3] =
+        serde_json::from_str(raw).context("VELA_USD_PER_MILLION 应为 [新输入,缓存输入,输出]")?;
+    ensure!(
+        rates.iter().all(|price| price.is_finite() && *price >= 0.),
+        "单价必须非负"
+    );
+    Ok(Some(rates))
+}
+
 pub(super) fn cost(usage: &TurnBudget) -> Result<Option<f64>> {
-    let Some(rates) = env::var_os("VELA_USD_PER_MILLION") else {
+    let rates = env::var_os("VELA_USD_PER_MILLION").map(|raw| raw.to_string_lossy().into_owned());
+    let Some(rates) = parse_rates(rates.as_deref())? else {
         return Ok(None);
     };
     if !usage.measured {
         return Ok(None);
     }
-    let rates: [f64; 3] = serde_json::from_str(&rates.to_string_lossy())
-        .context("VELA_USD_PER_MILLION 应为 [新输入,缓存输入,输出]")?;
-    ensure!(
-        rates.iter().all(|price| price.is_finite() && *price >= 0.),
-        "单价必须非负"
-    );
     let amount = ((usage.input - usage.cached) as f64 * rates[0]
         + usage.cached as f64 * rates[1]
         + usage.output as f64 * rates[2])
@@ -286,22 +294,53 @@ pub(super) fn cost(usage: &TurnBudget) -> Result<Option<f64>> {
 }
 
 pub(super) fn check_budget(db: &Connection, task: &str) -> Result<()> {
-    if let Some(limit) = env::var_os("VELA_TASK_BUDGET_USD") {
-        let limit: f64 = limit
-            .to_string_lossy()
-            .parse()
-            .context("任务预算需要正数")?;
-        ensure!(limit.is_finite() && limit > 0., "任务预算需要正数");
-        let spent: f64 = db.query_row(
-            "SELECT total(estimated_cost_usd) FROM usage_ledger WHERE task_id=?",
-            [task],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            spent < limit,
-            "已暂停：已知费用 ${spent:.6} 达到任务预算 ${limit:.6}"
-        );
-    }
+    let limit = env::var_os("VELA_TASK_BUDGET_USD").map(|raw| raw.to_string_lossy().into_owned());
+    let rates = env::var_os("VELA_USD_PER_MILLION").map(|raw| raw.to_string_lossy().into_owned());
+    check_budget_with(db, task, limit.as_deref(), rates.as_deref())
+}
+
+/// A budget without usable prices can never trigger: unknown costs are
+/// recorded as 0 in the ledger. Fail closed at dispatch instead of letting
+/// the user believe a spending cap is in force.
+fn check_budget_with(
+    db: &Connection,
+    task: &str,
+    limit: Option<&str>,
+    rates: Option<&str>,
+) -> Result<()> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let limit: f64 = limit.parse().context("任务预算需要正数")?;
+    ensure!(limit.is_finite() && limit > 0., "任务预算需要正数");
+    ensure!(
+        parse_rates(rates)?.is_some(),
+        "已设任务预算但未配置 VELA_USD_PER_MILLION 单价，预算无法生效；请配置单价或移除 VELA_TASK_BUDGET_USD"
+    );
+    // Past turns with unknown cost (no price then, or estimated usage) were
+    // recorded as 0, so the ledger total understates real spending and the
+    // budget cannot be verified for this task.
+    let unknown: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=? AND kind='kernel.usage' \
+         AND json_extract(payload_json,'$.estimatedCostUsd') IS NULL \
+         AND coalesce(json_extract(payload_json,'$.input'),0) \
+           + coalesce(json_extract(payload_json,'$.output'),0) > 0)",
+        [task],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !unknown,
+        "已暂停：本任务已有费用未知的用量，任务预算无法核对；请新建任务或移除 VELA_TASK_BUDGET_USD"
+    );
+    let spent: f64 = db.query_row(
+        "SELECT total(estimated_cost_usd) FROM usage_ledger WHERE task_id=?",
+        [task],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        spent < limit,
+        "已暂停：已知费用 ${spent:.6} 达到任务预算 ${limit:.6}"
+    );
     Ok(())
 }
 
