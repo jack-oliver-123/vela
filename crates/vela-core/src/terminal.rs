@@ -57,11 +57,9 @@ impl Terminal {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().context("无法启动终端")?;
-        let (Some(stdin), Some(stdout), Some(stderr)) = (
-            child.stdin.take(),
-            child.stdout.take(),
-            child.stderr.take(),
-        ) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             reap(&mut child);
             bail!("终端管道不可用");
         };
