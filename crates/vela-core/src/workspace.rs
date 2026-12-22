@@ -1110,14 +1110,9 @@ mod bounded_run_tests {
             "sleep 30"
         });
         let started = Instant::now();
-        let error = run_bounded(
-            &mut command,
-            Duration::from_millis(300),
-            1024 * 1024,
-            1024,
-        )
-        .err()
-        .expect("hung child must time out");
+        let error = run_bounded(&mut command, Duration::from_millis(300), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
         assert!(error.to_string().contains("已终止"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -1130,14 +1125,9 @@ mod bounded_run_tests {
         } else {
             "i=0; while [ $i -lt 30000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123; i=$((i+1)); done"
         });
-        let error = run_bounded(
-            &mut command,
-            Duration::from_secs(30),
-            1024 * 1024,
-            1024,
-        )
-        .err()
-        .expect("oversized stdout must be rejected");
+        let error = run_bounded(&mut command, Duration::from_secs(30), 1024 * 1024, 1024)
+            .err()
+            .expect("oversized stdout must be rejected");
         assert!(error.to_string().contains("超过上限"), "{error}");
     }
 
@@ -1148,13 +1138,8 @@ mod bounded_run_tests {
         } else {
             "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123 >&2; i=$((i+1)); done; echo done"
         });
-        let output = run_bounded(
-            &mut command,
-            Duration::from_secs(30),
-            1024 * 1024,
-            4096,
-        )
-        .expect("stderr overflow truncates, not fails");
+        let output = run_bounded(&mut command, Duration::from_secs(30), 1024 * 1024, 4096)
+            .expect("stderr overflow truncates, not fails");
         assert!(output.status.success());
         assert_eq!(output.stderr.len(), 4096);
         assert!(String::from_utf8_lossy(&output.stdout).contains("done"));

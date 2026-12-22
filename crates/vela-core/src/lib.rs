@@ -1625,9 +1625,7 @@ impl Core {
             let taken = {
                 let mut active = self.active()?;
                 match active.get_mut(task) {
-                    Some(entry)
-                        if turn.is_none_or(|expected| entry.turn == expected) =>
-                    {
+                    Some(entry) if turn.is_none_or(|expected| entry.turn == expected) => {
                         pre_cancelled_turn = Some(entry.turn.clone());
                         (entry.work.take(), entry.mcp.take())
                     }
