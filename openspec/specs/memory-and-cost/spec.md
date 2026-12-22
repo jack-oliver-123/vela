@@ -40,6 +40,20 @@ TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after ar
 - **WHEN** 未提供 `VELA_USD_PER_MILLION` 单价
 - **THEN** 费用显示为未知，Token 用量照常记录
 
+### Requirement: 任务预算必须可核对
+
+设置 `VELA_TASK_BUDGET_USD` 任务预算时，系统 SHALL 在派发前校验 `VELA_USD_PER_MILLION` 单价已配置且合法；缺失或非法 MUST 明确报错并拒绝派发，不得让预算静默失效。本任务已有费用未知的非零用量时，预算总额无法核对，系统 MUST 暂停并说明原因，不得把未知费用按零计入。
+
+#### Scenario: 只设预算未配单价
+
+- **WHEN** 已设置 `VELA_TASK_BUDGET_USD` 但未配置或配错 `VELA_USD_PER_MILLION`
+- **THEN** 派发被拒绝并提示配置单价或移除预算，不产生新用量
+
+#### Scenario: 已有费用未知用量
+
+- **WHEN** 任务已有费用未知的非零用量，随后设置了任务预算
+- **THEN** 派发被暂停并说明预算无法核对，已知费用不被当作全部费用
+
 ### Requirement: Today 汇总
 
 `Today` SHALL 汇总当日产出、审批与定时结果，并按日期边界正确切分。
