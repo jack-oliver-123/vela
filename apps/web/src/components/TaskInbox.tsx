@@ -5,8 +5,8 @@ import { stateLabels } from '../lib/taskStateLabels';
 import { workspacePortRows } from '../lib/workspacePorts';
 import { api } from '../lib/api';
 import {
-  applyInboxEvents, inboxDestination, inboxKind, inboxTasks,
-  type InboxDestination, type InboxEventState, type InboxKind,
+  InboxDetailLoader, inboxDestination, inboxKind, inboxTasks,
+  type InboxDestination, type InboxDetails, type InboxKind,
 } from '../lib/taskInbox';
 import type { Repository, Task } from '../lib/types';
 import { Badge } from './ui/badge';
@@ -14,7 +14,6 @@ import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 
 type LoadStatus = 'loading' | 'ready' | 'unavailable';
-type DetailSnapshot = { scope: string; revision: number; details: Map<string, InboxEventState | 'unavailable'> };
 
 const labels: Record<InboxKind, string> = {
   approval: '待审批',
@@ -41,46 +40,27 @@ export function TaskInbox({
   const worktrees = view === 'trees';
   const batch = local && view === 'batch';
   const managed = tasks.filter(task => task.managed);
-  const [snapshot, setSnapshot] = useState<DetailSnapshot | null>(null);
-  const cache = useRef({ scope: '', byId: new Map<string, InboxEventState>() });
+  const [detailState, setDetailState] = useState<{ scope: string; details: InboxDetails } | null>(null);
+  const loader = useRef<InboxDetailLoader | null>(null);
+  if (!loader.current) {
+    loader.current = new InboxDetailLoader(
+      (taskId, cursor) => api.events(taskId, cursor),
+      (detailScope, details) => setDetailState({ scope: detailScope, details }),
+    );
+  }
   const pending = useMemo(() => inboxTasks(tasks), [tasks]);
   const trigger = useRef<HTMLElement | null>(null);
   const navigated = useRef(false);
 
+  // revision（每次快照刷新）只触发增量重读，不失效已确认的详情：
+  // 刷新窗口内徽章与点击目的地保持不变，逐任务读完逐个更新（issue #125）。
   useEffect(() => {
     if (!open || status !== 'ready') return;
     const attention = pending.filter((task) => task.state === 'NEEDS_YOU');
-    const prior = cache.current.scope === scope ? cache.current.byId : new Map<string, InboxEventState>();
-    let stopped = false;
-    const details = new Map<string, InboxEventState | 'unavailable'>();
-    const byId = new Map<string, InboxEventState>();
-    // At most three event streams read concurrently; subsequent opens only read deltas.
-    const load = async () => {
-      let next = 0;
-      await Promise.all(Array.from({ length: Math.min(3, attention.length) }, async () => {
-        while (!stopped && next < attention.length) {
-          const task = attention[next++];
-          try {
-            const previous = prior.get(task.id);
-            const response = await api.events(task.id, previous?.cursor ?? 0);
-            if (stopped) return;
-            const detail = applyInboxEvents(task.id, response, previous);
-            details.set(task.id, detail);
-            byId.set(task.id, detail);
-          } catch {
-            if (!stopped) details.set(task.id, 'unavailable');
-          }
-        }
-      }));
-      if (stopped) return;
-      cache.current = { scope, byId };
-      setSnapshot({ scope, revision, details });
-    };
-    void load();
-    return () => { stopped = true; };
+    loader.current!.refresh(scope, attention.map((task) => task.id));
   }, [open, status, pending, scope, revision]);
 
-  const details = snapshot?.scope === scope && snapshot.revision === revision ? snapshot.details : null;
+  const details = detailState?.scope === scope ? detailState.details : null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
