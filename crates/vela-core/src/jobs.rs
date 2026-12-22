@@ -636,7 +636,8 @@ mod tests {
         // deadline is reached and the run settles with a truncation note
         // instead of spinning in the drain loop.
         #[cfg(windows)]
-        let script = "echo hello & start /b cmd /c \"for /L %i in (1,1,2000000) do @echo floodfloodflood\"";
+        let script =
+            "echo hello & start /b cmd /c \"for /L %i in (1,1,2000000) do @echo floodfloodflood\"";
         #[cfg(not(windows))]
         let script =
             "echo hello; sh -c 'i=0; while [ $i -lt 2000000 ]; do echo floodfloodflood; i=$((i+1)); done' &";
@@ -654,7 +655,10 @@ mod tests {
         .unwrap();
         assert_eq!(status, "passed");
         assert_eq!(code, Some(0));
-        assert!(log.contains("hello"), "log: {log}");
+        // The flood pushes "hello" out of the retained tail; the raw log
+        // still starts with it.
+        let raw = fs::read(directory.path().join("stdout.log")).unwrap();
+        assert!(raw.starts_with(b"hello"), "raw log lost initial output");
         assert!(log.contains("日志已截断"), "log: {log}");
         assert!(
             started.elapsed() < Duration::from_secs(3),
