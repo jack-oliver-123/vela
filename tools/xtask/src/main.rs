@@ -908,11 +908,9 @@ fn validate_wsl_elf(bytes: &[u8], expected_version: &str) -> Result<()> {
     let stamp = format!("vela-wsl {expected_version}");
     let stamped = bytes.windows(stamp.len()).enumerate().any(|(at, window)| {
         window == stamp.as_bytes()
-            && bytes
-                .get(at + stamp.len())
-                .is_none_or(|next| {
-                    !next.is_ascii_alphanumeric() && !matches!(*next, b'.' | b'-' | b'+')
-                })
+            && bytes.get(at + stamp.len()).is_none_or(|next| {
+                !next.is_ascii_alphanumeric() && !matches!(*next, b'.' | b'-' | b'+')
+            })
     });
     if !stamped {
         bail!(
@@ -1350,12 +1348,7 @@ mod tests {
         bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
         bytes[56..58].copy_from_slice(&phnum.to_le_bytes());
         let phdr =
-            |bytes: &mut [u8],
-             index: usize,
-             p_type: u32,
-             flags: u32,
-             offset: u64,
-             filesz: u64| {
+            |bytes: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, filesz: u64| {
                 let at = 64 + index * 56;
                 bytes[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
                 bytes[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
@@ -1404,10 +1397,11 @@ mod tests {
         // A relocatable .o carries the same magic and machine.
         let object = fake_wsl_elf(1, "vela-wsl 0.1.1010", None);
         assert!(validate_wsl_elf(&object, "0.1.1010").is_err());
-        assert!(
-            validate_wsl_elf(b"not an elf at all, padded to pass length.......", "0.1.1010")
-                .is_err()
-        );
+        assert!(validate_wsl_elf(
+            b"not an elf at all, padded to pass length.......",
+            "0.1.1010"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1439,7 +1433,9 @@ mod tests {
     #[test]
     fn wsl_elf_check_rejects_stale_or_missing_version_stamp() {
         let stale = fake_wsl_elf(3, "vela-wsl 0.1.1009", Some("/lib64/ld-linux-x86-64.so.2"));
-        let error = validate_wsl_elf(&stale, "0.1.1010").unwrap_err().to_string();
+        let error = validate_wsl_elf(&stale, "0.1.1010")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("vela-wsl 0.1.1010"), "{error}");
         // A longer version must not satisfy the package by prefix match.
         let longer = fake_wsl_elf(3, "vela-wsl 0.1.10101", Some("/lib64/ld-linux-x86-64.so.2"));
