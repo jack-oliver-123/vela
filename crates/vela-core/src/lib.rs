@@ -13,6 +13,7 @@ pub mod mcp;
 #[cfg(windows)]
 pub mod mcp_pipe;
 pub mod mcp_server;
+mod operations;
 mod personal;
 pub use personal::{MemorySave, MemoryStatus};
 mod skills;
