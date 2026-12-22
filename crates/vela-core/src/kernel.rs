@@ -217,7 +217,7 @@ fn read_agents(cwd: &Path) -> Result<String> {
         return Ok(String::new());
     }
     let bytes = read_regular_bytes(&path, 256 * 1024, "AGENTS.md 超过大小限制")?;
-    Ok(String::from_utf8(bytes).context("AGENTS.md 不是 UTF-8 文本")?)
+    String::from_utf8(bytes).context("AGENTS.md 不是 UTF-8 文本")
 }
 
 /// 只读普通文件且不超过 `max_bytes`（issue #124）：FIFO 长度为 0、
@@ -237,7 +237,7 @@ pub(super) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
     ensure!(metadata.len() <= max_bytes, "{too_large}");
