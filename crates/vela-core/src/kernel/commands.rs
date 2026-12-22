@@ -1,12 +1,11 @@
 //! 内置命令注册表与只读状态命令。
 //!
 //! 注册表是命令名、说明与参数形态的唯一真相源；`command()` 只做查表，
-//! 分发仍在 `Turn::run`。四个状态命令只报告现有状态，不建 Skill / Hook /
-//! SubAgent 系统（分别归 1011 / 1012 / 1013），无配置时返回明确空态。
+//! 分发仍在 `Turn::run`。状态命令只报告现有状态，无配置时返回明确空态。
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -73,26 +72,28 @@ pub fn command(text: &str) -> Option<&'static str> {
         .map(|spec| spec.name)
 }
 
-/// `/skills`：列出技能目录（`~/.vela/skills`）下含 `SKILL.md` 的技能名，
-/// 最多 100 条；目录不存在即空态。只报告名称，不读技能内容。
-pub fn skills(dir: &Path) -> Result<Value> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(json!({"skills": []}));
-        }
-        Err(error) => return Err(error.into()),
+/// 显式调用仍走模型轮次，不能被 `command` 当作本地命令从历史移除。
+pub fn skill_invocation(text: &str) -> Result<Option<(&str, &str)>> {
+    let Some(input) = text.trim().strip_prefix("/skill:") else {
+        return Ok(None);
     };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.path().join("SKILL.md").is_file() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
+    let (name, query) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    anyhow::ensure!(crate::skills::valid_name(name), "技能名称无效");
+    Ok(Some((name, query.trim_start())))
+}
+
+pub fn skills(items: &[crate::SkillStatus]) -> Value {
+    let mut sorted: Vec<_> = items.iter().collect();
+    sorted.sort_unstable_by_key(|s| &s.name);
+    let mut result = json!({"skills": sorted.iter().take(100).map(|s| json!({
+        "name":s.name,"version":s.version,"source":s.source,"valid":s.valid,
+        "trusted":s.trusted,"enabled":s.enabled,"externalOnly":s.external_only,"reason":s.reason
+    })).collect::<Vec<_>>()});
+    if sorted.len() > 100 {
+        result["total"] = json!(sorted.len());
+        result["truncated"] = json!(true);
     }
-    names.sort();
-    names.truncate(100);
-    Ok(json!({"skills": names}))
+    result
 }
 
 /// `/hooks`：只报告两个钩子是否已配置与仓库是否已信任，不回显钩子命令。
@@ -116,27 +117,29 @@ pub fn agents(engines: &[crate::Engine]) -> Value {
 
 /// `/memory`：报告记忆开关，以及个人 / 项目索引的位置与条目数
 /// （条目数 = 索引非空行数，位置为相对 `~/.vela` 的路径）。
-/// 参数为 `(位置, 索引内容)`，内容本身不回显。
-pub fn memory(enabled: bool, personal: (&str, &str), project: (&str, &str)) -> Value {
-    let entries = |content: &str| {
-        content
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count()
-    };
-    json!({
-        "enabled": enabled,
-        "personalEntries": entries(personal.1),
-        "personalLocation": personal.0,
-        "projectEntries": entries(project.1),
-        "projectLocation": project.0,
-    })
+pub fn memory(
+    enabled: bool,
+    personal: &crate::MemoryStatus,
+    project: &crate::MemoryStatus,
+) -> Value {
+    let mut result = json!({
+        "enabled":enabled, "personalEntries":personal.entries, "personalLocation":personal.location,
+        "projectEntries":project.entries, "projectLocation":project.location,
+    });
+    let warnings: Vec<_> = [personal, project]
+        .into_iter()
+        .filter(|s| s.warning || s.oversized)
+        .collect();
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, fs};
 
     #[test]
     fn registry_names_are_unique_and_complete() {
@@ -193,7 +196,8 @@ mod tests {
     #[test]
     fn skills_missing_dir_is_empty_state() {
         let home = tempfile::tempdir().unwrap();
-        let content = skills(&home.path().join("skills")).unwrap();
+        let core = crate::Core::open(home.path().to_owned()).unwrap();
+        let content = skills(&core.skills(None).unwrap());
         assert_eq!(content, json!({"skills": []}));
     }
 
@@ -208,18 +212,25 @@ mod tests {
         // 无 SKILL.md 的目录与普通文件不算技能。
         fs::create_dir_all(dir.join("empty-dir")).unwrap();
         fs::write(dir.join("stray.txt"), "stray\n").unwrap();
-        assert_eq!(skills(&dir).unwrap(), json!({"skills": ["alpha", "beta"]}));
+        let core = crate::Core::open(home.path().to_owned()).unwrap();
+        let initial = skills(&core.skills(None).unwrap());
+        assert_eq!(initial["skills"].as_array().unwrap().len(), 2);
+        assert_eq!(initial["skills"][0]["name"], "alpha");
+        assert_eq!(initial["skills"][0]["valid"], false);
+        assert!(initial["skills"][0].get("description").is_none());
 
         for index in 0..101 {
             let name = format!("skill-{index:03}");
             fs::create_dir_all(dir.join(&name)).unwrap();
             fs::write(dir.join(&name).join("SKILL.md"), "# skill\n").unwrap();
         }
-        let listed = skills(&dir).unwrap();
+        let listed = skills(&core.skills(None).unwrap());
+        assert_eq!(listed["total"], 103);
+        assert_eq!(listed["truncated"], true);
         let names = listed["skills"].as_array().unwrap();
         assert_eq!(names.len(), 100);
-        assert_eq!(names[0], "alpha");
-        assert_eq!(names[99], "skill-097");
+        assert_eq!(names[0]["name"], "alpha");
+        assert_eq!(names[99]["name"], "skill-097");
     }
 
     #[test]
@@ -313,7 +324,10 @@ mod tests {
 
         let home = tempfile::tempdir()?;
         fs::create_dir_all(home.path().join("skills/alpha"))?;
-        fs::write(home.path().join("skills/alpha/SKILL.md"), "# alpha\n")?;
+        fs::write(
+            home.path().join("skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: secret-description\n---\n# alpha\n",
+        )?;
         fs::create_dir_all(home.path().join("skills/empty-dir"))?;
         fs::write(home.path().join("skills/stray.txt"), "stray\n")?;
         let core = crate::Core::open(home.path().to_owned())?;
@@ -367,10 +381,12 @@ mod tests {
             prompt_json(&core, task, "/hooks")?,
             json!({"PreTaskExec": true, "PostTaskExec": false, "trusted": false})
         );
-        assert_eq!(
-            prompt_json(&core, task, "/skills")?,
-            json!({"skills": ["alpha"]})
-        );
+        let report = prompt_json(&core, task, "/skills")?;
+        let alpha = &report["skills"][0];
+        assert_eq!(alpha["name"], "alpha");
+        assert_eq!(alpha["trusted"], false);
+        assert!(alpha["reason"].is_string());
+        assert!(!report.to_string().contains("secret-description"));
         assert_eq!(
             prompt_json(&core, task, "/memory")?,
             json!({
@@ -385,6 +401,18 @@ mod tests {
         assert_eq!(status["engine"], crate::kernel::ENGINE_ID);
         assert_eq!(status["tools"], crate::kernel::tools().len());
 
+        fs::write(home.path().join("memory/INDEX.md"), "x".repeat(16385))?;
+        let report = prompt_json(&core, task, "/memory")?;
+        assert!(report["personalEntries"].is_null());
+        assert_eq!(report["warnings"][0]["oversized"], true);
+        assert_eq!(
+            prompt_json(&core, task, "/status")?["engine"],
+            crate::kernel::ENGINE_ID
+        );
+        assert_eq!(
+            prompt_json(&core, task, "/compact")?["historyRetainedOnDisk"],
+            true
+        );
         // /mcp 会执行工具，信任校验不得被诊断路径放宽。
         let (agent, system) = prompt_text(&core, task, "/mcp")?;
         assert!(agent.is_empty(), "/mcp 不应在未信任时返回结果：{agent}");
@@ -403,12 +431,19 @@ mod tests {
 
     #[test]
     fn memory_states() {
+        let status = |location: &str, entries| crate::MemoryStatus {
+            location: location.into(),
+            entries: Some(entries),
+            bytes: 0,
+            oversized: false,
+            warning: false,
+        };
         // 空态仍是一行 JSON，计数为 0、位置照常报告。
         assert_eq!(
             memory(
                 false,
-                ("memory/INDEX.md", ""),
-                ("projects/repo-1/memory/INDEX.md", "  \n\n"),
+                &status("memory/INDEX.md", 0),
+                &status("projects/repo-1/memory/INDEX.md", 0),
             ),
             json!({
                 "enabled": false,
@@ -421,8 +456,8 @@ mod tests {
         assert_eq!(
             memory(
                 true,
-                ("memory/INDEX.md", "甲\n\n乙\n"),
-                ("projects/repo-1/memory/INDEX.md", "丙\n"),
+                &status("memory/INDEX.md", 2),
+                &status("projects/repo-1/memory/INDEX.md", 1),
             ),
             json!({
                 "enabled": true,

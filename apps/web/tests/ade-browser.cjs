@@ -30,6 +30,144 @@ const engines = [
 const diff = ['first.ts', 'second.ts'].map((name, i) =>
   `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+unique-change-${i + 1}\n`).join('');
 
+const personalReads = ['vela_memory_enabled','vela_memory_status','vela_memory','vela_memory_candidate',
+  'vela_skills','vela_preview_skill','vela_preview_skill_install'];
+
+function personalFixture() {
+  const events = new Map();
+  const emit = (task,kind,data) => {
+    if (!events.has(task)) events.set(task,[]);
+    const rows = events.get(task);
+    return rows.push({task,seq:rows.length+1,kind,data});
+  };
+  const memory = {personal:'个人偏好',a:'项目甲',b:'项目乙',p1:'项目甲'};
+  const layer = ({task,project}) => project ? task : 'personal';
+  const enabled = new Set();
+  const candidates = new Map();
+  events.set('p1',[]);
+  const suggest = (task,turnId,text) => {
+    candidates.set(task+':'+turnId,text);
+    emit(task,'memory.suggested',{turnId});
+  };
+  const store = (task,project,expected,content) => {
+    const key = layer({task,project});
+    if (!enabled.has(task)) throw '当前会话记忆已关闭';
+    if (memory[key] !== expected) throw '记忆已在别处修改，请重新加载';
+    if (Buffer.byteLength(content)>16384) throw '记忆索引不能超过 16 KiB';
+    memory[key] = content;
+  };
+  const skills = [];
+  const review = {name:'review',description:'审查改动',version:'2.1',source:'local',
+    path:'skills/review/SKILL.md',valid:true,globalEnabled:true,externalOnly:false,disableModelInvocation:false};
+  const preview = {name:'review',source:'local',version:'2.1',digest:'ab'.repeat(32),
+    files:['SKILL.md','references/check.md']};
+  const installPreview = (target,name='review') => ({...preview,name,target,
+    destination:`C:/Users/${'long-profile-'.repeat(12)}/.${target}/skills/${name}`});
+  const overrides = new Map();
+  const trusted = new Set();
+  const installed = new Set();
+  const held = new Map();
+  const failures = new Map();
+  const key = (cmd,args) => cmd+':'+String(args?.task ?? 'null')+':'+String(args?.target ?? args?.name ?? '');
+  const wait = async (cmd,args) => {
+    const entry = held.get(key(cmd,args));
+    if (!entry) return;
+    held.delete(key(cmd,args));
+    entry.requested.resolve();
+    await entry.release.promise;
+  };
+  const ipc = {
+    vela_memory_enabled: ({task}) => enabled.has(task),
+    vela_set_memory: ({task,enabled:on}) => {
+      if (on) enabled.add(task);
+      else {
+        enabled.delete(task);
+        for (const key of candidates.keys()) if (key.startsWith(task+':')) candidates.delete(key);
+      }
+      emit(task,'memory.switch',{enabled:on});
+    },
+    vela_memory_status: (args) => {
+      const text = memory[layer(args)] ?? '';
+      const bytes = Buffer.byteLength(text);
+      const location = (args.project ? `projects/${args.task}/` : '')+'memory/INDEX.md';
+      return {location,bytes,entries:bytes>16384 ? null : text.split('\n').filter(line=>line.trim()).length,
+        warning:bytes>=12288,oversized:bytes>16384};
+    },
+    vela_memory: (args) => {
+      const text = memory[layer(args)] ?? '';
+      if (Buffer.byteLength(text)>16384) throw '记忆超过 16 KiB';
+      return text;
+    },
+    vela_save_memory: ({task,project,expected,content}) => store(task,project,expected,content),
+    vela_memory_candidate: ({task,turn}) => candidates.get(task+':'+turn) ?? null,
+    vela_resolve_memory_candidate: ({task,turn,save}) => {
+      const key = task+':'+turn;
+      if (!candidates.has(key)) throw '记忆建议已失效';
+      if (save) store(task,save.project,save.expected,save.expected+'\n'+save.text);
+      candidates.delete(key);
+      emit(task,'memory.resolved',{turnId:turn,saved:!!save});
+    },
+    vela_skills: ({task}) => skills.map((item) => {
+      const overrideEnabled = overrides.get(task) ?? null;
+      const rows = events.get(task) ?? [];
+      const activations = rows.filter(row=>row.kind==='skill.activated' && row.data.name===item.name);
+      const activationSeqs = new Set(activations.map(row=>row.seq));
+      const feedback = rows.filter(row=>row.kind==='skill.feedback' && activationSeqs.has(row.data.activation));
+      return {...item,overrideEnabled,enabled:overrideEnabled ?? item.globalEnabled,
+        trusted:item.valid && !item.externalOnly && trusted.has(task),
+        reason:item.reason ?? (item.externalOnly || (item.valid && trusted.has(task)) ? null : '当前仓库未信任此技能'),
+        triggers:activations.length,feedbackCount:feedback.length,
+        usefulCount:feedback.filter(row=>row.data.useful).length};
+    }),
+    vela_generate_skill: () => {
+      if (!skills.some(item=>item.name==='vela')) {
+        skills.push({...review,name:'vela',path:'skills/vela/SKILL.md',externalOnly:true});
+      }
+    },
+    vela_set_skill_enabled: ({task,name,enabled}) => {
+      if (task === null) skills.find(item=>item.name===name).globalEnabled = enabled;
+      else overrides.set(task,enabled);
+    },
+    vela_preview_skill: () => preview,
+    vela_trust_skill: ({task,digest}) => {
+      if (digest === null) trusted.delete(task);
+      else if (digest === preview.digest) trusted.add(task);
+      else throw '技能内容已变化，请重新预览';
+    },
+    vela_preview_skill_install: ({name,target}) => installPreview(target,name),
+    vela_install_skill: ({task,preview:confirmed}) => {
+      const item = skills.find(candidate=>candidate.name===confirmed.name);
+      assert(item && (item.externalOnly || trusted.has(task)));
+      assert.deepEqual(confirmed,installPreview(confirmed.target,confirmed.name));
+      if (installed.has(confirmed.target)) return 'alreadyInstalled';
+      installed.add(confirmed.target);
+      return 'installed';
+    },
+    vela_skill_feedback: ({task,activation,useful}) => {
+      const rows = events.get(task);
+      assert(rows.some(row=>row.seq===activation && row.kind==='skill.activated'));
+      if (rows.some(row=>row.kind==='skill.feedback' && row.data.activation===activation)) throw '已经反馈过';
+      emit(task,'skill.feedback',{activation,useful});
+    },
+  };
+  const invoke = async (cmd,args) => {
+    const failure = failures.get(key(cmd,args));
+    if (failure) {
+      failures.delete(key(cmd,args));
+      throw failure;
+    }
+    await wait(cmd,args);
+    return ipc[cmd](args);
+  };
+  return {ipc,invoke,events,emit,memory,suggest,skills,review,preview,installPreview,enabled,
+    hold: (cmd,task,extra='') => {
+      const entry = {requested:Promise.withResolvers(),release:Promise.withResolvers()};
+      held.set(cmd+':'+String(task)+':'+extra,entry);
+      return entry;
+    },
+    fail: (cmd,task,message,extra='') => failures.set(cmd+':'+String(task)+':'+extra,message)};
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath: process.env.VELA_CHROMIUM_EXECUTABLE,
@@ -40,6 +178,7 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(7000);
     const calls = [];
+    const personal = personalFixture();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let liveTasks = [...tasks];
@@ -125,6 +264,7 @@ async function main() {
     const event = (task, seq, chunk) => ({task, seq, kind: 'message.delta', data: {role: 'agent', chunk}});
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
+      if (Object.hasOwn(personal.ipc,cmd)) return personal.invoke(cmd,args);
       switch (cmd) {
         case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
         case 'vela_verification_batch': {
@@ -197,8 +337,6 @@ async function main() {
           liveEngines[index] = {...liveEngines[index],status:'verified',protocol:1};
           return liveEngines[index];
         }
-        case 'vela_memory_enabled': return false;
-        case 'vela_memory': return '';
         case 'vela_policies': return [];
         case 'vela_preview': return ['hash-' + args.repo, '{}'];
         case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
@@ -289,6 +427,7 @@ async function main() {
           return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
         case 'vela_terminal_snapshot': return 'legacy screen';
         case 'vela_events':
+          if (personal.events.has(args.task)) return personal.events.get(args.task).filter(item=>item.seq>args.cursor);
           if (args.task === 't1' && alphaQueueEvents !== null) {
             const rows = alphaQueueEvents.filter((item) => item.seq > args.cursor);
             if (holdAlphaQueueReply) {
@@ -360,6 +499,8 @@ async function main() {
           return id;
         }
         case 'vela_queue': return null;
+        case 'vela_steer': return null;
+        case 'vela_stop': return null;
         case 'vela_prompt':
           if (failPrompt) { failPrompt = false; throw new Error('fixture: send failed'); }
           return null;
@@ -371,7 +512,8 @@ async function main() {
       clipboard = value;
       if (holdPortCopy) return oldPortCopy.promise;
     });
-    await page.addInitScript(() => {
+    await page.addInitScript((personalReads) => {
+      window.velaPersonalReplies = {};
       Object.defineProperty(navigator, 'clipboard', {value: {writeText: window.fixtureCopy}, configurable: true});
       const listeners = new Map();
       let nextId = 0;
@@ -380,6 +522,10 @@ async function main() {
           try {
             return await window.fixtureInvoke(cmd, args);
           } finally {
+            if (personalReads.includes(cmd)) {
+              const key = cmd+':'+args.task;
+              window.velaPersonalReplies[key] = (window.velaPersonalReplies[key] || 0) + 1;
+            }
             if (cmd === 'vela_preview_scheduler_recovery') {
               window.velaRecoveryFixtureReplies = (window.velaRecoveryFixtureReplies || 0) + 1;
             }
@@ -402,7 +548,7 @@ async function main() {
       window.velaRefreshFixture = () => listeners.forEach((handler) =>
         handler({ event: 'vela://changed', id: 0, payload: 2 }));
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
-    });
+    },personalReads);
     const origin = 'http://vela-fixture.test';
     const dist = path.resolve(__dirname, '../dist');
     await page.route('**/*', async (route) => {
@@ -737,7 +883,7 @@ async function main() {
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
     const reviewReads = new Set([
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
-      'vela_events','vela_diff','vela_preview_commit','vela_memory_enabled','vela_memory','vela_policies','vela_pending_approval',
+      'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies','vela_pending_approval',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
     ]);
     const reviewCallsBefore = calls.length;
@@ -983,8 +1129,8 @@ async function main() {
     await validateGraph.click();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     const readOnlyCommands = new Set([
-      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_memory_enabled',
-      'vela_memory','vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
+      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines',...personalReads,
+      'vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
     ]);
     assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
@@ -1381,8 +1527,8 @@ async function main() {
       assert.deepEqual(mruNetwork,[]);
       const mruReads = new Set([
         'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
-        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
-        'vela_memory','vela_policies','vela_terminal_frame','vela_terminal_snapshot',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
+        'vela_policies','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
       ]);
       assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
@@ -1786,8 +1932,8 @@ async function main() {
       assert.deepEqual(preflightNetwork,[]);
       const safeReads = new Set([
         'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
-        'vela_mcp_templates','vela_revision','vela_events','vela_diff','vela_memory_enabled',
-        'vela_memory','vela_policies','vela_integration_preflight','vela_terminal_frame',
+        'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
+        'vela_policies','vela_integration_preflight','vela_terminal_frame',
         'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
       ]);
       assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
@@ -1953,6 +2099,515 @@ async function main() {
       assert.deepEqual(decisions(),expected);
       await capture('approval-denied-replay');
       console.log('PASS bound builtin replies, stale drafts, GUI shortcuts, IME, denial replay and exact IPC separation');
+    }
+    {
+      // v0.1.1011: memory editing, skill trust/feedback and explicit external install.
+      activeEnvironment = '';
+      environmentHome = 'C:/fixture/vela-home';
+      failPrompt = false;
+      const personalTask = task('p1', 'a', 'READY_FOR_REVIEW', 'memory/skills', '记忆与技能验收');
+      liveTasks = [...liveTasks.filter((item) => item.id !== 'p1'), personalTask];
+      await page.evaluate(() => window.velaRefreshFixture());
+      const sessionSearch = page.getByRole('searchbox', { name: '搜索会话' });
+      await sessionSearch.fill('');
+      const repoFilter = page.getByRole('combobox', { name: '按仓库筛选会话' });
+      await repoFilter.selectOption('');
+      const personalSession = sidebar.getByRole('button', { name: /^记忆与技能验收/ });
+      await personalSession.click();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+      const refresh = () => page.evaluate(() => window.velaRefreshFixture());
+      const waitUntil = async (predicate, message) => {
+        for (let i = 0; i < 120; i += 1) {
+          if (await predicate()) return;
+          await delay(25);
+        }
+        assert.fail(message);
+      };
+      const waitEnabled = (locator) => waitUntil(() => locator.isEnabled(), 'control did not become enabled');
+      const personalCalls = (cmd) => calls.filter(([name]) => name === cmd);
+      const settings = page.getByRole('dialog', { name: '设置' });
+      const openSettings = async () => {
+        if (!(await settings.isVisible())) await sidebar.getByRole('button', { name: '设置', exact: true }).click();
+        await settings.waitFor();
+      };
+      const closeSettings = async () => {
+        await page.keyboard.press('Escape');
+        await settings.waitFor({ state: 'hidden' });
+      };
+      const tab = (name) => settings.getByRole('tab', { name, exact: true });
+
+      // Memory: status, scoped draft preservation, warnings, conflict reload and stale layers.
+      await openSettings();
+      await tab('记忆').click();
+      const memoryText = settings.getByRole('textbox', { name: '记忆内容', exact: true });
+      const saveMemory = settings.getByRole('button', { name: '保存记忆', exact: true });
+      const reloadMemory = settings.getByRole('button', { name: '重新加载', exact: true });
+      const enableMemory = settings.getByRole('checkbox', { name: '为此会话启用记忆注入', exact: true });
+      const projectMemory = settings.getByRole('checkbox', { name: '编辑项目记忆', exact: true });
+      await memoryText.waitFor();
+      await settings.getByTestId('memory-location').filter({ hasText: 'memory/INDEX.md' }).waitFor();
+      assert.match(await settings.getByTestId('memory-stats').innerText(), /字节数：12 · 非空行：1/);
+      assert.equal(await memoryText.inputValue(), '个人偏好');
+      assert.equal(await enableMemory.isChecked(), false);
+      assert(await saveMemory.isDisabled());
+      await settings.getByText('记忆已关闭，开启后可保存。', { exact: true }).waitFor();
+
+      await projectMemory.click();
+      await waitUntil(() => projectMemory.isChecked(), 'project memory checkbox did not switch on');
+      await settings.getByTestId('memory-location').filter({ hasText: 'projects/p1/memory/INDEX.md' }).waitFor();
+      await waitUntil(async () => await memoryText.inputValue() === '项目甲', 'project memory did not load');
+      await projectMemory.click();
+      await waitUntil(async () => !(await projectMemory.isChecked()), 'project memory checkbox did not switch off');
+      await settings.getByTestId('memory-location').filter({ hasText: 'memory/INDEX.md' }).waitFor();
+      await waitUntil(async () => await memoryText.inputValue() === '个人偏好', 'personal memory did not load');
+
+      personal.fail('vela_set_memory', 'p1', '切换失败');
+      await enableMemory.click();
+      await settings.getByRole('alert').filter({ hasText: '切换失败' }).waitFor();
+      assert.equal(await enableMemory.isChecked(), false, 'failed toggle must keep the Core state');
+      await enableMemory.click();
+      await waitUntil(() => enableMemory.isChecked(), 'memory toggle did not become checked');
+      await settings.getByText('记忆已关闭，开启后可保存。', { exact: true }).waitFor({ state: 'hidden' });
+
+      await memoryText.fill('草稿保留');
+      const snapshotReadsBefore = personalCalls('vela_snapshot').length;
+      await refresh();
+      await waitUntil(() => personalCalls('vela_snapshot').length > snapshotReadsBefore, 'refresh did not run');
+      await delay(60);
+      assert.equal(await memoryText.inputValue(), '草稿保留', 'background refresh must not overwrite an unsaved draft');
+
+      personal.memory.personal = 'a'.repeat(12288);
+      await reloadMemory.click();
+      await settings.getByTestId('memory-warning').filter({ hasText: '记忆接近 16 KiB 上限，请整理' }).waitFor();
+      assert.match(await settings.getByTestId('memory-stats').innerText(), /字节数：12288/);
+      await memoryText.fill('x'.repeat(16385));
+      await settings.getByTestId('memory-warning').filter({ hasText: '记忆超过 16 KiB，无法保存' }).waitFor();
+      assert(await saveMemory.isDisabled(), 'draft over 16 KiB must not be saveable');
+
+      await memoryText.fill('我的草稿');
+      personal.memory.personal = '别处内容';
+      await saveMemory.click();
+      await settings.getByRole('alert').filter({ hasText: '记忆已在别处修改，请重新加载' }).waitFor();
+      assert.equal(await memoryText.inputValue(), '我的草稿', 'conflict must preserve the draft');
+      assert(await saveMemory.isDisabled(), 'conflict must require an explicit reload');
+      await reloadMemory.click();
+      await waitUntil(async () => await memoryText.inputValue() === '别处内容', 'reload did not show the new baseline');
+      assert.equal(await settings.getByRole('alert').filter({ hasText: '记忆已在别处修改，请重新加载' }).count(), 0);
+      assert.equal(personal.memory.personal, '别处内容', 'reload must not auto-save');
+      await memoryText.fill('重新确认');
+      await saveMemory.click();
+      await settings.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+      assert.equal(personal.memory.personal, '重新确认');
+
+      personal.memory.personal = 'x'.repeat(16385);
+      await reloadMemory.click();
+      await settings.getByTestId('memory-oversized').filter({ hasText: '记忆超过 16 KiB，请在文件中整理后重新加载' }).waitFor();
+      assert.equal(await memoryText.count(), 0, 'oversized memory must hide the editor');
+      assert.match(await settings.getByTestId('memory-location').innerText(), /来源：\s*memory\/INDEX\.md/);
+      personal.memory.personal = '恢复内容';
+      await reloadMemory.click();
+      await memoryText.waitFor();
+      await waitUntil(async () => await memoryText.inputValue() === '恢复内容', 'restored memory did not reload');
+
+      delete personal.memory.personal;
+      await reloadMemory.click();
+      await settings.getByTestId('memory-stats').filter({ hasText: '字节数：0 · 非空行：0' }).waitFor();
+      assert.equal(await memoryText.inputValue(), '');
+      personal.memory.personal = '个人旧';
+      personal.memory.p1 = '项目新';
+      await reloadMemory.click();
+      await memoryText.waitFor();
+      const staleLayer = personal.hold('vela_memory_status', 'p1');
+      await reloadMemory.click();
+      await staleLayer.requested.promise;
+      await projectMemory.click();
+      await waitUntil(() => projectMemory.isChecked(), 'project memory checkbox did not switch on during reload');
+      await settings.getByTestId('memory-location').filter({ hasText: 'projects/p1/memory/INDEX.md' }).waitFor();
+      staleLayer.release.resolve();
+      await delay(80);
+      assert.match(await settings.getByTestId('memory-location').innerText(), /来源：\s*projects\/p1\/memory\/INDEX\.md/);
+      assert.equal(await memoryText.inputValue(), '项目新', 'late personal status must not overwrite the selected project layer');
+      await projectMemory.click();
+      await waitUntil(async () => !(await projectMemory.isChecked()), 'project memory checkbox did not switch off after reload');
+      await settings.getByTestId('memory-location').filter({ hasText: 'memory/INDEX.md' }).waitFor();
+      await memoryText.waitFor();
+      await closeSettings();
+      console.log('PASS memory status, warnings, conflict draft reload, scoped layer switch and stale response isolation');
+
+      // Skills: empty state, generation, trust preview, trust/untrust, toggles and stale task results.
+      await openSettings();
+      await tab('技能').click();
+      await settings.getByText('还没有技能。', { exact: true }).waitFor();
+      await settings.getByRole('button', { name: '生成内置技能', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已生成内置技能' }).waitFor();
+      const velaRow = settings.locator('[data-testid="skill-row"][data-skill-name="vela"]');
+      await velaRow.waitFor();
+      assert.match(await velaRow.innerText(), /仅供外部安装/);
+      assert.equal(await velaRow.getByRole('checkbox').count(), 0);
+      assert.equal(await velaRow.getByRole('button', { name: /信任/ }).count(), 0);
+      assert.equal(personalCalls('vela_generate_skill').length, 1);
+
+      personal.skills.push({ ...personal.review });
+      await settings.getByRole('button', { name: '刷新', exact: true }).click();
+      const reviewRow = settings.locator('[data-testid="skill-row"][data-skill-name="review"]');
+      await reviewRow.waitFor();
+      assert.match(await reviewRow.innerText(), /未信任/);
+      await reviewRow.getByRole('button', { name: '展开 review', exact: true }).click();
+      await reviewRow.getByText('审查改动', { exact: true }).waitFor();
+      assert.match(await reviewRow.innerText(), /来源：local/);
+      assert.match(await reviewRow.innerText(), /触发 0 次 · 暂无反馈/);
+      assert.equal(await reviewRow.getByRole('checkbox', { name: '启用技能 review', exact: true }).isChecked(), true);
+
+      await reviewRow.getByRole('button', { name: '信任技能 review', exact: true }).click();
+      await reviewRow.getByText('授权预览', { exact: true }).waitFor();
+      assert.match(await reviewRow.innerText(), new RegExp('摘要：' + personal.preview.digest));
+      assert.match(await reviewRow.innerText(), /SKILL\.md/);
+      assert.match(await reviewRow.innerText(), /references\/check\.md/);
+      assert.match(await reviewRow.innerText(), /仅包含以上文件，其他文件不会读取或安装/);
+      assert.equal(personalCalls('vela_trust_skill').length, 0);
+      await reviewRow.getByRole('button', { name: '取消信任 review', exact: true }).click();
+      assert.equal(await reviewRow.getByText('授权预览', { exact: true }).count(), 0);
+      assert.equal(personalCalls('vela_trust_skill').length, 0);
+
+      await reviewRow.getByRole('button', { name: '信任技能 review', exact: true }).click();
+      await reviewRow.getByRole('button', { name: '确认信任', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已信任' }).waitFor();
+      assert.deepEqual(personalCalls('vela_trust_skill').at(-1), [
+        'vela_trust_skill', { task: 'p1', name: 'review', digest: personal.preview.digest },
+      ]);
+      await reviewRow.getByRole('button', { name: '撤销信任 review', exact: true }).waitFor();
+      assert.match(await reviewRow.innerText(), /已信任/);
+      await reviewRow.getByRole('button', { name: '撤销信任 review', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已撤销信任' }).waitFor();
+      assert.deepEqual(personalCalls('vela_trust_skill').at(-1), [
+        'vela_trust_skill', { task: 'p1', name: 'review', digest: null },
+      ]);
+      await reviewRow.getByRole('button', { name: '信任技能 review', exact: true }).click();
+      await reviewRow.getByRole('button', { name: '确认信任', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已信任' }).waitFor();
+
+      const globalToggle = reviewRow.getByRole('checkbox', { name: '启用技能 review', exact: true });
+      await globalToggle.click();
+      await waitUntil(() => personalCalls('vela_set_skill_enabled').some(([, args]) => args.task === null && args.name === 'review' && args.enabled === false), 'global disable was not sent');
+      await waitUntil(async () => !(await globalToggle.isChecked()), 'global disable checkbox did not update');
+      await waitUntil(async () => (await reviewRow.innerText()).includes('已禁用'), 'global disable state did not render');
+      await globalToggle.click();
+      await waitUntil(() => personalCalls('vela_set_skill_enabled').some(([, args]) => args.task === null && args.name === 'review' && args.enabled === true), 'global enable was not sent');
+      await waitUntil(() => globalToggle.isChecked(), 'global enable checkbox did not update');
+      await waitUntil(async () => (await reviewRow.innerText()).includes('已启用'), 'global enable state did not render');
+      const repoSelect = reviewRow.getByRole('combobox', { name: '仓库启用 review', exact: true });
+      await repoSelect.selectOption('disabled');
+      await waitUntil(() => personalCalls('vela_set_skill_enabled').some(([, args]) => args.task === 'p1' && args.name === 'review' && args.enabled === false), 'repo disable was not sent');
+      await repoSelect.selectOption('enabled');
+      await waitUntil(() => personalCalls('vela_set_skill_enabled').some(([, args]) => args.task === 'p1' && args.name === 'review' && args.enabled === true), 'repo enable was not sent');
+      await repoSelect.selectOption('inherit');
+      await waitUntil(() => personalCalls('vela_set_skill_enabled').some(([, args]) => args.task === 'p1' && args.name === 'review' && args.enabled === null), 'repo inherit was not sent');
+
+      personal.skills.push(
+        { ...personal.review, name: 'bad', valid: false, version: '', reason: '描述不能为空' },
+        { ...personal.review, name: 'explicit', version: '', disableModelInvocation: true, description: '显式技能' },
+      );
+      await settings.getByRole('button', { name: '刷新', exact: true }).click();
+      const badRow = settings.locator('[data-testid="skill-row"][data-skill-name="bad"]');
+      await badRow.waitFor();
+      assert.match(await badRow.innerText(), /无效/);
+      await badRow.getByRole('button', { name: '展开 bad', exact: true }).click();
+      await badRow.getByText('描述不能为空', { exact: true }).waitFor();
+      const explicitRow = settings.locator('[data-testid="skill-row"][data-skill-name="explicit"]');
+      await explicitRow.waitFor();
+      assert.match(await explicitRow.innerText(), /未标版本/);
+      await explicitRow.getByRole('button', { name: '展开 explicit', exact: true }).click();
+      await explicitRow.getByText('仅显式调用', { exact: true }).waitFor();
+
+      const staleSkills = personal.hold('vela_skills', 'p1');
+      await settings.getByRole('button', { name: '刷新', exact: true }).click();
+      await staleSkills.requested.promise;
+      await closeSettings();
+      await sidebar.getByRole('button', { name: /^修复登录 Alpha/ }).click();
+      await page.getByRole('heading', { name: '修复登录 Alpha', exact: true }).waitFor();
+      await openSettings();
+      await tab('技能').click();
+      const t1Review = settings.locator('[data-testid="skill-row"][data-skill-name="review"]');
+      await t1Review.waitFor();
+      assert.match(await t1Review.innerText(), /未信任/);
+      await t1Review.getByRole('button', { name: '展开 review', exact: true }).click();
+      await t1Review.getByRole('button', { name: '信任技能 review', exact: true }).waitFor();
+      staleSkills.release.resolve();
+      await delay(80);
+      assert.match(await t1Review.innerText(), /未信任/, 'late p1 trust state must not cross into t1');
+      assert.equal(await t1Review.getByRole('button', { name: '信任技能 review', exact: true }).count(), 1);
+      await closeSettings();
+      await personalSession.click();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+      console.log('PASS skill discovery, trust preview cancel/confirm, revoke, toggles, invalid/explicit rows and stale task isolation');
+
+      // Install: explicit preview, target selection preserved, cancel/confirm, already-installed and failure.
+      await openSettings();
+      await tab('技能').click();
+      const installRow = settings.locator('[data-testid="skill-row"][data-skill-name="review"]');
+      await installRow.waitFor();
+      if (await installRow.getByRole('button', { name: '展开 review', exact: true }).count()) {
+        await installRow.getByRole('button', { name: '展开 review', exact: true }).click();
+      }
+      const installTarget = installRow.getByRole('combobox', { name: '安装目标 review', exact: true });
+      await installTarget.selectOption('agents');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await installRow.getByText('安装预览', { exact: true }).waitFor();
+      assert.match(await installRow.innerText(), /目标：C:\/Users\/long-profile-.*\/\.agents\/skills\/review/);
+      assert.match(await installRow.innerText(), /文件数：2/);
+      assert.match(await installRow.innerText(), /所有项目可用，撤销信任不会删除副本/);
+      assert.equal(personalCalls('vela_install_skill').length, 0);
+      await installRow.getByRole('button', { name: '取消安装 review', exact: true }).click();
+      assert.equal(await installRow.getByText('安装预览', { exact: true }).count(), 0);
+
+      personal.fail('vela_preview_skill_install', 'p1', '用户目录不可用', 'claude');
+      await installTarget.selectOption('claude');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await settings.getByRole('alert').filter({ hasText: '用户目录不可用' }).waitFor();
+      assert.equal(await installTarget.inputValue(), 'claude');
+      const skillsRefreshBefore = personalCalls('vela_skills').length;
+      await settings.getByRole('button', { name: '刷新', exact: true }).click();
+      await waitUntil(() => personalCalls('vela_skills').length > skillsRefreshBefore, 'skills refresh did not run');
+      await delay(40);
+      assert.equal(await installTarget.inputValue(), 'claude', 'refresh must keep the unsaved install target');
+      const heldTarget = personal.hold('vela_preview_skill_install', 'p1', 'agents');
+      await installTarget.selectOption('agents');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await heldTarget.requested.promise;
+      await installTarget.selectOption('claude');
+      heldTarget.release.resolve();
+      await delay(80);
+      assert.equal(await installTarget.inputValue(), 'claude');
+      assert.equal(await installRow.getByText('安装预览', { exact: true }).count(), 0,
+        'late preview for an abandoned target must be discarded');
+      const heldInstall = personal.hold('vela_preview_skill_install', 'p1', 'agents');
+      await installTarget.selectOption('agents');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await heldInstall.requested.promise;
+      await closeSettings();
+      await sidebar.getByRole('button', { name: /^修复登录 Alpha/ }).click();
+      await page.getByRole('heading', { name: '修复登录 Alpha', exact: true }).waitFor();
+      await openSettings();
+      await tab('技能').click();
+      const t1InstallRow = settings.locator('[data-testid="skill-row"][data-skill-name="review"]');
+      await t1InstallRow.waitFor();
+      await t1InstallRow.getByRole('button', { name: '展开 review', exact: true }).click();
+      await t1InstallRow.getByRole('button', { name: '预览安装', exact: true }).waitFor();
+      heldInstall.release.resolve();
+      await delay(80);
+      assert.equal(await t1InstallRow.getByText('安装预览', { exact: true }).count(), 0,
+        'late p1 install preview must not cross into t1');
+      await closeSettings();
+      await personalSession.click();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+      await openSettings();
+      await tab('技能').click();
+      await installRow.waitFor();
+      if (await installRow.getByRole('button', { name: '展开 review', exact: true }).count()) {
+        await installRow.getByRole('button', { name: '展开 review', exact: true }).click();
+      }
+      await installTarget.selectOption('claude');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await installRow.getByText('安装预览', { exact: true }).waitFor();
+      assert.match(await installRow.innerText(), /目标：C:\/Users\/long-profile-.*\/\.claude\/skills\/review/);
+      await installRow.getByRole('button', { name: '确认安装', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已复制' }).waitFor();
+      assert.deepEqual(personalCalls('vela_install_skill').at(-1), [
+        'vela_install_skill', { task: 'p1', preview: personal.installPreview('claude') },
+      ]);
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await installRow.getByRole('button', { name: '确认安装', exact: true }).click();
+      await settings.getByRole('status').filter({ hasText: '已安装相同版本' }).waitFor();
+      assert.equal(personalCalls('vela_install_skill').length, 2);
+      personal.fail('vela_install_skill', 'p1', '目标已存在，未覆盖');
+      await installRow.getByRole('button', { name: '预览安装', exact: true }).click();
+      await installRow.getByRole('button', { name: '确认安装', exact: true }).click();
+      await settings.getByRole('alert').filter({ hasText: '目标已存在，未覆盖' }).waitFor();
+      await installRow.getByRole('button', { name: '取消安装 review', exact: true }).click();
+      if (await velaRow.getByRole('button', { name: '展开 vela', exact: true }).count()) {
+        await velaRow.getByRole('button', { name: '展开 vela', exact: true }).click();
+      }
+      const velaInstallTarget = velaRow.getByRole('combobox', { name: '安装目标 vela', exact: true });
+      await velaInstallTarget.selectOption('agents');
+      assert(await velaRow.getByRole('button', { name: '预览安装', exact: true }).isDisabled(), 'untrusted vela must not be installable');
+      await velaRow.getByText('当前仓库未信任此技能，请先信任后安装', { exact: true }).waitFor();
+      await closeSettings();
+      console.log('PASS explicit install preview, long target, cancel/confirm, idempotent already-installed, failure and vela external-only');
+
+      // Chat: /skill: queue, memory candidate conflict/ignore/close, warning and skill feedback.
+      liveTasks = liveTasks.map((item) => item.id === 'p1' ? { ...item, state: 'WORKING', accepting_prompts: true } : item);
+      await refresh();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+      const p1Composer = page.getByRole('textbox', { name: '消息草稿', exact: true });
+      await p1Composer.fill('/skill:review 审查改动');
+      await page.getByRole('button', { name: '排队', exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: '插话', exact: true }).count(), 0);
+      assert.equal(await p1Composer.getAttribute('placeholder'), '排队，Enter 发送，Shift+Enter 换行');
+      const queueBefore = personalCalls('vela_queue').length;
+      await p1Composer.press('Enter');
+      await waitUntil(() => personalCalls('vela_queue').length > queueBefore, 'queued /skill: was not sent');
+      assert.deepEqual(personalCalls('vela_queue').at(-1), ['vela_queue', { task: 'p1', text: '/skill:review 审查改动' }]);
+      assert.equal(personalCalls('vela_prompt').filter(([, args]) => args.task === 'p1').length, 0);
+
+      liveTasks = liveTasks.map((item) => item.id === 'p1' ? { ...item, state: 'READY_FOR_REVIEW', accepting_prompts: true } : item);
+      await refresh();
+      await page.getByRole('button', { name: '发送', exact: true }).waitFor();
+      await p1Composer.fill('/skill:review 审查改动');
+      const promptBefore = personalCalls('vela_prompt').length;
+      await p1Composer.press('Enter');
+      await waitUntil(() => personalCalls('vela_prompt').length > promptBefore, 'idle /skill: was not prompted');
+      assert.deepEqual(personalCalls('vela_prompt').at(-1), ['vela_prompt', { task: 'p1', text: '/skill:review 审查改动' }]);
+
+      const acpTask = { ...task('p2', 'a', 'WORKING', 'acp/skill', 'ACP 技能验收'), engine: 'extra' };
+      liveTasks = [...liveTasks.filter((item) => item.id !== 'p2'), acpTask];
+      await refresh();
+      await sidebar.getByRole('button', { name: /^ACP 技能验收/ }).click();
+      await page.getByRole('heading', { name: 'ACP 技能验收', exact: true }).waitFor();
+      const acpComposer = page.getByRole('textbox', { name: '消息草稿', exact: true });
+      await acpComposer.fill('/skill:review 审查改动');
+      await page.getByRole('button', { name: '插话', exact: true }).waitFor();
+      const steerBefore = personalCalls('vela_steer').length;
+      await acpComposer.press('Enter');
+      await waitUntil(() => personalCalls('vela_steer').length > steerBefore, 'ACP did not keep normal steer semantics');
+      assert.deepEqual(personalCalls('vela_steer').at(-1), ['vela_steer', { task: 'p2', text: '/skill:review 审查改动' }]);
+      await personalSession.click();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+
+      personal.enabled.add('p1');
+      personal.memory.personal = '个人基线';
+      personal.memory.p1 = '项目基线';
+      personal.suggest('p1', 'turn-1', '建议记住：发布前运行检查');
+      await refresh();
+      const candidate1 = page.locator('[data-testid="memory-candidate"][data-turn="turn-1"]');
+      await candidate1.waitFor();
+      assert.equal((await candidate1.locator('summary').innerText()).trim(), '建议记住');
+      await candidate1.locator('summary').click();
+      const suggestion1 = candidate1.getByRole('textbox', { name: '记忆建议', exact: true });
+      await suggestion1.waitFor();
+      await waitEnabled(candidate1.getByRole('button', { name: '保存', exact: true }));
+      assert.equal(await candidate1.getByRole('button', { name: '项目', exact: true }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await candidate1.getByRole('button', { name: '个人', exact: true }).getAttribute('aria-pressed'), 'false');
+      await suggestion1.fill('编辑后的候选');
+      await candidate1.getByRole('button', { name: '个人', exact: true }).click();
+      await waitUntil(() => personalCalls('vela_memory').some(([, args]) => args.task === 'p1' && args.project === false), 'personal layer was not re-read');
+      await waitEnabled(candidate1.getByRole('button', { name: '保存', exact: true }));
+      await candidate1.getByRole('button', { name: '保存', exact: true }).click();
+      await page.getByText('已保存记忆建议', { exact: true }).waitFor();
+      await candidate1.waitFor({ state: 'hidden' });
+      assert.equal(personal.memory.personal, '个人基线\n编辑后的候选');
+      assert.deepEqual(personalCalls('vela_resolve_memory_candidate').at(-1), [
+        'vela_resolve_memory_candidate', { task: 'p1', turn: 'turn-1', save: { project: false, expected: '个人基线', text: '编辑后的候选' } },
+      ]);
+
+      personal.suggest('p1', 'turn-2', '第二条候选');
+      await refresh();
+      const candidate2 = page.locator('[data-testid="memory-candidate"][data-turn="turn-2"]');
+      await candidate2.waitFor();
+      await candidate2.locator('summary').click();
+      const suggestion2 = candidate2.getByRole('textbox', { name: '记忆建议', exact: true });
+      await suggestion2.waitFor();
+      await waitEnabled(candidate2.getByRole('button', { name: '保存', exact: true }));
+      await suggestion2.fill('保留草稿');
+      personal.memory.p1 = '外部修改';
+      await candidate2.getByRole('button', { name: '保存', exact: true }).click();
+      await candidate2.getByRole('alert').filter({ hasText: '记忆已在别处修改，请重新加载' }).waitFor();
+      assert.equal(await suggestion2.inputValue(), '保留草稿');
+      assert.equal(await candidate2.getByRole('button', { name: '项目', exact: true }).getAttribute('aria-pressed'), 'true');
+      const readsBefore = personalCalls('vela_memory').length;
+      await candidate2.getByRole('button', { name: '重新读取', exact: true }).click();
+      await waitUntil(() => personalCalls('vela_memory').length > readsBefore, 'candidate reload did not re-read expected');
+      await delay(40);
+      await waitEnabled(candidate2.getByRole('button', { name: '保存', exact: true }));
+      await candidate2.getByRole('button', { name: '保存', exact: true }).click();
+      await candidate2.waitFor({ state: 'hidden' });
+      assert.equal(personal.memory.p1, '外部修改\n保留草稿');
+
+      const beforeIgnore = personal.memory.p1;
+      personal.suggest('p1', 'turn-3', '要忽略的候选');
+      await refresh();
+      const candidate3 = page.locator('[data-testid="memory-candidate"][data-turn="turn-3"]');
+      await candidate3.waitFor();
+      await candidate3.locator('summary').click();
+      await waitEnabled(candidate3.getByRole('button', { name: '忽略', exact: true }));
+      await candidate3.getByRole('button', { name: '忽略', exact: true }).click();
+      await page.getByText('已忽略记忆建议', { exact: true }).waitFor();
+      await candidate3.waitFor({ state: 'hidden' });
+      assert.equal(personal.memory.p1, beforeIgnore);
+      assert.deepEqual(personalCalls('vela_resolve_memory_candidate').at(-1), [
+        'vela_resolve_memory_candidate', { task: 'p1', turn: 'turn-3', save: null },
+      ]);
+
+      personal.suggest('p1', 'turn-4', '关闭前的候选');
+      await refresh();
+      const candidate4 = page.locator('[data-testid="memory-candidate"][data-turn="turn-4"]');
+      await candidate4.waitFor();
+      await sidebar.getByRole('button', { name: /^修复登录 Alpha/ }).click();
+      await page.getByRole('heading', { name: '修复登录 Alpha', exact: true }).waitFor();
+      await personalSession.click();
+      await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
+      await candidate4.waitFor();
+      await candidate4.locator('summary').click();
+      const suggestion4 = candidate4.getByRole('textbox', { name: '记忆建议', exact: true });
+      await suggestion4.waitFor();
+      await waitUntil(async () => await suggestion4.inputValue() === '关闭前的候选', 'candidate body did not survive a task switch');
+      await openSettings();
+      await tab('记忆').click();
+      await enableMemory.waitFor();
+      await enableMemory.click();
+      await waitUntil(() => personalCalls('vela_set_memory').some(([, args]) => args.task === 'p1' && args.enabled === false), 'memory disable was not sent');
+      await waitUntil(async () => !(await enableMemory.isChecked()), 'memory checkbox did not switch off');
+      await closeSettings();
+      await candidate4.waitFor({ state: 'hidden' });
+      personal.enabled.add('p1');
+      personal.emit('p1', 'memory.switch', { enabled: true });
+
+      const act1 = personal.emit('p1', 'skill.activated', {
+        turnId: 'turn-s1', name: 'review', digest: personal.preview.digest, version: '2.1', source: 'local', trigger: 'explicit',
+      });
+      const act2 = personal.emit('p1', 'skill.activated', {
+        turnId: 'turn-s2', name: 'review', digest: personal.preview.digest, version: '2.1', source: 'local', trigger: 'implicit',
+      });
+      const act3 = personal.emit('p1', 'skill.activated', {
+        turnId: 'turn-s3', name: 'review', digest: personal.preview.digest, version: '2.1', source: 'local', trigger: 'explicit',
+      });
+      await refresh();
+      const skill1 = page.locator(`[data-testid="skill-row"][data-activation="${act1}"]`);
+      await skill1.waitFor();
+      assert.match(await skill1.innerText(), /技能 review · 显式触发/);
+      await skill1.getByRole('button', { name: '有用', exact: true }).click();
+      await skill1.getByText('已标记有用', { exact: false }).waitFor();
+      assert.equal(await skill1.getByRole('button', { name: '有用', exact: true }).count(), 0);
+      assert.deepEqual(personalCalls('vela_skill_feedback').at(-1), [
+        'vela_skill_feedback', { task: 'p1', activation: act1, useful: true },
+      ]);
+      const skill2 = page.locator(`[data-testid="skill-row"][data-activation="${act2}"]`);
+      await skill2.waitFor();
+      assert.match(await skill2.innerText(), /技能 review · 隐式触发/);
+      await skill2.getByRole('button', { name: '没用', exact: true }).click();
+      await skill2.getByText('已标记没用', { exact: false }).waitFor();
+      assert.deepEqual(personalCalls('vela_skill_feedback').at(-1), [
+        'vela_skill_feedback', { task: 'p1', activation: act2, useful: false },
+      ]);
+      await refresh();
+      assert.equal(personalCalls('vela_skill_feedback').length, 2, 'replay must not submit duplicate feedback');
+      assert.equal(await page.locator('section [data-testid="skill-row"]').count(), 3, 'replay must not duplicate skill rows');
+
+      personal.emit('p1', 'memory.warning', { turnId: 'turn-warn', location: 'memory/INDEX.md', bytes: 16385 });
+      await refresh();
+      await page.getByText('memory/INDEX.md · 记忆超过 16 KiB，请在文件中整理后重新加载', { exact: true }).waitFor();
+      assert(personal.events.get('p1').filter((row) => row.kind === 'memory.suggested')
+        .every((row) => !Object.hasOwn(row.data, 'text')), 'candidate body must never be written into events');
+
+      await openSettings();
+      await tab('技能').click();
+      const feedbackRow = settings.locator('[data-testid="skill-row"][data-skill-name="review"]');
+      await feedbackRow.waitFor();
+      if (await feedbackRow.getByRole('button', { name: '展开 review', exact: true }).count()) {
+        await feedbackRow.getByRole('button', { name: '展开 review', exact: true }).click();
+      }
+      await waitUntil(async () => (await feedbackRow.innerText()).includes('触发 3 次 · 1 / 2'), 'feedback counts did not render');
+      await closeSettings();
+      console.log('PASS /skill: queue vs prompt, candidate edit/conflict/ignore/close, warning and replay-safe skill feedback');
     }
     assert.deepEqual(errors, []);
   } finally {

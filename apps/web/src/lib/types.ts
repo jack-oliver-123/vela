@@ -54,6 +54,52 @@ export interface McpTemplate {
   note: string;
 }
 
+export interface MemoryStatus {
+  location: string;
+  bytes: number;
+  entries: number | null;
+  warning: boolean;
+  oversized: boolean;
+}
+
+export interface MemorySave {
+  project: boolean;
+  expected: string;
+  text: string;
+}
+
+export interface SkillStatus {
+  name: string;
+  description: string;
+  path: string;
+  version: string;
+  source: string;
+  valid: boolean;
+  trusted: boolean;
+  enabled: boolean;
+  globalEnabled: boolean;
+  overrideEnabled: boolean | null;
+  externalOnly: boolean;
+  disableModelInvocation: boolean;
+  reason: string | null;
+  triggers: number;
+  feedbackCount: number;
+  usefulCount: number;
+}
+
+export interface SkillPreview {
+  name: string;
+  digest: string;
+  files: string[];
+  version: string;
+  source: string;
+}
+
+export interface SkillInstallPreview extends SkillPreview {
+  target: 'agents' | 'claude';
+  destination: string;
+}
+
 export interface Event {
   seq: number;
   task: string;
@@ -148,7 +194,19 @@ export type TranscriptRow =
       exit: number | null;
       hook: boolean;
       optional: boolean;
-    };
+    }
+  | {
+      kind: 'skill';
+      activation: number;
+      turnId: string;
+      name: string;
+      digest: string;
+      version: string;
+      source: string;
+      trigger: 'explicit' | 'implicit';
+      feedback: 'useful' | 'useless' | null;
+    }
+  | { kind: 'memory'; turnId: string; text: string | null };
 
 export interface TranscriptState {
   task: string | null;
@@ -158,4 +216,5 @@ export interface TranscriptState {
   rows: TranscriptRow[];
   pendingInterruptReason: string | null;
   pendingManualCompactTurn: string | null;
+  memoryWarnings: string[];
 }

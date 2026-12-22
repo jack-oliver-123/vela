@@ -850,8 +850,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         "ACP 版本已变化，请重新探针"
     );
     let capabilities = &initialized["agentCapabilities"];
-    let (session_id, text) = open_session(core, task, turn, &mut process, &context, capabilities)?;
-    let text = core.with_memory(task, &text)?;
+    let (session_id, mut text) =
+        open_session(core, task, turn, &mut process, &context, capabilities)?;
+    // Recovered history is part of the prompt, never part of the query.
+    let memory = core.memory_context(task, turn, &spec.text)?;
+    text.push_str(&memory);
     *session
         .lock()
         .map_err(|_| anyhow::anyhow!("ACP 会话锁异常"))? = Some(session_id.clone());

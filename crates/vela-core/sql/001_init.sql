@@ -111,6 +111,15 @@ CREATE TABLE IF NOT EXISTS operator_policies (
   pattern_syntax      INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS skill_settings (
+  scope               TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  enabled             INTEGER,
+  trusted_digest      TEXT,
+  trusted_manifest    TEXT,
+  PRIMARY KEY(scope, name)
+);
+
 CREATE TABLE IF NOT EXISTS session_grants (
   id                  TEXT PRIMARY KEY,
   session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
