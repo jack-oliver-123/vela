@@ -467,7 +467,13 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
         // and an invalid value errors out (fail closed).
         let value = git_raw(
             path,
-            &["config", "--local", "--bool", "--get", "extensions.worktreeconfig"],
+            &[
+                "config",
+                "--local",
+                "--bool",
+                "--get",
+                "extensions.worktreeconfig",
+            ],
             None,
             true,
             &[],
