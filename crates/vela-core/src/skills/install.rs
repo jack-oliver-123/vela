@@ -18,8 +18,10 @@ const SKILL_FILE: &str = "SKILL.md";
 const UNVERSIONED: &str = "未标版本";
 
 #[cfg(test)]
-static FAIL_AFTER_SUPPORT_FILES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
+std::thread_local! {
+    static FAIL_AFTER_SUPPORT_FILES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(usize::MAX) };
+}
 
 /// The exact preview returned to the user and sent back when confirming an
 /// external copy. No absolute source path is included.
@@ -760,9 +762,7 @@ fn install_fresh(plan: &SourcePlan) -> Result<()> {
             #[cfg(test)]
             {
                 copied_support += 1;
-                if FAIL_AFTER_SUPPORT_FILES.load(std::sync::atomic::Ordering::SeqCst)
-                    == copied_support
-                {
+                if FAIL_AFTER_SUPPORT_FILES.get() == copied_support {
                     bail!("注入失败：支持文件复制后");
                 }
             }

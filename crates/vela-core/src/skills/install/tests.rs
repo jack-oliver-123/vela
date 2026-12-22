@@ -1,27 +1,24 @@
 use super::*;
 use crate::kernel::ENGINE_ID;
 use anyhow::{anyhow, Context, Result};
-use std::sync::{atomic::Ordering, Mutex};
 
 const REVIEW_SKILL: &str =
     "---\nname: review\ndescription: 审查改动\nversion: 1.2.3\nsource: local\n---\nBODY_ONLY\n";
 const CHECK_REF: &str = "REF_ONLY\n";
 const RUN_SCRIPT: &str = "echo SHOULD_NOT_RUN\n";
 
-static FAULT_LOCK: Mutex<()> = Mutex::new(());
-
 struct FaultGuard;
 
 impl FaultGuard {
     fn after_support_files(count: usize) -> Self {
-        super::FAIL_AFTER_SUPPORT_FILES.store(count, Ordering::SeqCst);
+        super::FAIL_AFTER_SUPPORT_FILES.with(|slot| slot.set(count));
         Self
     }
 }
 
 impl Drop for FaultGuard {
     fn drop(&mut self) {
-        super::FAIL_AFTER_SUPPORT_FILES.store(usize::MAX, Ordering::SeqCst);
+        super::FAIL_AFTER_SUPPORT_FILES.with(|slot| slot.set(usize::MAX));
     }
 }
 
@@ -512,7 +509,6 @@ fn v1011_install_rejects_tampered_preview_without_writing() -> Result<()> {
 
 #[test]
 fn v1011_install_failure_reclaims_unmodified_files_and_empty_dirs() -> Result<()> {
-    let _lock = FAULT_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new()?;
     fixture.add_skill(
         "review",
