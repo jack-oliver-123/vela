@@ -1955,11 +1955,16 @@ impl Core {
                 turn,
             } = source
             {
+                // Builtin-chat text answers stay kernel-only, but a
+                // timeout must also settle ACP approvals, whose
+                // pending entry has no kernel call; both still have
+                // to match the running task and turn exactly.
+                let kernel_only = matches!(source, DecisionSource::BuiltinChat { .. });
                 ensure!(
                     task == expected
                         && entry.turn == turn
                         && entry.idle_state.is_none()
-                        && pending.kernel_call.is_some(),
+                        && (!kernel_only || pending.kernel_call.is_some()),
                     "审批已失效"
                 );
             }
@@ -5367,6 +5372,49 @@ verify:
         assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");
         core.stop(&task).unwrap();
         assert!(core.request_approval(&task, None, "late", target).is_err());
+    }
+
+    #[test]
+    fn approval_timeout_settles_non_kernel_pending_as_deny() {
+        // ACP approvals have no kernel call; their timeout must
+        // still settle the pending entry exactly once (issue #117),
+        // so a late click cannot revive an abandoned approval.
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let task = core.create(&repo_id, "ACP 审批超时", false).unwrap();
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        let turn = core.active_turn(&task).unwrap();
+        let answer = core
+            .request_approval(&task, Some(&turn), "acp-timeout", "acp:edit:notes.txt")
+            .unwrap();
+        core.decide_from(
+            "acp-timeout",
+            "deny",
+            DecisionSource::Timeout {
+                task: &task,
+                turn: &turn,
+            },
+        )
+        .unwrap();
+        assert_eq!(answer.blocking_recv().unwrap(), "deny");
+        assert!(core.pending_approval(&task).unwrap().is_none());
+        let decision = core
+            .events(&task, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.kind == "permission.decision" && event.data["reqId"] == "acp-timeout"
+            })
+            .unwrap();
+        assert_eq!(decision.data["decision"], "deny");
+        assert_eq!(decision.data["decidedBy"], "timeout");
+        assert_eq!(decision.data["reason"], "审批超时");
+        assert!(core.decide("acp-timeout", "allow_once").is_err());
+        core.stop(&task).unwrap();
     }
 
     #[test]
