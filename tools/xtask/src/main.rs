@@ -307,6 +307,26 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     if lines.iter().any(|line| line.contains("*-native-preview")) {
         bail!("release.yml smoke must not depend on a native-preview tag name");
     }
+
+    // Only the exact version label is a formal release; any "-<suffix>"
+    // (rc, uppercase PREVIEW, native-preview, ...) must publish as a
+    // prerelease. Keying --prerelease on a lowercase "preview" substring
+    // let candidate tags publish as Latest.
+    if lines.iter().any(|line| line.contains("*preview*)")) {
+        bail!(
+            "release.yml must not key --prerelease on a preview substring; \
+             any suffixed label is a prerelease"
+        );
+    }
+    if !lines
+        .iter()
+        .any(|line| line.contains("*-*)") && line.contains("--prerelease"))
+    {
+        bail!(
+            "release.yml must mark every suffixed label (\"*-*\") as --prerelease; \
+             only the exact version label is a formal release"
+        );
+    }
     Ok(())
 }
 
@@ -919,7 +939,7 @@ mod tests {
         assert_eq!(slugify("`Code` 标题"), "code-标题");
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: gh release create\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -955,6 +975,24 @@ mod tests {
         let bad = RELEASE_WORKFLOW_OK.replacen(
             "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
             "      - run: |\n          case \"$GITHUB_REF_NAME\" in\n            v*-native-preview.*) cargo run -p xtask -- smoke-native-preview release/folder ;;\n            *) \"release/folder/vela-native.exe\" doctor ;;\n          esac\n",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_preview_keyed_prerelease() {
+        // The pre-#111 shape: only lowercase "preview" labels were
+        // prereleases, so rc/uppercase-PREVIEW tags published as Latest.
+        let bad = RELEASE_WORKFLOW_OK.replacen("*-*)", "*preview*)", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_prerelease_marking() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "            *-*) prerelease=\"--prerelease\" ;;\n",
+            "",
             1,
         );
         assert!(check_release_workflow_text(&bad).is_err());
