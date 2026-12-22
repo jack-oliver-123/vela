@@ -60,3 +60,17 @@
 
 - **WHEN** 有人把顶层权限改回 `contents: write`、去掉某处 `persist-credentials: false`，或把烟雾改回按标签分支/裸跑 doctor，或把 prerelease 判定改回只认小写 `preview` 子串
 - **THEN** CI 的 release workflow permissions 检查失败
+
+### Requirement: 三处版本号一致
+
+仓库 SHALL 提供 `xtask check-versions` 检查，校验根 `Cargo.toml` 的 `[workspace.package] version`、`apps/desktop/tauri.conf.json` 的 `version` 与 `apps/web/package.json` 的 `version` 三处完全一致；任一处缺失、非字符串或与其它处不一致时检查 MUST 失败并列出三处的值。CI 与 Release 工作流的 `preflight` job MUST 运行该检查，`xtask check-release-workflow` MUST 守护 release.yml 中存在该 preflight 步骤，使升版漏改任一处时在打包发布前被拦截。
+
+#### Scenario: 升版漏改 Tauri 版本
+
+- **WHEN** 只把 `Cargo.toml` 与 `apps/web/package.json` 升到新版本，`apps/desktop/tauri.conf.json` 仍是旧版本
+- **THEN** CI 的版本一致性检查失败并列出三处版本号，Release preflight 同样失败、不进入打包
+
+#### Scenario: 三处一致时正常发布
+
+- **WHEN** 三处版本号完全一致
+- **THEN** `xtask check-versions` 通过，Release preflight 继续校验标签与该版本匹配

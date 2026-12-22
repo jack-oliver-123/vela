@@ -18,6 +18,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Cargo, Tauri and web versions agree
+        run: cargo run --quiet --locked -p xtask -- check-versions
       - name: Verify the tag matches the Cargo workspace version
         run: |
           set -euo pipefail
