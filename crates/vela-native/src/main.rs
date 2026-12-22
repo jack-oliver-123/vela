@@ -477,6 +477,46 @@ fn auth_status(codex: bool) -> CheckResult {
         return Err(check_err("ACP CLI 未配置"));
     }
     let mut command = Command::new(&program);
+    // Third-party CLI: do not hand it the desktop process environment
+    // (API keys/tokens) by inheritance. Keep only OS/profile/proxy basics
+    // its stored-login check needs; explicit values below still apply.
+    // Mirrors the whitelist in vela-core workspace::sanitize_child_env.
+    let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                name.to_ascii_uppercase().starts_with("LC_")
+                    || [
+                        "PATH",
+                        "PATHEXT",
+                        "SystemRoot",
+                        "WINDIR",
+                        "COMSPEC",
+                        "HOME",
+                        "USERPROFILE",
+                        "HOMEDRIVE",
+                        "HOMEPATH",
+                        "APPDATA",
+                        "LOCALAPPDATA",
+                        "PROGRAMDATA",
+                        "TEMP",
+                        "TMP",
+                        "LANG",
+                        "TZ",
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "ALL_PROXY",
+                        "NO_PROXY",
+                        "SSL_CERT_FILE",
+                        "NODE_EXTRA_CA_CERTS",
+                        "CLAUDE_CONFIG_DIR",
+                    ]
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(name))
+            })
+        })
+        .collect();
+    command.env_clear();
+    command.envs(kept);
     if codex {
         let isolated = home.join("codex-home");
         if !isolated.is_dir() {
