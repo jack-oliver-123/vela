@@ -249,3 +249,57 @@ fn post_commit_git_index_merge_never_discards_concurrent_staging() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn diff_and_checkpoint_never_carry_protected_content() -> Result<()> {
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let tracked = task.path.join("tracked.txt");
+    let env_file = task.path.join(".env");
+    fs::create_dir(task.path.join("sub"))?;
+    let pem = task.path.join("sub").join("server.pem");
+    fs::write(&tracked, "checkpoint\n")?;
+    fs::write(&env_file, "TOKEN=secret-one\n")?;
+    fs::write(&pem, "key-material\n")?;
+    fs::write(task.path.join(".vela.yaml"), "hooks: secret-hook\n")?;
+
+    // Model-facing diff hides protected and repository-config content but
+    // still shows ordinary changes and names what was hidden.
+    let diff = core.diff(&id)?;
+    assert!(diff.contains("+checkpoint"), "{diff}");
+    assert!(!diff.contains("secret-one"), "{diff}");
+    assert!(!diff.contains("key-material"), "{diff}");
+    assert!(!diff.contains("secret-hook"), "{diff}");
+    assert!(diff.contains(".env"), "{diff}");
+    assert!(diff.contains("sub/server.pem"), "{diff}");
+
+    // Checkpoint refs must not retain protected content.
+    let reference = core.checkpoint(&id, false)?;
+    let names = git(&task.path, &["ls-tree", "-r", "--name-only", &reference])?;
+    assert!(!names.lines().any(|name| name == ".env"), "{names}");
+    assert!(
+        !names.lines().any(|name| name == "sub/server.pem"),
+        "{names}"
+    );
+    assert_eq!(
+        git(&task.path, &["show", &format!("{reference}:tracked.txt")])?,
+        "checkpoint"
+    );
+
+    // Restore reverts ordinary files but preserves current protected
+    // files: a modified .env keeps its new value and a deleted .pem is
+    // not resurrected from the checkpoint.
+    fs::write(&tracked, "later\n")?;
+    fs::write(&env_file, "TOKEN=secret-two\n")?;
+    fs::remove_file(&pem)?;
+    let safety = core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "checkpoint\n");
+    assert_eq!(fs::read_to_string(&env_file)?, "TOKEN=secret-two\n");
+    assert!(!pem.exists(), "deleted protected file must stay deleted");
+    let safety_names = git(&task.path, &["ls-tree", "-r", "--name-only", &safety])?;
+    assert!(
+        !safety_names.lines().any(|name| name == ".env"),
+        "{safety_names}"
+    );
+    Ok(())
+}
