@@ -158,9 +158,9 @@ fn managed_tasks_have_optional_paths_and_no_automatic_prompt() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
         for pattern in [
-            "kernel:vela_create:%",
-            "kernel:vela_task:task:%",
-            "kernel:vela_tasks:%",
+            "kernel:vela_create:*",
+            "kernel:vela_task:task:*",
+            "kernel:vela_tasks:*",
         ] {
             core.set_policy(pattern, "Allow", "受管任务测试")?;
         }
@@ -657,7 +657,7 @@ fn approval_session_is_exact_and_policy_wins_even_after_grant() -> Result<()> {
         let core = turn.core;
         let repo = core.task(turn.task)?.repo;
         let args = json!({"title":"相同"});
-        let pattern = "kernel:vela_create:%";
+        let pattern = "kernel:vela_create:*";
         let prefix = || -> Result<Vec<u8>> {
             let tools = tools_for(core, &core.repo(&repo)?)?;
             Ok(serde_json::to_vec(&context_prefix(turn.cwd, &tools)?)?)
@@ -761,7 +761,7 @@ fn approval_new_deny_overrides_pending_allow_before_commit() -> Result<()> {
             "vela_create",
             &json!({"title":"不可创建"}),
             |request, _| {
-                deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+                deny = core.set_policy("kernel:vela_create:*", "Deny", "禁止建任务")?;
                 policies = core.policies()?;
                 core.decide(request, "allow_session")
             },
@@ -794,7 +794,7 @@ fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result
     let core = Core::open(home.path().to_owned())?;
     let repo_id = core.register(repo.path())?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
-    let deny = core.set_policy("kernel:vela_create:%", "Deny", "禁止建任务")?;
+    let deny = core.set_policy("kernel:vela_create:*", "Deny", "禁止建任务")?;
     let task = fixture_task(&core, &repo_id, "拒绝")?;
     core.prompt(&task, "批量创建十个")?;
     wait_task(&core, &task);
@@ -826,7 +826,7 @@ fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result
 #[test]
 fn approval_workspace_and_current_task_reads_are_direct() -> Result<()> {
     with_turn(|turn| {
-        turn.core.set_policy("kernel:%", "Deny", "禁止跨任务")?;
+        turn.core.set_policy("kernel:*", "Deny", "禁止跨任务")?;
         let read = |name, args| turn.tool_with_timeout(name, &args, Duration::ZERO);
         assert_eq!(
             read("read_file", json!({"path":"README.md"}))?["text"],
@@ -1007,8 +1007,8 @@ fn approval_mcp_uses_only_its_existing_policy_chain() -> Result<()> {
         )?;
         core.probe_mcp(&server)?;
         let args = json!({"server":server,"tool":"echo","arguments":{"text":"你好"}});
-        core.set_policy("kernel:%", "Deny", "不应叠加内核审批")?;
-        let policy = core.set_policy(&format!("mcp:{server}:echo:%"), "Allow", "仅外部审批")?;
+        core.set_policy("kernel:*", "Deny", "不应叠加内核审批")?;
+        let policy = core.set_policy(&format!("mcp:{server}:echo:*"), "Allow", "仅外部审批")?;
         assert!(turn.tool("mcp_call", &args).is_err());
         fs::write(
             turn.cwd.join(".vela.yaml"),
@@ -1038,7 +1038,7 @@ fn approval_create_surfaces_port_exhaustion_after_allow() -> Result<()> {
             "isolation:\n  ports:\n    app:\n      base: 65535\n",
         )?;
         core.trust(&repo, &core.preview(&repo)?.0)?;
-        core.set_policy("kernel:vela_create:%", "Allow", "端口分配测试")?;
+        core.set_policy("kernel:vela_create:*", "Allow", "端口分配测试")?;
         let before = creation_state(turn)?;
         let error = turn
             .tool("vela_create", &json!({"title":"端口不足"}))
@@ -1096,10 +1096,16 @@ fn fixture_task(core: &Core, repo_id: &str, title: &str) -> Result<String> {
 
 fn fixture_model_env() -> EnvGuard {
     let mut env = EnvGuard(Vec::new());
-    let command = crate::workspace::desktop()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let desktop = crate::workspace::desktop().unwrap();
+    let fixture = desktop
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(format!("vela-test-model{}", std::env::consts::EXE_SUFFIX));
+    let command = if fixture.is_file() {
+        fixture.to_string_lossy().into_owned()
+    } else {
+        desktop.to_string_lossy().into_owned()
+    };
     env.set(MODEL_COMMAND_ENV, Some(&command));
     env.set(MODEL_ARGS_ENV, Some(r#"["--model-fixture","中文 参数"]"#));
     env
@@ -1556,7 +1562,7 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
     let repo_id = core.register(repo.path())?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = fixture_task(&core, &repo_id, "批量")?;
-    let rule = core.set_policy("kernel:vela_create:%", "Allow", "批量创建测试")?;
+    let rule = core.set_policy("kernel:vela_create:*", "Allow", "批量创建测试")?;
     core.prompt(&task, "批量创建十个")?;
     wait_task(&core, &task);
 
@@ -1877,7 +1883,7 @@ fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = fixture_task(&core, &repo_id, "技能门禁")?;
     v1011_skill_fixture(home.path(), &core, &task, "")?;
-    let policy = core.set_policy("kernel:skill_read:%", "Deny", "禁止技能正文")?;
+    let policy = core.set_policy("kernel:skill_read:*", "Deny", "禁止技能正文")?;
 
     core.prompt(&task, "v1011_隐式技能")?;
     wait_task(&core, &task);
@@ -1921,7 +1927,7 @@ fn v1011_skill_revocation_interrupts_a_pending_approval_once() -> Result<()> {
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = fixture_task(&core, &repo_id, "审批撤信")?;
     v1011_skill_fixture(home.path(), &core, &task, "")?;
-    core.set_policy("kernel:skill_read:%", "Ask", "先确认技能读取")?;
+    core.set_policy("kernel:skill_read:*", "Ask", "先确认技能读取")?;
     core.prompt(&task, "v1011_隐式技能")?;
     let permission = v1011_permission(&core, &task, 0)?;
     let request = permission["reqId"].as_str().unwrap().to_owned();
@@ -2025,7 +2031,7 @@ fn v1011_disabling_memory_rebuilds_the_next_model_request() -> Result<()> {
     let task = fixture_task(&core, &repo_id, "中途关闭")?;
     v1011_memory_fixture(&core, &task)?;
     v1011_skill_fixture(home.path(), &core, &task, "")?;
-    core.set_policy("kernel:skill_read:%", "Ask", "先确认技能读取")?;
+    core.set_policy("kernel:skill_read:*", "Ask", "先确认技能读取")?;
     core.prompt(&task, "编译 v1011_隐式技能")?;
     let permission = v1011_permission(&core, &task, 0)?;
     core.set_memory(&task, false)?;
@@ -2079,4 +2085,27 @@ fn v1011_explicit_skill_errors_are_specific_without_local_fallback() -> Result<(
                 .is_some_and(|text| text.contains("未配置模型"))
     }));
     Ok(())
+}
+
+#[test]
+fn sensitive_write_paths_cover_instructions_hooks_and_ci() {
+    for path in [
+        "AGENTS.md",
+        "docs/CLAUDE.md",
+        ".vela.yaml",
+        ".vela/hooks/pre.sh",
+        "sub/.vela/hooks/pre.sh",
+        ".github/workflows/ci.yml",
+        ".GITHUB\\workflows\\ci.yml",
+    ] {
+        assert!(sensitive_write_path(path), "{path}");
+    }
+    for path in [
+        "src/main.rs",
+        "docs/agents.md.bak",
+        "github/workflows/ci.yml",
+        "vela/hooks.txt",
+    ] {
+        assert!(!sensitive_write_path(path), "{path}");
+    }
 }

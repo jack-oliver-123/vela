@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
+import {
+  applyPolicyLoad,
+  applyPolicyLoadFailure,
+  beginPolicyLoad,
+  removePolicyFromList,
+  showEmptyPolicies,
+  visiblePolicies,
+  type PolicyListState,
+} from '../lib/policyList';
 import type {
   Engine,
   EnvironmentInfo,
   McpServer,
   McpTemplate,
-  Policy,
   Task,
 } from '../lib/types';
 import { Badge } from './ui/badge';
@@ -48,7 +56,9 @@ export function SettingsDialog({
   onChanged,
 }: SettingsDialogProps) {
   const [errorMessage, setErrorMessage] = useState('');
-  const [policies, setPolicies] = useState<Policy[]>([]);
+  const [policyList, setPolicyList] = useState<PolicyListState | null>(null);
+  const policyLoadTicket = useRef(0);
+  const policyEnvRef = useRef('');
   const [engineName, setEngineName] = useState('');
   const [engineCommand, setEngineCommand] = useState('');
   const [engineArgs, setEngineArgs] = useState<{ id: number; value: string }[]>([]);
@@ -59,17 +69,28 @@ export function SettingsDialog({
   const [policyPattern, setPolicyPattern] = useState('');
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
+
   const [doctor, setDoctor] = useState('');
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState('engines');
   const memoryModel = useMemorySettings(env, selectedTask, open, onChanged);
   const skillsModel = useSkillsSettings(env, selectedTask, open && tab === 'skills', onChanged);
 
-  const loadPolicies = useCallback(async () => {
+  // 策略列表绑定当前环境：请求票据 + 环境守卫双重拦截，
+  // 环境切换后旧环境的迟到响应不得覆盖新环境列表。
+  const loadPolicies = useCallback(async (reset = false) => {
+    const environment = policyEnvRef.current;
+    const ticket = ++policyLoadTicket.current;
+    setPolicyList((prev) => beginPolicyLoad(prev, environment, reset));
     try {
-      setPolicies(await api.policies());
+      const policies = await api.policies();
+      if (ticket !== policyLoadTicket.current) return;
+      setPolicyList((prev) => applyPolicyLoad(prev, environment, policies));
     } catch (error) {
-      setErrorMessage(String(error));
+      if (ticket !== policyLoadTicket.current) return;
+      setPolicyList((prev) =>
+        applyPolicyLoadFailure(prev, environment, String(error)),
+      );
     }
   }, []);
 
@@ -77,12 +98,17 @@ export function SettingsDialog({
     if (open) setTab('engines');
   }, [open]);
 
+  const policyEnvironment = env?.environment ?? '';
+
+  useEffect(() => {
+    policyEnvRef.current = policyEnvironment;
+  }, [policyEnvironment]);
+
   useEffect(() => {
     if (!open) return;
     setErrorMessage('');
-    setPolicies([]);
-    loadPolicies();
-  }, [open, loadPolicies, env?.environment]);
+    loadPolicies(true);
+  }, [open, loadPolicies, policyEnvironment]);
 
   const run = async (action: () => Promise<void>) => {
     setErrorMessage('');
@@ -366,7 +392,24 @@ export function SettingsDialog({
 
           <TabsContent value="policies" className="scrollbar-thin overflow-auto">
             <div className="space-y-2">
-              {policies.map((policy) => (
+              {policyList?.environment === policyEnvironment &&
+                policyList.status === 'failed' && (
+                  <div role="alert" className="flex items-center gap-2 text-xs text-danger">
+                    <span className="break-words">
+                      策略列表刷新失败：{policyList.error}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="ml-auto shrink-0"
+                      disabled={busy}
+                      onClick={() => loadPolicies()}
+                    >
+                      重新加载
+                    </Button>
+                  </div>
+                )}
+              {(visiblePolicies(policyList, policyEnvironment) ?? []).map((policy) => (
                 <div key={policy.id} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-border bg-card p-2.5 text-xs">
                   <Badge
                     variant={
@@ -386,14 +429,30 @@ export function SettingsDialog({
                     variant="ghost"
                     className="ml-auto text-danger"
                     disabled={busy}
-                    onClick={() => run(() => api.removePolicy(policy.id))}
+                    onClick={() =>
+                      run(async () => {
+                        await api.removePolicy(policy.id);
+                        // 后端已确认删除：先本地移除，再重读校验，
+                        // 不让已删除策略继续冒充当前审批边界。
+                        setPolicyList((prev) =>
+                          removePolicyFromList(prev, policyEnvironment, policy.id),
+                        );
+                        await loadPolicies();
+                      })
+                    }
                   >
                     移除
                   </Button>
                 </div>
               ))}
-              {policies.length === 0 && (
+              {showEmptyPolicies(policyList, policyEnvironment) && (
                 <div className="py-4 text-center text-xs text-muted-foreground">还没有全局策略。</div>
+              )}
+              {(visiblePolicies(policyList, policyEnvironment) === null ||
+                (policyList?.environment === policyEnvironment &&
+                  policyList.status === 'loading' &&
+                  policyList.policies.length === 0)) && (
+                <div className="py-4 text-center text-xs text-muted-foreground">正在加载策略…</div>
               )}
             </div>
             <div className="mt-4 grid grid-cols-[1fr_110px_1fr_auto] gap-2 rounded-[var(--radius-md)] border border-border bg-subtle p-3">
@@ -427,6 +486,9 @@ export function SettingsDialog({
                 添加
               </Button>
             </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              动作模式：* 通配任意字符，? 通配单个字符，其余按字面匹配（大小写敏感）。
+            </p>
           </TabsContent>
 
           <TabsContent value="memory" className="scrollbar-thin overflow-auto">
@@ -495,7 +557,7 @@ export function SettingsDialog({
 
           <TabsContent value="about" className="scrollbar-thin overflow-auto">
             <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
-              <div>版本：{env?.version ?? '0.1.1009'}</div>
+              <div>版本：{env?.version ?? '0.1.1010'}</div>
               <div className="mt-1 break-all font-mono text-muted-foreground">
                 数据目录：{env?.home}
               </div>

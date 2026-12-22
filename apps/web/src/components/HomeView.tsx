@@ -16,6 +16,9 @@ interface HomeViewProps {
   selectedRepoId: string | null;
   selectedEngineId: string;
   preview: { hash: string; config: string } | null;
+  previewError: string | null;
+  previewLoading: boolean;
+  onReloadPreview: () => void;
   busy: boolean;
   error: string;
   onSelectRepo: (id: string) => void;
@@ -32,6 +35,9 @@ export function HomeView({
   selectedRepoId,
   selectedEngineId,
   preview,
+  previewError,
+  previewLoading,
+  onReloadPreview,
   busy,
   error,
   onSelectRepo,
@@ -152,6 +158,23 @@ export function HomeView({
         )}
         {repos.length > 0 && !addingRepo && (
           <>
+            {selectedRepo && !preview && previewError && (
+              <div className="mb-4 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5">
+                <div className="flex items-center gap-2 text-xs font-medium text-accent-foreground">
+                  <ShieldCheck size={15} strokeWidth={1.6} />
+                  无法读取 {selectedRepo.name} 的配置
+                </div>
+                <div className="mt-1 break-words text-xs leading-relaxed text-muted-foreground">
+                  {previewError}
+                </div>
+                <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  修正 .vela.yaml 后重新读取，即可查看配置并确认信任。
+                </div>
+                <Button size="sm" className="mt-3" onClick={onReloadPreview} disabled={busy || previewLoading}>
+                  {previewLoading ? '正在重新读取…' : '重新读取配置'}
+                </Button>
+              </div>
+            )}
             {selectedRepo && preview && !trusted && (
               <div className="mb-4 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-accent-foreground">
@@ -169,9 +192,14 @@ export function HomeView({
                     </pre>
                   </details>
                 )}
-                <Button size="sm" className="mt-3" onClick={onTrust} disabled={busy}>
-                  信任并继续
-                </Button>
+                <div className="mt-3 flex gap-2">
+                  <Button size="sm" onClick={onTrust} disabled={busy || previewLoading}>
+                    信任并继续
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={onReloadPreview} disabled={busy || previewLoading}>
+                    {previewLoading ? '正在重新读取…' : '重新读取配置'}
+                  </Button>
+                </div>
               </div>
             )}
 

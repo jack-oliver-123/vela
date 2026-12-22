@@ -232,6 +232,25 @@ pub fn append_dynamic(mut messages: Vec<Message>, text: &str) -> Vec<Message> {
     messages
 }
 
+/// 写入后会被自动执行或当作指令信任的路径：审批不提供会话授权，
+/// 每次写入都要单独确认（issue #95）。
+pub(crate) fn sensitive_write_path(relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let Some((file, dirs)) = segments.split_last() else {
+        return false;
+    };
+    matches!(
+        *file,
+        "agents.md" | "claude.md" | ".vela.yaml" | ".vela.yml"
+    ) || dirs
+        .iter()
+        .any(|segment| matches!(*segment, ".github" | ".vela"))
+}
+
 pub(super) fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
     ensure!(!relative.split(['/', '\\']).any(protected), "受保护的文件");
     crate::workspace::safe_path(root, relative)
@@ -454,6 +473,29 @@ pub(super) fn fixture_500_chunks() -> Vec<String> {
     (0..500).map(|index| format!("片段{index:03}·")).collect()
 }
 
+#[cfg(any(debug_assertions, feature = "test-fixture"))]
+fn capture_fixture_messages(messages: &[Message]) -> Result<()> {
+    capture_fixture_messages_impl(messages)
+}
+
+#[cfg(all(test, not(debug_assertions), not(feature = "test-fixture")))]
+fn capture_fixture_messages(messages: &[Message]) -> Result<()> {
+    capture_fixture_messages_impl(messages)
+}
+
+#[cfg(any(debug_assertions, test, feature = "test-fixture"))]
+fn capture_fixture_messages_impl(messages: &[Message]) -> Result<()> {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("VELA_KERNEL_FIXTURE_CAPTURE") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{}", serde_json::to_string(messages)?)?;
+    }
+    Ok(())
+}
+
 pub fn run_model_fixture() -> Result<()> {
     use std::io::Write;
     ensure!(
@@ -461,13 +503,8 @@ pub fn run_model_fixture() -> Result<()> {
         "参数不匹配"
     );
     let messages: Vec<Message> = serde_json::from_reader(std::io::stdin().lock())?;
-    if let Some(path) = std::env::var_os("VELA_KERNEL_FIXTURE_CAPTURE") {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        writeln!(file, "{}", serde_json::to_string(&messages)?)?;
-    }
+    #[cfg(any(debug_assertions, test, feature = "test-fixture"))]
+    capture_fixture_messages(&messages)?;
     ensure!(
         messages.len() >= 4 && messages[..3].iter().all(|message| message.role == "system"),
         "缺少上下文前缀"
@@ -1379,7 +1416,18 @@ impl Turn<'_> {
                     .replace('\\', "/");
                 let content = args["content"].as_str().context("缺少 content")?;
                 safe_path(self.cwd, &path)?;
-                self.approve(call, &format!("kernel:write_file:{path}"), timeout)?;
+                let sensitive = sensitive_write_path(&path);
+                self.approve_detailed(
+                    call,
+                    &format!("kernel:write_file:{path}"),
+                    timeout,
+                    Some(crate::content_approval_detail(
+                        "write_file",
+                        content,
+                        sensitive,
+                    )),
+                    !sensitive,
+                )?;
                 self.write(&path, content)
             }
             (ToolRisk::Write, ToolScope::External, Handler::Mcp) => self.core.mcp_call(
@@ -1645,12 +1693,7 @@ impl Turn<'_> {
                 };
                 let approvals: Vec<_> = crate::pending_requests(&*core.db()?, filter)?
                     .into_iter()
-                    .map(|(task, data)| {
-                        json!({
-                            "task":task, "reqId":data["reqId"], "target":data["target"],
-                            "ruleName":data["ruleName"], "reason":data["reason"]
-                        })
-                    })
+                    .map(|(task, data)| crate::approval_summary(&task, &data))
                     .collect();
                 Ok(json!({"approvals":approvals}))
             }
@@ -1659,6 +1702,17 @@ impl Turn<'_> {
     }
 
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
+        self.approve_detailed(call, target, timeout, None, true)
+    }
+
+    fn approve_detailed(
+        &self,
+        call: &str,
+        target: &str,
+        timeout: Duration,
+        detail: Option<Value>,
+        session_allowed: bool,
+    ) -> Result<()> {
         use tokio::sync::oneshot::error::TryRecvError;
         let request = format!("kernel-{call}");
         let mut answer = self.core.request_approval_inner(
@@ -1667,6 +1721,8 @@ impl Turn<'_> {
             &request,
             target,
             Some(call),
+            detail,
+            session_allowed,
         )?;
         let decision = match answer.try_recv() {
             Ok(choice) => choice,

@@ -1,9 +1,9 @@
-use crate::workspace;
+use crate::{stdio_rpc, workspace};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, Read, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
@@ -88,7 +88,7 @@ pub(super) fn codex_env(home: &Path) -> BTreeMap<String, String> {
 struct Process {
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
-    messages: mpsc::Receiver<Value>,
+    messages: stdio_rpc::MessageReceiver,
     readers: Vec<thread::JoinHandle<()>>,
     next: Arc<AtomicU64>,
 }
@@ -119,18 +119,12 @@ impl Process {
             .spawn()
             .context("无法启动 ACP 适配器")?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().context("ACP stdin 不可用")?));
-        let stdout = BufReader::new(child.stdout.take().context("ACP stdout 不可用")?);
+        let stdout = std::io::BufReader::new(child.stdout.take().context("ACP stdout 不可用")?);
         let stderr = child.stderr.take().context("ACP stderr 不可用")?;
-        let (sender, messages) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            for line in stdout.lines().map_while(Result::ok) {
-                if let Ok(value) = serde_json::from_str(&line) {
-                    if sender.send(value).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        // Bounded line size + bounded queue: a runaway adapter blocks on
+        // its stdout pipe or is disconnected with an explicit error
+        // instead of exhausting memory (see stdio_rpc).
+        let (messages, reader) = stdio_rpc::spawn_reader(stdout, "ACP 适配器");
         let errors = thread::spawn(move || drain(stderr));
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
@@ -171,10 +165,11 @@ impl Process {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "ACP 响应超时");
-            let value = self
-                .messages
-                .recv_timeout(left)
-                .context("ACP 适配器已退出")?;
+            let value = match self.messages.recv_timeout(left) {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => bail!("{error}"),
+                Err(_) => bail!("ACP 适配器已退出"),
+            };
             if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
                 if let Some(error) = value.get("error") {
                     bail!(
@@ -221,6 +216,32 @@ impl Handle {
             let _ = crate::workspace::terminate(&mut child);
             let _ = child.wait();
         }
+    }
+}
+
+/// Cap, in chars of serialized JSON, for adapter-supplied `rawInput` /
+/// `rawOutput` persisted in `tool.call` / `tool.result` events. Matches
+/// the kernel's `outputPreview` cap so an adapter cannot bloat the event
+/// store with megabyte payloads; the full value is never needed after
+/// the event is written.
+const EVENT_PREVIEW_CAP_CHARS: usize = 1000;
+
+/// Preview of an adapter-supplied value for an event payload, plus
+/// whether it was cut. Within the cap the value passes through as-is
+/// (preserving the existing payload shape); past it, the preview is the
+/// serialized JSON cut at the cap. Exactly at the cap is not cut.
+fn event_preview(value: &Value) -> (Value, bool) {
+    let serialized = value.to_string();
+    if serialized.chars().count() <= EVENT_PREVIEW_CAP_CHARS {
+        (value.clone(), false)
+    } else {
+        (
+            json!(serialized
+                .chars()
+                .take(EVENT_PREVIEW_CAP_CHARS)
+                .collect::<String>()),
+            true,
+        )
     }
 }
 
@@ -356,10 +377,11 @@ pub fn probe(
     let result = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "ACP 写入探针超时");
-        let value = process
-            .messages
-            .recv_timeout(left)
-            .context("ACP 适配器在探针中退出")?;
+        let value = match process.messages.recv_timeout(left) {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => bail!("{error}"),
+            Err(_) => bail!("ACP 适配器在探针中退出"),
+        };
         if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
             ensure!(value.get("error").is_none(), "ACP 写入探针失败");
             break value
@@ -856,10 +878,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         }
         let left = deadline.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "ACP 提示词超时");
-        let value = process
-            .messages
-            .recv_timeout(left)
-            .context("ACP 适配器已退出")?;
+        let value = match process.messages.recv_timeout(left) {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => bail!("{error}"),
+            Err(_) => bail!("ACP 适配器已退出"),
+        };
         if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
             if let Some(error) = value.get("error") {
                 bail!(
@@ -896,10 +919,12 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                     if let Some(call_id) = update["toolCallId"].as_str() {
                         tool_started.insert(call_id.to_string(), Instant::now());
                     }
+                    let (args_preview, args_preview_truncated) = event_preview(&update["rawInput"]);
                     core.event(task, "tool.call", json!({
                         "callId":update["toolCallId"],
-                        "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用"),
-                        "argsPreview":update["rawInput"]
+                        "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用").chars().take(500).collect::<String>(),
+                        "argsPreview":args_preview,
+                        "argsPreviewTruncated":args_preview_truncated
                     }))?;
                 }
                 Some("tool_call_update") => {
@@ -913,12 +938,14 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                         // so missing is never confused with false:
                         // `truncated` is result-level and only visible when
                         // the external agent self-reports it in rawOutput;
-                        // `previewTruncated` is false because rawOutput is
-                        // passed through uncut as outputPreview.
+                        // `previewTruncated` reports whether rawOutput was
+                        // cut to fit the event payload.
                         let truncated = update["rawOutput"]
                             .get("truncated")
                             .and_then(Value::as_bool)
                             == Some(true);
+                        let (output_preview, preview_truncated) =
+                            event_preview(&update["rawOutput"]);
                         core.event(
                             task,
                             "tool.result",
@@ -926,9 +953,9 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                                 "callId":update["toolCallId"],
                                 "status":status,
                                 "durationMs":duration_ms,
-                                "outputPreview":update["rawOutput"],
+                                "outputPreview":output_preview,
                                 "truncated":truncated,
-                                "previewTruncated":false
+                                "previewTruncated":preview_truncated
                             }),
                         )?;
                     } else if let Some(call_id) = update["toolCallId"].as_str() {
@@ -961,5 +988,50 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
             );
             process.send(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}))?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_preview_passes_small_values_through_unchanged() {
+        let value = json!({"file_path": "src/main.rs"});
+        let (preview, truncated) = event_preview(&value);
+        assert_eq!(preview, value);
+        assert!(!truncated);
+        // Missing rawInput/rawOutput stays null, as before.
+        let (preview, truncated) = event_preview(&Value::Null);
+        assert_eq!(preview, Value::Null);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn event_preview_cuts_oversize_values_and_marks_truncated() {
+        let value = json!({"content": "x".repeat(EVENT_PREVIEW_CAP_CHARS)});
+        let (preview, truncated) = event_preview(&value);
+        assert!(truncated);
+        assert_eq!(
+            preview.as_str().unwrap().chars().count(),
+            EVENT_PREVIEW_CAP_CHARS
+        );
+    }
+
+    #[test]
+    fn event_preview_exactly_at_cap_is_not_cut() {
+        let overhead = json!({"content": ""}).to_string().chars().count();
+        let value = json!({"content": "月".repeat(EVENT_PREVIEW_CAP_CHARS - overhead)});
+        let (preview, truncated) = event_preview(&value);
+        assert!(!truncated);
+        assert_eq!(preview, value);
+        // One more char crosses the cap; the cut stays char-safe.
+        let value = json!({"content": "月".repeat(EVENT_PREVIEW_CAP_CHARS - overhead + 1)});
+        let (preview, truncated) = event_preview(&value);
+        assert!(truncated);
+        assert_eq!(
+            preview.as_str().unwrap().chars().count(),
+            EVENT_PREVIEW_CAP_CHARS
+        );
     }
 }

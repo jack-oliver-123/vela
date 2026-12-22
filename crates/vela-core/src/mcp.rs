@@ -1,8 +1,8 @@
-use crate::{workspace, McpServer};
+use crate::{stdio_rpc, workspace, McpServer};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, Read, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{mpsc, Arc, Mutex},
@@ -53,7 +53,7 @@ pub struct Probe {
 pub(super) struct Process {
     pub(super) child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
-    messages: mpsc::Receiver<Value>,
+    messages: stdio_rpc::MessageReceiver,
     readers: Vec<thread::JoinHandle<()>>,
     _runtime: Option<tempfile::TempDir>,
 }
@@ -110,18 +110,12 @@ impl Process {
             .spawn()
             .context("无法启动 MCP 服务器")?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().context("MCP stdin 不可用")?));
-        let stdout = BufReader::new(child.stdout.take().context("MCP stdout 不可用")?);
+        let stdout = std::io::BufReader::new(child.stdout.take().context("MCP stdout 不可用")?);
         let stderr = child.stderr.take().context("MCP stderr 不可用")?;
-        let (sender, messages) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            for line in stdout.lines().map_while(Result::ok) {
-                if let Ok(value) = serde_json::from_str(&line) {
-                    if sender.send(value).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        // Bounded line size + bounded queue: a runaway server blocks on
+        // its stdout pipe or is disconnected with an explicit error
+        // instead of exhausting memory (see stdio_rpc).
+        let (messages, reader) = stdio_rpc::spawn_reader(stdout, "MCP 服务器");
         let errors = thread::spawn(move || drain(stderr));
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
@@ -150,7 +144,8 @@ impl Process {
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "MCP 响应超时");
             let value = match self.messages.recv_timeout(left) {
-                Ok(value) => value,
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => bail!("MCP {method} 期间{error}"),
                 Err(mpsc::RecvTimeoutError::Timeout) => bail!("MCP {method} 响应超时"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("MCP {method} 期间服务器已退出"),
             };

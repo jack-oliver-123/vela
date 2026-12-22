@@ -396,7 +396,7 @@ function ScopedSidebar({
           </Button>
         </div>
         <div className="mt-1 px-2 text-[10px] text-muted-foreground/75">
-          v{env?.version ?? '0.1.1009'}
+          v{env?.version ?? '0.1.1010'}
         </div>
       </div>
     </aside>

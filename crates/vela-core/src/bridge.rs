@@ -17,6 +17,26 @@ use std::{
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
+/// Read budget for ordinary bridge calls.
+const CALL_TIMEOUT: Duration = Duration::from_secs(65);
+
+/// Per-operation read budget for a bridge call. The budget must cover the
+/// operation's own internal deadlines, otherwise a legitimate slow call is
+/// judged dead by the bridge first and the channel is lost with it:
+/// - `probe_engine`: ACP initialize/auth/session-new allow 10s each and the
+///   write probe another 90s (120s sequential worst case).
+/// - `probe_mcp`: MCP initialize allows 120s and tools/list another 30s
+///   (150s sequential worst case).
+///
+/// Both get a margin for process spawn and profile digest checks around the
+/// probe itself.
+fn call_timeout(method: &str) -> Duration {
+    match method {
+        "probe_engine" => Duration::from_secs(120 + 60),
+        "probe_mcp" => Duration::from_secs(150 + 60),
+        _ => CALL_TIMEOUT,
+    }
+}
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -87,13 +107,47 @@ pub struct Remote {
 
 impl Remote {
     fn call<T: serde::de::DeserializeOwned>(&self, method: &str, args: Value) -> Result<T> {
+        self.call_with_timeout(method, args, call_timeout(method))
+    }
+
+    fn call_with_timeout<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<T> {
         let mut stored = self
             .channel
             .lock()
             .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
         let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
-        channel.send(&json!([method, args]))?;
-        let reply = channel.read().context("WSL 连接中断，操作结果未知")?;
+        // On any failure below the channel is dropped instead of restored:
+        // framing and the HMAC counter may no longer line up with a late
+        // reply, so the endpoint stays explicitly disconnected until the
+        // user reconnects, and the interrupted operation is not resent.
+        channel
+            .stream
+            .set_read_timeout(Some(timeout))
+            .context("WSL 连接中断，操作结果未知，请重新连接")?;
+        channel
+            .send(&json!([method, args]))
+            .context("WSL 连接中断，操作结果未知，请重新连接")?;
+        let reply = channel.read().map_err(|error| {
+            let timed_out = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            });
+            if timed_out {
+                anyhow::anyhow!(
+                    "WSL 操作 {method} 超过 {} 秒未返回，连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
+                    timeout.as_secs()
+                )
+            } else {
+                error.context("WSL 连接中断，操作结果未知，请重新连接")
+            }
+        })?;
         *stored = Some(channel);
         if let Some(error) = reply["error"].as_str() {
             bail!("{error}");
@@ -168,6 +222,7 @@ operations! {
     steer(task: &str => String; borrow, text: &str => String; borrow) -> ();
     queue(task: &str => String; borrow, text: &str => String; borrow) -> ();
     stop(task: &str => String; borrow) -> ();
+    pending_approval(task: &str => String; borrow) -> Option<crate::Approval>;
     decide(request: &str => String; borrow, choice: &str => String; borrow) -> ();
     decide_builtin_chat(task: &str => String; borrow, turn: &str => String; borrow, request: &str => String; borrow, text: &str => String; borrow) -> ();
     diff(task: &str => String; borrow) -> String;
@@ -372,6 +427,8 @@ mod tests {
                 &request,
                 "kernel:write_file:test",
                 Some(call),
+                None,
+                true,
             )?;
             if call == "local" {
                 local.decide_builtin_chat(&task, &turn, &request, text)?;
@@ -406,6 +463,71 @@ mod tests {
         let mut server = worker.join().unwrap()?;
         server.send(&json!("connected"))?;
         assert_eq!(client.read()?, "connected");
+        Ok(())
+    }
+
+    #[test]
+    fn probe_budgets_cover_their_internal_deadlines() {
+        // ACP probe: 10s initialize + 10s auth + 10s session/new + 90s write
+        // probe. MCP probe: 120s initialize + 30s tools/list. The bridge
+        // budget must exceed both, or a legitimate slow probe is judged
+        // dead by the bridge and takes the channel down with it.
+        assert!(call_timeout("probe_engine") > Duration::from_secs(120));
+        assert!(call_timeout("probe_mcp") > Duration::from_secs(150));
+        assert_eq!(call_timeout("revision"), CALL_TIMEOUT);
+        assert_eq!(call_timeout("tasks"), CALL_TIMEOUT);
+    }
+
+    #[cfg(not(windows))]
+    fn remote_with_delayed_reply(delay: Duration) -> Result<Remote> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                if let Ok(mut server) = Channel::new(stream, [7; 32]) {
+                    let _ = server.read();
+                    std::thread::sleep(delay);
+                    let _ = server.send(&json!({"result": "ok"}));
+                }
+            }
+        });
+        Ok(Remote {
+            channel: Mutex::new(Some(client)),
+        })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn slow_reply_within_budget_succeeds_and_keeps_the_channel() -> Result<()> {
+        let remote = remote_with_delayed_reply(Duration::from_millis(150))?;
+        let reply: String =
+            remote.call_with_timeout("probe_mcp", Value::Null, Duration::from_secs(5))?;
+        assert_eq!(reply, "ok");
+        assert!(!Endpoint::Wsl(remote).disconnected());
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn read_timeout_disconnects_explicitly_without_resending() -> Result<()> {
+        let remote = remote_with_delayed_reply(Duration::from_millis(500))?;
+        let error = remote
+            .call_with_timeout::<String>("probe_engine", Value::Null, Duration::from_millis(50))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("连接已断开"), "{message}");
+        assert!(message.contains("不要直接重发"), "{message}");
+        let endpoint = Endpoint::Wsl(remote);
+        assert!(endpoint.disconnected());
+        // The channel is not silently restored: the next call reports the
+        // disconnected state instead of resending on a desynced stream.
+        let Endpoint::Wsl(remote) = &endpoint else {
+            bail!("应为 WSL endpoint")
+        };
+        let error = remote
+            .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("已断开"), "{error:#}");
         Ok(())
     }
 

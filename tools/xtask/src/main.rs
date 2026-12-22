@@ -44,6 +44,7 @@ fn run() -> Result<()> {
     match command.as_str() {
         "version" => println!("{}", workspace_version()?),
         "check-docs-links" => check_docs_links()?,
+        "check-release-workflow" => check_release_workflow()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -61,6 +62,7 @@ fn print_help() {
     println!("cargo run --locked -p xtask -- <command>");
     println!("  version");
     println!("  check-docs-links");
+    println!("  check-release-workflow");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -200,6 +202,112 @@ fn percent_decode(value: &str) -> Result<String> {
         }
     }
     Ok(String::from_utf8(decoded)?)
+}
+
+/// The release workflow must keep the repository write token out of every
+/// job that runs dependency or build-script code. Only the `publish` job
+/// may hold `contents: write`, and no checkout may persist credentials into
+/// `.git/config` where a poisoned build script could read them.
+fn check_release_workflow() -> Result<()> {
+    let path = workspace_root()?.join(".github/workflows/release.yml");
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    check_release_workflow_text(&text)
+}
+
+fn check_release_workflow_text(text: &str) -> Result<()> {
+    let lines: Vec<&str> = text.lines().collect();
+    let jobs_at = lines
+        .iter()
+        .position(|line| *line == "jobs:")
+        .context("release.yml has no top-level jobs:")?;
+    let top = &lines[..jobs_at];
+    if top.iter().any(|line| line.trim() == "contents: write") {
+        bail!("release.yml top-level permissions must not grant contents: write");
+    }
+    if !top.iter().any(|line| line.trim() == "contents: read") {
+        bail!("release.yml top-level permissions must grant contents: read");
+    }
+
+    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in &lines[jobs_at + 1..] {
+        let is_job_header = line.starts_with("  ")
+            && !line.starts_with("   ")
+            && line.trim_end().ends_with(':')
+            && !line.trim_start().starts_with('#');
+        if is_job_header {
+            jobs.push((line.trim().trim_end_matches(':'), Vec::new()));
+        } else if let Some((_, body)) = jobs.last_mut() {
+            body.push(line);
+        }
+    }
+    if !jobs.iter().any(|(name, _)| *name == "publish") {
+        bail!("release.yml has no publish job");
+    }
+    for (name, body) in &jobs {
+        let has_write = body.iter().any(|line| line.trim() == "contents: write");
+        if has_write && *name != "publish" {
+            bail!("release.yml job {name} must not grant contents: write");
+        }
+        if *name == "publish" {
+            if !has_write {
+                bail!("release.yml publish job must grant contents: write");
+            }
+            if body
+                .iter()
+                .any(|line| line.contains("cargo ") || line.contains("pnpm "))
+            {
+                bail!("release.yml publish job must not run build tooling");
+            }
+        } else if body.iter().any(|line| {
+            line.contains("GH_TOKEN") || line.contains("github.token") || line.contains("secrets.")
+        }) {
+            bail!("release.yml job {name} must not receive a GitHub token");
+        }
+    }
+
+    let mut checkouts = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if line.contains("actions/checkout@") {
+            checkouts += 1;
+            let persisted_off = lines[index + 1..]
+                .iter()
+                .take(3)
+                .any(|next| next.trim() == "persist-credentials: false");
+            if !persisted_off {
+                bail!(
+                    "release.yml checkout at line {} must set persist-credentials: false",
+                    index + 1
+                );
+            }
+        }
+    }
+    if checkouts == 0 {
+        bail!("release.yml has no actions/checkout step");
+    }
+
+    // A fresh runner has an empty profile, so a bare `vela-native.exe
+    // doctor` always exits 1 on the unconfigured ACP/MCP/login checks.
+    // Every tag must smoke through the empty-profile assertion instead;
+    // branching the smoke on the tag name is what made non-preview
+    // releases unpublishable.
+    if !lines
+        .iter()
+        .any(|line| line.contains("smoke-native-preview"))
+    {
+        bail!("release.yml must smoke the packaged build with xtask smoke-native-preview");
+    }
+    if lines.iter().any(|line| {
+        line.contains("vela-native.exe\" doctor") || line.contains("vela-native.exe doctor")
+    }) {
+        bail!(
+            "release.yml must not run a bare vela-native.exe doctor; \
+             use the empty-profile smoke assertion for every tag"
+        );
+    }
+    if lines.iter().any(|line| line.contains("*-native-preview")) {
+        bail!("release.yml smoke must not depend on a native-preview tag name");
+    }
+    Ok(())
 }
 
 fn check_docs_links() -> Result<()> {
@@ -374,13 +482,11 @@ fn check_link(
 }
 
 fn smoke_native_preview(folder: &Path) -> Result<()> {
-    let folder = folder
-        .canonicalize()
-        .context("resolve native preview folder")?;
+    let folder = folder.canonicalize().context("resolve packaged folder")?;
     let temp = tempfile::Builder::new()
-        .prefix("vela-preview-")
+        .prefix("vela-smoke-")
         .tempdir()
-        .context("create isolated preview profile")?;
+        .context("create isolated smoke profile")?;
     let home = temp.path().join("profile");
     let mut command = Command::new(folder.join("vela-native.exe"));
     command.arg("doctor").env("VELA_HOME", &home);
@@ -431,7 +537,7 @@ fn smoke_native_preview(folder: &Path) -> Result<()> {
         }
     }
     println!(
-        "Native preview: Windows, credential store, Job Object and read-only empty profile checks passed."
+        "Packaged smoke: Windows, credential store, Job Object and read-only empty profile checks passed."
     );
     Ok(())
 }
@@ -596,6 +702,11 @@ fn build_portable(args: Vec<String>) -> Result<()> {
         bail!("Version label does not match Cargo.toml version {version}");
     }
 
+    // Tauri embeds apps/web/dist at cargo build time; beforeBuildCommand only
+    // runs under the Tauri CLI, so build the frontend here or a stale dist
+    // would be packaged silently under the new label.
+    build_web_ui(&root)?;
+
     run_cargo(
         &root,
         &[
@@ -723,6 +834,46 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn build_web_ui(root: &Path) -> Result<()> {
+    // pnpm ships as a .cmd shim under npm/corepack on Windows and as a plain
+    // executable from the standalone installer; try both before giving up.
+    let candidates: &[&str] = if cfg!(windows) {
+        &["pnpm.cmd", "pnpm"]
+    } else {
+        &["pnpm"]
+    };
+    let mut last_error = None;
+    for candidate in candidates {
+        match Command::new(candidate)
+            .args(["--dir", "apps/web", "build"])
+            .current_dir(root)
+            .status()
+        {
+            Ok(status) if status.success() => return ensure_web_dist(root).map(|_| ()),
+            Ok(_) => bail!(
+                "pnpm --dir apps/web build failed; fix the frontend build (missing dependencies? run `pnpm --dir apps/web install --frozen-lockfile`) and retry"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error).context("run pnpm --dir apps/web build"),
+        }
+    }
+    Err(last_error.expect("at least one pnpm candidate"))
+        .context("pnpm not found; install pnpm to build the web UI before packaging")
+}
+
+fn ensure_web_dist(root: &Path) -> Result<PathBuf> {
+    let index = root.join("apps/web/dist/index.html");
+    if !index.is_file() {
+        bail!(
+            "frontend build did not produce {}; refusing to package a missing or stale UI",
+            index.display()
+        );
+    }
+    Ok(index)
+}
+
 fn run_cargo(root: &Path, args: &[&str]) -> Result<()> {
     let status = Command::new("cargo")
         .args(args)
@@ -766,6 +917,69 @@ mod tests {
     fn slugify_matches_markdown_heading_rules() {
         assert_eq!(slugify("Hello, **World**"), "hello-world");
         assert_eq!(slugify("`Code` 标题"), "code-标题");
+    }
+
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: gh release create\n        env:\n          GH_TOKEN: token\n";
+
+    #[test]
+    fn release_workflow_check_accepts_publish_only_write() {
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK).is_ok());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_top_level_write() {
+        let bad = RELEASE_WORKFLOW_OK.replacen("contents: read", "contents: write", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_persisted_checkout_credentials() {
+        let bad = RELEASE_WORKFLOW_OK.replacen("persist-credentials: false\n", "", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_packaged_smoke() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_bare_doctor_smoke() {
+        // The pre-#101 shape: preview tags smoke, other tags run a bare
+        // doctor that always fails on a fresh runner's empty profile.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
+            "      - run: |\n          case \"$GITHUB_REF_NAME\" in\n            v*-native-preview.*) cargo run -p xtask -- smoke-native-preview release/folder ;;\n            *) \"release/folder/vela-native.exe\" doctor ;;\n          esac\n",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_token_in_build_job() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "- run: cargo build",
+            "- run: cargo build\n        env:\n          GH_TOKEN: token",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn ensure_web_dist_requires_built_index() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(ensure_web_dist(root.path()).is_err());
+        let dist = root.path().join("apps/web/dist");
+        fs::create_dir_all(&dist)?;
+        assert!(ensure_web_dist(root.path()).is_err());
+        fs::write(dist.join("index.html"), "<html></html>")?;
+        assert_eq!(ensure_web_dist(root.path())?, dist.join("index.html"));
+        Ok(())
     }
 
     #[test]

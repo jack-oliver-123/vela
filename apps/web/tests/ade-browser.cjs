@@ -266,7 +266,7 @@ async function main() {
       calls.push([cmd, args]);
       if (Object.hasOwn(personal.ipc,cmd)) return personal.invoke(cmd,args);
       switch (cmd) {
-        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
+        case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
         case 'vela_verification_batch': {
           const action = args.action;
           if (action.kind === 'read') return batch;
@@ -279,6 +279,25 @@ async function main() {
             batch = {runId:'run',revision:8,phase:'settled',steps:[['batch-a','succeeded'],['batch-b','succeeded']]};
           }
           return batch;
+        }
+        case 'vela_snapshot': {
+          if (rejectTaskList) throw new Error('fixture: task list unavailable');
+          const snapshot = {
+            environment: { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' },
+            repositories: repos,
+            tasks: liveTasks.map((item) => ({...item, terminal_open: item.id === terminalTask})),
+            engines: liveEngines,
+            mcpServers: [],
+            mcpTemplates: [],
+          };
+          if (!lifecycleTaskRead) return snapshot;
+          const pending = lifecycleTaskRead;
+          lifecycleTaskRead = null;
+          pending.requested.resolve();
+          return pending.release.promise.then(({error} = {}) => {
+            if (error) throw new Error(error);
+            return snapshot;
+          });
         }
         case 'vela_repositories': return repos;
         case 'vela_tasks': {
@@ -467,6 +486,7 @@ async function main() {
         case 'vela_mcp_templates': return [];
         case 'plugin:event|listen': return args.handler;
         case 'plugin:event|unlisten': return null;
+        case 'vela_pending_approval': return null;
         case 'vela_decide':
           if (decideKernel) return decideKernel(args);
           approvalDenied = true;
@@ -862,8 +882,8 @@ async function main() {
     await reviewSession.click();
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
     const reviewReads = new Set([
-      'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
-      'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies',
+      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
+      'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies','vela_pending_approval',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
     ]);
     const reviewCallsBefore = calls.length;
@@ -1109,7 +1129,7 @@ async function main() {
     await validateGraph.click();
     await layers.getByText('第 2 层',{exact:true}).waitFor();
     const readOnlyCommands = new Set([
-      'vela_environment','vela_repositories','vela_tasks','vela_engines',...personalReads,
+      'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines',...personalReads,
       'vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
     ]);
@@ -1506,7 +1526,7 @@ async function main() {
       await paletteClose();
       assert.deepEqual(mruNetwork,[]);
       const mruReads = new Set([
-        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
@@ -1911,7 +1931,7 @@ async function main() {
       assert.deepEqual(preflightCalls(),Array.from({length:6},() => ['vela_integration_preflight',{task:'t4'}]));
       assert.deepEqual(preflightNetwork,[]);
       const safeReads = new Set([
-        'vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
+        'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_mcp_servers',
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_integration_preflight','vela_terminal_frame',
         'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
@@ -2150,9 +2170,9 @@ async function main() {
       await settings.getByText('记忆已关闭，开启后可保存。', { exact: true }).waitFor({ state: 'hidden' });
 
       await memoryText.fill('草稿保留');
-      const taskReadsBefore = personalCalls('vela_tasks').length;
+      const snapshotReadsBefore = personalCalls('vela_snapshot').length;
       await refresh();
-      await waitUntil(() => personalCalls('vela_tasks').length > taskReadsBefore, 'refresh did not run');
+      await waitUntil(() => personalCalls('vela_snapshot').length > snapshotReadsBefore, 'refresh did not run');
       await delay(60);
       assert.equal(await memoryText.inputValue(), '草稿保留', 'background refresh must not overwrite an unsaved draft');
 
@@ -2409,9 +2429,8 @@ async function main() {
       }
       const velaInstallTarget = velaRow.getByRole('combobox', { name: '安装目标 vela', exact: true });
       await velaInstallTarget.selectOption('agents');
-      await velaRow.getByRole('button', { name: '预览安装', exact: true }).click();
-      await velaRow.getByText('安装预览', { exact: true }).waitFor();
-      await velaRow.getByRole('button', { name: '取消安装 vela', exact: true }).click();
+      assert(await velaRow.getByRole('button', { name: '预览安装', exact: true }).isDisabled(), 'untrusted vela must not be installable');
+      await velaRow.getByText('当前仓库未信任此技能，请先信任后安装', { exact: true }).waitFor();
       await closeSettings();
       console.log('PASS explicit install preview, long target, cancel/confirm, idempotent already-installed, failure and vela external-only');
 

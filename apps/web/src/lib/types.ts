@@ -107,6 +107,16 @@ export interface Event {
   data: Record<string, unknown>;
 }
 
+/** 审批内容详情：事件里只有元数据，preview 经桌面命令单独取（issue #95）。 */
+export interface ApprovalDetail {
+  kind?: string;
+  preview?: string;
+  previewTruncated?: boolean;
+  bytes?: number;
+  sha256?: string;
+  sensitive?: boolean;
+}
+
 export interface Approval {
   task: string;
   turnId?: string;
@@ -116,6 +126,7 @@ export interface Approval {
   rule: string;
   reason: string;
   session: boolean;
+  detail?: ApprovalDetail;
 }
 
 export interface CommitPreview {
@@ -144,11 +155,23 @@ export interface Policy {
 export interface EnvironmentInfo {
   home: string;
   environment: string;
+  /** 每次环境切换递增；与同一次快照内的数据必然同代。 */
+  generation: number;
   distros: string[];
   distroError: string | null;
   disconnected: boolean;
   mcpError: string | null;
   version: string;
+}
+
+/** 单次刷新快照：环境与全部列表同属一个环境代次，不会跨环境拼接。 */
+export interface Snapshot {
+  environment: EnvironmentInfo;
+  repositories: Repository[];
+  tasks: Task[];
+  engines: Engine[];
+  mcpServers: McpServer[];
+  mcpTemplates: McpTemplate[];
 }
 
 export type TranscriptRow =

@@ -86,7 +86,7 @@ TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose
 #### Scenario: 工作树文件访问
 
 - **WHEN** 调用 `read_file`、`glob`、`grep` 或 `write_file`
-- **THEN** 前三者在路径边界内直读；写入先验证内容和安全路径，反斜线转 `/` 后按 `kernel:write_file:{path}` 裁决一次，获准后复核轮次、目录和路径才写入
+- **THEN** 前三者在路径边界内直读；写入先验证内容和安全路径，反斜线转 `/` 后按 `kernel:write_file:{path}` 裁决一次，审批卡展示内容预览与哈希、会话授权绑定内容哈希（敏感路径不提供会话授权，见 approval-policy），获准后复核轮次、目录和路径才写入
 
 #### Scenario: 外部调用不重复审批
 

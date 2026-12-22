@@ -120,3 +120,55 @@ Policy Evaluator SHALL 支持四级档位与规则矩阵，审批卡 MUST 提供
 - **WHEN** 用户答复与超时并发，或停止先撤销待审请求
 - **THEN** 只采用先提交的一次决定；停止先赢时不执行副作用，迟到答复不改变结果，任务不悬挂
 
+
+### Requirement: 设置页策略列表与后端一致
+
+设置页全局策略列表 SHALL 绑定当前环境并以最新读取结果为准：删除成功后界面 MUST 立即移除该策略并重新读取校验；环境切换后旧环境的迟到响应 MUST NOT 覆盖新环境列表；加载失败 MUST 显示失败与重新加载入口，且 MUST NOT 同时显示「还没有全局策略」。
+
+#### Scenario: 删除策略后列表刷新
+
+- **WHEN** 用户在设置页删除一条全局策略且后端确认成功
+- **THEN** 该策略立即从列表消失，界面重新读取列表校验，重复点击已删除策略不再可能
+
+#### Scenario: 环境切换时迟到响应被丢弃
+
+- **WHEN** 策略列表加载期间切换环境，旧环境响应随后才返回
+- **THEN** 界面只显示新环境的策略列表，旧环境策略不冒充当前审批边界
+
+#### Scenario: 加载失败不显示空列表
+
+- **WHEN** 策略列表首次加载或刷新失败
+- **THEN** 界面显示刷新失败与重新加载入口，保留上次已知列表（如有），不显示「还没有全局策略」
+
+### Requirement: 内容型审批展示内容且会话授权绑定内容
+
+`write_file` 与 MCP `prompt_send` 的审批 SHALL 向用户展示待批准内容的预览（可截断）、字节数与 SHA-256；预览只驻内存并经桌面命令提供，事件与待审查询只记哈希、大小等元数据，未批准内容 MUST NOT 落入事件库。`write_file` 的会话授权 SHALL 绑定内容哈希，同路径换内容 MUST 重新审批；敏感路径（`AGENTS.md`、`CLAUDE.md`、`.vela.yaml`、`.vela/`、`.github/` 下文件）与 `prompt_send` MUST NOT 提供会话授权，旧版按裸目标落的授权 MUST NOT 让其免审。用户显式配置的全局 Allow 策略仍按策略放行。
+
+#### Scenario: 同路径换内容重新审批
+
+- **WHEN** 用户对某路径某份内容选择会话允许，随后同路径写入不同内容
+- **THEN** 再次出现审批卡并展示新内容预览，不自动放行
+
+#### Scenario: 敏感路径与外部指令每次确认
+
+- **WHEN** 写入 `AGENTS.md`、`.vela/hooks/*`、`.github/workflows/*`，或外部工具再次 `prompt_send`
+- **THEN** 审批卡不提供会话允许，尝试会话授权被拒绝且待审项保留
+
+### Requirement: 策略 pattern 语法明确且不被通配放大
+
+全局策略 pattern SHALL 以 `*` 匹配任意长度字符、`?` 匹配单个字符、`\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）MUST 按字面量匹配且大小写敏感，不得使用 SQL `LIKE` 的通配与大小写不敏感语义。设置页 MUST 提示该语法。旧版按 LIKE 语义落库的 pattern（`%`/`_` 通配）在启动时 MUST 一次性迁移到新语法并保留原命中范围，已有 Deny MUST NOT 因升级静默失效；旧版按界面提示写下的 `*` pattern 迁移后 SHALL 作为通配生效。
+
+#### Scenario: 星号 Deny 生效
+
+- **WHEN** 用户设置 Deny pattern `mcp:prompt_send:*`，外部工具对任意任务调用 `prompt_send`
+- **THEN** 命中 Deny 并透传规则名与原因
+
+#### Scenario: 精确 Allow 不被放大
+
+- **WHEN** 用户设置 Allow pattern `edit:notes_1%`，随后请求目标为 `edit:notesA1xyz` 或大小写不同的目标
+- **THEN** 不命中该 Allow，按默认审批裁决
+
+#### Scenario: 旧版 pattern 迁移保留命中范围
+
+- **WHEN** 数据库中存在旧版 Deny pattern `kernel:vela_create:%` 并启动新版
+- **THEN** pattern 按 LIKE 语义迁移为 `kernel:vela?create:*` 且仍拦截建任务，列表中显示新语法

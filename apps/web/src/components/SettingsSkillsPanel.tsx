@@ -416,9 +416,14 @@ function SkillRow({
       ? { label: '无效', variant: 'danger' as const }
       : !skill.enabled
         ? { label: '已禁用', variant: 'outline' as const }
-        : !skill.trusted
-          ? { label: '未信任', variant: 'warning' as const }
-          : { label: '已启用', variant: 'success' as const };
+          : !skill.trusted
+            ? { label: '未信任', variant: 'warning' as const }
+            : { label: '已启用', variant: 'success' as const };
+  const installBlockedReason = !skill.valid
+    ? '技能无效，无法安装'
+    : !skill.trusted
+      ? '当前仓库未信任此技能，请先信任后安装'
+      : null;
 
   return (
     <div
@@ -522,6 +527,7 @@ function SkillRow({
                       <div className="font-medium">授权预览</div>
                       <div className="mt-1">版本：{trust.version || '未标版本'}</div>
                       <div>来源：{trust.source}</div>
+                      <div className="mt-1">信任仅作用于当前仓库（{task.repo}），不会影响其他仓库。</div>
                       <div className="break-all font-mono text-[11px] text-muted-foreground">
                         摘要：{trust.digest}
                       </div>
@@ -577,12 +583,15 @@ function SkillRow({
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={disabled}
+                    disabled={disabled || installBlockedReason !== null}
                     onClick={() => previewInstall(skill.name, target)}
                   >
                     预览安装
                   </Button>
                 </div>
+                {installBlockedReason && (
+                  <div className="text-muted-foreground">{installBlockedReason}</div>
+                )}
                 {install && (
                   <div className="rounded-[var(--radius-xs)] border border-border bg-subtle p-2.5">
                     <div className="font-medium">安装预览</div>
@@ -603,7 +612,7 @@ function SkillRow({
                     <div className="mt-2 flex gap-1.5">
                       <Button
                         size="sm"
-                        disabled={disabled}
+                        disabled={disabled || installBlockedReason !== null}
                         onClick={() => confirmInstall(skill.name, install)}
                       >
                         确认安装

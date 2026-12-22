@@ -20,6 +20,7 @@ pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
 mod queue;
 pub mod scheduler_model;
 pub mod scheduler_rehearsal;
+mod stdio_rpc;
 pub mod task_graph;
 #[cfg(windows)]
 mod terminal;
@@ -168,9 +169,27 @@ pub struct Approval {
     pub rule: String,
     pub reason: String,
     pub session: bool,
+    /// 内容详情（预览/哈希/大小）：只驻内存并经桌面命令给 GUI，
+    /// 落事件时去掉 preview，避免未批准内容进事件库（issue #95）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+/// 审批内容详情：预览截断、完整内容 SHA-256 与字节数。
+pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool) -> Value {
+    const PREVIEW_CHARS: usize = 2000;
+    let preview: String = content.chars().take(PREVIEW_CHARS).collect();
+    json!({
+        "kind": kind,
+        "preview": preview,
+        "previewTruncated": content.chars().count() > PREVIEW_CHARS,
+        "bytes": content.len(),
+        "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+        "sensitive": sensitive,
+    })
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PromptDispatchResult {
     Dispatched {
@@ -191,6 +210,19 @@ pub enum PromptDispatchResult {
 }
 
 impl Approval {
+    /// 会话授权键：带内容哈希时绑定到这一份内容，同目标换内容重新审批；
+    /// 旧版按裸 target 落的授权因此不再命中（issue #95）。
+    fn grant_target(&self) -> String {
+        match self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["sha256"].as_str())
+        {
+            Some(hash) => format!("{}#sha256:{hash}", self.target),
+            None => self.target.clone(),
+        }
+    }
+
     fn request(&self, db: &Connection, kernel: Option<(&str, &str)>) -> Result<()> {
         let options = if self.session {
             vec!["allow_once", "allow_session", "deny"]
@@ -198,6 +230,14 @@ impl Approval {
             vec!["allow_once", "deny"]
         };
         let mut data = json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options});
+        if let Some(detail) = &self.detail {
+            // 事件只记元数据（哈希/大小/敏感标记），预览不落库。
+            let mut meta = detail.clone();
+            if let Some(object) = meta.as_object_mut() {
+                object.remove("preview");
+            }
+            data["detail"] = meta;
+        }
         if let Some((turn, call)) = kernel {
             data["turnId"] = json!(turn);
             data["callId"] = json!(call);
@@ -281,6 +321,18 @@ fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
     Ok(())
 }
 
+/// 待审项对外摘要：detail 只带事件里的元数据，缺失时不输出该字段。
+pub(crate) fn approval_summary(task: &str, data: &Value) -> Value {
+    let mut summary = json!({
+        "task":task, "reqId":data["reqId"], "target":data["target"],
+        "ruleName":data["ruleName"], "reason":data["reason"]
+    });
+    if !data["detail"].is_null() {
+        summary["detail"] = data["detail"].clone();
+    }
+    summary
+}
+
 // Request IDs may be reused after a decision. Match within a task and only
 // subtract decisions newer than the latest request for that ID.
 fn pending_requests(db: &Connection, task: Option<&str>) -> Result<Vec<(String, Value)>> {
@@ -346,6 +398,10 @@ impl Core {
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='adapter_version')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN adapter_version TEXT", [])?;
         }
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operator_policies') WHERE name='pattern_syntax')", [], |row| row.get::<_, bool>(0))? {
+            db.execute("ALTER TABLE operator_policies ADD COLUMN pattern_syntax INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        migrate_legacy_policy_patterns(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
         Self::seed_engine_profiles(&db, &home)?;
         let core = Arc::new(Self {
@@ -574,17 +630,16 @@ impl Core {
         else {
             return Ok(());
         };
-        let warned = &mut entry.memory_warned[usize::from(project)];
-        if *warned {
+        if entry.memory_warned[usize::from(project)] {
             return Ok(());
         }
-        *warned = true;
         append(
             &*self.db()?,
             task,
             "memory.warning",
             json!({"turnId":turn,"location":location,"bytes":bytes}),
         )?;
+        entry.memory_warned[usize::from(project)] = true;
         drop(active);
         self.changed();
         Ok(())
@@ -653,7 +708,6 @@ impl Core {
                 .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
                 .context("轮次已结束")?;
             if !entry.skills.contains_key(name) {
-                entry.skills.insert(name.to_owned(), digest.clone());
                 append(
                     &*self.db()?,
                     task,
@@ -661,6 +715,7 @@ impl Core {
                     json!({"turnId":turn,"name":name,"digest":digest,"version":status.version,
                         "source":status.source,"trigger":trigger}),
                 )?;
+                entry.skills.insert(name.to_owned(), digest.clone());
                 if !entry.skill_monitor {
                     entry.skill_monitor = true;
                     start_monitor = true;
@@ -733,7 +788,9 @@ impl Core {
                     .map(|entry| entry.skills.clone())
             });
             let Some(snapshot) = snapshot else { break };
-            if let Err(error) = core.validate_activated(&task, &snapshot, true) {
+            // Metadata-first: a full rehash runs only when the manifest no
+            // longer matches; execution boundaries still validate fully.
+            if let Err(error) = core.validate_activated(&task, &snapshot, false) {
                 let reason = error
                     .downcast_ref::<SkillInvalidated>()
                     .map(|error| error.0.clone())
@@ -742,7 +799,7 @@ impl Core {
                 break;
             }
             drop(core);
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_secs(1));
         });
     }
     fn changed(&self) {
@@ -1646,7 +1703,7 @@ impl Core {
         ensure!(!reason.trim().is_empty(), "策略原因不能为空");
         let id = id();
         self.db()?.execute(
-            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at) VALUES(?1,'global',?2,?3,?4,?5)",
+            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,1)",
             params![id, pattern.trim(), decision, reason.trim(), now()],
         )?;
         self.changed();
@@ -1667,9 +1724,19 @@ impl Core {
         request: &str,
         target: &str,
     ) -> Result<oneshot::Receiver<String>> {
-        self.request_approval_inner(task, turn, request, target, None)
+        self.request_approval_inner(task, turn, request, target, None, None, true)
     }
 
+    /// 当前待审项（含内容预览），供桌面审批卡展示；无待审返回 None。
+    pub fn pending_approval(&self, task: &str) -> Result<Option<Approval>> {
+        Ok(self
+            .active()?
+            .get(task)
+            .and_then(|entry| entry.pending.as_ref())
+            .map(|pending| pending.info.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn request_approval_inner(
         &self,
         task: &str,
@@ -1677,6 +1744,8 @@ impl Core {
         request: &str,
         target: &str,
         kernel_call: Option<&str>,
+        detail: Option<Value>,
+        session_allowed: bool,
     ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
@@ -1699,7 +1768,14 @@ impl Core {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let policy = matching_policy(&tx, target)?;
-            let granted = policy.is_none() && session_granted(&tx, task, target)?;
+            // 不允许会话授权的操作（敏感路径等）不查授权表，
+            // 旧版裸 target 授权也不能让它免审（issue #95）。
+            let grant_target = match detail.as_ref().and_then(|detail| detail["sha256"].as_str()) {
+                Some(hash) => format!("{target}#sha256:{hash}"),
+                None => target.to_owned(),
+            };
+            let granted =
+                session_allowed && policy.is_none() && session_granted(&tx, task, &grant_target)?;
             let (rule, decision, reason) = policy.unwrap_or_else(|| {
                 (
                     "NATIVE_APPROVAL".into(),
@@ -1723,7 +1799,7 @@ impl Core {
                         &tx,
                         task,
                         "permission.decision",
-                        json!({"reqId":request,"decision":choice,"decidedBy":"session_grant","rule":target}),
+                        json!({"reqId":request,"decision":choice,"decidedBy":"session_grant","rule":grant_target}),
                     )?;
                 } else {
                     policy_decision(&tx, task, request, choice, &rule, &reason)?;
@@ -1737,9 +1813,10 @@ impl Core {
                 task: task.into(),
                 request: request.into(),
                 target: target.into(),
-                session: rule == "NATIVE_APPROVAL",
+                session: session_allowed && rule == "NATIVE_APPROVAL",
                 rule,
                 reason,
+                detail,
             };
             info.request(&tx, turn.zip(kernel_call))?;
             tx.commit()?;
@@ -1842,15 +1919,16 @@ impl Core {
             } else {
                 if choice == "allow_session" {
                     ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
+                    let grant_target = info.grant_target();
                     tx.execute(
                         "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
-                        params![id(), task, info.target, now()],
+                        params![id(), task, grant_target, now()],
                     )?;
                     append(
                         &tx,
                         task,
                         "session_grant.created",
-                        json!({"sessionId":format!("session-{task}"),"target":info.target}),
+                        json!({"sessionId":format!("session-{task}"),"target":grant_target}),
                     )?;
                 }
                 let mut data = json!({"reqId":request,"decision":choice,"decidedBy":decided_by});
@@ -1955,8 +2033,9 @@ impl Core {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let policy = matching_policy(&tx, &target)?;
-        let session = policy.is_none();
-        let granted = session && session_granted(&tx, task, &target)?;
+        // 外部指令每次都要人工确认：不提供会话授权，旧版授权也不再免审，
+        // 否则一次批准就变成任意文本直达派发的通道（issue #95）。
+        // 用户显式配置的全局 Allow 策略仍按策略放行。
         let (rule, decision, reason) = policy.unwrap_or_else(|| {
             (
                 "MCP_PROMPT_APPROVAL".into(),
@@ -1967,7 +2046,7 @@ impl Core {
         if decision == "Deny" {
             return Ok(PromptDispatchResult::Denied { rule, reason });
         }
-        if granted || decision == "Allow" {
+        if decision == "Allow" {
             tx.commit()?;
             drop(db);
             drop(active);
@@ -1981,7 +2060,8 @@ impl Core {
             target,
             rule: rule.clone(),
             reason: reason.clone(),
-            session,
+            session: false,
+            detail: Some(content_approval_detail("prompt", text, false)),
         };
         info.request(&tx, None)?;
         let (reply, mut answer) = oneshot::channel();
@@ -2839,12 +2919,120 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
     )?)
 }
 
+/// 策略 pattern 语法（pattern_syntax=1）：`*` 匹配任意长度字符，`?` 匹配单个字符，
+/// `\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）都是字面量，匹配大小写敏感。
+/// 不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与 ASCII 大小写不敏感会让 Allow 被意外放大，
+/// 而界面提示的 `*` 在 LIKE 里只是字面量、Deny 会静默失效（issue #96）。
+fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Token {
+        Literal(char),
+        AnySequence,
+        AnyOne,
+    }
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        tokens.push(match ch {
+            '*' => Token::AnySequence,
+            '?' => Token::AnyOne,
+            '\\' => Token::Literal(chars.next().unwrap_or('\\')),
+            other => Token::Literal(other),
+        });
+    }
+    let target: Vec<char> = target.chars().collect();
+    // 经典通配匹配：记录最近一个 `*` 的位置，失配时回退让它多吞一个字符。
+    let (mut t, mut p) = (0usize, 0usize);
+    let (mut star, mut star_target) = (None::<usize>, 0usize);
+    while t < target.len() {
+        match tokens.get(p) {
+            Some(Token::AnyOne) => {
+                t += 1;
+                p += 1;
+            }
+            Some(Token::Literal(ch)) if *ch == target[t] => {
+                t += 1;
+                p += 1;
+            }
+            Some(Token::AnySequence) => {
+                star = Some(p);
+                star_target = t;
+                p += 1;
+            }
+            _ => match star {
+                Some(star_p) => {
+                    p = star_p + 1;
+                    star_target += 1;
+                    t = star_target;
+                }
+                None => return false,
+            },
+        }
+    }
+    while matches!(tokens.get(p), Some(Token::AnySequence)) {
+        p += 1;
+    }
+    p == tokens.len()
+}
+
+/// 旧版 pattern（pattern_syntax=0）按 SQL LIKE 语义落库：`%` 任意长度、`_` 单字符、
+/// `*`/`?`/`\` 都是字面量。迁移到新语法时保留原命中范围，避免已有 Deny 静默失效：
+/// `%`→`*`、`_`→`?`，字面 `?`/`\` 转义；字面 `*` 按界面提示的直觉视为通配
+/// （旧版写 `mcp:prompt_send:*` 的 Deny 本就从未命中，迁移后才真正生效）。
+fn legacy_policy_pattern(pattern: &str) -> String {
+    let mut migrated = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        match ch {
+            '%' | '*' => migrated.push('*'),
+            '_' => migrated.push('?'),
+            '?' | '\\' => {
+                migrated.push('\\');
+                migrated.push(ch);
+            }
+            other => migrated.push(other),
+        }
+    }
+    migrated
+}
+
+fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
+    let legacy = {
+        let mut stmt =
+            db.prepare("SELECT id,action_pattern FROM operator_policies WHERE pattern_syntax=0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, pattern) in legacy {
+        db.execute(
+            "UPDATE operator_policies SET action_pattern=?1,pattern_syntax=1 WHERE id=?2 AND pattern_syntax=0",
+            params![legacy_policy_pattern(&pattern), id],
+        )?;
+    }
+    Ok(())
+}
+
 fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, String, String)>> {
-    Ok(db.query_row(
-        "SELECT id,decision,reason FROM operator_policies WHERE scope='global' AND ?1 LIKE action_pattern
-         ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC LIMIT 1",
-        [target], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?)
+    let mut stmt = db.prepare(
+        "SELECT id,action_pattern,decision,reason FROM operator_policies WHERE scope='global'
+         ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, pattern, decision, reason) = row?;
+        if policy_pattern_matches(&pattern, target) {
+            return Ok(Some((id, decision, reason)));
+        }
+    }
+    Ok(None)
 }
 
 fn policy_decision(
@@ -2975,14 +3163,32 @@ mod tests {
         assert_eq!(rule, "MCP_PROMPT_APPROVAL");
         assert!(!reason.is_empty());
         assert_eq!(core.task(task)?.state, "NEEDS_YOU");
-        let event = wait_event(core, task, "permission.request");
+        let event = core
+            .events(task, 0)?
+            .into_iter()
+            .rev()
+            .find(|event| event.kind == "permission.request")
+            .context("缺少审批事件")?;
         assert_eq!(event.data["target"], format!("mcp:prompt_send:{task}"));
         assert!(event.data.get("text").is_none());
+        // 指令文本只驻内存供审批卡展示，事件只带哈希/大小（issue #95）。
+        assert_eq!(event.data["allowSessionOption"], false);
+        assert_eq!(event.data["detail"]["kind"], "prompt");
+        assert_eq!(event.data["detail"]["bytes"], text.len());
+        assert!(event.data["detail"].get("preview").is_none());
+        assert!(!event.data.to_string().contains(text));
+        let pending = core.pending_approval(task)?.context("缺少待审项")?;
+        assert_eq!(pending.request, req_id);
+        assert!(!pending.session);
+        assert_eq!(
+            pending.detail.as_ref().unwrap()["preview"].as_str(),
+            Some(text)
+        );
         Ok(req_id)
     }
 
     #[test]
-    fn mcp_first_prompt_approval_and_grants_respect_global_policies() -> Result<()> {
+    fn mcp_prompt_always_asks_and_respects_global_policies() -> Result<()> {
         let home = tempfile::tempdir()?;
         let repo = repo();
         let core = Core::open(home.path().into())?;
@@ -2990,36 +3196,33 @@ mod tests {
         assert_eq!(core.task(&task)?.state, "WORKING");
         assert!(!core.active()?.contains_key(&task));
         let policies = core.policies()?;
-        for choice in ["allow_once", "allow_session"] {
-            let request = mcp_request(&core, &task, choice)?;
+        // 旧版裸 target 会话授权不能让外部指令免审（issue #95）。
+        let target = format!("mcp:prompt_send:{task}");
+        core.db()?.execute(
+            "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
+            params![id(), task, target, now()],
+        )?;
+        for text in ["第一条外部指令", "第二条外部指令"] {
+            let request = mcp_request(&core, &task, text)?;
             let cursor = core.events(&task, 0)?.last().unwrap().seq;
             assert!(core.prompt_from_mcp(&task, "不可重复").is_err());
             assert!(core.events(&task, cursor)?.is_empty());
             {
                 let _guard = core.workspace_lock()?;
-                core.decide(&request, choice)?;
+                // 不提供会话授权，尝试会话允许被拒且待审项保留。
+                assert!(core.decide(&request, "allow_session").is_err());
+                core.decide(&request, "allow_once")?;
                 assert!(core.active()?[&task].work.is_none());
                 assert!(core.active_turn(&task).is_none());
                 assert!(core.request_approval(&task, None, "other", "test").is_err());
             }
             let event = wait_event_after(&core, &task, cursor, "message.delta");
-            assert_eq!(event.data["chunk"], choice);
+            assert_eq!(event.data["chunk"], text);
             wait(&core, &task);
             assert_eq!(core.policies()?, policies);
         }
-        let target = format!("mcp:prompt_send:{task}");
-        assert!(session_granted(&*core.db()?, &task, &target)?);
-        let PromptDispatchResult::Dispatched { turn } = core.prompt_from_mcp(&task, "免审批")?
-        else {
-            bail!("应直接派发")
-        };
-        wait(&core, &task);
-        assert!(core
-            .events(&task, 0)?
-            .iter()
-            .any(|event| { event.data["turnId"] == turn && event.data["chunk"] == "免审批" }));
         core.set_policy(&target, "Allow", "允许")?;
-        let deny = core.set_policy("mcp:%", "Deny", "禁止派发")?;
+        let deny = core.set_policy("mcp:*", "Deny", "禁止派发")?;
         let cursor = core.events(&task, 0)?.last().unwrap().seq;
         assert!(matches!(core.prompt_from_mcp(&task, "禁用")?,
             PromptDispatchResult::Denied {rule,reason} if rule == deny && reason == "禁止派发"));
@@ -3041,7 +3244,7 @@ mod tests {
         let core = Core::open(home.path().into())?;
         let repo_id = core.register(repo.path())?;
         let task = core.create(&repo_id, "回退", false)?;
-        let deny = core.set_policy("mcp:%", "Deny", "禁止")?;
+        let deny = core.set_policy("mcp:*", "Deny", "禁止")?;
         assert!(matches!(
             core.prompt_from_mcp(&task, "禁止")?,
             PromptDispatchResult::Denied { .. }
@@ -3063,8 +3266,8 @@ mod tests {
                         "deny" => core.decide(&request, "deny")?,
                         "stop" => core.stop(&task)?,
                         _ => {
-                            let policy = core.set_policy("mcp:%", "Deny", "重查")?;
-                            core.decide(&request, "allow_session")?;
+                            let policy = core.set_policy("mcp:*", "Deny", "重查")?;
+                            core.decide(&request, "allow_once")?;
                             core.remove_policy(&policy)?;
                         }
                     }
@@ -3576,7 +3779,7 @@ verify:
         let repo_id = core.register(repo.path())?;
         let (hash, _) = core.preview(&repo_id)?;
         core.trust(&repo_id, &hash)?;
-        let deny = core.set_policy("kernel:vela_create:%禁止创建%", "Deny", "禁止建任务")?;
+        let deny = core.set_policy("kernel:vela_create:*禁止创建*", "Deny", "禁止建任务")?;
         let policies_before = core.policies()?;
         let actor = core.create_with_engine(&repo_id, "审批验收", true, Some(kernel::ENGINE_ID))?;
         let other =
@@ -4655,6 +4858,36 @@ verify:
             .unwrap()
             .iter()
             .any(|event| event.kind == "permission.request"));
+        // 会话授权绑定内容哈希：同路径换内容重新审批（issue #95）。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 kernel.txt 内容: changed")
+            .unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        assert_eq!(request.data["detail"]["kind"], "write_file");
+        assert!(request.data["detail"].get("preview").is_none());
+        let pending = core.pending_approval(&task).unwrap().unwrap();
+        assert_eq!(
+            pending.detail.as_ref().unwrap()["preview"].as_str(),
+            Some("changed")
+        );
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        // 敏感路径不提供会话授权，每次单独确认（issue #95）。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        core.prompt(&task, "写文件 AGENTS.md 内容: injected")
+            .unwrap();
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        assert_eq!(request.data["allowSessionOption"], false);
+        assert_eq!(request.data["detail"]["sensitive"], true);
+        assert!(core
+            .decide(request.data["reqId"].as_str().unwrap(), "allow_session")
+            .is_err());
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &task);
+        assert!(!core.task(&task).unwrap().path.join("AGENTS.md").exists());
     }
 
     #[test]
@@ -4917,7 +5150,7 @@ verify:
         let (cancel, stopped) = std::sync::mpsc::channel();
         core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
             .unwrap();
-        core.set_policy("private:%", "Deny", "保护私有目录")
+        core.set_policy("private:*", "Deny", "保护私有目录")
             .unwrap();
         let target = "edit:notes_1%";
         let answer = core.request_approval(&task, None, "first", target).unwrap();
@@ -4940,8 +5173,8 @@ verify:
             core.decide(&request, "deny").unwrap();
             assert_eq!(answer.blocking_recv().unwrap(), "deny");
         }
-        let rule = core.set_policy("edit:%", "Ask", "逐次确认").unwrap();
-        core.set_policy("%", "Allow", "普通操作").unwrap();
+        let rule = core.set_policy("edit:*", "Ask", "逐次确认").unwrap();
+        core.set_policy("*", "Allow", "普通操作").unwrap();
         let answer = core.request_approval(&task, None, "ask", target).unwrap();
         let request = core
             .events(&task, 0)
@@ -4951,12 +5184,89 @@ verify:
             .unwrap();
         assert_eq!(request.data["ruleName"], rule);
         assert_eq!(request.data["reason"], "逐次确认");
-        core.set_policy("edit:%", "Deny", "禁止编辑").unwrap();
+        core.set_policy("edit:*", "Deny", "禁止编辑").unwrap();
         core.decide("ask", "allow_once").unwrap();
         assert_eq!(answer.blocking_recv().unwrap(), "deny");
         assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");
         core.stop(&task).unwrap();
         assert!(core.request_approval(&task, None, "late", target).is_err());
+    }
+
+    #[test]
+    fn policy_pattern_star_wildcard_and_percent_underscore_are_literal() {
+        // 界面提示的 `*` 必须真的通配（旧版 LIKE 里只是字面量，Deny 静默失效）
+        assert!(policy_pattern_matches(
+            "mcp:prompt_send:*",
+            "mcp:prompt_send:task-1"
+        ));
+        assert!(policy_pattern_matches("*", "anything"));
+        assert!(policy_pattern_matches("a*c", "abbbc"));
+        assert!(!policy_pattern_matches("a*c", "abbbd"));
+        // `%`、`_` 是字面量，精确 Allow 不得被放大成通配
+        assert!(policy_pattern_matches("edit:notes_1%", "edit:notes_1%"));
+        assert!(!policy_pattern_matches("edit:notes_1%", "edit:notesA1xyz"));
+        assert!(!policy_pattern_matches("edit:%", "edit:anything"));
+        // 大小写敏感（LIKE 对 ASCII 不敏感）
+        assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t"));
+        // `?` 单字符，`\\*` 是字面星号
+        assert!(policy_pattern_matches("edit:notes?", "edit:notes1"));
+        assert!(!policy_pattern_matches("edit:notes?", "edit:notes12"));
+        assert!(policy_pattern_matches("edit:notes\\*", "edit:notes*"));
+        assert!(!policy_pattern_matches("edit:notes\\*", "edit:notes1"));
+    }
+
+    #[test]
+    fn legacy_like_policy_patterns_migrate_without_losing_deny() {
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        {
+            let db = core.db().unwrap();
+            for (id, pattern) in [
+                ("legacy-percent", "kernel:vela_create:%"),
+                ("legacy-star", "mcp:prompt_send:*"),
+                ("legacy-underscore", "edit:notes_1%"),
+            ] {
+                db.execute(
+                    "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,'Deny','旧版规则',1,0)",
+                    params![id, pattern],
+                )
+                .unwrap();
+            }
+            migrate_legacy_policy_patterns(&db).unwrap();
+            let mut stmt = db
+                .prepare("SELECT action_pattern FROM operator_policies")
+                .unwrap();
+            let patterns: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            drop(stmt);
+            assert!(patterns.contains(&"kernel:vela?create:*".to_owned()));
+            assert!(patterns.contains(&"mcp:prompt?send:*".to_owned()));
+            assert!(patterns.contains(&"edit:notes?1*".to_owned()));
+            // 迁移后旧 Deny 仍命中，且按直觉写的 `*` 规则开始生效
+            assert_eq!(
+                matching_policy(&db, "kernel:vela_create:标题")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "legacy-percent"
+            );
+            assert_eq!(
+                matching_policy(&db, "mcp:prompt_send:task-1")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "legacy-star"
+            );
+        }
+        // 新写入的精确 pattern 含 `%_` 时不通配
+        core.set_policy("file:read_1%", "Allow", "精确允许")
+            .unwrap();
+        let db = core.db().unwrap();
+        assert!(matching_policy(&db, "file:read_1%").unwrap().is_some());
+        assert!(matching_policy(&db, "file:readA1xyz").unwrap().is_none());
     }
 
     #[test]
@@ -4979,7 +5289,7 @@ verify:
             .unwrap();
         wait(&core, &task);
         let policy = core
-            .set_policy("%vela-acp-probe.txt%", "Deny", "L3 禁止写入探针文件")
+            .set_policy("*vela-acp-probe.txt*", "Deny", "L3 禁止写入探针文件")
             .unwrap();
         let grants: i64 = core
             .db()

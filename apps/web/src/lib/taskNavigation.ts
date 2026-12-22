@@ -47,3 +47,25 @@ export function retainedTaskSelection(
   if (!selectedId || disconnected) return selectedId;
   return tasks.some((task) => task.id === selectedId) ? selectedId : null;
 }
+
+export type SnapshotStatus = 'loading' | 'ready' | 'failed';
+
+/**
+ * What to show when a task is selected but absent from the current list
+ * (issue #102). A refresh still in flight (e.g. right after creating the
+ * task) is genuinely loading; once the latest snapshot has settled without
+ * the task — refresh failed, or the environment is disconnected so the
+ * selection is retained against an incomplete list — it is unavailable and
+ * must offer retry / return-home instead of loading forever. A settled,
+ * connected snapshot clears such a selection via retainedTaskSelection, so
+ * 'ready' here is only a transient frame and also reads as loading.
+ */
+export function missingTaskView(
+  selectedId: string | null,
+  present: boolean,
+  snapshot: SnapshotStatus,
+  busy: boolean,
+): 'none' | 'loading' | 'unavailable' {
+  if (!selectedId || present) return 'none';
+  return busy || snapshot !== 'failed' ? 'loading' : 'unavailable';
+}

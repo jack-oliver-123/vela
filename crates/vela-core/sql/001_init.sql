@@ -106,7 +106,9 @@ CREATE TABLE IF NOT EXISTS operator_policies (
   action_pattern      TEXT NOT NULL,
   decision            TEXT NOT NULL CHECK (decision IN ('Allow', 'Ask', 'Deny')),
   reason              TEXT NOT NULL,
-  created_at          INTEGER NOT NULL
+  created_at          INTEGER NOT NULL,
+  -- 0 = 旧版 SQL LIKE 语法（%/_ 通配），启动时迁移；1 = * / ? 通配、其余字面
+  pattern_syntax      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS skill_settings (

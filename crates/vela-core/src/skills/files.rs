@@ -9,6 +9,10 @@ use std::{
 };
 
 pub(super) const SKILL_FILE: &str = "SKILL.md";
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_FILE_COUNT: usize = 64;
+const MAX_RELATIVE_DEPTH: usize = 8;
 const RESOURCE_DIRS: [&str; 3] = ["scripts", "references", "assets"];
 
 fn component(value: &str) -> Result<()> {
@@ -68,8 +72,14 @@ fn entry(root: &Path, relative: &str) -> Result<(PathBuf, Metadata)> {
         !relative.starts_with('/') && !relative.starts_with('\\') && !relative.contains('\\'),
         "技能文件路径必须为相对路径：{relative}"
     );
+    let mut depth = 0usize;
     for part in relative.split('/') {
         component(part)?;
+        depth += 1;
+        ensure!(
+            depth <= MAX_RELATIVE_DEPTH,
+            "技能文件路径层级超过 {MAX_RELATIVE_DEPTH} 层：{relative}"
+        );
     }
     let path = safe_path(root, relative)?;
     let meta = path
@@ -96,6 +106,7 @@ pub(super) fn list_files(root: &Path) -> Result<BTreeSet<String>> {
     let mut files = BTreeSet::from([SKILL_FILE.to_owned()]);
     let (_, meta) = entry(root, SKILL_FILE)?;
     ensure!(meta.is_file(), "技能缺少 SKILL.md");
+    let mut total = file_budget(0, 0, &meta, SKILL_FILE)?;
     for name in RESOURCE_DIRS {
         let path = safe_path(root, name)?;
         match path.symlink_metadata() {
@@ -106,12 +117,17 @@ pub(super) fn list_files(root: &Path) -> Result<BTreeSet<String>> {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).context("无法读取技能资源目录"),
         }
-        list_collect(root, name, &mut files)?;
+        list_collect(root, name, &mut files, &mut total)?;
     }
     Ok(files)
 }
 
-fn list_collect(root: &Path, relative: &str, files: &mut BTreeSet<String>) -> Result<()> {
+fn list_collect(
+    root: &Path,
+    relative: &str,
+    files: &mut BTreeSet<String>,
+    total: &mut u64,
+) -> Result<()> {
     let (path, _) = entry(root, relative)?;
     let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -123,9 +139,10 @@ fn list_collect(root: &Path, relative: &str, files: &mut BTreeSet<String>) -> Re
         let next = format!("{relative}/{name}");
         let (_, meta) = self::entry(root, &next)?;
         if meta.is_dir() {
-            list_collect(root, &next, files)?;
+            list_collect(root, &next, files, total)?;
         } else {
             ensure!(meta.is_file(), "技能资源只能包含普通文件：{next}");
+            *total = file_budget(files.len(), *total, &meta, &next)?;
             files.insert(next);
         }
     }
@@ -135,10 +152,10 @@ fn list_collect(root: &Path, relative: &str, files: &mut BTreeSet<String>) -> Re
 pub(super) fn manifest_files(root: &Path) -> Result<BTreeMap<String, String>> {
     let meta = root.symlink_metadata()?;
     ensure!(meta.is_dir() && !linked(&meta), "技能根目录必须是普通目录");
-    let mut files = BTreeMap::from([(
-        SKILL_FILE.into(),
-        file_digest(&file_path(root, SKILL_FILE)?)?,
-    )]);
+    let (path, meta) = entry(root, SKILL_FILE)?;
+    ensure!(meta.is_file(), "技能缺少 SKILL.md");
+    let mut total = file_budget(0, 0, &meta, SKILL_FILE)?;
+    let mut files = BTreeMap::from([(SKILL_FILE.into(), file_digest(&path)?)]);
     for name in RESOURCE_DIRS {
         let path = safe_path(root, name)?;
         match path.symlink_metadata() {
@@ -149,12 +166,17 @@ pub(super) fn manifest_files(root: &Path) -> Result<BTreeMap<String, String>> {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).context("无法读取技能资源目录"),
         }
-        collect(root, name, &mut files)?;
+        collect(root, name, &mut files, &mut total)?;
     }
     Ok(files)
 }
 
-fn collect(root: &Path, relative: &str, files: &mut BTreeMap<String, String>) -> Result<()> {
+fn collect(
+    root: &Path,
+    relative: &str,
+    files: &mut BTreeMap<String, String>,
+    total: &mut u64,
+) -> Result<()> {
     let (path, _) = entry(root, relative)?;
     let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -166,13 +188,36 @@ fn collect(root: &Path, relative: &str, files: &mut BTreeMap<String, String>) ->
         let next = format!("{relative}/{name}");
         let (path, meta) = self::entry(root, &next)?;
         if meta.is_dir() {
-            collect(root, &next, files)?;
+            collect(root, &next, files, total)?;
         } else {
             ensure!(meta.is_file(), "技能资源只能包含普通文件：{next}");
+            *total = file_budget(files.len(), *total, &meta, &next)?;
             files.insert(next, file_digest(&path)?);
         }
     }
     Ok(())
+}
+
+fn file_budget(count: usize, total: u64, meta: &Metadata, relative: &str) -> Result<u64> {
+    let bytes = meta.len();
+    ensure!(
+        bytes <= MAX_FILE_BYTES,
+        "技能文件超过 {} MiB：{relative}（{bytes} 字节）",
+        MAX_FILE_BYTES / (1024 * 1024)
+    );
+    ensure!(
+        count < MAX_FILE_COUNT,
+        "技能文件数量超过 {MAX_FILE_COUNT} 个：{relative}"
+    );
+    let total = total
+        .checked_add(bytes)
+        .context("技能文件总大小超出可表示范围")?;
+    ensure!(
+        total <= MAX_TOTAL_BYTES,
+        "技能文件总大小超过 {} MiB（{total} 字节）：{relative}",
+        MAX_TOTAL_BYTES / (1024 * 1024)
+    );
+    Ok(total)
 }
 
 pub(super) fn sha256(bytes: &[u8]) -> String {
@@ -180,14 +225,31 @@ pub(super) fn sha256(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    let meta = path.metadata()?;
+    ensure!(
+        meta.len() <= MAX_FILE_BYTES,
+        "技能文件超过 {} MiB：{}",
+        MAX_FILE_BYTES / (1024 * 1024),
+        path.display()
+    );
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 16 * 1024];
+    let mut read = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
+        read = read
+            .checked_add(count as u64)
+            .context("技能文件总大小超出可表示范围")?;
+        ensure!(
+            read <= MAX_FILE_BYTES,
+            "技能文件超过 {} MiB：{}",
+            MAX_FILE_BYTES / (1024 * 1024),
+            path.display()
+        );
         hash.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hash.finalize()))

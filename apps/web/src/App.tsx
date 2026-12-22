@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
-import { launchSession, previewForRepository } from './lib/sessionLaunch';
+import { launchSession } from './lib/sessionLaunch';
+import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from './lib/configPreview';
+import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh, type RefreshOutcome } from './lib/operationSync';
+import { OperationGate } from './lib/operationFlight';
+import { RevisionPollWatch } from './lib/connectionWatch';
 import { inboxTasks, type InboxDestination } from './lib/taskInbox';
-import { retainedTaskSelection } from './lib/taskNavigation';
+import { missingTaskView, retainedTaskSelection, type SnapshotStatus } from './lib/taskNavigation';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from './lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from './lib/quickSwitch';
 import { applyEvents, applyMemoryCandidate, emptyTranscript } from './lib/transcript';
@@ -54,10 +58,16 @@ export default function App() {
     taskKey: string;
     state: TranscriptState;
   } | null>(null);
-  const [preview, setPreview] = useState<{ repoId: string; hash: string; config: string } | null>(null);
+  const [preview, setPreview] = useState<ConfigPreviewState | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewReload, setPreviewReload] = useState(0);
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [error, setError] = useState('');
+  const [syncError, setSyncError] = useState('');
   const [busy, setBusy] = useState(false);
+  // 同步防重入门：busy state 的禁用要等重渲染，连点时以此为准（issue #90）。
+  const [operationGate] = useState(() => new OperationGate());
+  const [lockedApprovals, setLockedApprovals] = useState<ReadonlySet<string>>(new Set());
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const lifecycleFlight = useRef(false);
   const [lifecycleError, setLifecycleError] = useState<{key: string; text: string; refresh: boolean} | null>(null);
@@ -74,11 +84,17 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
+  // 最近一次快照刷新结果：选中任务不在列表时区分载入中与载入失败（issue #102）。
+  const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>('loading');
 
   const transcriptRef = useRef(transcriptSnapshot);
   const transcriptTaskKeyRef = useRef<string | null>(null);
   const revisionRef = useRef<number | null>(null);
+  // refreshAll 自己产生的错误文案：后续刷新成功时只清掉这一条，
+  // 不误清操作等其他来源刚产生的错误（issue #94）。
+  const refreshErrorRef = useRef('');
   const snapshotRequest = useRef(0);
+  const refreshedRequest = useRef(0);
   const selectedRepoRef = useRef<string | null>(null);
 
   const draftScope = sessionDraftScope(env);
@@ -88,19 +104,23 @@ export default function App() {
   transcriptTaskKeyRef.current = transcriptTaskKey;
   selectedRepoRef.current = selectedRepoId;
 
-  const refreshAll = useCallback(async (reportError = true) => {
+  const refreshAll = useCallback(async (reportError = true): Promise<RefreshOutcome> => {
     const request = ++snapshotRequest.current;
+    setSnapshotStatus('loading');
+    // 被更新请求取代时，若更新请求已成功刷新，旧请求同样视为已确认。
+    const supersededOutcome = (): RefreshOutcome =>
+      refreshedRequest.current > request ? { status: 'refreshed' } : { status: 'superseded' };
     try {
-      const [environment, repositories, taskList, engineList, mcpList, templateList] =
-        await Promise.all([
-          api.environment(),
-          api.repositories(),
-          api.tasks(),
-          api.engines(),
-          api.mcpServers(),
-          api.mcpTemplates(),
-        ]);
-      if (snapshotRequest.current !== request) return;
+      const {
+        environment,
+        repositories,
+        tasks: taskList,
+        engines: engineList,
+        mcpServers: mcpList,
+        mcpTemplates: templateList,
+      } = await api.snapshot();
+      if (snapshotRequest.current !== request) return supersededOutcome();
+      setSnapshotStatus(environment.disconnected ? 'failed' : 'ready');
       setEnv(environment);
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setRepos(repositories);
@@ -123,35 +143,66 @@ export default function App() {
             'vela-builtin'),
       );
       setRefreshTick((value) => value + 1);
-      return !environment.disconnected;
+      if (environment.disconnected) return { status: 'failed' };
+      refreshedRequest.current = request;
+      setSyncError('');
+      const staleRefreshError = refreshErrorRef.current;
+      if (staleRefreshError) {
+        refreshErrorRef.current = '';
+        setError((current) => (current === staleRefreshError ? '' : current));
+      }
+      return { status: 'refreshed' };
     } catch (cause) {
-      if (snapshotRequest.current !== request) return;
+      if (snapshotRequest.current !== request) return supersededOutcome();
+      setSnapshotStatus('failed');
       setInboxStatus('unavailable');
-      if (reportError) setError(String(cause));
-      return false;
+      if (reportError) {
+        const message = String(cause);
+        refreshErrorRef.current = message;
+        setError(message);
+      }
+      return { status: 'failed', cause };
     }
   }, []);
 
   useEffect(() => {
     refreshAll();
     let dispose: (() => void) | null = null;
+    let cancelled = false;
     listen<number>('vela://changed', () => {
       refreshAll();
-    }).then((unlisten) => {
-      dispose = unlisten;
-    });
+    })
+      .then((unlisten) => {
+        // cleanup 先于 Promise resolve 时立即退订，不泄漏监听。
+        if (cancelled) unlisten();
+        else dispose = unlisten;
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setSyncError(`实时更新监听失败，界面将靠轮询更新：${String(cause)}`);
+        }
+      });
+    const watch = new RevisionPollWatch();
     const timer = window.setInterval(async () => {
       try {
         const revision = await api.revision();
-        if (revisionRef.current !== revision) {
+        const recovering = watch.recordSuccess();
+        if (recovering || revisionRef.current !== revision) {
           revisionRef.current = revision;
           refreshAll();
         }
-      } catch {
-        /* 连接切换期间由错误提示与下一次刷新兜底 */
+      } catch (cause) {
+        // 连续失败判定断连后置 unavailable 并提示，不再静默吞掉；
+        // 单次抖动不打扰，恢复时由 recordSuccess 触发刷新确认。
+        const message = watch.recordFailure(cause);
+        if (message) {
+          setInboxStatus('unavailable');
+          setSyncError(message);
+        }
       }
     }, 1200);
     return () => {
+      cancelled = true;
       dispose?.();
       window.clearInterval(timer);
     };
@@ -162,24 +213,21 @@ export default function App() {
     const repoId = previewRepoId;
     if (!repoId) {
       setPreview(null);
+      setPreviewLoading(false);
       return;
     }
     let cancelled = false;
-    api
-      .preview(repoId)
-      .then(([hash, config]) => {
-        if (!cancelled) setPreview({ repoId, hash, config });
-      })
-      .catch((cause) => {
-        if (!cancelled) {
-          setPreview(null);
-          setError(String(cause));
-        }
-      });
+    setPreviewLoading(true);
+    readConfigPreview(repoId, (id) => api.preview(id)).then((state) => {
+      if (!cancelled) {
+        setPreview(state);
+        setPreviewLoading(false);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [previewRepoId, env?.home, env?.environment]);
+  }, [previewRepoId, previewReload, env?.home, env?.environment]);
 
   useEffect(() => {
     const taskId = selectedTaskId;
@@ -249,6 +297,32 @@ export default function App() {
     };
   }, [selectedTaskId, transcriptTaskKey, refreshTick, memoryCandidateKey]);
 
+  // 审批内容预览只驻内存：卡片出现后单独取，取不到（旧 WSL 核心等）
+  // 就只显示事件里的哈希/大小元数据（issue #95）。
+  const [approvalPreview, setApprovalPreview] = useState<{ request: string; preview: string } | null>(null);
+  const pendingApprovalRequest = transcript.approval?.request;
+  useEffect(() => {
+    if (!selectedTaskId || !pendingApprovalRequest) {
+      setApprovalPreview(null);
+      return;
+    }
+    let cancelled = false;
+    api.pendingApproval(selectedTaskId)
+      .then((pending) => {
+        if (cancelled) return;
+        setApprovalPreview(
+          pending?.request === pendingApprovalRequest && pending.detail?.preview !== undefined
+            ? { request: pending.request, preview: pending.detail.preview }
+            : null,
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setApprovalPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, pendingApprovalRequest, refreshTick]);
   const rememberScope = inboxStatus === 'ready' ? draftScope : null;
   const recentProject = selectedTask?.repo ?? selectedRepoId;
   const recentIds = useMemo(() => recentSessionsFor(recentTrail, rememberScope, recentProject, tasks),
@@ -296,7 +370,7 @@ export default function App() {
 
   async function changeLifecycle(action: 'sleep' | 'wake' | 'refresh') {
     const key = inlineReviewScope;
-    if (!key || !selectedTask || busy || lifecycleFlight.current) return;
+    if (!key || !selectedTask || operationGate.busy || lifecycleFlight.current) return;
     if (action === 'refresh') {
       if (!currentLifecycleError?.refresh) return;
     } else if (!lifecycleAvailable) {
@@ -308,7 +382,7 @@ export default function App() {
     try {
       if (action === 'sleep') await api.sleep(selectedTask.id);
       if (action === 'wake') await api.wake(selectedTask.id);
-      if (await refreshAll(false) === false) {
+      if ((await refreshAll(false)).status === 'failed') {
         setLifecycleError({key, text:'暂时无法确认任务状态。请重新读取任务。', refresh:true});
       }
     } catch (cause) {
@@ -336,24 +410,68 @@ export default function App() {
     return true;
   };
 
+  // 单飞：已有操作（或休眠/唤醒）在飞时并发调用直接被拒绝并返回 false，
+  // 不排队、不重发；只有占用通道的操作才能在 finally 清掉 busy，
+  // 不会出现先结束者提前解锁、另一操作仍在飞的情况（issue #90）。
   const run = useCallback(
     async (action: () => Promise<void>, after?: () => void) => {
+      if (lifecycleFlight.current || !operationGate.tryBegin()) return false;
       setBusy(true);
       try {
-        await action();
-        after?.();
-        await refreshAll();
+        const outcome = await runOperationThenRefresh(action, after, () => refreshAll(false));
+        if (outcome.status === 'action-failed') {
+          setError(String(outcome.cause));
+          return false;
+        }
         setError('');
+        if (outcome.status === 'refresh-unconfirmed') {
+          setSyncError(refreshUnconfirmedMessage(outcome.cause));
+        }
+        // refreshed 时不在此清除 syncError：成功刷新已在 refreshAll 内清除，
+        // 此后再出现的提示属于更新的操作，旧请求的完成事件不得清掉它。
         return true;
-      } catch (cause) {
-        setError(String(cause));
-        return false;
       } finally {
+        operationGate.end();
         setBusy(false);
       }
     },
-    [refreshAll],
+    [operationGate, refreshAll],
   );
+
+  const retrySyncRefresh = useCallback(async () => {
+    if (lifecycleFlight.current || !operationGate.tryBegin()) return;
+    setBusy(true);
+    try {
+      const outcome = await retryRefreshOnly(() => refreshAll(false));
+      // refreshed 时提示已由 refreshAll 在成功当刻清除，不在此重复清除，
+      // 以免清掉更新操作刚产生的提示。
+      if (outcome.status === 'failed') {
+        setSyncError(refreshUnconfirmedMessage(outcome.cause));
+      }
+      // superseded：保留提示，更新请求的成功刷新会清除它。
+    } finally {
+      operationGate.end();
+      setBusy(false);
+    }
+  }, [operationGate, refreshAll]);
+
+  // 审批决定发出即锁定该 request：成功后即使刷新未确认、旧卡仍在，
+  // 也不得再发第二次决定；失败或调用被拒（返回 false）时解锁允许重试。
+  const lockApproval = useCallback((request: string) => {
+    if (!operationGate.tryLockApproval(request)) return false;
+    setLockedApprovals(operationGate.lockedApprovalRequests());
+    return true;
+  }, [operationGate]);
+  const unlockApproval = useCallback((request: string) => {
+    operationGate.unlockApproval(request);
+    setLockedApprovals(operationGate.lockedApprovalRequests());
+  }, [operationGate]);
+  const decideApproval = useCallback((request: string, choice: string) => {
+    if (!lockApproval(request)) return;
+    void run(() => api.decide(request, choice)).then((sent) => {
+      if (!sent) unlockApproval(request);
+    });
+  }, [lockApproval, run, unlockApproval]);
 
   const register = (path: string) =>
     run(async () => {
@@ -361,10 +479,13 @@ export default function App() {
       setSelectedRepoId(id);
     });
 
-  const selectedPreview = previewForRepository(preview, selectedRepoId);
+  const selectedPreviewState = configPreviewForRepository(preview, selectedRepoId);
+  const selectedPreview = selectedPreviewState?.status === 'ready' ? selectedPreviewState : null;
+  const reloadPreview = () => setPreviewReload((value) => value + 1);
   const trust = () => {
-    if (!selectedRepoId || !selectedPreview) return;
-    run(() => api.trust(selectedRepoId, selectedPreview.hash));
+    if (!selectedPreview) return;
+    // 摘要已变化被后端拒绝时自动重读预览供用户查看新配置，但不自动信任。
+    run(() => trustConfigPreview(selectedPreviewState, (repoId, hash) => api.trust(repoId, hash), reloadPreview));
   };
 
   const createTask = async (text: string, managed: boolean, baseRef?: string) => {
@@ -495,7 +616,9 @@ export default function App() {
               key={composeKey ?? selectedTask.id}
               task={selectedTask}
               transcript={transcript}
-              busy={busy}
+              busy={busy || lifecycleBusy}
+              approvalLocked={!!transcript.approval && lockedApprovals.has(transcript.approval.request)}
+              approvalPreview={approvalPreview}
               reviewOpen={reviewOpen}
               text={composer.text}
               draftAvailable={draftAvailable}
@@ -505,7 +628,11 @@ export default function App() {
               approvalReply={!!composer.approvalReply}
               onChangeText={(text, reply) => composeKey ? sessionDrafts.set(composeKey, text, reply) : 0}
               onApprovalText={(turn, request, text) => {
-                if (!composeKey || busy) return;
+                if (!composeKey || busy || lifecycleBusy) return;
+                if (lockedApprovals.has(request)) {
+                  setError('审批已失效');
+                  return;
+                }
                 const current = sessionDrafts.read(composeKey);
                 const snapshot = transcriptRef.current;
                 const card = snapshot?.state.approval;
@@ -516,10 +643,16 @@ export default function App() {
                   setError('审批已失效');
                   return;
                 }
+                if (!lockApproval(request)) {
+                  setError('审批已失效');
+                  return;
+                }
                 void run(
                   () => api.decideBuiltinChat(selectedTask.id, turn, request, text),
                   () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
-                );
+                ).then((sent) => {
+                  if (!sent) unlockApproval(request);
+                });
               }}
               onUndoHandoff={() => { if (composeKey && draftAvailable) sessionDrafts.undoHandoff(composeKey); }}
               onUndoReview={() => { if (composeKey && draftAvailable) sessionDrafts.undoReview(composeKey); }}
@@ -552,9 +685,7 @@ export default function App() {
                   () => navigateSession(null),
                 )
               }
-              onDecide={(request, choice) =>
-                run(() => api.decide(request, choice))
-              }
+              onDecide={decideApproval}
               onToggleReview={() => setReviewOpen((value) => !value)}
               onSkillFeedback={async (activation, useful) => {
                 if (!selectedTask || !transcriptTaskKey) return false;
@@ -620,8 +751,21 @@ export default function App() {
           )}
         />
       ) : selectedTaskId ? (
-        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          正在载入会话…
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-sm text-muted-foreground">
+          {missingTaskView(selectedTaskId, false, snapshotStatus, busy) === 'unavailable' ? (
+            <>
+              <p role="alert">无法载入这个会话。它可能已被归档，或当前连接不可用。</p>
+              <div className="flex gap-2">
+                <Button size="sm" disabled={busy} onClick={() => void refreshAll()}>重新载入</Button>
+                <Button size="sm" variant="ghost" onClick={() => { setReviewNavigation(null); navigateSession(null); }}>返回首页</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>正在载入会话…</p>
+              <Button size="sm" variant="ghost" onClick={() => { setReviewNavigation(null); navigateSession(null); }}>返回首页</Button>
+            </>
+          )}
         </div>
       ) : (
         <HomeView
@@ -631,6 +775,9 @@ export default function App() {
           selectedRepoId={selectedRepoId}
           selectedEngineId={selectedEngineId}
           preview={selectedPreview}
+          previewError={selectedPreviewState?.status === 'failed' ? selectedPreviewState.error : null}
+          previewLoading={previewLoading}
+          onReloadPreview={reloadPreview}
           busy={busy}
           error={error}
           onSelectRepo={setSelectedRepoId}
@@ -689,19 +836,35 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {error && selectedTask && (
-        <div className="pointer-events-none fixed bottom-4 right-4 z-40 max-w-[420px]">
-          <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
-            <span className="break-words">{error}</span>
-            <Button
-              size="icon"
-              variant="ghost"
-              className="h-5 w-5 shrink-0 text-danger"
-              onClick={() => setError('')}
-            >
-              <X size={12} />
-            </Button>
-          </div>
+      {(syncError || (error && selectedTaskId)) && (
+        <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex max-w-[420px] flex-col gap-2">
+          {syncError && (
+            <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
+              <span className="min-w-0 flex-1 break-words">{syncError}</span>
+              <Button size="sm" disabled={busy} onClick={() => void retrySyncRefresh()}>仅重新刷新</Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-5 w-5 shrink-0 text-danger"
+                onClick={() => setSyncError('')}
+              >
+                <X size={12} />
+              </Button>
+            </div>
+          )}
+          {error && selectedTaskId && (
+            <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-5 w-5 shrink-0 text-danger"
+                onClick={() => setError('')}
+              >
+                <X size={12} />
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </div>

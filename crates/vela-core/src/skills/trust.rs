@@ -1,6 +1,9 @@
 use super::{
     catalog::{self, Header, UNVERSIONED},
-    files::{directory, file_path, list_files, manifest_files, safe_file, sha256, SKILL_FILE},
+    files::{
+        directory, file_digest, file_path, list_files, manifest_files, safe_file, sha256,
+        SKILL_FILE,
+    },
     valid_name,
 };
 use crate::{append, mcp_server, workspace, Core};
@@ -10,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -245,7 +247,7 @@ fn vela_root(home: &Path) -> Result<PathBuf> {
     );
     let path = file_path(&root, SKILL_FILE)?;
     ensure!(
-        fs::read(path)? == mcp_server::skill_text().as_bytes(),
+        file_digest(&path)? == sha256(mcp_server::skill_text().as_bytes()),
         "内置 vela 技能内容与当前版本不一致"
     );
     Ok(root)

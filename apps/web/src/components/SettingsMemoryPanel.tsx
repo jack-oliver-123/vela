@@ -62,6 +62,7 @@ export function useMemorySettings(
   const scopesRef = useRef(scopes);
   scopesRef.current = scopes;
   const generations = useRef<Record<string, number>>({});
+  const statusGenerations = useRef<Record<string, number>>({});
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
 
@@ -89,14 +90,34 @@ export function useMemorySettings(
     [setScope],
   );
 
+  const clearStatusLoading = useCallback(
+    (key: string) => {
+      if (!statusGenerations.current[key]) return;
+      statusGenerations.current[key] = 0;
+      updateScope(key, { statusLoading: false });
+    },
+    [updateScope],
+  );
+
+  const settleStatusLoading = useCallback(
+    (key: string, generation: number) => {
+      if (statusGenerations.current[key] !== generation) return;
+      statusGenerations.current[key] = 0;
+      updateScope(key, { statusLoading: false });
+    },
+    [updateScope],
+  );
+
   const loadFull = useCallback(
     async (key: string, targetTask: string, targetProject: boolean) => {
       const generation = (generations.current[key] ?? 0) + 1;
       generations.current[key] = generation;
+      clearStatusLoading(key);
       setScope(key, (scope) => ({
         ...scope,
         loading: !scope.loaded,
         reloading: scope.loaded,
+        statusLoading: false,
         notice: null,
       }));
       try {
@@ -114,6 +135,7 @@ export function useMemorySettings(
             loaded: false,
             loading: false,
             reloading: false,
+            statusLoading: false,
             conflict: false,
           }));
           return;
@@ -133,6 +155,7 @@ export function useMemorySettings(
               loaded: false,
               loading: false,
               reloading: false,
+              statusLoading: false,
               conflict: false,
             }));
             return;
@@ -150,6 +173,7 @@ export function useMemorySettings(
           expected: text,
           loading: false,
           reloading: false,
+          statusLoading: false,
           conflict: false,
           notice: null,
         }));
@@ -158,11 +182,12 @@ export function useMemorySettings(
         updateScope(key, {
           loading: false,
           reloading: false,
+          statusLoading: false,
           notice: { error: true, text: String(error) },
         });
       }
     },
-    [setScope, updateScope],
+    [setScope, updateScope, clearStatusLoading],
   );
 
   const refreshStatus = useCallback(
@@ -171,13 +196,18 @@ export function useMemorySettings(
       if (existing && (existing.loading || existing.reloading)) return;
       const generation = (generations.current[key] ?? 0) + 1;
       generations.current[key] = generation;
+      statusGenerations.current[key] = generation;
       updateScope(key, { statusLoading: true });
       try {
         const [status, enabled] = await Promise.all([
           api.memoryStatus(targetTask, targetProject),
           api.memoryEnabled(targetTask),
         ]);
-        if (generations.current[key] !== generation) return;
+        if (generations.current[key] !== generation) {
+          settleStatusLoading(key, generation);
+          return;
+        }
+        statusGenerations.current[key] = 0;
         updateScope(key, (scope) => ({
           status,
           statusLoading: false,
@@ -185,17 +215,41 @@ export function useMemorySettings(
           ...(scope.toggling ? {} : { enabled }),
         }));
       } catch (error) {
-        if (generations.current[key] !== generation) return;
+        if (generations.current[key] !== generation) {
+          settleStatusLoading(key, generation);
+          return;
+        }
+        statusGenerations.current[key] = 0;
         updateScope(key, {
           statusLoading: false,
           notice: { error: true, text: String(error) },
         });
       }
     },
-    [updateScope],
+    [updateScope, settleStatusLoading],
   );
 
   const activeKey = open && taskId ? scopeKey(envHome, envEnvironment, taskId, project) : null;
+
+  useEffect(() => {
+    for (const key of Object.keys(statusGenerations.current)) {
+      if (key === activeKey || !statusGenerations.current[key]) continue;
+      statusGenerations.current[key] = 0;
+      generations.current[key] = (generations.current[key] ?? 0) + 1;
+      updateScope(key, { statusLoading: false });
+    }
+  }, [activeKey, updateScope]);
+
+  useEffect(
+    () => () => {
+      for (const key of Object.keys(statusGenerations.current)) {
+        if (!statusGenerations.current[key]) continue;
+        statusGenerations.current[key] = 0;
+        generations.current[key] = (generations.current[key] ?? 0) + 1;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!activeKey || !taskId) return;
@@ -257,7 +311,8 @@ export function useMemorySettings(
         return;
       }
       generations.current[key] = (generations.current[key] ?? 0) + 1;
-      updateScope(key, { toggling: true, notice: null });
+      clearStatusLoading(key);
+      updateScope(key, { toggling: true, statusLoading: false, notice: null });
       void (async () => {
         try {
           await api.setMemory(taskId, enabled);
@@ -312,6 +367,7 @@ export function useMemorySettings(
         });
         const generation = (generations.current[key] ?? 0) + 1;
         generations.current[key] = generation;
+        clearStatusLoading(key);
         try {
           const status = await api.memoryStatus(taskId, project);
           if (generations.current[key] === generation) updateScope(key, { status });

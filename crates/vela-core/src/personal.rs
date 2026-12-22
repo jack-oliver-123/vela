@@ -9,6 +9,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::MutexGuard,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(test)]
@@ -18,6 +19,48 @@ const MEMORY_LIMIT: usize = 16 * 1024;
 const CONTEXT_LIMIT: usize = 4096;
 const OVERSIZED: &str = "记忆超过 16 KiB，请在文件中整理后重新加载";
 const EXPIRED: &str = "记忆建议已失效";
+const MEMORY_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_MEMORY_CANDIDATES: usize = 64;
+const MEMORY_CANDIDATE_SEPARATOR: char = '\u{1f}';
+
+fn candidate_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn encode_candidate(text: &str) -> String {
+    format!("{}{}{}", candidate_now(), MEMORY_CANDIDATE_SEPARATOR, text)
+}
+
+fn decode_candidate(stored: &str) -> Option<(u128, &str)> {
+    let (stamp, text) = stored.split_once(MEMORY_CANDIDATE_SEPARATOR)?;
+    Some((stamp.parse().ok()?, text))
+}
+
+fn prune_candidates(candidates: &mut HashMap<(String, String), String>) {
+    let now = candidate_now();
+    let ttl = MEMORY_CANDIDATE_TTL.as_millis();
+    candidates.retain(|_, stored| match decode_candidate(stored) {
+        Some((created, _)) => now.saturating_sub(created) <= ttl,
+        None => false,
+    });
+    let excess = candidates.len().saturating_sub(MAX_MEMORY_CANDIDATES);
+    if excess == 0 {
+        return;
+    }
+    let mut oldest: Vec<_> = candidates
+        .iter()
+        .filter_map(|(key, stored)| {
+            decode_candidate(stored).map(|(created, _)| (created, key.clone()))
+        })
+        .collect();
+    oldest.sort_unstable();
+    for (_, key) in oldest.into_iter().take(excess) {
+        candidates.remove(&key);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -323,6 +366,7 @@ impl Core {
     pub fn set_memory(&self, task: &str, enabled: bool) -> Result<()> {
         let _guard = self.workspace_lock()?;
         let mut candidates = self.candidates()?;
+        prune_candidates(&mut candidates);
         let mut db = self.db()?;
         let tx = db.transaction()?;
         ensure!(
@@ -428,8 +472,15 @@ impl Core {
                 json!({"turnId":turn,"saved":true}),
             )?;
         }
+        // An external editor may have changed the file while the transaction
+        // was being written; never overwrite that change silently.
+        ensure!(
+            read_index(&path)?.1.context(OVERSIZED)? == expected,
+            "记忆已在别处修改，请重新加载"
+        );
         file.persist(path)?;
-        tx.commit()?;
+        tx.commit()
+            .context("记忆文件已写入，但事件未记录，请重新加载后重试")?;
         self.changed();
         Ok(())
     }
@@ -475,6 +526,7 @@ impl Core {
         ensure!(!text.trim().is_empty(), "记忆建议不能为空");
         ensure!(text.len() <= 4096, "记忆建议不能超过 4096 字节");
         let mut candidates = self.candidates()?;
+        prune_candidates(&mut candidates);
         let db = self.db()?;
         // The event outlives the candidate, including if it was already ignored.
         let suggested: bool = db.query_row(
@@ -485,13 +537,17 @@ impl Core {
         )?;
         ensure!(!suggested, "每轮只能提议一条记忆");
         append(&db, task, "memory.suggested", json!({"turnId":turn}))?;
-        candidates.insert((task.into(), turn.into()), text.into());
+        candidates.insert((task.into(), turn.into()), encode_candidate(text));
         self.changed();
         Ok(())
     }
 
     pub fn memory_candidate(&self, task: &str, turn: &str) -> Result<Option<String>> {
-        Ok(self.candidates()?.get(&(task.into(), turn.into())).cloned())
+        let mut candidates = self.candidates()?;
+        prune_candidates(&mut candidates);
+        Ok(candidates
+            .get(&(task.into(), turn.into()))
+            .and_then(|stored| decode_candidate(stored).map(|(_, text)| text.to_owned())))
     }
 
     pub fn resolve_memory_candidate(
@@ -501,12 +557,13 @@ impl Core {
         save: Option<MemorySave>,
     ) -> Result<()> {
         let _guard = self.workspace_lock()?;
-        self.check_turn_skills(task, turn, true)?;
         let mut candidates = self.candidates()?;
+        prune_candidates(&mut candidates);
         let key = (task.into(), turn.into());
         ensure!(candidates.contains_key(&key), EXPIRED);
         if let Some(save) = save {
             ensure!(!save.text.trim().is_empty(), "记忆建议不能为空");
+            self.check_turn_skills(task, turn, true)?;
             self.save_memory_locked(task, save.project, &save.expected, &save.text, Some(turn))?;
         } else {
             self.event(

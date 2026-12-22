@@ -1,6 +1,6 @@
 use super::{
     catalog::read_header,
-    files::{safe_file, SKILL_FILE},
+    files::{safe_file, MAX_FILE_BYTES, SKILL_FILE},
 };
 use crate::Core;
 use anyhow::{bail, ensure, Context, Result};
@@ -21,6 +21,11 @@ fn read_body(root: &std::path::Path) -> Result<String> {
     let path = safe_file(root, SKILL_FILE)?;
     let mut file = File::open(&path)?;
     let total = file.metadata()?.len();
+    ensure!(
+        total <= MAX_FILE_BYTES,
+        "技能文件超过 {} MiB：{SKILL_FILE}",
+        MAX_FILE_BYTES / (1024 * 1024)
+    );
     let header_len = {
         let reader = BufReader::new(&mut file);
         read_header(reader)?.len() as u64
@@ -45,6 +50,11 @@ fn read_body(root: &std::path::Path) -> Result<String> {
 fn read_resource(root: &std::path::Path, relative: &str) -> Result<Resource> {
     let path = safe_file(root, relative)?;
     let total = path.metadata()?.len();
+    ensure!(
+        total <= MAX_FILE_BYTES,
+        "技能资源超过 {} MiB：{relative}",
+        MAX_FILE_BYTES / (1024 * 1024)
+    );
     let mut file = File::open(path)?;
     let mut buffer = vec![0u8; 16 * 1024];
     let mut pending = [0u8; 4];

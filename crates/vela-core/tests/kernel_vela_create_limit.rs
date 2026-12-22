@@ -43,7 +43,7 @@ fn ten_vela_create_calls_in_one_turn_all_succeed() -> Result<()> {
     let repo_id = core.register(root)?;
     core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let task = core.create_with_engine(&repo_id, "对话", false, Some(ENGINE_ID))?;
-    let rule = core.set_policy("kernel:vela_create:%", "Allow", "批量创建测试")?;
+    let rule = core.set_policy("kernel:vela_create:*", "Allow", "批量创建测试")?;
 
     core.prompt(&task, "批量创建十个")?;
     let deadline = Instant::now() + Duration::from_secs(60);
