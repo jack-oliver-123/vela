@@ -1,232 +1,170 @@
 # DESIGN.md — Vela Design System
 
-> **适用对象**：Vela 桌面界面研发与 AI Coding Agent（Tauri 2 + React + TypeScript + Tailwind CSS + shadcn/ui + Motion + Windows 11）。
+> **适用对象**：Vela 桌面界面研发与 AI Coding Agent（Tauri 2 + React + TypeScript + Tailwind CSS v4 + shadcn/ui + Motion + Windows 11）。
 >
-> **参考基准**：[Apple Human Interface Guidelines — 设计原则](https://developer.apple.com/cn/design/human-interface-guidelines/design-principles)（macOS）、WWDC18 *Designing Fluid Interfaces*、WWDC23 *Animate with Springs*、WWDC25 *macOS Tahoe / Liquid Glass* 光学与几何体系，并按 Windows 11 + WebView2 桌面生产力语境落地。
+> **参考基准**：[Apple Human Interface Guidelines — 设计原则](https://www.google.com/search?q=https%3A%2F%2Fdeveloper.apple.com%2Fcn%2Fdesign%2Fhuman-interface-guidelines%2Fdesign-principles)（macOS）、WWDC18 *Designing Fluid Interfaces*、WWDC23 *Animate with Springs*、WWDC25 *macOS Tahoe* 光学与几何体系，并按 Windows 11 + WebView2 桌面生产力语境落地。
 >
-> **使用方式**：凡涉及页面、组件、样式、动效、文案或空态/报错态开发，必须以 Apple HIG 八大设计原则为正向准则，并严格遵循本文件的落地下限、设计令牌与禁令清单。代码令牌统一收敛于 [`apps/web/src/index.css`](apps/web/src/index.css) 的 CSS 变量与 Tailwind 主题。
+> **使用方式**：凡涉及页面、组件、样式、动效、文案或空态/报错态开发，必须遵循本文件的视觉气质、极少文字原则、设计令牌与三屏组件规范。代码令牌统一收敛于 [apps/web/src/index.css](https://www.google.com/search?q=apps%2Fweb%2Fsrc%2Findex.css) 的 Tailwind `@theme` CSS 变量。
 
-## 1. 设计原则与产品准则（正向引导 × 禁令）
+---
 
-### 1.1 八大设计原则（Apple HIG 正向引导）
+## 1. 核心气质与极简克制准则
 
-以下八项原则源自 [Apple HIG 设计原则](https://developer.apple.com/cn/design/human-interface-guidelines/design-principles)，用于在相互冲突的优先级之间做设计权衡：
+### 1.1 Vela 视觉气质
 
-1. **宗旨（Purpose）—— 创造有意义的体验**
-   * 始终围绕「产品为何存在、用户最关心什么」做取舍；把核心功能做到极致，先调研既有方案、避免重复造轮子，用设计凸显产品差异化价值。
-2. **自主权（Agency）—— 让用户按自己的方式做事**
-   * 不挡路，让用户直达当前任务与内容；允许自由探索，不把人锁死在强制模式或流程里（必要引导须可跳过/随时退出）；内置容错与可撤销/可回退路径，出错不损失时间与工作成果。
-3. **责任（Responsibility）—— 符合用户的最佳利益**
-   * 从首次交互起保持完全透明——申请权限或执行敏感操作时清楚说明做什么、为什么；只收集必要信息并妥善保护数据与工作区安全，主动防范误用与非预期后果。
-4. **熟悉度（Familiarity）—— 立足于用户已知的事物**
-   * 借用真实世界与成熟桌面软件的心智模型；全产品保持视觉与交互行为一致；在控件可用性、内容变化和告警确认上持续提供清晰反馈。
-5. **灵活性（Flexibility）—— 适应多样化的背景与需求**
-   * 从一开始就把无障碍与包容性纳入设计；在窗口缩放、DPI 变化、视图切换间保持用户上下文不丢位；兼顾键盘快捷键与指针操控等多种输入方式；尊重 Windows 11 原生桌面习惯并用心打磨。
-6. **简约（Simplicity）—— 清晰且直接**
-   * 简约不是空洞极简，而是只保留必要元素——让重要信息触手可及，让次要项自然退后；措辞言简意赅，用最准确的词命名控件与概念；通过一致结构和清晰层级让人一眼看清「我在哪、下一步去哪」。
-7. **精雕细琢（Craft）—— 关注每一个细节**
-   * 品质定调：每个视觉细节、动效手感、文案措辞与状态反馈都要深思熟虑；尽早做真实原型、勇于迭代和舍弃不合适方案，在真实环境下验证可靠性与流畅度；上线不是终点，工艺需要持续维护。
-8. **愉悦（Delight）—— 赋予产品人性化的温度**
-   * 明确产品要传递的情绪气质，在按钮手感、关键确认、任务完成等节点打造有辨识度的好时刻；**绝不把愉悦等同于装饰**，不为博眼球干扰主任务；真正的愉悦源于自主、安全、熟悉与流畅汇聚而成的整体体验。
+* **核心气质**：**温润纸面 × 极净留白 × Apple 物理工艺（Warm Paper-White × Craft）**。主画布保持纯暖纸白（`#FFFFFF`）与暖炭墨（`#1F1E1C`）的阅读呼吸感，单侧栏采用柔和浅暖灰（`#F7F7F6`）与 `1px` 细线（`#E8E6E1`）轻分界。
+* **唯一高饱和区**：中性背景与文本严格收敛在暖纸白 / 暖炭黑光谱内，**仅任务状态语义点、Diff 增删色块、焦点光晕与 `NEEDS YOU` 暖奶油审批卡片允许出现彩色**。
+* **品牌标识**：暖炭黑圆角方底 + 暖白三维折面丝带徽标（`docs/assets/vela-logo-512.png`），严禁帆船、渐变霓虹或立体发光图标。
+* **平台基线**：Windows 11 桌面端（Tauri 2 + WebView2 + React），在 100% / 125% / 150% / 200% DPI 缩放下保持 `1px` 细线、内高光、中英文排版与等宽数字锐利。
 
-### 1.2 视觉设计
+### 1.2 极少文字与图标优先原则（Radical Copy Restraint）
 
-* **正向引导**
-  * **用留白和对齐组织信息**：优先靠间距、字重、字号与对齐建立分组，只在需要明确交互边界或状态隔离时使用容器。
-  * **每屏只立一个视觉主焦点**：允许高信息密度，但必须通过主/次/弱三阶层级（`INK` / `SECONDARY` / `MUTED`）和等宽数字清晰分层，让人一眼知道先看哪、再点哪。
-  * **让视觉元素承担功能语义**：颜色表达状态、异常与主操作，阴影与高光区分浮层与画布纵深；拿掉后不损失信息量的装饰，一律拿掉。
-  * **打开即见内容与动作**：减少无用铺垫，让画面的呼吸感来自真实留白与克制排布。
-* **硬性禁令**
-  * 禁止无意义的装饰性小字。
-  * 禁止无意义的解释性文案。
-  * 禁止在功能界面随意添加 Slogan。
-  * 禁止把页面塞得太满。
-  * 禁止过度卡片化、容器套容器。
-  * 颜色、阴影、渐变都要有存在的理由；无理由的色彩与修饰一律禁止。
+* **能不写字就不写字**：只有「不写字就无法区分对象」的地方才放文字（如仓库名 `vela`、分支名 `main`、会话标题、命令原文、必要按钮动词）；其余一律交由纯图标 + Tooltip 或点击弹层承接。
+* **隐藏默认环境与底层实现术语**：
+  * Windows 桌面默认本地运行时**不在侧栏常驻显示 `Windows` / `Windows 本地`**；环境切换（Windows / WSL）收进设置，仅在主动切到 WSL 或连接断开异常时才露面提示。
+  * **不在输入框明面写「隔离工作树」等底层机制词**；改用轻胶囊（`vela · main`）+ 点击弹层内的纯图标切换（`GitBranch` vs `Folder`）表达。
+  * 侧栏底部不写「已归档」「设置」等文字，仅保留归档箱图标 + 数字角标（如 `4`）与设置齿轮图标。
+  * 侧栏会话行不放「运行中 / 待审查」文字徽章，仅用 `6px` 语义色点 + 右对齐等宽相对时间（`16m`、`2h`）表达。
+* **每屏只立一个主焦点**：
+  * 首页保持 **75% 以上净留白**——不堆状态脉搏条、快捷卡片、副标题或侧栏常驻搜索框；打开只见 Logo、`今天推进什么？` 与一枚一体化大圆角输入框。
+  * 按钮与确认卡直给动作与对象（如 `允许这一次`、`拒绝`、`交付改动`），严禁 PRD 腔、工程师腔或大段解释性文案。
 
-### 1.3 交互设计
+### 1.3 交互铁律
 
-* **正向引导**
-  * **复杂度留在底层，界面尽可能简单**：高频主路径摆在明面且一步可达；低频设置、参数与过程细节作为二级功能按需展开，不一次性摊满屏幕。
-  * **操作即刻给反馈**：点击、切换、提交在按下瞬间呈现视觉响应，耗时动作立刻给出清晰进行态，不让用户怀疑操作是否生效。
-  * **动效遵循空间连续性**：元素从触发源出现、沿原路径收回，全程可打断、可反向；日常高频操作保持利落克制，把精致的仪式感留给首次上手、任务交付与关键确认等重要时刻。
-  * **人始终掌舵**：流式输出不抢夺滚动条，破坏性操作只做明确确认，高风险动作经审批放行，随时允许打断、撤销与接管。
-* **硬性禁令**
-  * 禁止把底层复杂概念和所有次级开关一次性堆到首屏。
-  * 禁止元素凭空闪现、进出路径割裂或动画锁死输入。
-  * 禁止操作后无反馈、假死或强行夺走用户当前焦点与滚动位置。
+* **复杂度留在底层与按需弹层**：高频主路径一步可达；仓库切换、Worktree / 分支选择、任务计划、多 Agent 任务图全部收进输入框底栏的 `+` 或轻胶囊弹层，不铺满首屏。
+* **人始终掌舵**：流式输出绝不抢夺已向上翻阅的滚动条；高风险动作经暖奶油审批卡放行；随时支持打断、撤销与接管。
+* **失焦降饱和**：窗口失去系统焦点时，侧栏选中胶囊、焦点环与强调态自动收敛褪色，恢复激活时平滑回亮。
 
-### 1.4 产品文案
+---
 
-* **正向引导**
-  * **说人话，一句话只表达一个意思**：按钮与标题直白写清「做什么」（具体动词 + 对象），如 `发送审查意见`、`允许这一次`。
-  * **直给结果与下一步**：正常后台处理（索引、同步、缓存、进程回收等）尽量无感完成；报错时只说「发生了什么 + 怎么处理」。
-  * **把精简当成习惯**：新增任何文字前先问「删掉它用户会不会做错事」，不会就删；能删掉 30% 的文案，就继续删。
-* **硬性禁令**
-  * 禁止 PRD 腔、工程师腔、咨询报告腔。
-  * 禁止向普通用户解释内部架构和技术实现。
-  * 禁止用大段解释性文字弥补信息架构或控件表达不清的问题。
+## 2. 色彩与语义令牌（`apps/web/src/index.css`）
 
-### 1.5 产品哲学
+业务代码统一使用 Tailwind 主题语义类（`bg-card`、`bg-background`、`text-foreground`、`text-muted-foreground`、`text-faint`、`border-border`），禁止散写裸色号。
 
-* **正向引导**
-  * **超越「能用」，追求称手与可预期**：功能可用只是基本要求；默认态、空态、加载态、报错态、失焦态与极端文本长度同样要打磨到位。
-  * **用真实交互验证和展示**：所有 Demo 尽可能使用真实产品交互，验收在真实运行态与真实 DPI 下逐屏体验，不用静态假壳代替。
-  * **打磨关键第一印象**：即使用户一辈子只看一次的 Onboarding，也值得打磨四五个版本。
-  * **坚守全局统一的设计语言**：欢迎页、主工作区、设置与弹窗共用同一套视觉、动效与文案口径，整套产品像出自同一支手。
-  * **人机分工清晰**：AI 负责高质量实现与严守规范，产品判断和审美决策始终由人主导；遇到品味或取舍分歧时先交由人拍板。
+### 2.1 表面、线条与文本层级
 
-### 1.6 Vela 视觉气质与平台基线
+| 语义角色 | Tailwind CSS 变量 | Light | Dark | 层级与用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| 主画布（`CANVAS`） | `--color-card` | `#FFFFFF` | `#1A1918` | 首页与对话阅读主画布、Diff 纸面、输入框底面 |
+| 单侧栏 / 窗体底面 | `--color-background` | `#F7F7F6` | `#22211F` | 左单侧栏与 44px 一体顶栏底面 |
+| 轻底槽（`SUBTLE`） | `--color-muted` | `#F2F1EE` | `#2F2D2A` | 胶囊分段底槽、输入框内轻胶囊（`vela · main`）、用户气泡、Hover 抬升 |
+| 选中 / 按压态 | `--color-active` | `#ECEAE6` | `#3A3733` | 侧栏内缩胶囊选中行、控件 pointer-down 压实底色 |
+| 主文本 / 主按钮 | `--color-foreground` / `--color-primary` | `#1F1E1C` | `#F2F1EE` | 标题、正文、主按钮底色（文字取 `--color-primary-foreground`） |
+| 次级文本 | `--color-muted-foreground` | `#6B6862` | `#C8C5BE` | 面包屑、次级元信息、图标默认态、未激活分段字 |
+| 弱文本 | `--color-faint` | `#9C9890` | `#9E9A92` | 无边框内联工具折叠行、占位符（`输入任务…`）、时间戳、弱灰后缀（`Auto`） |
+| 轻细线 | `--color-border` | `#E8E6E1` | `#3D3A36` | 侧栏分界、顶栏底线、静默边界 |
+| 强细线 | `--color-border-strong` | `#D8D5CE` | `#524E48` | 输入框外轮廓、高对比描边、滚动条滑块 |
+| 光学内高光 | `--specular` | `rgb(255 255 255 / 72%)` | `rgb(255 255 255 / 8%)` | 悬浮层与滑块顶部 `0.5px–1px` 内高光 |
 
-* **核心气质**：**温润纸面 × Apple 物理工艺（Warm Paper-White × Apple Craft）**——内容区保持暖纸白/暖炭黑的阅读呼吸感，功能层与交互对齐 Apple 的**光学纵深、同心几何与物理弹簧直觉**，让软件用起来像有重量、可预测、零延迟的实体工具。
+### 2.2 严格状态与 Diff 语义色
 
-* **空间寻路与原生礼仪（Wayfinding & Focus Awareness）**：每个界面清晰回答 *我在哪、能去哪、这里有什么、怎么返回*（44px 一体顶栏面包屑 + 左边缘单侧栏，标签直白如 `Vela`、`Agents`、`Diff`、`Verify`）；当窗口失去系统焦点时，侧栏高亮、强调色与焦点环自动褪色收敛。
+| 语义状态 | CSS 变量 | Light 主色 | Dark 主色 | 配套浅底 / 边框 | 使用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `NEEDS_YOU` | `--color-amber` | `#D97706` | `#F5B765` | `--color-amber-soft` (`#FDF8F0` / `#3D311E`) · `--color-amber-border` (`#F2D9B1` / `#7A5C2E`) | `Agents` 待审批数字角标、暖奶油审批卡、会话状态点 |
+| `WORKING` | `--color-info` | `#4F46E5` | `#ABA5FF` | `--color-info-soft` (`#EEF2FF` / `#25234A`) | 运行中会话 `6px` 呼吸状态点 |
+| `VERIFYING` | `--color-cyan` | `#0891B2` | `#71D6E4` | `#ECFEFF` / `#1B353B` | 运行门禁与测试中的状态点 |
+| `READY_FOR_REVIEW` | `--color-success` | `#047857` | `#72D6AB` | `--color-success-soft` (`#ECFDF5` / `#183328`) | `Verify` 通过绿点、门禁勾选标记 |
+| `FAILED / CONFLICT` | `--color-danger` | `#BE123C` | `#FF98A9` | `--color-danger-soft` (`#FFF1F2` / `#3B2227`) · `--color-danger-border` (`#FECDD3` / `#6B373E`) | 任务报错、红线拦截、合并冲突 |
+| `SLEEPING` | `--color-sleeping` | `#8C8881` | `#9A968E` | `--color-muted` | 已休眠或归档任务 |
 
-* **平台语境**：Windows 11 桌面端（Tauri 2 + WebView2 + React），在 100% / 125% / 150% / 200% DPI 缩放下保持 `1px` 细线、内高光、文字与图标锐利。
+* **Diff 行级语义底色**：新增行 `#F0FDF4`（Dark `#183328`）、删除行 `#FFF1F2`（Dark `#3B2227`，删字 `#9F1239` / `#FF98A9`）、选中/批注行 `#FFF4DD`（Dark `#3D311E`）、Hunk 区块头 `#F5F4F0`（Dark `#272523`）。
 
-* **唯一高饱和区**：中性背景与文本严格控制在暖纸白 / 暖炭黑光谱内，**仅任务状态语义色、Diff 变更标记、焦点光晕与待审批卡片允许出现彩色**。
+---
 
-* **品牌标识（Logo 04）**：暖炭灰（`#2C2A28` / `INK`）与暖纸白（`CANVAS`）/ 浅石灰（`#A8A49E`）构成的折面几何 `V` 徽标，严禁帆船、渐变霓虹或立体发光图标。
+## 3. 排版、几何与动效规范
 
-## 2. 色彩、材质与光学层次（Light Mode First，含 Dark Mode）
+### 3.1 光学字号阶梯（含 CJK 适配）
 
-所有颜色由 `apps/web/src/index.css` 的 Tailwind `@theme` 语义变量定义；业务代码优先使用 `bg-background`、`text-foreground`、`border-border` 等主题类，避免散写裸色号。
+* **正文字体栈**：`"Inter Variable", "Microsoft YaHei UI", "Segoe UI Variable", system-ui, sans-serif`
+* **等宽代码字体栈**：`"Cascadia Code", "JetBrains Mono", Consolas, monospace`
+* **等宽数字（`tabular-nums`）**：时间（`16m`）、Diff 统计（`+28 -6`）、行号、耗时（`3.8s`）、归档角标（`4`）统一开启等宽数字，杜绝横向抖动。
 
-### 2.1 内容层与功能层（Content vs. Floating Materials）
+| 层级 | 字号 | 字重 | 行高 | 字距 | 典型用途 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Hero` | `28px` | `600` | `1.18` | `-0.02em` | 首页居中标题 `今天推进什么？` |
+| `Title` | `15px–16px` | `600` | `1.35` | `-0.01em` | 审批卡片标题、弹窗主标题 |
+| `Body` | `14px` | `400` | `1.65` | `0` | 对话正文、输入框文字（保留中文呼吸感） |
+| `Label` | `13px` | `500 / 400` | `1.4`（代码 `1.55`） | `0` | 侧栏会话行、分段标签、按钮、Diff 代码 |
+| `Meta` | `12px` | `400` | `1.4` | `0` | 无边框内联工具折叠行、顶栏面包屑、命令元信息 |
+| `Micro` | `11px` | `500` | `1.3` | `+0.01em` | 快捷键键帽（`Esc`、`↵`）、时间戳、角标数字 |
 
-遵循 Apple HIG **内容层与功能层分离**原则：长文本/代码阅读区保持高对比实体纸面；漂浮于内容之上的功能层（侧栏、顶栏、悬浮输入框、命令面板、批注胶囊）采用**轻通透材质 + 极细边缘内高光（Specular Highlight）**建立纵深，而非生硬堆砌 `1px` 网格线。
+### 3.2 空间骨架与同心圆角
 
-| 语义 Token | Light | Dark | 层级与用途 |
-| ----- | ----- | ----- | ----- |
-| `CANVAS` | `#FFFFFF` | `#1A1918` | 内容层主画布、对话阅读区、卡片默认底色、主按钮文字 |
-| `SIDEBAR` | `#F7F7F6` | `#22211F` | 单侧栏底面（Windows 11 可叠加轻量原生 Mica / 半透明叠层，需保持文字高可读） |
-| `TITLEBAR` | `#FAFAF9` | `#22211F` | 顶栏功能层底面（内容滚至下方时以柔化边缘过渡） |
-| `SUBTLE` | `#F2F1EE` | `#2F2D2A` | 分段切换底槽、Hover 轻亮度抬升、次级徽章底色 |
-| `ACTIVE_SURFACE` | `#ECEAE6` | `#3A3733` | 控件按下态（pointer-down / `.active(...)`）即刻压实底色 |
-| `APPROVAL_BG` | `#FDF8F0` | `#3D311E` | `NEEDS YOU` 暖奶油审批卡片底色 |
-| `HAIRLINE` | `#E8E6E1` | `#3D3A36` | 轻结构边界、静态卡片外轮廓 |
-| `HAIRLINE_STRONG` | `#D8D5CE` | `#524E48` | 输入框边界、高对比强调轮廓 |
-| `APPROVAL_BORDER` | `#F2D9B1` | `#7A5C2E` | 审批卡片暖琥珀细边框 |
-| `SPECULAR_EDGE`（目标令牌） | `rgba(255, 255, 255, 0.72)` | `rgba(255, 255, 255, 0.10)` | 悬浮层与滑块顶部/全周 `1px` 内高光（模拟光线掠过物理边缘） |
-| `scrim()` | `rgba(31, 30, 28, 0.26)` | `rgba(0, 0, 0, 0.44)` | 阻塞式模态弹层与命令面板遮罩（*Dim to focus*） |
+* **单侧栏骨架**：左侧仅保留**一条**可收起单侧栏（宽 `228px`，`Ctrl+B` 收起至 `0px`）；严禁「图标轨 + 列表栏」双侧栏。
+* **统一 44px 无边框顶栏**：原生 Windows 11 窗口控制键（`—` `□` `×`）融入顶栏右侧，中间承载页面标题或面包屑（`Vela` / `order-service / feat/refund`）。
+* **阅读宽度与 Focus 双栏**：首页与对话页主内容区居中限定 `max-width: 720px`（`700px–760px`）；开启右侧 Diff 审查时进入 **Focus 双栏模式**（默认自动收起侧栏，左 40% 对话 / 右 60% Diff 与验证）。
+* **同心圆角标尺**（嵌套容器遵循 `R_inner = max(R_outer - padding, 0)`）：
+  * `--radius-xs`: `6px`（键帽、微标签）
+  * `--radius-sm`: `8px`（侧栏选中胶囊、弹出菜单行、按钮）
+  * `--radius-md`: `12px`（审批卡片、工作树弹层、常规卡片）
+  * `--radius-xl`: `16px`（模态框、命令面板）
+  * `--radius-composer`: **`24px–26px`**（首页与对话页一体化大圆角输入框）
+  * `--radius-pill`: **`9999px`**（`Vela | Agents` 全圆角胶囊切换、`Diff | Verify` 切换、输入框轻胶囊 `vela · main`、发送按钮、悬浮审查意见胶囊）
 
-* **材质红线**：绝不在浅色半透明表面上再叠一层浅色半透明表面（会导致对比度坍塌）；启用系统「降低透明度」或高对比模式时，半透明层自动回退为不透明实色 + `HAIRLINE_STRONG` 边框。
-* **滚动边缘过渡（Scroll Edge Effect）**：列表或对话内容滚动到顶栏/悬浮输入框下方时，使用柔和渐隐边缘（Soft Scroll Edge）或轻影表达重叠关系，替代常驻割裂的硬黑线；仅在内容真实滚动到下方时显现。
-* **失焦降饱和（Inactive Window）**：窗口非激活时，侧栏选中胶囊与强调态自动降低饱和度、焦点环隐去，恢复激活时平滑回亮。
+### 3.3 光学阴影与物理弹簧动效（Motion）
 
-### 2.2 文本与主操作（Vibrancy Hierarchy）
+* **三档阴影**：`--shadow-segment`（分段滑块微抬升）、`--shadow-panel`（一体化输入框、Worktree 弹层、悬浮审查意见胶囊——**不叠加暗色遮罩**）、`--shadow-modal`（模态框与 `⌘K` 快速切换，配合遮罩聚焦）。
+* **弹簧预设**：
+  * **`smooth`**（`duration: 0.30–0.40s, bounce: 0`）：侧栏收展、Focus 分屏滑出、工具折叠展开、弹层进出。
+  * **`snappy`**（`duration: 0.22–0.30s, bounce: 0.12`）：全圆角分段滑块切换、悬浮审查胶囊弹出、箭头旋转 `90°`。
+  * **`press`**（pointer-down 即刻响应）：`scale(0.97)` + `--color-active` 压实底色。
+  * **`breathe`**（`1800ms` 低幅周期）：**仅限** `WORKING` 的 `6px` 状态点，其余状态一律静止。
+* **减弱动态降级**：系统启用 `prefers-reduced-motion: reduce` 时，位移与弹性缩放统一降级为 `150ms` 交叉淡化。
 
-| 语义 Token | Light | Dark | 视觉层级（对应 Apple Label 阶梯） |
-| ----- | ----- | ----- | ----- |
-| `INK` | `#1F1E1C` | `#F2F1EE` | Primary Label：正文、标题、高优操作；主按钮填充（文字取 `CANVAS`） |
-| `SECONDARY` | `#6B6862` | `#C8C5BE` | Secondary Label：副标题、时间戳、仓库名、次级元信息与图标 |
-| `MUTED` | `#9C9890` | `#9E9A92` | Tertiary Label：无边框内联工具折叠行、占位符、分组头、禁用态 |
+---
 
-### 2.3 严格状态与 Diff 语义色（Status & Diff Semantics）
+## 4. 三屏架构与模块化组件拆解规范
 
-| 语义状态 / 令牌 | Light 主色 | Dark 主色 | 配套浅底 / 边框 / 高对比文本（`theme.rs`） | 使用场景 |
-| ----- | ----- | ----- | ----- | ----- |
-| `NEEDS_YOU`（`AMBER`） | `#D97706` | `#F5B765` | `APPROVAL_BG` / `APPROVAL_BORDER` | 侧栏待审批角标、看板置顶审批卡、状态点 |
-| `WORKING`（`BLUE`） | `#4F46E5` | `#ABA5FF` | `#EEF2FF`（浅底语义） | 执行中状态点、轻量呼吸指示 |
-| `VERIFYING`（`CYAN`） | `#0891B2` | `#71D6E4` | `CYAN_BG`（`#ECFEFF` / `#1B353B`） | 运行验收门禁/单测中的状态指示 |
-| `READY_FOR_REVIEW`（`GREEN`） | `#059669` | `#72D6AB` | `GREEN_BG`、`GREEN_SOFT`、`GREEN_BORDER`、`GREEN_TEXT` | 验收通过待审查、测试通过标记 |
-| `FAILED / CONFLICT`（`RED`） | `#E11D48` | `#FF98A9` | `RED_BG`、`RED_SOFT`、`RED_BORDER`、`RED_TEXT` | 任务报错、L3 红线硬拦截、合并冲突 |
-| `SLEEPING` | `#8C8881` | `#9A968E` | `SUBTLE` | 已休眠 Worktree 与归档任务 |
+全产品以 **首页 → 对话页 → 分屏 Diff / 验证页** 三屏构成核心闭环，组件统一归口于 `apps/web/src/components/`，最大化复用外壳与输入框。
 
-* **Diff 语义令牌**：`DIFF_ADD_BG`（`#F0FDF4` / `#183328`）、`DIFF_DEL_BG`（`#FFF1F2` / `#3B2227`）、`DIFF_DEL_TEXT`（`#9F1239` / `#FF98A9`）、`DIFF_SELECTED_BG`（`#FFF4DD` / `#3D311E`）、`DIFF_HUNK_BG`（`#F5F4F0` / `#272523`）。
-* **浅底可读性守则**：有色浅底与半透明表面上禁止叠加低对比浅灰字，必须使用高对比文本色（`GREEN_TEXT` / `RED_TEXT` / `DIFF_DEL_TEXT` / `INK`）并适度提重字重。
+### 4.1 公共外壳与首页（6 个核心组件）
 
-## 3. 排版与光学字号阶梯（含 CJK 适配）
+| 组件 | 路径 | 职责与视觉/文字边界 |
+| :--- | :--- | :--- |
+| `WindowTitlebar` | `layout/WindowTitlebar.tsx` | 44px 一体顶栏。左：纯图标 `收起侧栏`、`搜索 ⌘K`、`新建会话`；中：`Vela`（进会话后切 `repo / branch` 面包屑）；右：对话态显纯图标 `分屏 Diff` 开关 + 原生 Win11 窗口控制键 |
+| `ModeSegmented` | `sidebar/ModeSegmented.tsx` | 侧栏顶部全圆角胶囊切换（`rounded-full`，`#F0EFEA` 槽 + `1px` 细边 + `3px` 内边距）。激活态白色全圆角滑块配 16px 单色 Vela 丝带小图标 + `Vela`；右侧配浅灰星芒图标 + `Agents` + 待审批琥珀数字角标（无待审批时隐藏角标）。**不显示默认 `Windows` 标签** |
+| `SessionItem` | `sidebar/SessionItem.tsx` | 按仓库折叠分组。单行结构：会话标题 + 右对齐等宽相对时间（`16m`）+ 必要时的 `6px` 状态点（运行中靛蓝 / 待审批琥珀）。选中态采用左右内缩 `8px` 的 `--color-active` 圆角胶囊；Hover 时按需显星标 |
+| `SidebarFooter` | `sidebar/SidebarFooter.tsx` | 极简纯图标底栏。左：归档箱图标 + 数字角标（如 `4`）；右：设置齿轮图标（环境切换、引擎、MCP、策略均收于设置弹层） |
+| `HomeComposer` | `home/HomeComposer.tsx` | 首页核心大圆角一体化输入框（`24px–26px` 圆角、**无内部横分割线**、占位仅 `输入任务…`）。左底栏：裸 `+`（弹出任务计划 / 多 Agent 任务图 / 添加仓库）+ 单颗无边框浅灰胶囊（`vela · main`）；右底栏：无边框裸排 `vela-builtin`（主墨色）+ `Auto`（弱灰次级字）+ 暖炭黑圆形 `↑` 发送键 |
+| `WorktreePopover` | `home/WorktreePopover.tsx` | 锚定于 `vela · main` 胶囊的轻浮层（`12px` 圆角、`--shadow-panel`）。顶部为纯图标分段 `[GitBranch \| Folder]` 切换隔离工作树与项目目录（零解释文案），下方直列仓库与分支选项（选中行右侧 `✓`） |
 
-* **正文字体栈**：`'Inter', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif`
-* **等宽代码字体栈**：`'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace`
-* **等宽数字（Tabular Numerals）**：端口、耗时、Token 计数、百分比、Diff 行号统一等宽数字，避免动态更新时横向抖动。
-* **Apple 光学排版三原则**：
-  1. **字距（Tracking）随字号反向调整**：`HERO`（`28px`）略收紧（`-0.02em`），`BODY`（`14px`）归零（`0`），`MICRO`（`11px`）微放宽（`+0.01em`）保证小字锐利。
-  2. **行高（Leading）与字号成反比**：大标题紧凑（`1.15–1.2`），中文正文舒展（`1.65`），信息密集侧栏紧凑（`1.4`）。
-  3. **字重 + 字号 + 行高成组定级**：优先用 `medium / semibold` 建立主次，不靠盲目拉大字号破坏密度；图标与文字混排遵循视觉中心对齐。
+### 4.2 对话页（4 个核心组件，复用公共外壳）
 
-| 令牌（`theme::font`） | 字号 | 字重 | 行高 | 典型用途 |
-| ----- | ----- | ----- | ----- | ----- |
-| `font::HERO` | `28px` | semibold | `1.18` | 欢迎空态主视觉标题（微负字距） |
-| `font::TITLE` | `16px` | semibold | `1.35` | 页面、弹窗与审批卡片主标题 |
-| `font::BODY` | `14px` | normal | `1.65` | 对话正文与长文档（CJK 阅读呼吸感） |
-| `font::LABEL` | `13px` | medium / normal | `1.4`（代码/Diff `1.55`） | 侧栏项、标签页、表单标签、代码块与 Diff |
-| `font::META` | `12px` | normal | `1.4` | 内联工具折叠行、元信息、面包屑与次级提示 |
-| `font::MICRO` | `11px` | medium / semibold | `1.3` | 快捷键键帽（`kbd_chip`）、分组标题、时间戳、角标 |
+| 组件 | 路径 | 职责与视觉/文字边界 |
+| :--- | :--- | :--- |
+| `MessageStream` | `chat/MessageStream.tsx` | 居中 `720px` 阅读列。用户消息采用右对齐无边框浅暖灰胶囊（`--color-muted`，`18px` 圆角）；AI 正文左对齐直接落纸面，不套气泡框，保持 `1.65` 行高 |
+| `ToolFoldRow` | `chat/ToolFoldRow.tsx` | **无边框内联工具折叠行**。默认折叠为单行 `12px` 弱灰字（`▸ 读取了 3 个文件 · 0.4s`），无背景、无边框、无阴影；点击展开后 `▸` 顺滑旋转 `90°`，以一条 `1px` 浅灰左竖线承接静默等宽详情与改动统计（`+28 -6`） |
+| `ApprovalCard` | `chat/ApprovalCard.tsx` | 暖奶油策略门禁卡（`--color-amber-soft` 底 + `--color-amber-border` 边、`12px` 圆角、`6px` 琥珀点）。仅展示动作标题（`允许运行本地测试？`）、等宽命令行条、命中规则名（`shell.exec`）与右对齐操作钮：`拒绝 Esc`（白底描边）与 `允许这一次 ↵`（深炭黑主钮） |
+| `ChatComposer` | `chat/ChatComposer.tsx` | 复用 `HomeComposer` 的 `26px` 大圆角一体化无边框样式，占位切为 `继续对话…`；AI 流式输出中，右侧圆形 `↑` 原位切为深炭黑圆形内嵌 `■` 停止键 |
 
-## 4. 同心几何、空间布局与光学阴影
+### 4.3 分屏 Diff 审查与验证页（4 个核心组件，Focus 双栏）
 
-* **单侧栏骨架**：左侧仅保留**一条**可收起侧边栏（宽 `220px`，`Ctrl+B` 收起至 `0px`），Focus 专注模式默认零侧栏双栏；严禁「图标轨 + 列表栏」双侧栏。
-* **阅读宽度与顶栏**：`Vela` 通用画布内容区限定 `max-width: 780px`（`760px–840px`）；统一 `44px` 无边框顶栏，原生窗口控制区融入顶栏。
-* **亲密性与空间映射（Grouping & Mapping）**：控件紧贴作用对象（审批操作置入审批卡底、批注胶囊浮于 Diff 面板底缘），位置本身即说明，不靠赘述文案。
+点击顶栏右上角分屏图标后，左侧栏默认自动收起，主区域平滑过渡为 **左 40% 对话 / 右 60% 审查** 双栏（`1px --color-border` 竖线分割）：
 
-* **同心圆角法则（Concentric Corners — Apple 核心几何）**：
-  * 任何嵌套容器必须满足同心公式：**`R_inner = max(R_outer - padding, 0)`**，杜绝外圆内方或弧度打架。
-  * 标尺（`theme::radius`）：`CHIP` (`6px`) · `CONTROL` (`8px`) · `CARD` (`12px`) · `COMPOSER` (`14px`) · `MODAL` (`16px`) · `PILL` (`9999px`)。
-  * 示例：`MODAL (16px)` + `8px` 内边距 → 内部列表行 `8px (CONTROL)`；分段切换底槽 `10px` + `3px` 内边距 → 激活滑块 `7px`；`CARD (12px)` + `4px` 内边距 → 内嵌控件 `8px`。
+| 组件 | 路径 | 职责与视觉/文字边界 |
+| :--- | :--- | :--- |
+| `ReviewHeader` | `review/ReviewHeader.tsx` | 44px 右栏顶条。左：全圆角胶囊切换 `Diff \| Verify`（验证全部通过时 `Verify` 右侧亮 1 颗 `6px` 绿点，不写文字徽章）；右：裸排文件名下拉（`refund_state.rs ▾`）与等宽 `+28 -6`，省去常驻文件树 |
+| `DiffCodeBlock` | `review/DiffCodeBlock.tsx` | 纯纸白等宽统一 Diff 视图，双列等宽行号；增删与批注行使用三组浅语义底色（`#F0FDF4` / `#FFF1F2` / `#FFF4DD`），大文件（`> 2000` 行）默认折叠保护 60fps；行级批注单行轻嵌（如 `L47 · 锁超时后需显式释放连接`） |
+| `ReviewFloatPill` | `review/ReviewFloatPill.tsx` | 存在暂存批注时，在右栏底缘居中以 `snappy` 弹簧浮出深炭黑全圆角胶囊（`#1F1E1C`、`--shadow-panel`、`2 条意见 · 发送给 Agent ↵` + 弱灰清空 `×`），**不叠加遮罩**，一键打包回传对话 |
+| `VerifyEvidence` | `review/VerifyEvidence.tsx` | 切至 `Verify` 时呈现极简门禁清单：每项校验仅一行（`✓ cargo test -p order-service · 3.8s`、`✓ cargo clippy · 0 warnings`），点击单行按需展开原始日志；右下角收敛为一颗主按钮 `交付改动` |
 
-* **间距标尺（`theme::space`）**：统一取自 `S2`–`S48` 离散序列（`2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 48`），新增间距须先登记，禁止散写魔数像素。
+---
 
-* **三档光学阴影与内高光（`theme::elevation` — *Dim to focus, separate to keep flow*）**：
-  * 采用**柔和双层环境遮蔽（Ambient + Key Shadow）+ `1px` 内高光（`SPECULAR_EDGE`）**，体量越大层级越高，阴影才越深：
-    1. **`elevation::segment()`**（`0 1px 2px` + 顶部内高光）：分段控件滑块微抬升，轻巧有触感。
-    2. **`elevation::floating()`**（`0 4px 16px` + 内高光）：悬浮输入框、Diff 批注胶囊、Popover——**不叠加 `scrim()`**，保持工作流连续（*separate to keep flow*）。
-    3. **`elevation::modal()` + `scrim()`**（`0 12px 32px -4px` + `0 2px 8px` + 内高光）：模态弹层与命令面板——压暗背景聚焦当前决策（*dim to focus*）。
-
-## 5. Apple 流体动效体系与核心组件约定（React + Motion）
-
-### 5.1 物理弹簧动效体系（WWDC18 + WWDC23 *Animate with Springs*）
-
-放弃僵硬的固定时长线性/单一 `ease-out` 思维；桌面交互默认以 **Apple 物理弹簧双参数模型（`duration` 感知收敛时长 + `bounce` 弹性系数）** 建模，并针对桌面生产力保持克制精准：
-
-| 预设档位（Motion transition） | 参数基准 | 物理特征 | 适用场景 |
-| ----- | ----- | ----- | ----- |
-| **`smooth`**（默认主力） | `duration: 0.30–0.40s`<br>`bounce: 0.0`（临界阻尼） | 零过冲、丝滑减速落位 | 侧栏收展、面板/视图切换、工具折叠手风琴展开、弹窗与命令面板进出 |
-| **`snappy`**（轻触感交互） | `duration: 0.22–0.30s`<br>`bounce: 0.12–0.15` | 极轻微、几乎不可察觉的物理回弹 | 分段控件滑块切换、开关、悬浮审查胶囊弹出、箭头旋转与按下回弹 |
-| **`press`**（微触反馈） | 即时 pointer-down | 零延迟压实（`ACTIVE_SURFACE` + 轻度 `scale 0.97`） | 所有可点击按钮、列表项、键帽、窗口控制键 |
-| **`breathe`**（状态指示） | `1800ms` 低幅周期 | 柔和低频呼吸（避开 `~5s / 0.2 Hz` 易晕频段） | **仅限** `WORKING` 状态点，其余状态一律静止 |
-
-* **流体交互四条铁律**：
-  1. **零延迟响应（Kill Latency）**：所有可点击控件必须在 **pointer-down（`.active(...)`）即刻反馈**，禁止等到释放鼠标才出现视觉变化；输入路径禁用冗余防抖与人为等待。
-  2. **全程可打断与速度继承（Interruptibility）**：任何展开、切换或关闭过程中绝不锁死输入；中途反向操作必须从**当前屏幕实时位置（presentation value）**起算并衔接当前速度，严禁跳变回起点或「撞墙」硬切。
-  3. **同源同路（Spatial Consistency & Origin Anchoring）**：进出沿同一方向；Popover、菜单与悬浮胶囊从触发源锚点缩放显现，侧栏始终沿左边缘收展，不凭空闪现。
-  4. **减弱动态与无障碍（Reduce Motion）**：当系统启用「减弱动态」时，所有位移、缩放与弹性弹簧自动降级为 `150ms` 短不透明度交叉淡化（cross-fade），完全移除过冲与大幅位移动画，同时保留状态变化语义。
-
-* **严格禁区**：弹簧动效只用于真实交互反馈与空间过渡；**严禁**高弹跳（`bounce > 0.2`）卡通回弹、无交互触发的自嗨装饰动画、视差滚动与营销页炫技特效。
-
-### 5.2 核心组件 macOS 级工艺约定（React + shadcn/ui）
-
-* **基础库原则**：全部复用 `apps/web/src/components/ui` 的 shadcn/ui 风格组件与 `apps/web/src/index.css` 令牌；图标使用 `lucide-react` 并保持 `stroke-width: 1.5` 与光学居中对齐。
-
-* **统一 44px 无边框顶栏（Wayfinding）**：左起侧栏折叠按钮 + 语义面包屑（如 `Agents / <repo> / <branch>`，可一键回退），右侧收拢上下文动作、命令入口（`kbd_chip`）与原生窗口控制键；内容滚到下方时呈现柔化滚动边缘过渡。
-
-* **侧栏与内缩胶囊选中（Inset Pill Selection）**：侧栏选中行采用左右内缩 `8px` 的圆角胶囊，而非顶满边缘的色块；顶部 `Vela | Agents` 采用 **Apple 分段控件**——`SUBTLE` 圆角底槽 + `CANVAS` 激活滑块（配 `elevation::segment()` + 内高光），切换时以 `snappy` 弹簧滑移，待审批数量用 `AMBER` 胶囊角标呈现。
-
-* **无边框内联工具折叠行**：默认单行 `12px`（`font::META`）`MUTED` 文本（如 `▸ 用了 4 个工具`、`▸ 运行测试 · 3.8s · 通过`），**无背景色、无边框、无卡片阴影**；点击展开时 `▸` 箭头以 `snappy` 弹簧顺滑旋转 `90°`，下方详情以 `smooth` 弹簧配浅灰左竖线展开。
-
-* **连续胶囊焦点环（Focus Halo）**：键盘导航聚焦控件时，呈现贴合控件圆角的柔和半透明焦点环（Halo），清晰可读而不生硬；窗口失焦时自动隐去。
-
-* **暖奶油审批卡片**：对话流、Focus 左栏与 Agents 总览复用同一组件；`APPROVAL_BG` + `APPROVAL_BORDER` + `AMBER` 状态点；主按钮用 `INK` 深炭黑，次级按钮用白底描边，支持聚焦后 `Enter`（允许一次）/ `Esc`（拒绝）快捷键提示与弹层激活保护；策略 `Ask` / `Deny` 必须显式透传命中规则名与原因。
-
-* **Diff 批注悬浮胶囊**：行级批注暂存后，在右侧 Diff 面板底部居中以 `snappy` 弹簧浮出深炭黑圆角胶囊（`elevation::floating()` + 微内高光，如 `2 条审查意见 · 发送给 Agent`），不加 `scrim()`，一键打包回传。
-
-## 6. Do's & Don'ts（AI 写原生界面代码红线）
+## 5. Do's & Don'ts（AI 编写界面代码红线）
 
 ### Do（必须做到）
 
-* 全部颜色、字号、圆角、间距、阴影、内高光与弹簧参数统一从 `apps/web/src/index.css` 的 CSS 变量与 Tailwind 主题取用，优先复用 `apps/web/src/components/ui` 既有组件。
-* 嵌套容器严格遵守同心圆角公式 `R_inner = max(R_outer - padding, 0)`；所有可点击控件同时配置 `.hover(...)` 与 `.active(...)`（pointer-down 即时反馈）。
-* 交互过渡使用可打断的 `smooth` / `snappy` 弹簧模型，并为系统「减弱动态」提供纯不透明度 cross-fade 降级。
-* 界面文案只保留当前决策所需信息（标题、已选项、异常标记），删除冗余解释性段落；四类反馈（状态 / 完成 / 警告 / 错误）以平实中文与对应语义色清晰区分。
-* 长对话流使用虚拟列表或分页投影，大文件 Diff（`> 2000` 行）默认折叠保护 60fps；无待审批任务时直接隐藏 `NEEDS YOU` 区块。
-* 界面改动须运行 `pnpm --dir apps/web typecheck`、`pnpm --dir apps/web test` 与 `pnpm --dir apps/web build`，并在真实 Windows DPI 下逐屏核对光学对齐、材质层次、动效手感与文案密度。
+* 全部颜色、圆角、阴影与动效令牌统一从 `apps/web/src/index.css` 取用，优先复用 `apps/web/src/components/ui` 既有基础件；图标统一使用 `lucide-react`（`stroke-width: 1.5`）。
+* 所有可点击控件必须同时具备 Hover 轻抬升与 pointer-down 即刻反馈（`active` 压实），键盘导航呈现贴合控件圆角的连续焦点环（Focus Halo）。
+* 保持**极少文字**：新加任何一行提示文字、徽章或按钮标签前先自检「删掉或换成图标会不会导致误操作」，不会则删。
+* 严格保持首屏 >= 75% 净留白，长对话流使用虚拟列表或分页投影，无待审批动作时直接隐藏审批卡与 `Agents` 数字角标。
+* 界面改动必须通过 `pnpm --dir apps/web typecheck`、`pnpm --dir apps/web test` 与 `pnpm --dir apps/web build` 验证。
 
 ### Don't（严禁出现）
 
-* **严禁**把交互动画写死成不可打断的固定时长硬切，或滥用大弹跳（`bounce > 0.2`）、营销页炫技特效、紫色/蓝紫渐变与霓虹发光。
-* **严禁**在业务界面代码里散写裸 RGB 色号，或未经 `theme::space` / `theme::radius` / `theme::font` 登记的随意像素字面量。
-* **严禁**把两层浅色半透明表面直接叠加，或在未验证对比度的浅底上使用低对比浅灰字。
-* **严禁**把工具调用渲染成层层嵌套的带边框套娃卡片或原始终端滚屏。
-* **严禁**把侧边栏塞满密集按钮或恢复双重侧边栏结构。
-* **严禁**在弹层或按钮标签中堆砌多行说明文字，或在流式输出时强行把已向上翻阅历史的用户滚动条拉回底部。
+* **严禁**在首页堆砌额外快捷卡片、状态脉搏条、副标题、营销 Slogan 或常驻搜索框。
+* **严禁**在默认 Windows 环境下常驻显示 `Windows` / `Windows 本地` 标签，或在输入框明面写「隔离工作树」等底层术语。
+* **严禁**在输入框内部加横分割线，或在底栏堆砌带重边框的原生 `<select>` 表单下拉框。
+* **严禁**把工具调用渲染成带边框、带阴影的嵌套卡片或原始终端滚屏。
+* **严禁**使用紫色/蓝紫渐变、霓虹发光、高弹跳（`bounce > 0.2`）卡通动画或双重侧边栏结构。
+* **严禁**在流式输出期间强行将用户已向上翻阅历史的滚动条拉回底部。
