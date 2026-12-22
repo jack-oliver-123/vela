@@ -821,6 +821,63 @@ fn open_session(
     Ok((session_id, text))
 }
 
+/// How long a human may take to answer one ACP permission request
+/// before it is settled as a timeout denial, matching the kernel
+/// approval limit in the approval-policy spec. Without a cap, an
+/// abandoned approval would block this thread (and hold the task
+/// slot) forever.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Poll slice for waits that must also observe cancellation: the
+/// approval answer channel and the adapter message channel have no
+/// shared wakeup with the `cancelled` flag, and stop may cancel the
+/// engine before the pending approval is dropped (see
+/// `Core::interrupt_with_kind`), so a single unbounded `recv` could
+/// sleep through a cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalWait {
+    Decision(String),
+    /// Cancelled, or the pending approval was already settled and
+    /// dropped by stop/interrupt; the caller must not answer the
+    /// adapter or record a second decision.
+    Cancelled,
+    TimedOut,
+}
+
+fn wait_for_approval(
+    answer: &mut tokio::sync::oneshot::Receiver<String>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> ApprovalWait {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return ApprovalWait::Cancelled;
+        }
+        match answer.try_recv() {
+            Ok(decision) => return ApprovalWait::Decision(decision),
+            Err(TryRecvError::Closed) => return ApprovalWait::Cancelled,
+            Err(TryRecvError::Empty) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return ApprovalWait::TimedOut;
+        }
+        thread::sleep(left.min(CANCEL_POLL));
+    }
+}
+
+/// The prompt deadline measures adapter run time, not human
+/// approval time: waiting for a decision pauses it, so a late (but
+/// in-limit) approval does not make the next adapter message
+/// instantly time out and kill the adapter.
+fn deadline_after_approval(deadline: Instant, waited: Duration) -> Instant {
+    deadline + waited
+}
+
 fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>) -> Result<()> {
     let spec = context.spec;
     let cancelled = context.cancelled;
@@ -864,7 +921,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
     // The prompt has reached the adapter; only now may a queued follow-up
     // be recorded as a sent user message.
     core.confirm_prompt_delivery(task, turn)?;
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut deadline = Instant::now() + Duration::from_secs(300);
     // Start instant per external tool call, so `tool.result` can carry a
     // real `durationMs` (including any permission-approval wait, matching
     // the kernel caliber). A result whose start was never observed keeps
@@ -876,10 +933,18 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         }
         let left = deadline.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "ACP 提示词超时");
-        let value = match process.messages.recv_timeout(left) {
+        // Poll in slices so a cancel is observed even if killing the
+        // adapter does not promptly close its stdout channel.
+        let value = match process.messages.recv_timeout(left.min(CANCEL_POLL)) {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => bail!("{error}"),
-            Err(_) => bail!("ACP 适配器已退出"),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                bail!("ACP 适配器已退出")
+            }
         };
         if value.get("method").is_none() && value["id"].as_u64() == Some(id) {
             if let Some(error) = value.get("error") {
@@ -970,8 +1035,29 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         } else if value["method"] == "session/request_permission" {
             let request = format!("acp-{}", crate::id());
             let target = permission_target(&value, &session_id, &spec.cwd)?;
-            let answer = core.request_approval(task, Some(turn), &request, &target)?;
-            let decision = answer.blocking_recv().unwrap_or_else(|_| "deny".into());
+            let approval_started = Instant::now();
+            let mut answer = core.request_approval(task, Some(turn), &request, &target)?;
+            let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
+                ApprovalWait::Decision(decision) => decision,
+                ApprovalWait::Cancelled => return Ok(()),
+                ApprovalWait::TimedOut => {
+                    // Settle the pending approval through the core so
+                    // the timeout denial is recorded exactly once and
+                    // a late click cannot revive it; a click or stop
+                    // that raced us is the winner whose outcome (or
+                    // closed channel) we then observe.
+                    core.decide_from(
+                        &request,
+                        "deny",
+                        crate::DecisionSource::Timeout { task, turn },
+                    )?;
+                    match answer.blocking_recv() {
+                        Ok(decision) => decision,
+                        Err(_) => return Ok(()),
+                    }
+                }
+            };
+            deadline = deadline_after_approval(deadline, approval_started.elapsed());
             let kind = match decision.as_str() {
                 "allow_once" | "allow_session" => "allow_once",
                 _ => "reject_once",
@@ -992,6 +1078,67 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_wait_returns_decision() {
+        let (reply, mut answer) = tokio::sync::oneshot::channel::<String>();
+        reply.send("allow_once".into()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_approval(&mut answer, &cancelled, Duration::from_secs(5)),
+            ApprovalWait::Decision("allow_once".into())
+        );
+    }
+
+    #[test]
+    fn approval_wait_wakes_on_cancel_while_sender_held() {
+        // The sender stays alive (stop cancelled the engine before
+        // dropping the pending approval), so only observing the
+        // cancelled flag can wake the wait.
+        let (_reply, mut answer) = tokio::sync::oneshot::channel::<String>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        assert_eq!(
+            wait_for_approval(&mut answer, &cancelled, Duration::from_secs(30)),
+            ApprovalWait::Cancelled
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        setter.join().unwrap();
+    }
+
+    #[test]
+    fn approval_wait_times_out_and_closed_sender_cancels() {
+        let (_reply, mut answer) = tokio::sync::oneshot::channel::<String>();
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_approval(&mut answer, &cancelled, Duration::from_millis(30)),
+            ApprovalWait::TimedOut
+        );
+        let (reply, mut answer) = tokio::sync::oneshot::channel::<String>();
+        drop(reply);
+        assert_eq!(
+            wait_for_approval(&mut answer, &cancelled, Duration::from_secs(30)),
+            ApprovalWait::Cancelled
+        );
+    }
+
+    #[test]
+    fn approval_wait_does_not_consume_prompt_deadline() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(300);
+        // Approved after 290s of human wait: the adapter still has
+        // its full remaining run time, not 10s.
+        let extended = deadline_after_approval(deadline, Duration::from_secs(290));
+        assert_eq!(
+            extended.saturating_duration_since(started + Duration::from_secs(290)),
+            Duration::from_secs(300)
+        );
+    }
 
     #[test]
     fn event_preview_passes_small_values_through_unchanged() {

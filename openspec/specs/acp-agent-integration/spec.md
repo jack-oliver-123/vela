@@ -45,6 +45,25 @@
 - **WHEN** Agent 请求写入且用户选择拒绝
 - **THEN** 目标文件保持原样，Agent 收到拒绝结果
 
+### Requirement: ACP 审批等待不计入提示词期限且可取消
+
+ACP 提示词的运行期限 SHALL 只计适配器运行时间：等待人工审批期间期限 MUST 暂停（按等待时长顺延），迟批但未超审批上限时 MUST NOT 因期限耗尽杀掉适配器。单次审批等待 SHALL 以 300 秒为上限，超时 MUST 按拒绝裁决并只记录一次决定、移除待审项，迟到答复 MUST NOT 复活该审批。等待审批或适配器消息期间用户停止/取消时，等待 MUST 被唤醒并结束该轮，MUST NOT 泄漏线程或占用任务槽位，也 MUST NOT 向已取消的适配器回传审批结果。
+
+#### Scenario: 迟批后继续执行
+
+- **WHEN** Agent 请求审批后用户隔了较长时间才允许，且未超过审批上限
+- **THEN** 审批结果回传 Agent 后该轮继续，剩余运行期限不因审批等待被扣减
+
+#### Scenario: 放弃审批超时拒绝
+
+- **WHEN** ACP 审批等待达到 300 秒仍未处理
+- **THEN** 系统按拒绝裁决、记录超时决定并回传拒绝，任务不悬挂，迟到答复无效
+
+#### Scenario: 审批等待中取消
+
+- **WHEN** 用户在审批未决时停止或取消任务
+- **THEN** 审批等待立即结束、适配器被取消、任务槽位释放，不回传审批结果
+
 ### Requirement: 外部 Agent 通过环境变量配置
 
 系统 SHALL 通过 `VELA_AGENT_COMMAND`、`VELA_AGENT_ARGS`、`VELA_AGENT_ENV` 配置外部 ACP Agent；未配置时使用 Mock，且 Mock 不得作为真实 ACP 验收依据。
