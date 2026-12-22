@@ -1,45 +1,26 @@
-//! Unified tool registry for the built-in kernel (v0.1.1009 item A).
-//!
-//! One entry per tool carries the model-facing declaration (name,
-//! description, input schema), the `risk` / `scope` marking consumed by
-//! the v0.1.1010 permission system, and the dispatch routing
-//! ([`ToolHandler`]). `tools()`, `tools_for()` and the handler routing
-//! in `Turn::tool` all derive from this table.
-//!
-//! Guarantee level, stated precisely: declaration and handler-group
-//! routing cannot drift, because both come from the same entry. The
-//! implementation bodies inside the `File` / `Vela` groups still select
-//! by tool name (via the `file_tool` / `vela_tool_kind` classifiers in
-//! `kernel.rs`), so adding a tool is two edits: one entry here plus one
-//! classifier arm and body arm there. That second edit is enforced, not
-//! optional: a registered name with no inner arm fails the
-//! dispatch-coverage probe test in this module (and is rejected by
-//! `Turn::tool` at runtime instead of being misrouted), and a classifier
-//! variant with no body arm is a compile error because the body matches
-//! are exhaustive over the classifier enums.
-//!
-//! Marking only: nothing in this module gates execution. `risk` / `scope`
-//! are internal metadata and are deliberately kept out of the
-//! model-facing schema serialization (see `context_prefix`) and out of
-//! `ToolSpec`'s own serialization.
+//! Each built-in tool binds its schema to an executable handler. The binding
+//! supplies its policy metadata and the registry preserves declaration order.
+//! Only the model-facing fields of a declaration enter the cache prefix.
 
+mod personal;
+mod vela;
+mod workspace;
+
+use super::Turn;
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::{path::Path, sync::LazyLock, time::Duration};
 
 /// Whether a tool only reads or can mutate state.
 ///
 /// Serialized lowercase (`"read"` / `"write"`). The default is the
 /// conservative `Write`, so a `ToolSpec` deserialized from an older
 /// payload without the field is never mistaken for a read-only tool by
-/// the future permission system.
+/// the permission system.
 ///
-/// Warning for v0.1.1010: `Read` means "does not mutate", not "safe to
-/// auto-allow". The read-only `vela_*` tools disclose state across task
-/// boundaries (`vela_diff` reads any task's diff, `vela_approvals` lists
-/// every pending approval, `vela_events` / `vela_task` read any task),
-/// so auto-allowing on `Read` (or `Read` + [`ToolScope::Vela`]) alone
-/// would systematically widen access beyond the calling task. See
-/// [`ToolScope`] for the full boundary warning.
+/// Read-only tools may disclose other tasks' data. Handlers check the
+/// target before granting access, including for [`ToolScope::Vela`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolRisk {
@@ -55,18 +36,9 @@ pub enum ToolRisk {
 /// default is the conservative `External` for the same reason as
 /// [`ToolRisk`].
 ///
-/// Warning for v0.1.1010: this is the tool's primary surface, **not** an
-/// effect or disclosure boundary, and it must not be consumed as one.
-/// The `vela_*` group is cross-task information disclosure despite its
-/// `Vela` scope: `vela_diff` reads any task's diff, `vela_approvals`
-/// lists all pending approvals across tasks, and `vela_events` /
-/// `vela_task` / `vela_tasks` read other tasks' state. Effects also
-/// cross the named surface: `vela_create` is scoped `Vela` but creates
-/// a worktree and branch in the workspace. A permission rule of the
-/// form "auto-allow `Read` / `Vela`" built on this marking alone would
-/// therefore auto-allow cross-task disclosure; 1010 must add its own
-/// per-tool or per-target checks (e.g. same-task vs other-task) before
-/// auto-allowing any `vela_*` tool.
+/// Scope describes the primary target. A Vela tool can also affect the
+/// workspace (e.g. `vela_create` creates a worktree and branch) or disclose
+/// other tasks' data (e.g. `vela_approvals` lists pending approvals).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolScope {
@@ -76,16 +48,14 @@ pub enum ToolScope {
     External,
 }
 
-/// Which implementation body a tool dispatches to in `Turn::tool`.
-/// The bodies themselves stay where they are (`run_tool`, `Turn::write`,
-/// `Turn::vela_tool`, `Core::mcp_call`); the registry owns routing.
+/// Public handler group for policy inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolHandler {
-    /// Read-only workspace file tools (`run_tool`).
+    /// Read-only workspace file tools.
     File,
     /// Approval-gated workspace write (`Turn::write`).
     Write,
-    /// Vela's own task/event surface (`Turn::vela_tool`).
+    /// Vela's own task/event surface.
     Vela,
     Skill,
     Memory,
@@ -146,9 +116,106 @@ pub struct ToolEntry {
     /// the per-turn cap); every other tool counts.
     pub counts_toward_call_limit: bool,
     schema: SchemaBuilder,
+    binding: Binding,
+}
+
+type TurnHandler = fn(&Turn<'_>, &Value, &str, Duration) -> Result<Value>;
+type QueryHandler = fn(&Turn<'_>, &Value, &str, &str, Duration) -> Result<Value>;
+
+/// File reads only receive the workspace root. Vela queries also receive
+/// the registered name for their cross-task approval target.
+#[derive(Clone, Copy, Debug)]
+enum Binding {
+    File(fn(&Path, &Value) -> Result<Value>),
+    Write(TurnHandler),
+    VelaRead(QueryHandler),
+    VelaWrite(TurnHandler),
+    Skill(TurnHandler),
+    Memory(TurnHandler),
+    Mcp(TurnHandler),
+}
+
+impl Binding {
+    const fn policy(self) -> (ToolRisk, ToolScope, ToolHandler) {
+        use ToolRisk::{Read, Write};
+        use ToolScope::{External, Vela, Workspace};
+        match self {
+            Self::File(_) => (Read, Workspace, ToolHandler::File),
+            Self::Write(_) => (Write, Workspace, ToolHandler::Write),
+            Self::VelaRead(_) => (Read, Vela, ToolHandler::Vela),
+            Self::VelaWrite(_) => (Write, Vela, ToolHandler::Vela),
+            Self::Skill(_) => (Read, Vela, ToolHandler::Skill),
+            Self::Memory(_) => (Write, Vela, ToolHandler::Memory),
+            Self::Mcp(_) => (Write, External, ToolHandler::Mcp),
+        }
+    }
 }
 
 impl ToolEntry {
+    const fn new(
+        name: &'static str,
+        description: &'static str,
+        schema: SchemaBuilder,
+        binding: Binding,
+    ) -> Self {
+        let (risk, scope, handler) = binding.policy();
+        Self {
+            name,
+            description,
+            schema,
+            risk,
+            scope,
+            handler,
+            binding,
+            availability: ToolAvailability::Always,
+            counts_toward_call_limit: true,
+        }
+    }
+
+    const fn without_call_limit(mut self) -> Self {
+        self.counts_toward_call_limit = false;
+        self
+    }
+
+    pub(super) fn args_preview(&self, args: &Value) -> Value {
+        match self.binding {
+            Binding::Skill(_) => args["name"]
+                .as_str()
+                .filter(|name| crate::skills::valid_name(name))
+                .map_or(Value::Null, |name| json!(name)),
+            Binding::Memory(_) => Value::Null,
+            Binding::VelaWrite(_) => args["title"].clone(),
+            Binding::VelaRead(_) => args["task"].clone(),
+            Binding::File(_) | Binding::Write(_) | Binding::Mcp(_) => args["path"].clone(),
+        }
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        turn: &Turn<'_>,
+        args: &Value,
+        call: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        ensure!(
+            (self.risk, self.scope, self.handler) == self.binding.policy(),
+            "未定义工具权限：{}",
+            self.name
+        );
+        if self.handler == ToolHandler::Vela {
+            ensure!(args.is_object(), "工具参数必须为 JSON 对象");
+        }
+        match self.binding {
+            Binding::File(run) => run(turn.cwd, args),
+            Binding::VelaRead(run) => run(turn, args, self.name, call, timeout),
+            Binding::Write(run)
+            | Binding::VelaWrite(run)
+            | Binding::Skill(run)
+            | Binding::Memory(run)
+            | Binding::Mcp(run) => run(turn, args, call, timeout),
+        }
+    }
+
     /// Materialize the declaration for this entry. `mcp_servers` is the
     /// sorted enabled-server list, required for `mcp_call` and ignored
     /// by all other tools.
@@ -163,168 +230,36 @@ impl ToolEntry {
     }
 }
 
-fn task_id_schema() -> Value {
-    json!({"type":"string","minLength":1,"description":"Vela 任务 ID"})
-}
-
-static REGISTRY: [ToolEntry; 13] = [
-    ToolEntry {
-        name: "skill_read",
-        description: "按名称激活本轮目录中的技能，或通过 path 读取已激活技能的支持文件。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Skill,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| json!({"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name"],"additionalProperties":false}),
-    },
-    ToolEntry {
-        name: "memory_suggest",
-        description: "提出一条待用户确认的记忆建议，不写入文件。",
-        risk: ToolRisk::Write,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Memory,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
-    },
-    ToolEntry {
-        name: "read_file",
-        description: "读取任务工作区内的 UTF-8 文本文件。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Workspace,
-        handler: ToolHandler::File,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
-        },
-    },
-    ToolEntry {
-        name: "glob",
-        description: "在任务工作区内按文件名模式查找文件。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Workspace,
-        handler: ToolHandler::File,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]})
-        },
-    },
-    ToolEntry {
-        name: "grep",
-        description: "在任务工作区内按字面量搜索文本。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Workspace,
-        handler: ToolHandler::File,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})
-        },
-    },
-    ToolEntry {
-        name: "write_file",
-        description: "写入任务工作区内文件，执行前必须审批。",
-        risk: ToolRisk::Write,
-        scope: ToolScope::Workspace,
-        handler: ToolHandler::Write,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})
-        },
-    },
-    ToolEntry {
-        name: "vela_tasks",
-        description: "只读列出 Vela 的受管任务摘要。需要工作树绝对路径时指定 includePaths。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "vela_task",
-        description: "只读查询指定 Vela 任务的状态、引擎与工作树详情。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"task":task_id_schema()},"required":["task"],"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "vela_events",
-        description: "只读查询指定 Vela 任务在 cursor 之后的事件，使用 nextCursor 续读。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"task":task_id_schema(),"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "vela_diff",
-        description: "只读查询 Vela 任务的 Git 差异，超过 256 KiB 时标记 truncated。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"task":task_id_schema()},"required":["task"],"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "vela_approvals",
-        description: "只读列出 Vela 待审请求，可按任务筛选。",
-        risk: ToolRisk::Read,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        counts_toward_call_limit: true,
-        schema: |_| {
-            json!({"type":"object","properties":{"task":task_id_schema()},"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "vela_create",
-        description: "写入 Vela，创建受管任务和独立工作树，不派发指令。默认使用当前仓库和内置引擎，可指定仓库 ID 和已验证的引擎 ID。",
-        risk: ToolRisk::Write,
-        scope: ToolScope::Vela,
-        handler: ToolHandler::Vela,
-        availability: ToolAvailability::Always,
-        // Exempt from the bounded per-turn call limit; see field docs.
-        counts_toward_call_limit: false,
-        schema: |_| {
-            json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":super::ENGINE_ID}},"required":["title"],"additionalProperties":false})
-        },
-    },
-    ToolEntry {
-        name: "mcp_call",
-        description: "调用已启用的 MCP 工具，每次由 Vela 校验授权。",
-        // Conservative: an MCP tool may do anything its server allows,
-        // so it is marked write/external until per-tool marking exists.
-        risk: ToolRisk::Write,
-        scope: ToolScope::External,
-        handler: ToolHandler::Mcp,
-        availability: ToolAvailability::TrustedMcpServers,
-        counts_toward_call_limit: true,
-        schema: |servers| {
+const MCP_CALL: ToolEntry = ToolEntry {
+    availability: ToolAvailability::TrustedMcpServers,
+    ..ToolEntry::new(
+        "mcp_call",
+        "调用已启用的 MCP 工具，每次由 Vela 校验授权。",
+        |servers| {
             let servers: &[String] = servers.unwrap_or_default();
             json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]})
         },
-    },
-];
+        Binding::Mcp(|turn, args, _, _| {
+            turn.core.mcp_call(
+                turn.task,
+                args["server"].as_str().context("缺少 MCP 服务")?,
+                args["tool"].as_str().context("缺少 MCP 工具")?,
+                &args["arguments"],
+            )
+        }),
+    )
+};
+
+static REGISTRY: LazyLock<Vec<ToolEntry>> =
+    LazyLock::new(|| [personal::TOOLS, workspace::TOOLS, vela::TOOLS, &[MCP_CALL]].concat());
+
+#[cfg(test)]
+pub(crate) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
+    match lookup(name).map(|entry| entry.binding) {
+        Some(Binding::File(run)) => run(root, args),
+        _ => anyhow::bail!("未知内置工具：{name}"),
+    }
+}
 
 /// Every registered tool, in registration order. Model-facing order is
 /// not this order: `context_prefix` sorts by name for a stable prefix.
@@ -350,106 +285,17 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// (name, risk, scope, handler) for every registered tool. This
-    /// table is the expectation the registry is checked against; adding
-    /// a tool without updating it fails `registry_matches_expected_table`.
-    const EXPECTED: [(&str, ToolRisk, ToolScope, ToolHandler); 13] = [
-        (
-            "skill_read",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Skill,
-        ),
-        (
-            "memory_suggest",
-            ToolRisk::Write,
-            ToolScope::Vela,
-            ToolHandler::Memory,
-        ),
-        (
-            "read_file",
-            ToolRisk::Read,
-            ToolScope::Workspace,
-            ToolHandler::File,
-        ),
-        (
-            "glob",
-            ToolRisk::Read,
-            ToolScope::Workspace,
-            ToolHandler::File,
-        ),
-        (
-            "grep",
-            ToolRisk::Read,
-            ToolScope::Workspace,
-            ToolHandler::File,
-        ),
-        (
-            "write_file",
-            ToolRisk::Write,
-            ToolScope::Workspace,
-            ToolHandler::Write,
-        ),
-        (
-            "vela_tasks",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "vela_task",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "vela_events",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "vela_diff",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "vela_approvals",
-            ToolRisk::Read,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "vela_create",
-            ToolRisk::Write,
-            ToolScope::Vela,
-            ToolHandler::Vela,
-        ),
-        (
-            "mcp_call",
-            ToolRisk::Write,
-            ToolScope::External,
-            ToolHandler::Mcp,
-        ),
-    ];
-
     #[test]
-    fn registry_names_are_unique() {
-        let names: HashSet<&str> = registry().iter().map(|entry| entry.name).collect();
-        assert_eq!(names.len(), registry().len(), "duplicate tool names");
-    }
-
-    #[test]
-    fn registry_matches_expected_table() {
-        assert_eq!(registry().len(), EXPECTED.len());
-        for (name, risk, scope, handler) in EXPECTED {
-            let entry = lookup(name).unwrap_or_else(|| panic!("{name} not registered"));
-            assert_eq!(entry.risk, risk, "{name} risk");
-            assert_eq!(entry.scope, scope, "{name} scope");
-            assert_eq!(entry.handler, handler, "{name} handler routing");
+    fn registry_names_are_unique_and_declarations_complete() {
+        let mut names = HashSet::new();
+        for entry in registry() {
+            let name = entry.name;
+            assert!(!name.is_empty());
+            assert!(names.insert(name), "duplicate tool name: {name}");
             assert!(!entry.description.is_empty(), "{name} description");
-            assert_eq!(entry.spec(None).schema["type"], "object", "{name} schema");
+            let schema = entry.spec(None).schema;
+            assert_eq!(schema["type"], "object", "{name} schema");
+            assert!(schema["properties"].is_object(), "{name} properties");
         }
         assert!(lookup("vela_prompt").is_none());
         assert!(lookup("terminal_open").is_none());
@@ -457,22 +303,117 @@ mod tests {
     }
 
     #[test]
-    fn all_six_vela_tools_are_registered_with_expected_marking() {
-        let vela: Vec<&ToolEntry> = registry()
-            .iter()
-            .filter(|entry| entry.handler == ToolHandler::Vela)
-            .collect();
-        assert_eq!(vela.len(), 6);
-        for entry in vela {
-            assert!(entry.name.starts_with("vela_"), "{}", entry.name);
-            assert_eq!(entry.scope, ToolScope::Vela, "{}", entry.name);
-            let expected_risk = if entry.name == "vela_create" {
-                ToolRisk::Write
-            } else {
-                ToolRisk::Read
-            };
-            assert_eq!(entry.risk, expected_risk, "{}", entry.name);
+    fn existing_tools_keep_their_policy() {
+        use ToolHandler as H;
+        use ToolRisk::{Read, Write};
+        use ToolScope::{External, Vela, Workspace};
+        for (name, risk, scope, handler) in [
+            ("skill_read", Read, Vela, H::Skill),
+            ("memory_suggest", Write, Vela, H::Memory),
+            ("read_file", Read, Workspace, H::File),
+            ("glob", Read, Workspace, H::File),
+            ("grep", Read, Workspace, H::File),
+            ("write_file", Write, Workspace, H::Write),
+            ("vela_tasks", Read, Vela, H::Vela),
+            ("vela_task", Read, Vela, H::Vela),
+            ("vela_events", Read, Vela, H::Vela),
+            ("vela_diff", Read, Vela, H::Vela),
+            ("vela_approvals", Read, Vela, H::Vela),
+            ("vela_create", Write, Vela, H::Vela),
+            ("mcp_call", Write, External, H::Mcp),
+        ] {
+            let entry = lookup(name).unwrap_or_else(|| panic!("{name} not registered"));
+            if handler != H::Mcp {
+                assert_eq!(entry.availability, ToolAvailability::Always, "{name}");
+            }
+            assert_eq!(
+                (entry.risk, entry.scope, entry.handler),
+                (risk, scope, handler),
+                "{name}"
+            );
         }
+    }
+
+    fn with_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let core = crate::Core::open(home.path().to_owned())?;
+        test(&Turn {
+            core: &core,
+            task: "test-task",
+            turn: "test-turn",
+            cwd: root.path(),
+        })
+    }
+
+    #[test]
+    fn inconsistent_policy_is_rejected_before_execution() -> Result<()> {
+        with_turn(|turn| {
+            for mut entry in registry().iter().copied() {
+                entry.risk = match entry.risk {
+                    ToolRisk::Read => ToolRisk::Write,
+                    ToolRisk::Write => ToolRisk::Read,
+                };
+                let error = entry
+                    .dispatch(turn, &Value::Null, "bad", Duration::ZERO)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), format!("未定义工具权限：{}", entry.name));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn file_bindings_use_the_workspace_and_respect_hidden_paths() -> Result<()> {
+        with_turn(|turn| {
+            std::fs::write(turn.cwd.join("note.txt"), "needle")?;
+            std::fs::write(turn.cwd.join(".env"), "needle")?;
+            let run = |name: &str, args: Value| {
+                lookup(name)
+                    .unwrap()
+                    .dispatch(turn, &args, "test", Duration::ZERO)
+            };
+            assert_eq!(
+                run("read_file", json!({"path":"note.txt"}))?["text"],
+                "needle"
+            );
+            assert!(run("read_file", json!({"path":".env"})).is_err());
+            assert_eq!(
+                run("glob", json!({"pattern":"*"}))?["files"],
+                json!(["note.txt"])
+            );
+            assert_eq!(
+                run("grep", json!({"query":"needle"}))?["matches"],
+                json!([{"path":"note.txt","hits":1}])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn vela_queries_apply_argument_checks_before_requesting_access() -> Result<()> {
+        with_turn(|turn| {
+            let run = |name: &str, args: Value| {
+                lookup(name)
+                    .unwrap()
+                    .dispatch(turn, &args, "test", Duration::ZERO)
+            };
+            assert_eq!(
+                run("vela_events", json!({"task":"other","cursor":-1}))
+                    .unwrap_err()
+                    .to_string(),
+                "cursor 必须是非负整数"
+            );
+            assert_eq!(
+                run("vela_approvals", json!({"task":turn.task}))?,
+                json!({"approvals":[]})
+            );
+            assert_eq!(
+                run("vela_create", Value::Null).unwrap_err().to_string(),
+                "工具参数必须为 JSON 对象"
+            );
+            Ok(())
+        })
     }
 
     #[test]
@@ -569,26 +510,6 @@ mod tests {
         .unwrap();
         assert_eq!(marked.risk, ToolRisk::Read);
         assert_eq!(marked.scope, ToolScope::Workspace);
-    }
-
-    #[test]
-    fn every_registered_tool_is_dispatchable_through_its_handler() {
-        // Dispatch-coverage probe: resolve every declared name through
-        // registry lookup -> handler group -> inner match arm, with no
-        // side effects. A new File/Vela entry whose inner classifier arm
-        // was forgotten (or a new Write/Mcp entry with no body of its
-        // own) fails here instead of only erroring at runtime.
-        for entry in registry() {
-            assert!(
-                super::super::dispatch_probe(entry.name),
-                "{} is declared and routes to {:?} but has no inner dispatch arm",
-                entry.name,
-                entry.handler
-            );
-        }
-        assert!(!super::super::dispatch_probe("vela_prompt"));
-        assert!(!super::super::dispatch_probe("terminal_open"));
-        assert!(!super::super::dispatch_probe(""));
     }
 
     #[test]
