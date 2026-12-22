@@ -327,8 +327,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         let segments: Vec<&str> = path.split(['/', '\\']).collect();
         let blocked = segments.iter().enumerate().any(|(index, part)| {
             crate::kernel::hidden_from_model(part)
-                && !(index + 1 == segments.len()
-                    && part.to_ascii_lowercase().starts_with(".env"))
+                && !(index + 1 == segments.len() && part.to_ascii_lowercase().starts_with(".env"))
         });
         ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
