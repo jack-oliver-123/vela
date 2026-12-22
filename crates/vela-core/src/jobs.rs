@@ -58,6 +58,16 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long to wait for a terminated verify process to exit before force
 /// killing it, and again after the force kill before giving up on it.
 const TERMINATE_WAIT: Duration = Duration::from_secs(5);
+/// Most chunks one `drain_available` call may collect before returning to
+/// the caller. A process (or a pipe-holding descendant) writing continuously
+/// can refill the bounded channel as fast as it is drained, so an uncapped
+/// drain could spin forever and the caller's timeout/cancel/deadline checks
+/// would never run. Capping each call keeps those checks periodic; leftover
+/// chunks are collected on the next round.
+const MAX_DRAIN_CHUNKS: usize = 64;
+/// Bounded channel between a pipe reader thread and its collector; a full
+/// channel back-pressures the reader instead of buffering output unbounded.
+const PIPE_CHANNEL_CAPACITY: usize = 64;
 
 enum PipeChunk {
     Data(Vec<u8>),
@@ -79,7 +89,7 @@ struct PipeCollector {
 
 impl PipeCollector {
     fn spawn(mut pipe: impl Read + Send + 'static, raw: File) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<PipeChunk>(64);
+        let (sender, receiver) = mpsc::sync_channel::<PipeChunk>(PIPE_CHANNEL_CAPACITY);
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
@@ -109,15 +119,19 @@ impl PipeCollector {
         }
     }
 
-    /// Drains every chunk currently available without blocking. Raw log
-    /// write failures are remembered (and reported after the process exits)
-    /// instead of aborting collection, so the child never blocks on a full
-    /// pipe because its log could not be written.
-    fn drain_available(&mut self) {
+    /// Drains chunks currently available without blocking, at most
+    /// `MAX_DRAIN_CHUNKS` per call so a continuously writing process cannot
+    /// keep the caller from its timeout/cancel/deadline checks. Returns
+    /// whether the cap was hit (more chunks may already be queued), letting
+    /// the caller skip its idle sleep and drain the next batch at once. Raw
+    /// log write failures are remembered (and reported after the process
+    /// exits) instead of aborting collection, so the child never blocks on
+    /// a full pipe because its log could not be written.
+    fn drain_available(&mut self) -> bool {
         let Some(receiver) = &self.receiver else {
-            return;
+            return false;
         };
-        loop {
+        for _ in 0..MAX_DRAIN_CHUNKS {
             match receiver.try_recv() {
                 Ok(PipeChunk::Data(chunk)) => {
                     if self.error.is_none() {
@@ -131,13 +145,14 @@ impl PipeCollector {
                 Ok(PipeChunk::Failed(error)) => {
                     self.error.get_or_insert(error);
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.closed = true;
-                    break;
+                    return false;
                 }
             }
         }
+        true
     }
 
     fn detach(&mut self) {
@@ -203,8 +218,10 @@ fn run_bounded(
     let mut errors = PipeCollector::spawn(stderr, err_file);
     let mut notes: Vec<&str> = Vec::new();
     let (status, code) = loop {
-        output.drain_available();
-        errors.drain_available();
+        // Each drain is capped, so these checks run every round even while
+        // the process floods its pipes.
+        let draining = output.drain_available();
+        let draining = errors.drain_available() || draining;
         if let Some(exit) = child.try_wait()? {
             break (
                 if exit.success() { "passed" } else { "failed" },
@@ -229,15 +246,17 @@ fn run_bounded(
                 exit.and_then(|exit| exit.code()),
             );
         }
-        thread::sleep(Duration::from_millis(10));
+        if !draining {
+            thread::sleep(Duration::from_millis(10));
+        }
     };
     // The process has exited (or been abandoned); give its pipes a bounded
     // grace period to reach EOF, then detach the readers instead of joining
     // them. A descendant holding a pipe open truncates the log, never hangs.
     let deadline = Instant::now() + drain_grace;
     loop {
-        output.drain_available();
-        errors.drain_available();
+        let draining = output.drain_available();
+        let draining = errors.drain_available() || draining;
         if output.closed && errors.closed {
             break;
         }
@@ -245,7 +264,9 @@ fn run_bounded(
             notes.push("输出管道未在宽限期内关闭（可能有后台后代持有），日志已截断");
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        if !draining {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     output.detach();
     errors.detach();
@@ -572,6 +593,74 @@ mod tests {
         assert!(!log.contains("日志已截断"), "log: {log}");
         let raw = fs::read_to_string(directory.path().join("stdout.log")).unwrap();
         assert!(raw.contains("hello"), "raw: {raw}");
+    }
+
+    #[test]
+    fn drain_available_caps_each_call_under_continuous_output() {
+        // A reader that never blocks and never ends: the channel refills as
+        // fast as it is drained, so an uncapped drain would never return
+        // and the caller's deadline checks would never run.
+        struct Flood(Arc<std::sync::atomic::AtomicUsize>);
+        impl Read for Flood {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer.fill(b'x');
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(buffer.len())
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let raw_path = directory.path().join("stdout.log");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut collector =
+            PipeCollector::spawn(Flood(reads.clone()), File::create(&raw_path).unwrap());
+        // Wait until the bounded channel is full (64 queued, reader blocked
+        // sending the next chunk) before draining.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reads.load(std::sync::atomic::Ordering::SeqCst) <= PIPE_CHANNEL_CAPACITY {
+            assert!(Instant::now() < deadline, "reader never filled channel");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(collector.drain_available(), "cap should be hit");
+        assert_eq!(
+            fs::metadata(&raw_path).unwrap().len(),
+            (MAX_DRAIN_CHUNKS * 8192) as u64
+        );
+        assert!(collector.tail.len() <= 48_000);
+        collector.detach();
+    }
+
+    #[test]
+    fn descendant_flooding_pipe_still_settles_after_grace() {
+        // The shell exits at once, but a background descendant keeps writing
+        // to stdout. Draining must stay capped per round so the grace
+        // deadline is reached and the run settles with a truncation note
+        // instead of spinning in the drain loop.
+        #[cfg(windows)]
+        let script = "echo hello & start /b cmd /c \"for /L %i in (1,1,2000000) do @echo floodfloodflood\"";
+        #[cfg(not(windows))]
+        let script =
+            "echo hello; sh -c 'i=0; while [ $i -lt 2000000 ]; do echo floodfloodflood; i=$((i+1)); done' &";
+        let directory = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = mpsc::channel();
+        let started = Instant::now();
+        let (status, log, code) = run_bounded(
+            &mut shell(script),
+            Duration::from_secs(30),
+            &cancelled,
+            directory.path(),
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(status, "passed");
+        assert_eq!(code, Some(0));
+        assert!(log.contains("hello"), "log: {log}");
+        assert!(log.contains("日志已截断"), "log: {log}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "run took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
