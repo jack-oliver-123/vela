@@ -1239,13 +1239,11 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     // the rename-similarity threshold and show up as delete + add; the
     // added side would then carry the secret under a harmless name. When
     // a hidden path is deleted, hide added files too (fail closed).
-    let hidden_deleted = entries.iter().any(|(code, paths)| {
-        code.starts_with('D') && paths.iter().any(|path| hidden_path(path))
-    });
+    let hidden_deleted = entries
+        .iter()
+        .any(|(code, paths)| code.starts_with('D') && paths.iter().any(|path| hidden_path(path)));
     for (code, paths) in &entries {
-        if paths.iter().any(|path| hidden_path(path))
-            || (hidden_deleted && code.starts_with('A'))
-        {
+        if paths.iter().any(|path| hidden_path(path)) || (hidden_deleted && code.starts_with('A')) {
             excluded.extend(paths.iter().cloned());
         }
     }
