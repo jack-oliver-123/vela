@@ -140,9 +140,13 @@ jobs:
           set -euo pipefail
           label="${GITHUB_REF_NAME#v}"
           folder="release/vela-${label}-win-x64"
+          # Only the exact version label (no suffix) is a formal release.
+          # Any "-<suffix>" — rc, PREVIEW, native-preview, anything — is a
+          # prerelease; keying on a lowercase "preview" substring let
+          # rc/uppercase-PREVIEW tags publish as Latest.
           prerelease=""
           case "$label" in
-            *preview*) prerelease="--prerelease" ;;
+            *-*) prerelease="--prerelease" ;;
           esac
           gh release create "$GITHUB_REF_NAME" \
             "$folder.zip" "$folder.zip.sha256" \

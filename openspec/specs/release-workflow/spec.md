@@ -38,11 +38,25 @@
 - **WHEN** 推送不带 `native-preview` 的正式版标签触发发布工作流
 - **THEN** 打包产物与 preview 标签走同一空 profile 烟雾断言，通过后继续上传与发布，不因空 profile 的预期检查失败而中断
 
+### Requirement: 带后缀标签一律 prerelease
+
+发布工作流 SHALL 只把与 Cargo 版本完全一致、无后缀的标签（如 `v0.1.1011`）作为正式版 Release 发布；任何带 `-<后缀>` 的标签（`rc`、大写 `PREVIEW`、`native-preview` 或其他任意后缀）MUST 以 `--prerelease` 发布。判定 MUST NOT 依赖后缀中是否含小写 `preview` 等特定子串。
+
+#### Scenario: 候选版标签发布
+
+- **WHEN** 推送 `v0.1.1011-rc.1` 或 `v0.1.1011-PREVIEW.1` 等带后缀标签触发发布工作流
+- **THEN** 创建的 GitHub Release 带 prerelease 标记，不成为 Latest 正式版
+
+#### Scenario: 正式版标签发布
+
+- **WHEN** 推送与 Cargo 版本完全一致的无后缀标签触发发布工作流
+- **THEN** 创建的 GitHub Release 不带 prerelease 标记
+
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
-- **WHEN** 有人把顶层权限改回 `contents: write`、去掉某处 `persist-credentials: false`，或把烟雾改回按标签分支/裸跑 doctor
+- **WHEN** 有人把顶层权限改回 `contents: write`、去掉某处 `persist-credentials: false`，或把烟雾改回按标签分支/裸跑 doctor，或把 prerelease 判定改回只认小写 `preview` 子串
 - **THEN** CI 的 release workflow permissions 检查失败
