@@ -2824,23 +2824,38 @@ impl Core {
 
     #[cfg(windows)]
     pub fn terminal_open(self: &Arc<Self>, key: &str, rows: u16, cols: u16) -> Result<u32> {
+        // 先在锁内校验，再在锁外打开终端：helper 启动可能挂起，持
+        // workspace_lock 与 terminals 锁等待会楔死 stop/archive 等操作。
+        let task = {
+            let _guard = self.workspace_lock()?;
+            let task = self.task(key)?;
+            ensure!(task.slot.is_some(), "请先唤醒任务");
+            ensure!(
+                !task.path.as_os_str().is_empty() && task.path.is_dir(),
+                "任务目录不可用"
+            );
+            if task.managed {
+                self.check_worktree(&task)?;
+            }
+            let terminals = self
+                .terminals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+            ensure!(!terminals.contains_key(key), "终端已打开");
+            task
+        };
+        let terminal = terminal::Terminal::open(self, &task, rows, cols)?;
+        let pid = terminal.pid();
+        // 打开期间任务可能被归档/休眠，或并发打开已先插入；复查不通过
+        // 时直接返回，terminal 由 Drop 回收，不留孤儿进程。
         let _guard = self.workspace_lock()?;
-        let task = self.task(key)?;
-        ensure!(task.slot.is_some(), "请先唤醒任务");
-        ensure!(
-            !task.path.as_os_str().is_empty() && task.path.is_dir(),
-            "任务目录不可用"
-        );
-        if task.managed {
-            self.check_worktree(&task)?;
-        }
+        let current = self.task(key)?;
+        ensure!(current.slot.is_some(), "请先唤醒任务");
         let mut terminals = self
             .terminals
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         ensure!(!terminals.contains_key(key), "终端已打开");
-        let terminal = terminal::Terminal::open(self, &task, rows, cols)?;
-        let pid = terminal.pid();
         self.event(
             key,
             "terminal.opened",
