@@ -72,7 +72,7 @@ impl Process {
                     "projects":[],
                     "project_serena_folder_location":dir.join("project"),
                     "trusted_project_path_patterns":[],
-                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".vela.local.yaml", ".vela.yaml", ".vela.yml", ".vela", "*.key", "*.pem", "auth.json", "credentials.json", "node_modules", "target"]
+                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".kube", ".gnupg", ".docker", ".azure", ".claude", ".npmrc", ".netrc", ".git-credentials", ".pypirc", ".pgpass", ".vela.local.yaml", ".vela.yaml", ".vela.yml", ".vela", "*.key", "*.pem", "*.pfx", "*.p12", "*.keystore", "auth.json", "credential*", "credentials*", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "node_modules", "target"]
                 });
                 std::fs::write(
                     dir.join("serena_config.yml"),

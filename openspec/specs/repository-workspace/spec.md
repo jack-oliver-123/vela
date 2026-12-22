@@ -100,6 +100,11 @@
 - **WHEN** 配置把 `target/` 或 `build/` 列为共享目录
 - **THEN** 配置被拒绝并说明原因
 
+#### Scenario: 拒绝复制或共享受保护路径
+
+- **WHEN** 配置把受保护文件/目录（如 `credentials.json`、`.aws`、`.vela/`）列入 `copyFiles` 或 `sharedDirectories`
+- **THEN** 配置被拒绝并说明原因；`copyFiles` 末段为 `.env*` 的本地环境文件是唯一豁免，复制后仍受模型工具与 Diff 的受保护名单约束
+
 ### Requirement: 端口槽位分配
 
 系统 SHALL 为并发任务分配互不冲突的端口槽位，并在任务释放时归还。

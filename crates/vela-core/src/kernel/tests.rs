@@ -2109,3 +2109,65 @@ fn model_reads_hide_vela_config_and_hooks_but_writes_stay_approvable() -> Result
     assert!(sensitive_write_path(".vela.yaml"));
     Ok(())
 }
+
+#[test]
+fn protected_covers_credential_dirs_files_and_backup_variants() {
+    for name in [
+        // issue #123 补齐的目录与文件
+        ".kube",
+        ".gnupg",
+        ".docker",
+        ".azure",
+        ".claude",
+        ".netrc",
+        ".git-credentials",
+        ".pypirc",
+        ".pgpass",
+        "credentials",
+        "id_ecdsa",
+        "id_dsa",
+        "cert.pfx",
+        "cert.p12",
+        "release.keystore",
+        // 词干变体
+        "credentials.yaml",
+        "credentials-prod.json",
+        "credential.txt",
+        "id_rsa.pub",
+        "id_ed25519-old",
+        "id_ecdsa2",
+        // 备份后缀变体
+        "credentials.json.bak",
+        "id_rsa.txt",
+        "auth.json~",
+        "auth.json.1",
+        ".npmrc.old",
+        "server.pem.bak",
+        ".netrc.bak.txt",
+        // 大小写与 Windows 尾随点/备用数据流
+        ".KUBE",
+        "Credentials.JSON.BAK",
+        "credentials.json.",
+        "credentials.json:stream",
+    ] {
+        assert!(protected(name), "{name}");
+    }
+    for name in [
+        "README.md",
+        "auth.ts",
+        "dockerfile",
+        "claude.md",
+        "notes.txt",
+        "version.1",
+    ] {
+        assert!(!protected(name), "{name}");
+    }
+    // 词干规则的已知取舍：credentials-guide.md、id_rsa_notes.md 这类
+    // 文档名也按凭据变体拦截（宁可误拦，不漏放真实凭据变体）。
+    assert!(protected("credentials-guide.md"));
+    assert!(protected("id_rsa_notes.md"));
+    // 配置与钩子的备份变体同样不对模型暴露，但写入不被硬禁（issue #107）。
+    assert!(hidden_from_model(".vela.yaml.bak"));
+    assert!(hidden_from_model(".vela"));
+    assert!(!protected(".vela.yaml"));
+}

@@ -310,6 +310,27 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
                 .any(|part| matches!(part, "target" | "build" | "dist" | "out" | "bin" | "obj")),
             "禁止共享构建产物：{path}"
         );
+        // 共享目录以链接进入 Worktree，受保护/配置目录不得经此带入
+        // （issue #123，与模型工具的受保护名单同一口径）。
+        ensure!(
+            !path
+                .split(['/', '\\'])
+                .any(crate::kernel::hidden_from_model),
+            "禁止共享受保护目录：{path}"
+        );
+    }
+    for path in &config.worktree.copy_files {
+        // copyFiles 同样过受保护检查；唯一豁免是末段 `.env*`——把本地
+        // 环境文件带进 Worktree 是该配置的既有用途（本仓 .vela.yaml 即
+        // 复制 .env.local），且复制后仍被模型工具/Diff/Checkpoint 的
+        // 受保护名单挡住。路径中间段出现受保护目录仍拒绝。
+        let segments: Vec<&str> = path.split(['/', '\\']).collect();
+        let blocked = segments.iter().enumerate().any(|(index, part)| {
+            crate::kernel::hidden_from_model(part)
+                && !(index + 1 == segments.len()
+                    && part.to_ascii_lowercase().starts_with(".env"))
+        });
+        ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
     Ok((config, format!("{:x}", hash.finalize())))
 }
@@ -1570,6 +1591,41 @@ mod checkpoint_path_tests {
         }
         #[cfg(windows)]
         assert!(would_replace_ignored("CACHE/LOGS", &target));
+    }
+}
+
+#[cfg(test)]
+mod config_load_tests {
+    use super::*;
+
+    fn load_with(config: &str) -> Result<(Config, String)> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(".vela.yaml"), config)?;
+        load(dir.path())
+    }
+
+    #[test]
+    fn copy_files_and_shared_directories_reject_protected_paths() {
+        for config in [
+            "worktree:\n  copyFiles: [credentials.json]\n",
+            "worktree:\n  copyFiles: [.kube/config]\n",
+            "worktree:\n  copyFiles: [.vela/hooks/PreTaskExec]\n",
+            "worktree:\n  copyFiles: [.aws/.env]\n",
+            "worktree:\n  sharedDirectories: [.aws]\n",
+            "worktree:\n  sharedDirectories: [.vela]\n",
+            "worktree:\n  sharedDirectories: [config/.docker]\n",
+        ] {
+            assert!(load_with(config).is_err(), "{config}");
+        }
+        // 末段 .env* 是 copyFiles 的既有用途，继续放行；普通文件与
+        // node_modules 共享不受影响。
+        for config in [
+            "worktree:\n  copyFiles: [.env.local]\n",
+            "worktree:\n  copyFiles: [config/.env]\n",
+            "worktree:\n  copyFiles: [local-settings.json]\n  sharedDirectories: [node_modules]\n",
+        ] {
+            assert!(load_with(config).is_ok(), "{config}");
+        }
     }
 }
 
