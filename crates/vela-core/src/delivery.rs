@@ -214,13 +214,22 @@ impl Core {
             Ok(())
         };
         if action == "review" {
-            let diff = self.diff(key)?;
-            ensure!(!diff.is_empty(), "无待审查的变更");
+            // Issue #98: refuse protected files before anything is sent,
+            // list the files on the approval card, and bind the approval
+            // (including any session grant) to this exact diff via its hash.
+            let review = workspace::review_diff(&task.path, &task.base)?;
+            ensure!(!review.diff.is_empty(), "无待审查的变更");
+            const LISTED: usize = 50;
+            let mut listing = review.files[..review.files.len().min(LISTED)].join("、");
+            if review.files.len() > LISTED {
+                listing.push_str(&format!(" 等 {} 个文件", review.files.len()));
+            }
             approve(&format!(
-                "review:发送 {} 字节 Diff 和 AGENTS.md 到已配置模型（禁用工具）",
-                diff.len()
+                "review:发送 {} 字节 Diff（sha256:{}）和 AGENTS.md 到已配置模型（禁用工具）；文件：{listing}",
+                review.diff.len(),
+                review.sha256
             ))?;
-            return kernel::review(&task.path, &diff);
+            return kernel::review(&task.path, &review.diff);
         }
         ensure!(
             git(&task.path, &["status", "--porcelain"])?.is_empty(),

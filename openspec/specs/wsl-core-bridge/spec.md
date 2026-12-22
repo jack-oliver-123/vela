@@ -35,3 +35,16 @@ Windows 客户端 SHALL 通过带一次性授权的 loopback 或命名管道连�
 - **WHEN** 从 Windows 切到 Ubuntu 再切回 Windows
 - **THEN** 两边的任务与审批互不串扰，各自状态与切换前一致
 
+### Requirement: Bridge 读超时按操作预算分级
+
+WSL bridge 客户端的读超时 SHALL 按操作分级，且 MUST 覆盖该操作自身的内部期限：ACP 引擎探针（initialize/auth/session-new 各 10 秒 + 写入探针 90 秒）与 MCP 探针（initialize 120 秒 + tools/list 30 秒）的 bridge 预算 MUST 大于其内部期限总和并留有余量，普通操作保持既有预算。合法慢探针 MUST NOT 被 bridge 先判死。
+
+#### Scenario: 慢探针在预算内完成
+
+- **WHEN** WSL 下的 ACP/MCP 探针耗时超过普通操作预算、但未超过自身内部期限
+- **THEN** 探针正常返回结果，bridge 通道保持连接
+
+#### Scenario: 超时后通道状态明确
+
+- **WHEN** bridge 调用超过其分级预算仍未收到回复
+- **THEN** 调用报错说明连接已断开、操作结果未知，endpoint 处于断开状态，系统不自动重发该操作，用户重新连接后确认状态

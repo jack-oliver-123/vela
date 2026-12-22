@@ -284,6 +284,29 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     if checkouts == 0 {
         bail!("release.yml has no actions/checkout step");
     }
+
+    // A fresh runner has an empty profile, so a bare `vela-native.exe
+    // doctor` always exits 1 on the unconfigured ACP/MCP/login checks.
+    // Every tag must smoke through the empty-profile assertion instead;
+    // branching the smoke on the tag name is what made non-preview
+    // releases unpublishable.
+    if !lines
+        .iter()
+        .any(|line| line.contains("smoke-native-preview"))
+    {
+        bail!("release.yml must smoke the packaged build with xtask smoke-native-preview");
+    }
+    if lines.iter().any(|line| {
+        line.contains("vela-native.exe\" doctor") || line.contains("vela-native.exe doctor")
+    }) {
+        bail!(
+            "release.yml must not run a bare vela-native.exe doctor; \
+             use the empty-profile smoke assertion for every tag"
+        );
+    }
+    if lines.iter().any(|line| line.contains("*-native-preview")) {
+        bail!("release.yml smoke must not depend on a native-preview tag name");
+    }
     Ok(())
 }
 
@@ -459,13 +482,11 @@ fn check_link(
 }
 
 fn smoke_native_preview(folder: &Path) -> Result<()> {
-    let folder = folder
-        .canonicalize()
-        .context("resolve native preview folder")?;
+    let folder = folder.canonicalize().context("resolve packaged folder")?;
     let temp = tempfile::Builder::new()
-        .prefix("vela-preview-")
+        .prefix("vela-smoke-")
         .tempdir()
-        .context("create isolated preview profile")?;
+        .context("create isolated smoke profile")?;
     let home = temp.path().join("profile");
     let mut command = Command::new(folder.join("vela-native.exe"));
     command.arg("doctor").env("VELA_HOME", &home);
@@ -516,7 +537,7 @@ fn smoke_native_preview(folder: &Path) -> Result<()> {
         }
     }
     println!(
-        "Native preview: Windows, credential store, Job Object and read-only empty profile checks passed."
+        "Packaged smoke: Windows, credential store, Job Object and read-only empty profile checks passed."
     );
     Ok(())
 }
@@ -898,7 +919,7 @@ mod tests {
         assert_eq!(slugify("`Code` 标题"), "code-标题");
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: gh release create\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: gh release create\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -914,6 +935,28 @@ mod tests {
     #[test]
     fn release_workflow_check_rejects_persisted_checkout_credentials() {
         let bad = RELEASE_WORKFLOW_OK.replacen("persist-credentials: false\n", "", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_packaged_smoke() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_bare_doctor_smoke() {
+        // The pre-#101 shape: preview tags smoke, other tags run a bare
+        // doctor that always fails on a fresh runner's empty profile.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
+            "      - run: |\n          case \"$GITHUB_REF_NAME\" in\n            v*-native-preview.*) cargo run -p xtask -- smoke-native-preview release/folder ;;\n            *) \"release/folder/vela-native.exe\" doctor ;;\n          esac\n",
+            1,
+        );
         assert!(check_release_workflow_text(&bad).is_err());
     }
 

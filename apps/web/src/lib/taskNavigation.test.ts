@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { retainedTaskSelection, taskNavigation } from './taskNavigation';
+import { missingTaskView, retainedTaskSelection, taskNavigation } from './taskNavigation';
 import type { Repository, Task } from './types';
 
 const repos: Repository[] = [
@@ -61,5 +61,19 @@ describe('task navigation', () => {
 
   it('retains the selection while disconnected, when the list may be incomplete', () => {
     expect(retainedTaskSelection('from-other-env', [], true)).toBe('from-other-env');
+  });
+
+  it('shows loading only while a snapshot may still deliver the selected task', () => {
+    expect(missingTaskView(null, false, 'failed', false)).toBe('none');
+    expect(missingTaskView('running', true, 'failed', false)).toBe('none');
+    // Just created / first snapshot / refresh in flight: still loading.
+    expect(missingTaskView('new', false, 'loading', false)).toBe('loading');
+    expect(missingTaskView('new', false, 'ready', true)).toBe('loading');
+    expect(missingTaskView('new', false, 'failed', true)).toBe('loading');
+  });
+
+  it('reports unavailable once the snapshot settled without the selected task', () => {
+    // Refresh failed after creation, or disconnected with an incomplete list.
+    expect(missingTaskView('new', false, 'failed', false)).toBe('unavailable');
   });
 });
