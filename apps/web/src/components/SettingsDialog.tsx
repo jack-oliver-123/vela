@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
+import { runSettingsAction } from '../lib/settingsAction';
 import {
   applyPolicyLoad,
   applyPolicyLoadFailure,
@@ -63,7 +64,9 @@ export function SettingsDialog({
   const [engineCommand, setEngineCommand] = useState('');
   const [engineArgs, setEngineArgs] = useState<{ id: number; value: string }[]>([]);
   const nextEngineArgId = useRef(0);
-  const engineAction = useRef(false);
+  // 设置页操作同步防重入：busy 是 React state，连点可能赶在重渲染禁用按钮前
+  // 发出第二次调用；run 与引擎操作共用同一标记，同一时刻只允许一个在飞。
+  const settingsAction = useRef(false);
   const [uncertainEngine, setUncertainEngine] = useState<EngineSetup | null>(null);
   const [engineNotice, setEngineNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [policyPattern, setPolicyPattern] = useState('');
@@ -111,15 +114,18 @@ export function SettingsDialog({
   }, [open, loadPolicies, policyEnvironment]);
 
   const run = async (action: () => Promise<void>) => {
-    setErrorMessage('');
-    setBusy(true);
+    if (settingsAction.current) return;
+    settingsAction.current = true;
     try {
-      await action();
-      onChanged();
-    } catch (error) {
-      setErrorMessage(String(error));
+      // 无论成败都刷新：操作可能部分成功（如添加成功、探测失败），
+      // 不刷新会掩盖已生效变更，用户重试可能重复添加（issue #127）。
+      await runSettingsAction(action, {
+        onChanged,
+        setError: setErrorMessage,
+        setBusy,
+      });
     } finally {
-      setBusy(false);
+      settingsAction.current = false;
     }
   };
 
@@ -133,8 +139,8 @@ export function SettingsDialog({
   };
 
   const runEngineAction = async (action: () => Promise<void>) => {
-    if (busy || engineAction.current) return;
-    engineAction.current = true;
+    if (busy || settingsAction.current) return;
+    settingsAction.current = true;
     setBusy(true);
     setEngineNotice(null);
     try {
@@ -142,7 +148,7 @@ export function SettingsDialog({
     } catch (error) {
       setEngineNotice({ error: true, text: String(error) });
     } finally {
-      engineAction.current = false;
+      settingsAction.current = false;
       setBusy(false);
     }
   };
