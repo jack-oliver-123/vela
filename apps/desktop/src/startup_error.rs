@@ -67,8 +67,7 @@ fn write_startup_log(error: &str, home: Option<&Path>) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let path =
-        std::env::temp_dir().join(format!("vela-startup-error-{}.log", std::process::id()));
+    let path = std::env::temp_dir().join(format!("vela-startup-error-{}.log", std::process::id()));
     append_log(&path, &entry, true).ok().map(|()| path)
 }
 
