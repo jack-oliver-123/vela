@@ -570,7 +570,6 @@ mod tests {
         let sddl: Vec<_> = user_sddl()?.encode_utf16().chain([0]).collect();
         let server = instance(&name, &sddl, true)?;
         let accepted = tokio::spawn(async move {
-            let mut server = server;
             server.connect().await?;
             // 保持连接直到客户端校验完成。
             tokio::time::sleep(Duration::from_secs(5)).await;
