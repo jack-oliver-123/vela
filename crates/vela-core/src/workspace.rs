@@ -1212,10 +1212,20 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     // detection is forced on so a protected file renamed to a harmless
     // name is still caught, and both sides are excluded.
     let status = run(&["diff", "--name-status", "-z", "--find-renames", base, "--"])?;
+    let entries = name_status_entries(&status)?;
     let mut excluded: BTreeSet<String> = BTreeSet::new();
-    for (_, paths) in name_status_entries(&status)? {
-        if paths.iter().any(|path| hidden_path(path)) {
-            excluded.extend(paths);
+    // A protected file renamed with its content rewritten can fall below
+    // the rename-similarity threshold and show up as delete + add; the
+    // added side would then carry the secret under a harmless name. When
+    // a hidden path is deleted, hide added files too (fail closed).
+    let hidden_deleted = entries.iter().any(|(code, paths)| {
+        code.starts_with('D') && paths.iter().any(|path| hidden_path(path))
+    });
+    for (code, paths) in &entries {
+        if paths.iter().any(|path| hidden_path(path))
+            || (hidden_deleted && code.starts_with('A'))
+        {
+            excluded.extend(paths.iter().cloned());
         }
     }
     if excluded.is_empty() {
@@ -1708,8 +1718,9 @@ mod review_diff_tests {
         fs::write(dir.path().join("main.txt"), "later\n")?;
         fs::write(dir.path().join(".env"), "TOKEN=current-secret\n")?;
         checkpoint(dir.path(), reference, true)?;
+        // read-tree -u may check out with CRLF under autocrlf on Windows.
         assert_eq!(
-            fs::read_to_string(dir.path().join("main.txt"))?,
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
             "checkpoint\n"
         );
         assert_eq!(
