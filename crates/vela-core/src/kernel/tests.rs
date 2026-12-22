@@ -132,6 +132,8 @@ fn grants(core: &Core) -> Result<i64> {
 fn catalog_exposes_only_workspace_and_task_tools() -> Result<()> {
     let tools = tools();
     let expected = [
+        "skill_read",
+        "memory_suggest",
         "read_file",
         "glob",
         "grep",
