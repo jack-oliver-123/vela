@@ -29,6 +29,10 @@ impl Control {
         self.terminate();
     }
 
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn terminate(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = crate::workspace::terminate(&mut child);

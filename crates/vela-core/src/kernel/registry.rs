@@ -122,11 +122,12 @@ pub struct ToolEntry {
 type TurnHandler = fn(&Turn<'_>, &Value, &str, Duration) -> Result<Value>;
 type QueryHandler = fn(&Turn<'_>, &Value, &str, &str, Duration) -> Result<Value>;
 
-/// File reads only receive the workspace root. Vela queries also receive
-/// the registered name for their cross-task approval target.
+/// File reads receive the workspace root plus a cancellation probe
+/// (long scans check it periodically, issue #124). Vela queries also
+/// receive the registered name for their cross-task approval target.
 #[derive(Clone, Copy, Debug)]
 enum Binding {
-    File(fn(&Path, &Value) -> Result<Value>),
+    File(fn(&Path, &Value, &dyn Fn() -> bool) -> Result<Value>),
     Write(TurnHandler),
     VelaRead(QueryHandler),
     VelaWrite(TurnHandler),
@@ -206,7 +207,7 @@ impl ToolEntry {
             ensure!(args.is_object(), "工具参数必须为 JSON 对象");
         }
         match self.binding {
-            Binding::File(run) => run(turn.cwd, args),
+            Binding::File(run) => run(turn.cwd, args, &|| turn.cancelled()),
             Binding::VelaRead(run) => run(turn, args, self.name, call, timeout),
             Binding::Write(run)
             | Binding::VelaWrite(run)
@@ -256,7 +257,7 @@ static REGISTRY: LazyLock<Vec<ToolEntry>> =
 #[cfg(test)]
 pub(crate) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
     match lookup(name).map(|entry| entry.binding) {
-        Some(Binding::File(run)) => run(root, args),
+        Some(Binding::File(run)) => run(root, args, &|| false),
         _ => anyhow::bail!("未知内置工具：{name}"),
     }
 }
@@ -343,6 +344,7 @@ mod tests {
             task: "test-task",
             turn: "test-turn",
             cwd: root.path(),
+            control: None,
         })
     }
 

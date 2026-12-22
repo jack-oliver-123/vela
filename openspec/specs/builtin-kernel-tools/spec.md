@@ -139,3 +139,22 @@ TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose
 
 - **WHEN** 模型以 `read_file` 读取 `credentials.json.bak` 或 `.kube/config`，或以 `glob`/`grep` 扫描含此类文件的工作树
 - **THEN** 读取被拒绝且不返回内容，扫描结果不包含这些路径与命中
+
+### Requirement: 文件扫描预算、取消与特殊文件拒绝
+
+`glob` / `grep` 扫描 MUST 有界：已见条目数、已读字节数与扫描时长均有预算，任一耗尽 MUST 停止扫描并以 `truncated: true` 返回已收集结果，MUST NOT 无界全树遍历或全量收集后才截断；结果收集 MUST 有界，输出仍为排序后的前 1000 条，恰好 1000 条不算截断。扫描 MUST 定期检查本轮取消信号，取消后 MUST 及时报错终止，MUST NOT 挂死到工具超时。单个条目或子目录出错 MUST 跳过并在结果 `skipped` 中计数（结果不完整时 `truncated: true`），MUST NOT 让整次扫描失败；根目录本身不可读仍报错。`read_file`、`grep` 与仓库 `AGENTS.md` 读取 MUST 只读普通文件：FIFO、设备、套接字等特殊文件 MUST 在读取前拒绝或跳过，MUST NOT 打开阻塞等待（FIFO 长度为 0，只查长度不构成校验）；单文件读取 MUST 封顶，读取中变大也不能无界读入。
+
+#### Scenario: 大仓库扫描超预算
+
+- **WHEN** 工作树条目数、待读字节或扫描时长超过预算
+- **THEN** 扫描停止并返回已收集的排序结果，`truncated: true`，工具调用在预算内结束
+
+#### Scenario: 工作区含 FIFO
+
+- **WHEN** 模型以 `read_file` 读取 FIFO，或 `grep` 扫描含 FIFO 的工作树，或仓库 `AGENTS.md` 是 FIFO
+- **THEN** `read_file` 与 `AGENTS.md` 读取立即报错拒绝，`grep` 跳过该条目并计入 `skipped`，三者都不阻塞等待写入端
+
+#### Scenario: 扫描中取消或条目出错
+
+- **WHEN** 用户在 `glob` / `grep` 扫描中停止任务，或扫描中某个条目/子目录读取出错
+- **THEN** 取消使扫描及时报错终止；条目出错只跳过该条目并计入 `skipped`，其余结果照常返回
