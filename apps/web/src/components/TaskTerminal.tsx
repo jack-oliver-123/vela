@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { TerminalSquare } from 'lucide-react';
 import { api } from '../lib/api';
 import { parseTerminalFrame, unavailableTerminalFrameCommand, type TerminalSpan } from '../lib/terminalFrame';
-import { terminalKey } from '../lib/terminalInput';
+import { terminalKey, terminalTextRejection } from '../lib/terminalInput';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
 
@@ -85,6 +85,22 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     });
   };
 
+  // Every text route (typing, paste, drag-and-drop, IME commit) goes through
+  // here so none of them can smuggle newlines or control bytes past the
+  // paste guard; keyboard control sequences use send() directly.
+  const sendText = (text: string) => {
+    const rejection = terminalTextRejection(text);
+    if (rejection === 'multiline') {
+      setActionError('终端不会直接发送多行内容，请逐行粘贴或输入。');
+      return;
+    }
+    if (rejection === 'control') {
+      setActionError('终端不会直接发送包含控制字符的内容。');
+      return;
+    }
+    send(text);
+  };
+
   const toggle = async () => {
     if (operation.current) return;
     operation.current = true;
@@ -149,22 +165,22 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
               composing.current = false;
               const text = event.data || event.currentTarget.value;
               event.currentTarget.value = '';
-              send(text);
+              sendText(text);
             }}
             onChange={(event) => {
               if (composing.current || (event.nativeEvent as InputEvent).isComposing) return;
               const text = event.currentTarget.value;
               event.currentTarget.value = '';
-              send(text);
+              sendText(text);
             }}
             onPaste={(event) => {
               event.preventDefault();
-              const text = event.clipboardData.getData('text/plain');
-              if (/[\r\n]/.test(text)) {
-                setActionError('终端不会直接粘贴多行内容，请逐行粘贴。');
-                return;
-              }
-              send(text);
+              sendText(event.clipboardData.getData('text/plain'));
+            }}
+            onDragOver={(event) => { event.preventDefault(); }}
+            onDrop={(event) => {
+              event.preventDefault();
+              sendText(event.dataTransfer.getData('text/plain'));
             }}
             onKeyDown={(event) => {
               const data = terminalKey({

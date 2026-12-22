@@ -6,6 +6,18 @@ const normal: Record<string, string> = {
 };
 const control = new Set(['a', 'c', 'd', 'e', 'k', 'l', 'r', 'u', 'w', 'z']);
 
+// Text arriving by typing, paste, drag-and-drop or IME commit must stay a
+// single line without terminal control characters: without bracketed paste,
+// embedded newlines execute line by line and escape/control bytes can
+// interrupt or inject sequences. Key sequences are generated separately by
+// terminalKey below and never pass through this check, so Ctrl+C, Enter and
+// cursor keys keep working. Tab stays allowed as ordinary text input.
+export function terminalTextRejection(text: string): 'multiline' | 'control' | undefined {
+  if (/[\r\n]/.test(text)) return 'multiline';
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text)) return 'control';
+  return undefined;
+}
+
 // Fixed normal cursor mode: the current snapshot API does not export DEC modes.
 export function terminalKey(event: {
   key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean;
