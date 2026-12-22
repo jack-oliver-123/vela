@@ -838,7 +838,17 @@ async function main() {
     await paste(' single line');
     for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 9; i++) await delay(20);
     await paste('first\nsecond');
-    await page.getByText('终端不会直接粘贴多行内容，请逐行粘贴。',{exact:true}).waitFor();
+    await page.getByText('终端不会直接发送多行内容，请逐行粘贴或输入。',{exact:true}).waitFor();
+    const drop = (text) => terminal.evaluate((el, value) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData('text/plain',value);
+      el.dispatchEvent(new DragEvent('dragover',{dataTransfer,bubbles:true,cancelable:true}));
+      el.dispatchEvent(new DragEvent('drop',{dataTransfer,bubbles:true,cancelable:true}));
+    },text);
+    await drop('dragged\nlines');
+    await page.getByText('终端不会直接发送多行内容，请逐行粘贴或输入。',{exact:true}).waitFor();
+    await drop(' dropped');
+    for (let i = 0; i < 60 && calls.filter(([cmd]) => cmd === 'vela_terminal_write').length < 10; i++) await delay(20);
     const styledFrame = page.getByTestId('terminal-snapshot').getByText('frame two',{exact:true});
     await styledFrame.waitFor();
     assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).color),'rgb(12, 34, 56)');
@@ -856,7 +866,7 @@ async function main() {
     await page.getByRole('button',{name:'打开终端',exact:true}).waitFor();
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_open'),[['vela_terminal_open',{task:'t3',rows:30,cols:120}]]);
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_write').map(([,x])=>x.data),
-      ['e','c','h','o','\x1b[A','\x03','\r','测试',' single line']);
+      ['e','c','h','o','\x1b[A','\x03','\r','测试',' single line',' dropped']);
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_close'),[['vela_terminal_close',{task:'t3',reason:'用户关闭'}]]);
     console.log('PASS terminal forwards realtime input and IME exactly once, recovers snapshots, and explicitly closes');
     {
