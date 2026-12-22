@@ -330,6 +330,8 @@ fn dispatch_probe(name: &str) -> bool {
     match registry::lookup(name).map(|entry| entry.handler) {
         Some(registry::ToolHandler::File) => file_tool(name).is_some(),
         Some(registry::ToolHandler::Vela) => vela_tool_kind(name).is_some(),
+        Some(registry::ToolHandler::Skill) => name == "skill_read",
+        Some(registry::ToolHandler::Memory) => name == "memory_suggest",
         Some(registry::ToolHandler::Write) => name == "write_file",
         Some(registry::ToolHandler::Mcp) => name == "mcp_call",
         None => false,
@@ -471,6 +473,29 @@ pub(super) fn fixture_500_chunks() -> Vec<String> {
     (0..500).map(|index| format!("片段{index:03}·")).collect()
 }
 
+#[cfg(any(debug_assertions, feature = "test-fixture"))]
+fn capture_fixture_messages(messages: &[Message]) -> Result<()> {
+    capture_fixture_messages_impl(messages)
+}
+
+#[cfg(all(test, not(debug_assertions), not(feature = "test-fixture")))]
+fn capture_fixture_messages(messages: &[Message]) -> Result<()> {
+    capture_fixture_messages_impl(messages)
+}
+
+#[cfg(any(debug_assertions, test, feature = "test-fixture"))]
+fn capture_fixture_messages_impl(messages: &[Message]) -> Result<()> {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("VELA_KERNEL_FIXTURE_CAPTURE") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{}", serde_json::to_string(messages)?)?;
+    }
+    Ok(())
+}
+
 pub fn run_model_fixture() -> Result<()> {
     use std::io::Write;
     ensure!(
@@ -478,6 +503,8 @@ pub fn run_model_fixture() -> Result<()> {
         "参数不匹配"
     );
     let messages: Vec<Message> = serde_json::from_reader(std::io::stdin().lock())?;
+    #[cfg(any(debug_assertions, test, feature = "test-fixture"))]
+    capture_fixture_messages(&messages)?;
     ensure!(
         messages.len() >= 4 && messages[..3].iter().all(|message| message.role == "system"),
         "缺少上下文前缀"
@@ -523,9 +550,19 @@ pub fn run_model_fixture() -> Result<()> {
     }
     let base = last
         .content
-        .split("\n\n[动态上下文]")
-        .next()
-        .unwrap_or(&last.content);
+        .rsplit_once("\n\n[动态上下文]\n当前时间戳:")
+        .map_or(last.content.as_str(), |(before, _)| before);
+    let current_prompt = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| {
+            message
+                .content
+                .rsplit_once("\n\n[动态上下文]\n当前时间戳:")
+                .map_or(message.content.as_str(), |(before, _)| before)
+        })
+        .unwrap_or_default();
     ensure!(
         messages[..3]
             .iter()
@@ -560,6 +597,88 @@ pub fn run_model_fixture() -> Result<()> {
         );
         return Ok(());
     }
+    if current_prompt.contains("v1011_隐式资源") {
+        let calls = messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant" && message.content.contains("\"name\":\"skill_read\"")
+            })
+            .count();
+        if calls == 0 {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
+            );
+        } else if calls == 1 {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review","path":"references/check.md"}})
+            );
+        } else {
+            println!("{}", json!({"type":"chunk","text":"完成"}));
+        }
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
+    if current_prompt.contains("v1011_隐式技能") {
+        let calls = messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant" && message.content.contains("\"name\":\"skill_read\"")
+            })
+            .count();
+        if calls == 0 {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
+            );
+        } else {
+            println!("{}", json!({"type":"chunk","text":"完成"}));
+        }
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
+    if current_prompt.contains("v1011_建议记忆") {
+        let calls = messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant"
+                    && message.content.contains("\"name\":\"memory_suggest\"")
+            })
+            .count();
+        if calls == 0 {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"memory_suggest","arguments":{"text":"建议条目"}})
+            );
+        } else {
+            println!("{}", json!({"type":"chunk","text":"完成"}));
+        }
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
+    if current_prompt.contains("v1011_八次技能") {
+        // The kernel's bounded-call limit is the subject under test: keep
+        // requesting the same tool until the ninth call is rejected.
+        println!(
+            "{}",
+            json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
+        );
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
     match base {
         "异常" => {
             println!("invalid-json");
@@ -570,6 +689,11 @@ pub fn run_model_fixture() -> Result<()> {
                 "{}",
                 json!({"type":"chunk","text":std::process::id().to_string()})
             );
+            std::io::stdout().flush()?;
+            thread::sleep(std::time::Duration::from_secs(60));
+        }
+        base if base.starts_with("/skill:review 等待") => {
+            println!("{}", json!({"type":"chunk","text":"等待中"}));
             std::io::stdout().flush()?;
             thread::sleep(std::time::Duration::from_secs(60));
         }
@@ -704,7 +828,7 @@ impl crate::Work for KernelWork {
     fn begin(&mut self, core: &Arc<Core>, task: &str, turn: &str) -> Result<()> {
         let text = self.text.clone();
         let cwd = self.cwd.clone();
-        let model = self.model.take();
+        let mut model = self.model.take();
         let control = self.control.clone();
         let (sender, receiver) = mpsc::channel();
         self.next = Some(sender);
@@ -713,6 +837,20 @@ impl crate::Work for KernelWork {
         let mut turn = turn.to_owned();
         let mut text = text;
         thread::spawn(move || loop {
+            if model.is_none() && command(&text).is_none() {
+                match model_config() {
+                    Ok(config) => model = config,
+                    Err(error) => {
+                        let _ = core.interrupt_with_kind(
+                            &task,
+                            Some(&turn),
+                            "model_error",
+                            &format!("自研内核中断：{error}"),
+                        );
+                        break;
+                    }
+                }
+            }
             let current = Turn {
                 core: &core,
                 task: &task,
@@ -729,12 +867,17 @@ impl crate::Work for KernelWork {
                 },
                 Ok(None) => break,
                 Err(error) => {
-                    let _ = core.interrupt_with_kind(
-                        &task,
-                        Some(&turn),
-                        "model_error",
-                        &format!("自研内核中断：{error}"),
-                    );
+                    let kind = if error.downcast_ref::<crate::SkillInvalidated>().is_some() {
+                        "skill_invalidated"
+                    } else {
+                        "model_error"
+                    };
+                    let reason = if kind == "skill_invalidated" {
+                        error.to_string()
+                    } else {
+                        format!("自研内核中断：{error}")
+                    };
+                    let _ = core.interrupt_with_kind(&task, Some(&turn), kind, &reason);
                     break;
                 }
             }
@@ -838,7 +981,7 @@ impl Turn<'_> {
         messages.extend(history);
         messages.push(Message {
             role: "user".into(),
-            content: self.core.with_memory(self.task, text)?,
+            content: text.to_owned(),
         });
         if let Some(dynamic) = dynamic {
             messages = append_dynamic(messages, dynamic);
@@ -848,20 +991,17 @@ impl Turn<'_> {
 
     fn try_summary(
         &self,
-        messages: &[Message],
+        base: &[Message],
+        text: &str,
         model: &ModelConfig,
         control: &model::Control,
         limits: &BudgetConfig,
     ) -> Result<String> {
-        let mut summary_messages = messages.to_vec();
-        if let Some(last) = summary_messages
-            .last_mut()
-            .filter(|last| last.role == "user")
-        {
-            if let Some(index) = last.content.find("\n\n[动态上下文]") {
-                last.content.truncate(index);
-            }
-        }
+        let mut summary_messages = base.to_vec();
+        summary_messages.push(Message {
+            role: "user".into(),
+            content: text.to_owned(),
+        });
         summary_messages.push(Message {
             role: "user".into(),
             content: SUMMARY_INSTRUCTION.into(),
@@ -895,20 +1035,21 @@ impl Turn<'_> {
 
     fn auto_compact(
         &self,
-        messages: &[Message],
-        prefix_len: usize,
+        base: &[Message],
+        text: &str,
         model: &ModelConfig,
         control: &model::Control,
         limits: &BudgetConfig,
     ) -> Result<()> {
         let removed = self.history()?.len();
-        let event = match self.try_summary(messages, model, control, limits) {
+        let preserved = base.len().saturating_sub(removed);
+        let event = match self.try_summary(base, text, model, control, limits) {
             Ok(summary) => json!({
                 "turnId": self.turn,
                 "mode": "summary",
                 "summary": summary,
                 "removed": removed,
-                "preserved": prefix_len,
+                "preserved": preserved,
                 "historyRetainedOnDisk": true,
                 "reason": "context_watermark"
             }),
@@ -917,7 +1058,7 @@ impl Turn<'_> {
                 "mode": "truncate",
                 "summary": Value::Null,
                 "removed": removed,
-                "preserved": prefix_len,
+                "preserved": preserved,
                 "historyRetainedOnDisk": true,
                 "reason": "summary_failed",
                 "fallbackReason": error.to_string()
@@ -949,9 +1090,22 @@ impl Turn<'_> {
             Err(_) if local.is_some_and(|name| name != "mcp") => tools(),
             Err(error) => return Err(error),
         };
-        let dynamic = dynamic_context(core, task)?;
+        let explicit = commands::skill_invocation(text)?;
+        if explicit.is_some() && local.is_none() && model.is_none() {
+            bail!("未配置模型，无法调用技能");
+        }
+        let query = explicit.map(|(_, query)| query).unwrap_or(text);
+        let mut explicit_body = None;
+        let mut dynamic = String::new();
+        if local.is_none() && model.is_some() {
+            if let Some((name, _)) = explicit {
+                explicit_body = Some(core.activate_skill(task, turn, name, "explicit")?.0);
+            }
+            dynamic = model_dynamic(core, task, turn, query, explicit_body.as_deref())?;
+        }
+        let dynamic_tail = (local.is_none() && model.is_some()).then_some(dynamic.as_str());
         let (mut messages, history_len, prefix_len) =
-            self.request_messages(&tools, text, Some(&dynamic))?;
+            self.request_messages(&tools, text, dynamic_tail)?;
         let mut budget = TurnBudget {
             input: estimate_messages(&messages),
             ..Default::default()
@@ -977,23 +1131,20 @@ impl Turn<'_> {
                     )?;
                     json!({"preserved":prefix_len,"removedMessages":history_len,"historyRetainedOnDisk":true})
                 }
-                "skills" => commands::skills(&core.home.join("skills"))?,
+                "skills" => match core.skills(Some(task)) {
+                    Ok(items) => commands::skills(&items),
+                    Err(error) => json!({"skills": [], "error": format!("{error:#}")}),
+                },
                 "hooks" => {
                     let (config, hash) = crate::workspace::load(&repo.root)?;
                     commands::hooks(&config.hooks, repo.trusted.as_deref() == Some(&hash))
                 }
                 "agents" => commands::agents(&core.engines()?),
-                "memory" => commands::memory(
-                    core.memory_enabled(task)?,
-                    (
-                        &core.memory_location(task, false)?,
-                        &core.memory(task, false)?,
-                    ),
-                    (
-                        &core.memory_location(task, true)?,
-                        &core.memory(task, true)?,
-                    ),
-                ),
+                "memory" => {
+                    let personal = core.memory_status(task, false)?;
+                    let project = core.memory_status(task, true)?;
+                    commands::memory(core.memory_enabled(task)?, &personal, &project)
+                }
                 _ => bail!("未知命令：{command}"),
             };
             format!("{command} {content}")
@@ -1001,7 +1152,18 @@ impl Turn<'_> {
             let limits = budget_config()?;
             let mut auto_compacted = false;
             let mut bounded_calls = 0;
+            let mut memory_on = core.memory_enabled(task)?;
+            let mut current_pairs: Vec<Message> = Vec::new();
             loop {
+                core.check_turn_skills(task, turn, true)?;
+                if core.memory_enabled(task)? != memory_on {
+                    memory_on = core.memory_enabled(task)?;
+                    dynamic = model_dynamic(core, task, turn, query, explicit_body.as_deref())?;
+                    let (mut rebuilt, _, _) =
+                        self.request_messages(&tools, text, Some(&dynamic))?;
+                    rebuilt.extend(current_pairs.clone());
+                    messages = rebuilt;
+                }
                 let request_bytes = serde_json::to_vec(&messages)?.len();
                 let call_budget = TurnBudget {
                     input: estimate_messages(&messages),
@@ -1011,14 +1173,11 @@ impl Turn<'_> {
                     ..Default::default()
                 };
                 if !auto_compacted && call_budget.should_auto_compact() {
-                    let current_tail = messages
-                        .get(prefix_len + history_len + 1..)
-                        .map(<[Message]>::to_vec)
-                        .unwrap_or_default();
-                    self.auto_compact(&messages, prefix_len, model, control, &limits)?;
+                    let base = &messages[..prefix_len + history_len];
+                    self.auto_compact(base, text, model, control, &limits)?;
                     let (mut rebuilt, _, _) =
                         self.request_messages(&tools, text, Some(&dynamic))?;
-                    rebuilt.extend(current_tail);
+                    rebuilt.extend(current_pairs.clone());
                     messages = rebuilt;
                     auto_compacted = true;
                     continue;
@@ -1052,14 +1211,16 @@ impl Turn<'_> {
                     "未知或未启用的内置工具：{name}"
                 );
                 let result = self.tool(&name, &args)?;
-                messages.push(Message {
+                let assistant = Message {
                     role: "assistant".into(),
                     content: json!({"text":reply.text,"name":name,"arguments":args}).to_string(),
-                });
-                messages.push(Message {
+                };
+                let tool = Message {
                     role: "tool".into(),
                     content: result.to_string(),
-                });
+                };
+                current_pairs.extend([assistant.clone(), tool.clone()]);
+                messages.extend([assistant, tool]);
             }
         } else if let Some((name, args)) = plan_tool(self.cwd, text)? {
             let result = self.tool(&name, &args)?;
@@ -1138,16 +1299,34 @@ impl Turn<'_> {
             core.active_turn(self.task).as_deref() == Some(self.turn),
             "工具轮次已结束"
         );
-        let target = match name {
-            "vela_create" => &args["title"],
-            _ if name.starts_with("vela_") => &args["task"],
-            _ => &args["path"],
+        let args_preview = if name == "skill_read" {
+            args["name"]
+                .as_str()
+                .filter(|name| crate::skills::valid_name(name))
+                .map_or(Value::Null, |name| json!(name))
+        } else if name == "memory_suggest" {
+            Value::Null
+        } else {
+            match name {
+                "vela_create" => args["title"].clone(),
+                _ if name.starts_with("vela_") => args["task"].clone(),
+                _ => args["path"].clone(),
+            }
         };
         core.event(
             self.task,
             "tool.call",
-            json!({"turnId":self.turn,"callId":call,"summaryLabel":name,"name":name,"argsPreview":target}),
+            json!({"turnId":self.turn,"callId":call,"summaryLabel":name,"name":name,"argsPreview":args_preview}),
         )?;
+        {
+            let mut active = core.active()?;
+            let entry = active
+                .get_mut(self.task)
+                .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
+                .context("工具轮次已结束")?;
+            ensure!(entry.kernel_tool.is_none(), "已有工具调用在执行");
+            entry.kernel_tool = Some((call.clone(), started));
+        }
         let result = (|| {
             ensure!(dispatch_probe(name), "未知内置工具：{name}");
             let entry = registry::lookup(name).context("工具未注册")?;
@@ -1155,11 +1334,13 @@ impl Turn<'_> {
         })();
         // A pending call is settled by the cancellation transaction, including
         // when the wait itself failed before it could resolve the request.
-        let active = core.active()?;
-        let entry = active
-            .get(self.task)
+        let mut active = core.active()?;
+        let Some(entry) = active
+            .get_mut(self.task)
             .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
-            .context("工具轮次已结束")?;
+        else {
+            return result;
+        };
         if entry
             .pending
             .as_ref()
@@ -1168,16 +1349,45 @@ impl Turn<'_> {
         {
             return result;
         }
+        entry.kernel_tool = None;
+        drop(active);
         // `argsPreview` on tool.call is a single target scalar (path/task/
         // title), never truncated, so it needs no truncated flag.
         // `truncated` is result-level only (the result the model received
         // lost content); `previewTruncated` covers only the event's
         // `outputPreview` being cut. See kernel::observability.
-        let (preview, preview_truncated) = match &result {
-            Ok(value) => observability::output_preview(value),
-            Err(error) => (error.to_string(), false),
-        };
-        let truncated = observability::result_truncated(result.as_ref().ok());
+        let (preview, preview_truncated, truncated) =
+            if matches!(name, "skill_read" | "memory_suggest") {
+                match &result {
+                    Ok(value) => {
+                        let bytes = value.get("text").and_then(Value::as_str).map_or_else(
+                            || value.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                            |text| text.len() as u64,
+                        );
+                        let state = if name == "memory_suggest" {
+                            "pending"
+                        } else {
+                            "completed"
+                        };
+                        (
+                            json!({"status":state,"bytes":bytes}).to_string(),
+                            false,
+                            false,
+                        )
+                    }
+                    Err(error) => (error.to_string(), false, false),
+                }
+            } else {
+                let (preview, preview_truncated) = match &result {
+                    Ok(value) => observability::output_preview(value),
+                    Err(error) => (error.to_string(), false),
+                };
+                (
+                    preview,
+                    preview_truncated,
+                    observability::result_truncated(result.as_ref().ok()),
+                )
+            };
         core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
         result
     }
@@ -1193,6 +1403,12 @@ impl Turn<'_> {
         let name = entry.name;
         match (entry.risk, entry.scope, entry.handler) {
             (ToolRisk::Read, ToolScope::Workspace, Handler::File) => run_tool(self.cwd, name, args),
+            (ToolRisk::Read, ToolScope::Vela, Handler::Skill) => {
+                self.skill_read(args, call, timeout)
+            }
+            (ToolRisk::Write, ToolScope::Vela, Handler::Memory) => {
+                self.memory_suggest_tool(args, call, timeout)
+            }
             (ToolRisk::Write, ToolScope::Workspace, Handler::Write) => {
                 let path = args["path"]
                     .as_str()
@@ -1266,6 +1482,126 @@ impl Turn<'_> {
             }
             _ => bail!("未定义工具权限：{name}"),
         }
+    }
+
+    fn policy_approval(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
+        let policy = {
+            let db = self.core.db()?;
+            crate::matching_policy(&db, target)?
+        };
+        if policy.is_some_and(|(_, decision, _)| matches!(decision.as_str(), "Ask" | "Deny")) {
+            self.approve(call, target, timeout)?;
+        }
+        Ok(())
+    }
+
+    fn skill_read(&self, args: &Value, call: &str, timeout: Duration) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            name: String,
+            path: Option<String>,
+        }
+        let input: Input = serde_json::from_value(args.clone()).context("技能读取参数无效")?;
+        ensure!(crate::skills::valid_name(&input.name), "技能名称无效");
+        let core = self.core;
+        let already = core.activated_digest(self.task, self.turn, &input.name)?;
+        if input.path.is_none() && already.is_none() {
+            let status = core
+                .skills(Some(self.task))?
+                .into_iter()
+                .find(|item| item.name == input.name)
+                .context("技能不存在")?;
+            ensure!(
+                !status.disable_model_invocation,
+                "技能仅支持显式调用：{}",
+                input.name
+            );
+            ensure!(
+                core.skill_was_disclosed(self.task, self.turn, &input.name)?,
+                "技能未在本轮目录中披露：{}",
+                input.name
+            );
+            ensure!(
+                status.valid,
+                "技能无效：{}",
+                status.reason.unwrap_or_default()
+            );
+            ensure!(
+                status.trusted,
+                "技能未信任：{}",
+                status.reason.unwrap_or_default()
+            );
+            ensure!(
+                status.enabled,
+                "技能已禁用：{}",
+                status.reason.unwrap_or_default()
+            );
+            ensure!(!status.external_only, "技能仅供外部安装：{}", input.name);
+        }
+        if input.path.is_some() {
+            ensure!(already.is_some(), "技能未在本轮激活：{}", input.name);
+        }
+        core.set_pending_skill(self.task, self.turn, Some(input.name.clone()))?;
+        let result = (|| {
+            let target = format!(
+                "kernel:skill_read:{}",
+                serde_json::to_string(&json!([input.name, input.path]))?
+            );
+            self.policy_approval(call, &target, timeout)?;
+            ensure!(
+                core.active_turn(self.task).as_deref() == Some(self.turn),
+                "工具轮次已结束"
+            );
+            core.check_turn_skills(self.task, self.turn, true)?;
+            if let Some(path) = input.path {
+                let digest = core
+                    .activated_digest(self.task, self.turn, &input.name)?
+                    .context("技能未在本轮激活")?;
+                return core.skill_content(self.task, &input.name, &digest, Some(&path));
+            }
+            if already.is_some() {
+                let digest = already.context("技能摘要缺失")?;
+                return core.skill_content(self.task, &input.name, &digest, None);
+            }
+            let (text, _) = core.activate_skill(self.task, self.turn, &input.name, "implicit")?;
+            Ok(json!({"text": text}))
+        })();
+        if let Ok(mut active) = core.active() {
+            if let Some(entry) = active
+                .get_mut(self.task)
+                .filter(|entry| entry.turn == self.turn)
+            {
+                entry.pending_skill = None;
+            }
+        }
+        result
+    }
+
+    fn memory_suggest_tool(&self, args: &Value, call: &str, timeout: Duration) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            text: String,
+        }
+        let input: Input = serde_json::from_value(args.clone()).context("记忆建议参数无效")?;
+        let core = self.core;
+        ensure!(!input.text.trim().is_empty(), "记忆建议不能为空");
+        ensure!(input.text.len() <= 4096, "记忆建议不能超过 4096 字节");
+        ensure!(core.memory_enabled(self.task)?, "当前会话记忆已关闭");
+        ensure!(
+            core.memory_candidate(self.task, self.turn)?.is_none(),
+            "本轮已有记忆建议"
+        );
+        self.policy_approval(call, "kernel:memory_suggest", timeout)?;
+        ensure!(
+            core.active_turn(self.task).as_deref() == Some(self.turn),
+            "工具轮次已结束"
+        );
+        core.check_turn_skills(self.task, self.turn, true)?;
+        ensure!(core.memory_enabled(self.task)?, "当前会话记忆已关闭");
+        core.suggest_memory(self.task, self.turn, &input.text)?;
+        Ok(json!({"pending":true}))
     }
 
     fn vela_tool(
@@ -1584,6 +1920,86 @@ fn dynamic_context(core: &Core, task: &str) -> Result<String> {
         "[动态上下文]\n当前时间戳: {seconds}\n任务状态: {}\n分支: {}\n引擎: {}",
         current.state, current.branch, current.engine
     ))
+}
+
+fn model_dynamic(
+    core: &Core,
+    task: &str,
+    turn: &str,
+    query: &str,
+    explicit_body: Option<&str>,
+) -> Result<String> {
+    let mut dynamic = dynamic_context(core, task)?;
+    if core.memory_enabled(task)? {
+        let memory = core.memory_context(task, turn, query)?;
+        if !memory.is_empty() {
+            dynamic.push_str(&memory);
+        }
+        dynamic.push_str(
+            "\n\n[记忆建议]\n遇到稳定事实或明确纠正时，可调用 memory_suggest 提议；写入前由用户确认。",
+        );
+    }
+    dynamic.push_str(&skill_dynamic(core, task, turn, explicit_body));
+    Ok(dynamic)
+}
+
+fn skill_dynamic(core: &Core, task: &str, turn: &str, explicit_body: Option<&str>) -> String {
+    let mut tail = String::new();
+    let statuses = match core.skills(Some(task)) {
+        Ok(items) => items,
+        Err(error) => {
+            let _ = core.set_skill_disclosed(task, turn, std::collections::BTreeSet::new());
+            tail.push_str(&format!("\n\n[技能不可用]\n{error:#}"));
+            if let Some(body) = explicit_body {
+                tail.push_str("\n\n[技能正文]\n");
+                tail.push_str(body);
+            }
+            return tail;
+        }
+    };
+    let mut sorted = statuses;
+    sorted.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut entries = Vec::new();
+    let mut disclosed = std::collections::BTreeSet::new();
+    let mut overflow = false;
+    for status in sorted {
+        if !(status.valid
+            && status.trusted
+            && status.enabled
+            && !status.external_only
+            && !status.disable_model_invocation)
+        {
+            continue;
+        }
+        let entry = json!({
+            "name": status.name,
+            "description": status.description,
+            "path": status.path,
+        });
+        let mut trial = entries.clone();
+        trial.push(entry.clone());
+        let fits = trial.len() <= 100
+            && serde_json::to_string(&trial).is_ok_and(|text| text.len() <= 65_536);
+        if !fits {
+            overflow = true;
+            break;
+        }
+        disclosed.insert(status.name);
+        entries.push(entry);
+    }
+    let _ = core.set_skill_disclosed(task, turn, disclosed);
+    if !entries.is_empty() {
+        tail.push_str("\n\n[可用技能]\n");
+        tail.push_str(&serde_json::to_string(&entries).unwrap_or_default());
+    }
+    if overflow {
+        tail.push_str("\n技能目录超出限制，可使用 /skills 或显式 /skill:<名称> 调用。");
+    }
+    if let Some(body) = explicit_body {
+        tail.push_str("\n\n[技能正文]\n");
+        tail.push_str(body);
+    }
+    tail
 }
 
 fn usage_summary(series: &[Value]) -> Value {

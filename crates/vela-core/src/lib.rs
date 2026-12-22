@@ -14,6 +14,9 @@ pub mod mcp;
 pub mod mcp_pipe;
 pub mod mcp_server;
 mod personal;
+pub use personal::{MemorySave, MemoryStatus};
+mod skills;
+pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
 mod queue;
 pub mod scheduler_model;
 pub mod scheduler_rehearsal;
@@ -35,14 +38,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
 use workspace::{git, Config, Ports};
@@ -259,6 +263,12 @@ enum DecisionSource<'a> {
 
 #[derive(Default)]
 struct Active {
+    skills: BTreeMap<String, String>,
+    kernel_tool: Option<(String, std::time::Instant)>,
+    skill_disclosed: BTreeSet<String>,
+    skill_monitor: bool,
+    pending_skill: Option<String>,
+    memory_warned: [bool; 2],
     idle_state: Option<String>,
     retry: Option<String>,
     turn: String,
@@ -284,11 +294,22 @@ impl Active {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct SkillInvalidated(pub String);
+impl std::fmt::Display for SkillInvalidated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SkillInvalidated {}
+
 pub struct Core {
     _lock: File,
     home: PathBuf,
     db: Mutex<Connection>,
     active: Mutex<HashMap<String, Active>>,
+    memory_candidates: Mutex<HashMap<(String, String), String>>,
+    skill_headers: Mutex<skills::SkillHeaders>,
     terminals: Mutex<HashMap<String, terminal::Terminal>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
@@ -388,6 +409,8 @@ impl Core {
             home,
             db: Mutex::new(db),
             active: Mutex::default(),
+            memory_candidates: Mutex::default(),
+            skill_headers: Mutex::default(),
             terminals: Mutex::default(),
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
@@ -402,10 +425,23 @@ impl Core {
             [],
         )?;
         let interrupted = tx
-            .prepare("SELECT id,engine_id FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .prepare("SELECT id,engine_id,state FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (task, engine) in interrupted {
+        for (task, engine, state) in interrupted {
+            let pending = pending_requests(&tx, Some(&task))?;
+            // NEEDS_YOU 也用于验收/审查失败等已结算、等用户处理的停点，
+            // 并非进程中断：无待审审批时保留原状态（evidence repair
+            // 要求 NEEDS_YOU），只结算队列与 steering 遗留，不发中断
+            // 消息、不翻状态。等待批准的 NEEDS_YOU 有待审审批，等待方
+            // 已随进程退出，仍按中断恢复（issue #105）。
+            let settled_needs_you = state == "NEEDS_YOU" && pending.is_empty();
             let steering = tx.prepare(
                 "SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
                  WHERE task_id=?1 AND kind='prompt.steer_requested'
@@ -421,7 +457,10 @@ impl Core {
                 )?;
             }
             queue::recover(&tx, &task)?;
-            for (_, data) in pending_requests(&tx, Some(&task))? {
+            if settled_needs_you {
+                continue;
+            }
+            for (_, data) in pending {
                 let request = data["reqId"].as_str().context("审批事件缺少 reqId")?;
                 append(
                     &tx,
@@ -457,6 +496,9 @@ impl Core {
         }
         tx.commit()?;
         drop(db);
+        if let Err(error) = core.refresh_skills() {
+            eprintln!("技能目录不可用：{error:#}");
+        }
         Ok(core)
     }
 
@@ -588,6 +630,193 @@ impl Core {
         self.workspace_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("工作区锁异常"))
+    }
+    pub(crate) fn memory_warning(
+        &self,
+        task: &str,
+        turn: &str,
+        project: bool,
+        location: &str,
+        bytes: u64,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        else {
+            return Ok(());
+        };
+        if entry.memory_warned[usize::from(project)] {
+            return Ok(());
+        }
+        append(
+            &*self.db()?,
+            task,
+            "memory.warning",
+            json!({"turnId":turn,"location":location,"bytes":bytes}),
+        )?;
+        entry.memory_warned[usize::from(project)] = true;
+        drop(active);
+        self.changed();
+        Ok(())
+    }
+    fn validate_activated(
+        &self,
+        task: &str,
+        snapshot: &BTreeMap<String, String>,
+        full: bool,
+    ) -> Result<()> {
+        for (name, digest) in snapshot {
+            if let Err(error) = skills::check_skill(self, task, name, digest, full) {
+                return Err(SkillInvalidated(format!("技能 {name} 已失效：{error:#}")).into());
+            }
+        }
+        Ok(())
+    }
+    /// Revalidate only the active turn's snapshot, if that turn is still live.
+    /// Callers that require a live turn check it separately; memory candidates
+    /// may be resolved after their turn has ended.
+    pub(crate) fn check_turn_skills(&self, task: &str, turn: &str, full: bool) -> Result<()> {
+        let snapshot = {
+            let active = self.active()?;
+            match active.get(task).filter(|entry| entry.turn == turn) {
+                Some(entry) if !entry.skills.is_empty() => entry.skills.clone(),
+                _ => return Ok(()),
+            }
+        };
+        self.validate_activated(task, &snapshot, full)
+    }
+    pub(crate) fn activate_skill(
+        self: &Arc<Self>,
+        task: &str,
+        turn: &str,
+        name: &str,
+        trigger: &str,
+    ) -> Result<(String, String)> {
+        let status = skills::status_for(self, task, name)?;
+        if status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("授权已失效") || reason.contains("变化"))
+        {
+            return Err(SkillInvalidated(format!(
+                "技能 {name} 已失效：{}",
+                status.reason.unwrap_or_default()
+            ))
+            .into());
+        }
+        let digest = status.digest.clone().context("技能内容摘要缺失")?;
+        let content = skills::check_and_read(self, task, name, &digest).map_err(|error| {
+            let reason = error.to_string();
+            if reason.contains("授权已失效") || reason.contains("清单") || reason.contains("变化")
+            {
+                anyhow::Error::new(SkillInvalidated(format!("技能 {name} 已失效：{reason}")))
+            } else {
+                error
+            }
+        })?;
+        let text = content["text"].as_str().context("技能缺少正文")?.to_owned();
+        let mut start_monitor = false;
+        {
+            let mut active = self.active()?;
+            let entry = active
+                .get_mut(task)
+                .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+                .context("轮次已结束")?;
+            if !entry.skills.contains_key(name) {
+                append(
+                    &*self.db()?,
+                    task,
+                    "skill.activated",
+                    json!({"turnId":turn,"name":name,"digest":digest,"version":status.version,
+                        "source":status.source,"trigger":trigger}),
+                )?;
+                entry.skills.insert(name.to_owned(), digest.clone());
+                if !entry.skill_monitor {
+                    entry.skill_monitor = true;
+                    start_monitor = true;
+                }
+            }
+        }
+        self.changed();
+        if start_monitor {
+            self.start_skill_monitor(task.to_owned(), turn.to_owned());
+        }
+        Ok((text, digest))
+    }
+    pub(crate) fn activated_digest(
+        &self,
+        task: &str,
+        turn: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let active = self.active()?;
+        Ok(active
+            .get(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .and_then(|entry| entry.skills.get(name).cloned()))
+    }
+    pub(crate) fn set_skill_disclosed(
+        &self,
+        task: &str,
+        turn: &str,
+        names: BTreeSet<String>,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        if let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        {
+            entry.skill_disclosed = names;
+        }
+        Ok(())
+    }
+    pub(crate) fn skill_was_disclosed(&self, task: &str, turn: &str, name: &str) -> Result<bool> {
+        Ok(self
+            .active()?
+            .get(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .is_some_and(|entry| entry.skill_disclosed.contains(name)))
+    }
+    pub(crate) fn set_pending_skill(
+        &self,
+        task: &str,
+        turn: &str,
+        name: Option<String>,
+    ) -> Result<()> {
+        let mut active = self.active()?;
+        if let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        {
+            entry.pending_skill = name;
+        }
+        Ok(())
+    }
+    fn start_skill_monitor(self: &Arc<Self>, task: String, turn: String) {
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            let Some(core) = weak.upgrade() else { break };
+            let snapshot = core.active().ok().and_then(|active| {
+                active
+                    .get(&task)
+                    .filter(|entry| entry.turn == turn && !entry.skills.is_empty())
+                    .map(|entry| entry.skills.clone())
+            });
+            let Some(snapshot) = snapshot else { break };
+            // Metadata-first: a full rehash runs only when the manifest no
+            // longer matches; execution boundaries still validate fully.
+            if let Err(error) = core.validate_activated(&task, &snapshot, false) {
+                let reason = error
+                    .downcast_ref::<SkillInvalidated>()
+                    .map(|error| error.0.clone())
+                    .unwrap_or_else(|| format!("{error:#}"));
+                let _ = core.interrupt_with_kind(&task, Some(&turn), "skill_invalidated", &reason);
+                break;
+            }
+            drop(core);
+            thread::sleep(Duration::from_secs(1));
+        });
     }
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);
@@ -1207,6 +1436,7 @@ impl Core {
         );
         let (process, protocol) = {
             let _guard = self.workspace_lock()?;
+            self.check_turn_skills(task, &turn, true)?;
             let refreshed = self.task(task)?;
             ensure!(
                 refreshed.path == current.path && refreshed.repo == current.repo,
@@ -1400,18 +1630,27 @@ impl Core {
                 "permission.decision",
                 json!({"reqId":pending.info.request,"decision":"deny","decidedBy":"user","note":reason,"rule":pending.info.rule,"reason":reason}),
             )?;
-            if let Some(call) = &pending.kernel_call {
-                append(
-                    &tx,
-                    task,
-                    "tool.result",
-                    json!({
-                        "turnId":entry_turn, "callId":call, "status":"failed",
-                        "durationMs":pending.requested_at.elapsed().as_millis() as u64,
-                        "outputPreview":reason, "truncated":false, "previewTruncated":false
-                    }),
-                )?;
-            }
+        }
+        // Cancellation may win after approval, or during a read with no approval.
+        let interrupted = entry
+            .kernel_tool
+            .as_ref()
+            .map(|(id, start)| (id, *start))
+            .or_else(|| {
+                let pending = entry.pending.as_ref()?;
+                Some((pending.kernel_call.as_ref()?, pending.requested_at))
+            });
+        if let Some((call, started)) = interrupted {
+            append(
+                &tx,
+                task,
+                "tool.result",
+                json!({
+                    "turnId":entry_turn, "callId":call, "status":"failed",
+                    "durationMs":started.elapsed().as_millis() as u64,
+                    "outputPreview":reason, "truncated":false, "previewTruncated":false
+                }),
+            )?;
         }
         entry.queued.settle(&tx, task, reason)?;
         if engine == kernel::ENGINE_ID {
@@ -1799,6 +2038,12 @@ impl Core {
     ) -> Result<PromptDispatchResult> {
         let _guard = self.workspace_lock()?;
         let current = self.prompt_task(task, text)?;
+        if current.engine == kernel::ENGINE_ID && text.trim_start().starts_with("/skill:") {
+            return Ok(PromptDispatchResult::Denied {
+                rule: "SKILL_USER_ONLY".into(),
+                reason: "请在 Vela 对话中显式调用技能".into(),
+            });
+        }
         let target = format!("mcp:prompt_send:{task}");
         let mut active = self.active()?;
         let mut db = self.db()?;
@@ -2112,6 +2357,7 @@ impl Core {
         ensure!(entry.turn == turn, "完成事件轮次已失效");
         ensure!(entry.pending.is_none(), "审批未结算");
         ensure!(entry.mcp.is_none(), "MCP 尚未结束");
+        self.validate_activated(task, &entry.skills, true)?;
         if let Some(chunk) = entry
             .coalescer
             .as_mut()
@@ -2134,6 +2380,11 @@ impl Core {
             .queued
             .dispatch(self, task, entry.work.as_deref_mut())?
         {
+            entry.skills.clear();
+            entry.skill_disclosed.clear();
+            entry.skill_monitor = false;
+            entry.pending_skill = None;
+            entry.memory_warned = [false; 2];
             entry.turn = next;
             return Ok(Some(entry.turn.clone()));
         }
@@ -2835,6 +3086,94 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 
 fn find_any(names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|name| find_executable(name))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    // issue #105：重启恢复不得把已结算的 NEEDS_YOU（验收失败等
+    // 等用户处理的停点）翻为 READY_FOR_REVIEW，否则 evidence
+    // repair 入口失效；等待批准的 NEEDS_YOU 与 WORKING 仍按中断恢复。
+    #[test]
+    fn reopen_keeps_settled_needs_you_but_recovers_pending_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_path_buf()).unwrap();
+        {
+            let db = core.db().unwrap();
+            db.execute(
+                "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('r1','repo','C:/repo','windows',0)",
+                [],
+            )
+            .unwrap();
+            for (task, state) in [
+                ("verify-failed", "NEEDS_YOU"),
+                ("awaiting-approval", "NEEDS_YOU"),
+                ("working", "WORKING"),
+            ] {
+                db.execute(
+                    "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,branch_name,base_ref,worktree_path,state,unread_attention,created_at,updated_at) VALUES(?1,'r1','vela','worktree','workspaceWrite','mock',?1,'vela/task','origin/main','wt',?2,1,0,0)",
+                    params![task, state],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,'mock',0)",
+                    [task],
+                )
+                .unwrap();
+            }
+        }
+        // 验收失败停点：有失败结果与一条未派出排队追问，无待审审批。
+        core.event(
+            "verify-failed",
+            "verify.result",
+            json!({"runId":"run-1","status":"failed"}),
+        )
+        .unwrap();
+        core.event(
+            "verify-failed",
+            "prompt.queued",
+            json!({"queueId":"q1","text":"稍后处理"}),
+        )
+        .unwrap();
+        // 等待批准停点：有未裁决的审批请求。
+        core.event(
+            "awaiting-approval",
+            "permission.request",
+            json!({"reqId":"req-1","target":"demo.txt"}),
+        )
+        .unwrap();
+        drop(core);
+
+        let reopened = Core::open(home.path().to_path_buf()).unwrap();
+        let failed = reopened.task("verify-failed").unwrap();
+        assert_eq!(failed.state, "NEEDS_YOU", "验收失败停点重启后必须保留");
+        let events = reopened.events("verify-failed", 0).unwrap();
+        assert!(
+            !events.iter().any(|event| event.kind == "message.delta"
+                || event.data["nextState"] == "READY_FOR_REVIEW"),
+            "已结算 NEEDS_YOU 不得发中断消息或翻状态：{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "prompt.cancelled" && event.data["queueId"] == "q1"),
+            "未派出排队追问仍须结算：{events:?}"
+        );
+
+        assert_eq!(
+            reopened.task("awaiting-approval").unwrap().state,
+            "READY_FOR_REVIEW",
+            "等待批准的 NEEDS_YOU 等待方已退出，仍按中断恢复"
+        );
+        let events = reopened.events("awaiting-approval", 0).unwrap();
+        assert!(events.iter().any(|event| {
+            event.kind == "permission.decision"
+                && event.data["reqId"] == "req-1"
+                && event.data["decision"] == "deny"
+        }));
+        assert_eq!(reopened.task("working").unwrap().state, "READY_FOR_REVIEW");
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -87,6 +87,8 @@ pub enum ToolHandler {
     Write,
     /// Vela's own task/event surface (`Turn::vela_tool`).
     Vela,
+    Skill,
+    Memory,
     /// External MCP server call (`Core::mcp_call`).
     Mcp,
 }
@@ -165,7 +167,27 @@ fn task_id_schema() -> Value {
     json!({"type":"string","minLength":1,"description":"Vela 任务 ID"})
 }
 
-static REGISTRY: [ToolEntry; 11] = [
+static REGISTRY: [ToolEntry; 13] = [
+    ToolEntry {
+        name: "skill_read",
+        description: "按名称激活本轮目录中的技能，或通过 path 读取已激活技能的支持文件。",
+        risk: ToolRisk::Read,
+        scope: ToolScope::Vela,
+        handler: ToolHandler::Skill,
+        availability: ToolAvailability::Always,
+        counts_toward_call_limit: true,
+        schema: |_| json!({"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name"],"additionalProperties":false}),
+    },
+    ToolEntry {
+        name: "memory_suggest",
+        description: "提出一条待用户确认的记忆建议，不写入文件。",
+        risk: ToolRisk::Write,
+        scope: ToolScope::Vela,
+        handler: ToolHandler::Memory,
+        availability: ToolAvailability::Always,
+        counts_toward_call_limit: true,
+        schema: |_| json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
+    },
     ToolEntry {
         name: "read_file",
         description: "读取任务工作区内的 UTF-8 文本文件。",
@@ -331,7 +353,19 @@ mod tests {
     /// (name, risk, scope, handler) for every registered tool. This
     /// table is the expectation the registry is checked against; adding
     /// a tool without updating it fails `registry_matches_expected_table`.
-    const EXPECTED: [(&str, ToolRisk, ToolScope, ToolHandler); 11] = [
+    const EXPECTED: [(&str, ToolRisk, ToolScope, ToolHandler); 13] = [
+        (
+            "skill_read",
+            ToolRisk::Read,
+            ToolScope::Vela,
+            ToolHandler::Skill,
+        ),
+        (
+            "memory_suggest",
+            ToolRisk::Write,
+            ToolScope::Vela,
+            ToolHandler::Memory,
+        ),
         (
             "read_file",
             ToolRisk::Read,
@@ -426,12 +460,12 @@ mod tests {
     fn all_six_vela_tools_are_registered_with_expected_marking() {
         let vela: Vec<&ToolEntry> = registry()
             .iter()
-            .filter(|entry| entry.scope == ToolScope::Vela)
+            .filter(|entry| entry.handler == ToolHandler::Vela)
             .collect();
         assert_eq!(vela.len(), 6);
         for entry in vela {
             assert!(entry.name.starts_with("vela_"), "{}", entry.name);
-            assert_eq!(entry.handler, ToolHandler::Vela, "{}", entry.name);
+            assert_eq!(entry.scope, ToolScope::Vela, "{}", entry.name);
             let expected_risk = if entry.name == "vela_create" {
                 ToolRisk::Write
             } else {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvents, emptyTranscript, parseDiff } from './transcript';
+import { applyEvents, applyMemoryCandidate, emptyTranscript, parseDiff } from './transcript';
 import type { Event } from './types';
 
 function event(seq: number, kind: string, data: Record<string, unknown> = {}): Event {
@@ -173,6 +173,165 @@ describe('applyEvents', () => {
       { kind: 'pending', id: 'q1', label: '已排队 · 稍后继续' },
       { kind: 'user', text: '本轮插话 · 先看这里' },
     ]);
+  });
+});
+
+describe('skills and memory projection', () => {
+  const activation = {
+    turnId: 'turn-1',
+    name: 'review',
+    digest: 'abc',
+    version: '1.2.0',
+    source: 'local',
+    trigger: 'explicit',
+  };
+
+  it('projects warnings, activations and candidates in event order', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'memory.warning', {
+        turnId: 'turn-1',
+        location: 'projects/r1/memory/INDEX.md',
+        bytes: 16385,
+      }),
+      event(2, 'skill.activated', activation),
+      event(3, 'memory.suggested', { turnId: 'turn-1' }),
+      event(4, 'message.delta', { role: 'agent', chunk: '完成' }),
+      event(5, 'skill.activated', { ...activation, turnId: 'turn-2', trigger: 'implicit' }),
+    ]);
+    expect(state.rows).toEqual([
+      {
+        kind: 'system',
+        text: 'projects/r1/memory/INDEX.md · 记忆超过 16 KiB，请在文件中整理后重新加载',
+      },
+      {
+        kind: 'skill',
+        activation: 2,
+        turnId: 'turn-1',
+        name: 'review',
+        digest: 'abc',
+        version: '1.2.0',
+        source: 'local',
+        trigger: 'explicit',
+        feedback: null,
+      },
+      { kind: 'memory', turnId: 'turn-1', text: null },
+      { kind: 'agent', text: '完成' },
+      {
+        kind: 'skill',
+        activation: 5,
+        turnId: 'turn-2',
+        name: 'review',
+        digest: 'abc',
+        version: '1.2.0',
+        source: 'local',
+        trigger: 'implicit',
+        feedback: null,
+      },
+    ]);
+  });
+
+  it('deduplicates repeated events and keeps the first feedback', () => {
+    const first = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'skill.activated', activation),
+      event(2, 'memory.suggested', { turnId: 'turn-1' }),
+      event(3, 'memory.warning', { turnId: 'turn-1', location: 'memory/INDEX.md', bytes: 16385 }),
+      event(4, 'memory.warning', { turnId: 'turn-1', location: 'memory/INDEX.md', bytes: 16385 }),
+      event(5, 'memory.suggested', { turnId: 'turn-1' }),
+    ]);
+    expect(first.rows.map((row) => row.kind)).toEqual(['skill', 'memory', 'system']);
+    const replay = applyEvents(first, 't1', [
+      event(1, 'skill.activated', activation),
+      event(2, 'memory.suggested', { turnId: 'turn-1' }),
+      event(5, 'memory.suggested', { turnId: 'turn-1' }),
+    ]);
+    expect(replay.rows).toEqual(first.rows);
+    const rated = applyEvents(first, 't1', [
+      event(6, 'skill.feedback', { activation: 1, useful: true }),
+      event(7, 'skill.feedback', { activation: 1, useful: false }),
+    ]);
+    expect(rated.rows.find((row) => row.kind === 'skill')).toMatchObject({ feedback: 'useful' });
+    expect(
+      applyEvents(rated, 't1', [event(6, 'skill.feedback', { activation: 1, useful: false })]).rows,
+    ).toEqual(rated.rows);
+    const nextTurn = applyEvents(rated, 't1', [
+      event(8, 'memory.warning', { turnId: 'turn-2', location: 'memory/INDEX.md', bytes: 16385 }),
+    ]);
+    expect(nextTurn.rows.filter((row) => row.kind === 'system')).toHaveLength(2);
+  });
+
+  it('loads and expires memory candidates by turn', () => {
+    const pending = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'memory.suggested', { turnId: 'turn-1' }),
+      event(2, 'memory.suggested', { turnId: 'turn-2' }),
+    ]);
+    const loaded = applyMemoryCandidate(pending, 't1', 'turn-1', '偏好：先跑单测');
+    expect(loaded.rows).toEqual([
+      { kind: 'memory', turnId: 'turn-1', text: '偏好：先跑单测' },
+      { kind: 'memory', turnId: 'turn-2', text: null },
+    ]);
+    expect(applyMemoryCandidate(loaded, 't1', 'turn-1', '偏好：先跑单测')).toBe(loaded);
+    expect(applyMemoryCandidate(loaded, 't2', 'turn-1', '别的任务')).toBe(loaded);
+    expect(applyMemoryCandidate(loaded, 't1', 'turn-1', null).rows).toEqual([
+      { kind: 'memory', turnId: 'turn-2', text: null },
+    ]);
+    expect(applyMemoryCandidate(loaded, 't1', 'turn-1', '   ').rows).toEqual([
+      { kind: 'memory', turnId: 'turn-2', text: null },
+    ]);
+    const ignored = applyEvents(loaded, 't1', [
+      event(3, 'memory.resolved', { turnId: 'turn-1', saved: false }),
+    ]);
+    expect(ignored.rows).toEqual([
+      { kind: 'memory', turnId: 'turn-2', text: null },
+      { kind: 'system', text: '已忽略记忆建议' },
+    ]);
+    const saved = applyEvents(loaded, 't1', [
+      event(3, 'memory.resolved', { turnId: 'turn-2', saved: true }),
+    ]);
+    expect(saved.rows).toEqual([
+      { kind: 'memory', turnId: 'turn-1', text: '偏好：先跑单测' },
+      { kind: 'system', text: '已保存记忆建议' },
+    ]);
+    const closed = applyEvents(loaded, 't1', [event(3, 'memory.switch', { enabled: false })]);
+    expect(closed.rows).toEqual([]);
+  });
+
+  it('shows skill invalidation interrupts with the skill reason', () => {
+    const reason = '技能 review 已失效：授权清单内的文件已变化，请重新信任';
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'kernel.interrupt', { turnId: 'turn-1', kind: 'skill_invalidated', reason }),
+      event(2, 'message.delta', { role: 'system', chunk: `${reason}。`, turnId: 'turn-2' }),
+    ]);
+    expect(state.rows).toEqual([{ kind: 'system', text: reason }]);
+  });
+
+  it('applies feedback only to the matching task activation', () => {
+    const t1 = applyEvents(emptyTranscript(), 't1', [event(10, 'skill.activated', activation)]);
+    const foreign = applyEvents(t1, 't1', [
+      { seq: 11, task: 't2', kind: 'skill.feedback', data: { activation: 10, useful: true } },
+    ]);
+    expect(foreign.rows.find((row) => row.kind === 'skill')).toMatchObject({ feedback: null });
+    const unknown = applyEvents(t1, 't1', [
+      event(12, 'skill.feedback', { activation: 99, useful: true }),
+    ]);
+    expect(unknown.rows.find((row) => row.kind === 'skill')).toMatchObject({ feedback: null });
+    const t2 = applyEvents(emptyTranscript(), 't2', [
+      {
+        seq: 10,
+        task: 't2',
+        kind: 'skill.activated',
+        data: { ...activation, name: 'other', trigger: 'implicit' },
+      },
+    ]);
+    expect(t2.rows.find((row) => row.kind === 'skill')).toMatchObject({
+      name: 'other',
+      feedback: null,
+    });
+    const otherTaskFeedback = applyEvents(t1, 't1', [
+      { seq: 13, task: 't2', kind: 'skill.feedback', data: { activation: 10, useful: true } },
+    ]);
+    expect(otherTaskFeedback.rows.find((row) => row.kind === 'skill')).toMatchObject({
+      feedback: null,
+    });
   });
 });
 

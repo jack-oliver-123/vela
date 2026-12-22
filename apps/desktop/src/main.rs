@@ -16,7 +16,8 @@ use tauri::{
 };
 use vela_core::{
     bridge::Endpoint, workspace::CommitPreview, Core, Engine, Event, EvidenceEntry, McpServer,
-    McpTemplate, Repository, Task,
+    McpTemplate, MemorySave, MemoryStatus, Repository, SkillInstallPreview, SkillPreview,
+    SkillStatus, Task,
 };
 
 /// 当前环境的名字、endpoint 与代次必须作为一个整体捕获/替换：
@@ -540,6 +541,15 @@ async fn vela_today(app: AppHandle) -> std::result::Result<String, String> {
 }
 
 #[tauri::command]
+async fn vela_memory_status(
+    app: AppHandle,
+    task: String,
+    project: bool,
+) -> std::result::Result<MemoryStatus, String> {
+    run(&app, move |endpoint| endpoint.memory_status(&task, project)).await
+}
+
+#[tauri::command]
 async fn vela_memory(
     app: AppHandle,
     task: String,
@@ -574,6 +584,113 @@ async fn vela_save_memory(
         endpoint.save_memory(&task, project, &expected, &content)
     })
     .await
+}
+
+#[tauri::command]
+async fn vela_memory_candidate(
+    app: AppHandle,
+    task: String,
+    turn: String,
+) -> std::result::Result<Option<String>, String> {
+    run(&app, move |endpoint| {
+        endpoint.memory_candidate(&task, &turn)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_resolve_memory_candidate(
+    app: AppHandle,
+    task: String,
+    turn: String,
+    save: Option<MemorySave>,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.resolve_memory_candidate(&task, &turn, save)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_skills(
+    app: AppHandle,
+    task: Option<String>,
+) -> std::result::Result<Vec<SkillStatus>, String> {
+    run(&app, move |endpoint| endpoint.skills(task.as_deref())).await
+}
+
+#[tauri::command]
+async fn vela_preview_skill(
+    app: AppHandle,
+    name: String,
+) -> std::result::Result<SkillPreview, String> {
+    run(&app, move |endpoint| endpoint.preview_skill(&name)).await
+}
+
+#[tauri::command]
+async fn vela_set_skill_enabled(
+    app: AppHandle,
+    task: Option<String>,
+    name: String,
+    enabled: Option<bool>,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.set_skill_enabled(task.as_deref(), &name, enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_trust_skill(
+    app: AppHandle,
+    task: String,
+    name: String,
+    digest: Option<String>,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.trust_skill(&task, &name, digest.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_generate_skill(app: AppHandle) -> std::result::Result<(), String> {
+    run(&app, |endpoint| endpoint.generate_skill()).await
+}
+
+#[tauri::command]
+async fn vela_skill_feedback(
+    app: AppHandle,
+    task: String,
+    activation: i64,
+    useful: bool,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.skill_feedback(&task, activation, useful)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_preview_skill_install(
+    app: AppHandle,
+    task: String,
+    name: String,
+    target: String,
+) -> std::result::Result<SkillInstallPreview, String> {
+    run(&app, move |endpoint| {
+        endpoint.preview_skill_install(&task, &name, &target)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_install_skill(
+    app: AppHandle,
+    task: String,
+    preview: SkillInstallPreview,
+) -> std::result::Result<String, String> {
+    run(&app, move |endpoint| endpoint.install_skill(&task, preview)).await
 }
 
 #[tauri::command]
@@ -996,10 +1113,21 @@ fn main() {
             vela_integration_preflight,
             vela_review_action,
             vela_today,
+            vela_memory_status,
             vela_memory,
             vela_memory_enabled,
             vela_set_memory,
             vela_save_memory,
+            vela_memory_candidate,
+            vela_resolve_memory_candidate,
+            vela_skills,
+            vela_preview_skill,
+            vela_set_skill_enabled,
+            vela_trust_skill,
+            vela_generate_skill,
+            vela_skill_feedback,
+            vela_preview_skill_install,
+            vela_install_skill,
             vela_add_engine,
             vela_probe_engine,
             vela_remove_engine,

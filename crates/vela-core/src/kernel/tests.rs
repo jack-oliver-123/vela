@@ -132,6 +132,8 @@ fn grants(core: &Core) -> Result<i64> {
 fn catalog_exposes_only_workspace_and_task_tools() -> Result<()> {
     let tools = tools();
     let expected = [
+        "skill_read",
+        "memory_suggest",
         "read_file",
         "glob",
         "grep",
@@ -1096,10 +1098,16 @@ fn fixture_task(core: &Core, repo_id: &str, title: &str) -> Result<String> {
 
 fn fixture_model_env() -> EnvGuard {
     let mut env = EnvGuard(Vec::new());
-    let command = crate::workspace::desktop()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let desktop = crate::workspace::desktop().unwrap();
+    let fixture = desktop
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(format!("vela-test-model{}", std::env::consts::EXE_SUFFIX));
+    let command = if fixture.is_file() {
+        fixture.to_string_lossy().into_owned()
+    } else {
+        desktop.to_string_lossy().into_owned()
+    };
     env.set(MODEL_COMMAND_ENV, Some(&command));
     env.set(MODEL_ARGS_ENV, Some(r#"["--model-fixture","中文 参数"]"#));
     env
@@ -1596,6 +1604,488 @@ fn ten_vela_create_calls_in_one_turn_are_not_capped() -> Result<()> {
         assert!(call.seq < event.seq && event.seq < result.seq);
     }
     assert_eq!(ids.len(), 10);
+    Ok(())
+}
+
+fn v1011_requests(path: &Path) -> Result<Vec<Vec<Message>>> {
+    let text = fs::read_to_string(path)?;
+    text.lines()
+        .map(|line| serde_json::from_str(line).map_err(anyhow::Error::from))
+        .collect()
+}
+
+fn v1011_capture(env: &mut EnvGuard, path: &Path) -> Result<()> {
+    env.set(
+        "VELA_KERNEL_FIXTURE_CAPTURE",
+        Some(path.to_str().context("捕获路径不是 UTF-8")?),
+    );
+    Ok(())
+}
+
+fn v1011_memory_fixture(core: &Core, task: &str) -> Result<()> {
+    core.set_memory(task, true)?;
+    core.save_memory(task, false, "", "编译调优\n邮件偏好\n")?;
+    core.save_memory(task, true, "", "编译用 cargo\n发布用 xtask\n")?;
+    Ok(())
+}
+
+fn v1011_skill_fixture(home: &Path, core: &Core, task: &str, extra: &str) -> Result<String> {
+    let root = home.join("skills/review");
+    fs::create_dir_all(root.join("references"))?;
+    fs::write(
+        root.join("SKILL.md"),
+        format!(
+            "---\nname: review\ndescription: 审查改动\nversion: \"1.0\"\nsource: team\n{extra}---\nBODY_ONLY\n"
+        ),
+    )?;
+    fs::write(root.join("references/check.md"), "REF_ONLY\n")?;
+    core.refresh_skills()?;
+    let preview = core.preview_skill("review")?;
+    core.trust_skill(task, "review", Some(&preview.digest))?;
+    Ok(preview.digest)
+}
+
+fn v1011_permission(core: &Core, task: &str, cursor: i64) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(event) = core
+            .events(task, cursor)?
+            .into_iter()
+            .find(|event| event.kind == "permission.request")
+        {
+            return Ok(event.data);
+        }
+        assert!(Instant::now() < deadline, "审批请求未出现");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn v1011_memory_is_scoped_to_the_current_prompt_without_polluting_history() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "记忆检索")?;
+    v1011_memory_fixture(&core, &task)?;
+
+    for prompt in ["编译", "邮件", "量子计算"] {
+        core.prompt(&task, prompt)?;
+        wait_task(&core, &task);
+    }
+    core.set_memory(&task, false)?;
+    core.prompt(&task, "编译")?;
+    wait_task(&core, &task);
+
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(requests.len(), 4);
+    let project = format!("projects/{repo_id}/memory/INDEX.md:1 编译用 cargo");
+    let personal = "memory/INDEX.md:2 邮件偏好";
+    assert!(requests[0].last().unwrap().content.contains(&project));
+    assert!(!requests[0].last().unwrap().content.contains("编译调优"));
+    assert!(!requests[0].last().unwrap().content.contains("发布用 xtask"));
+    assert!(requests[1].last().unwrap().content.contains(personal));
+    assert!(!requests[1].last().unwrap().content.contains("编译用 cargo"));
+    assert!(!requests[2]
+        .last()
+        .unwrap()
+        .content
+        .contains("记忆（仅参考）"));
+    assert!(!requests[3]
+        .last()
+        .unwrap()
+        .content
+        .contains("记忆（仅参考）"));
+    assert_eq!(
+        serde_json::to_vec(&requests[0][..3])?,
+        serde_json::to_vec(&requests[1][..3])?
+    );
+    let chunks: Vec<_> = core
+        .events(&task, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "message.delta" && event.data["role"] == "user")
+        .map(|event| event.data["chunk"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(chunks, ["编译", "邮件", "量子计算", "编译"]);
+    Ok(())
+}
+
+#[test]
+fn v1011_summary_excludes_memory_skills_and_candidate_context() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "摘要隔离")?;
+    v1011_memory_fixture(&core, &task)?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    core.prompt(&task, "历史决策")?;
+    wait_task(&core, &task);
+
+    let (window, _) =
+        mock_turn_padding(&core, repo.path(), &repo_id, &task, "编译 摘要隔离", "继续")?;
+    env.set(MODEL_CONTEXT_TOKENS_ENV, Some(&window.to_string()));
+    core.prompt(&task, "编译 摘要隔离")?;
+    wait_task(&core, &task);
+
+    let compacted = core
+        .events(&task, 0)?
+        .into_iter()
+        .find(|event| event.kind == "kernel.compacted")
+        .context("缺少主动压缩事件")?;
+    assert_eq!(compacted.data["mode"], "summary");
+    let requests = v1011_requests(&capture)?;
+    let summary = requests
+        .iter()
+        .find(|messages| {
+            messages
+                .last()
+                .is_some_and(|last| last.content.contains("结构化交接摘要"))
+        })
+        .context("缺少摘要请求")?;
+    let payload = serde_json::to_string(summary)?;
+    for marker in ["编译用 cargo", "BODY_ONLY", "[可用技能]", "[记忆建议]"] {
+        assert!(!payload.contains(marker), "摘要泄漏 {marker}");
+    }
+    assert!(summary
+        .iter()
+        .any(|message| { message.role == "user" && message.content == "编译 摘要隔离" }));
+    Ok(())
+}
+
+#[test]
+fn v1011_skill_explicit_body_and_implicit_tool_disclosure_are_separate() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "技能披露")?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+
+    core.prompt(&task, "/skill:review 审查改动")?;
+    wait_task(&core, &task);
+    let explicit = core
+        .events(&task, 0)?
+        .into_iter()
+        .find(|event| event.kind == "skill.activated")
+        .context("缺少显式激活事件")?;
+    assert_eq!(explicit.data["trigger"], "explicit");
+    let requests = v1011_requests(&capture)?;
+    assert!(requests[0].last().unwrap().content.contains("BODY_ONLY"));
+
+    let cursor = core.events(&task, 0)?.last().unwrap().seq;
+    core.prompt(&task, "v1011_隐式技能")?;
+    wait_task(&core, &task);
+    let requests = v1011_requests(&capture)?;
+    assert!(requests[1].last().unwrap().content.contains("[可用技能]"));
+    assert!(!requests[1].last().unwrap().content.contains("BODY_ONLY"));
+    assert!(requests[2].last().unwrap().content.contains("BODY_ONLY"));
+    let events = core.events(&task, cursor)?;
+    let implicit = events
+        .iter()
+        .find(|event| event.kind == "skill.activated")
+        .context("缺少隐式激活事件")?;
+    assert_eq!(implicit.data["trigger"], "implicit");
+    let call = events
+        .iter()
+        .find(|event| event.kind == "tool.call" && event.data["name"] == "skill_read")
+        .context("缺少技能工具调用")?;
+    assert_eq!(call.data["argsPreview"], "review");
+    let result = events
+        .iter()
+        .find(|event| event.kind == "tool.result" && event.data["callId"] == call.data["callId"])
+        .context("缺少技能工具结果")?;
+    assert!(!result.data["outputPreview"]
+        .to_string()
+        .contains("BODY_ONLY"));
+    assert!(!serde_json::to_string(&events)?.contains("BODY_ONLY"));
+    Ok(())
+}
+
+#[test]
+fn v1011_skill_resource_is_loaded_only_after_explicit_path_request() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "技能资源")?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    core.prompt(&task, "v1011_隐式资源")?;
+    wait_task(&core, &task);
+
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].last().unwrap().content.contains("REF_ONLY"));
+    assert!(!requests[1].last().unwrap().content.contains("REF_ONLY"));
+    assert!(requests[2].last().unwrap().content.contains("REF_ONLY"));
+    assert!(!serde_json::to_string(&core.events(&task, 0)?)?.contains("REF_ONLY"));
+    Ok(())
+}
+
+#[test]
+fn v1011_disable_model_invocation_blocks_implicit_but_not_explicit() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "仅显式技能")?;
+    v1011_skill_fixture(
+        home.path(),
+        &core,
+        &task,
+        "disable-model-invocation: true\n",
+    )?;
+
+    core.prompt(&task, "v1011_隐式技能")?;
+    wait_task(&core, &task);
+    let events = core.events(&task, 0)?;
+    assert!(events.iter().any(|event| event.kind == "tool.result"
+        && event.data["outputPreview"]
+            .as_str()
+            .is_some_and(|text| text.contains("仅支持显式调用"))));
+    assert!(!events.iter().any(|event| event.kind == "skill.activated"));
+
+    core.prompt(&task, "/skill:review 显式仍可用")?;
+    wait_task(&core, &task);
+    assert!(core
+        .events(&task, 0)?
+        .iter()
+        .any(|event| event.kind == "skill.activated" && event.data["trigger"] == "explicit"));
+    Ok(())
+}
+
+#[test]
+fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "技能门禁")?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    let policy = core.set_policy("kernel:skill_read:*", "Deny", "禁止技能正文")?;
+
+    core.prompt(&task, "v1011_隐式技能")?;
+    wait_task(&core, &task);
+    let denied = core.events(&task, 0)?;
+    assert!(denied.iter().any(|event| {
+        event.kind == "tool.result"
+            && event.data["outputPreview"]
+                .as_str()
+                .is_some_and(|text| text.contains("审批拒绝"))
+    }));
+    assert!(!denied.iter().any(|event| event.kind == "skill.activated"));
+    core.remove_policy(&policy)?;
+
+    let cursor = core.events(&task, 0)?.last().unwrap().seq;
+    core.prompt(&task, "v1011_八次技能")?;
+    wait_task(&core, &task);
+    let events = core.events(&task, cursor)?;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "tool.call" && event.data["name"] == "skill_read")
+            .count(),
+        8
+    );
+    assert!(events.iter().any(|event| {
+        event.kind == "message.delta"
+            && event.data["chunk"]
+                .as_str()
+                .is_some_and(|text| text.contains("达到单轮工具调用上限"))
+    }));
+    Ok(())
+}
+
+#[test]
+fn v1011_skill_revocation_interrupts_a_pending_approval_once() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let _env = fixture_model_env();
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "审批撤信")?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    core.set_policy("kernel:skill_read:*", "Ask", "先确认技能读取")?;
+    core.prompt(&task, "v1011_隐式技能")?;
+    let permission = v1011_permission(&core, &task, 0)?;
+    let request = permission["reqId"].as_str().unwrap().to_owned();
+
+    core.trust_skill(&task, "review", None)?;
+    wait_task(&core, &task);
+    assert!(core.decide(&request, "allow_once").is_err());
+    let events = core.events(&task, 0)?;
+    assert!(events.iter().any(|event| {
+        event.kind == "kernel.interrupt" && event.data["kind"] == "skill_invalidated"
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|event| event.kind == "skill.activated"));
+    assert!(!serde_json::to_string(&events)?.contains("BODY_ONLY"));
+    Ok(())
+}
+
+#[test]
+fn v1011_memory_suggestion_stays_pending_until_the_user_confirms() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "记忆建议")?;
+    v1011_memory_fixture(&core, &task)?;
+
+    core.prompt(&task, "v1011_建议记忆")?;
+    wait_task(&core, &task);
+    let first_turn = core.events(&task, 0)?.last().unwrap().seq;
+    assert_eq!(core.memory_candidate(&task, "missing")?, None);
+    let turn = core
+        .events(&task, 0)?
+        .into_iter()
+        .find(|event| event.kind == "memory.suggested")
+        .context("缺少候选事件")?
+        .data["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        core.memory_candidate(&task, &turn)?,
+        Some("建议条目".into())
+    );
+    let first_events = core.events(&task, 0)?;
+    assert!(!serde_json::to_string(&first_events)?.contains("建议条目"));
+    core.resolve_memory_candidate(
+        &task,
+        &turn,
+        Some(crate::MemorySave {
+            project: true,
+            expected: "编译用 cargo\n发布用 xtask\n".into(),
+            text: "用户确认的条目\n".into(),
+        }),
+    )?;
+    let saved = fs::read_to_string(
+        home.path()
+            .join(format!("projects/{repo_id}/memory/INDEX.md")),
+    )?;
+    assert_eq!(saved, "编译用 cargo\n发布用 xtask\n用户确认的条目\n");
+    assert!(core.resolve_memory_candidate(&task, &turn, None).is_err());
+    assert!(core
+        .events(&task, first_turn)?
+        .iter()
+        .any(|event| event.kind == "memory.resolved" && event.data["saved"] == true));
+
+    core.prompt(&task, "v1011_建议记忆")?;
+    wait_task(&core, &task);
+    let second = core
+        .events(&task, first_turn)?
+        .into_iter()
+        .find(|event| event.kind == "memory.suggested")
+        .context("第二条候选未出现")?
+        .data["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.resolve_memory_candidate(&task, &second, None)?;
+    assert_eq!(core.memory_candidate(&task, &second)?, None);
+    Ok(())
+}
+
+#[test]
+fn v1011_disabling_memory_rebuilds_the_next_model_request() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "中途关闭")?;
+    v1011_memory_fixture(&core, &task)?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    core.set_policy("kernel:skill_read:*", "Ask", "先确认技能读取")?;
+    core.prompt(&task, "编译 v1011_隐式技能")?;
+    let permission = v1011_permission(&core, &task, 0)?;
+    core.set_memory(&task, false)?;
+    core.decide(permission["reqId"].as_str().unwrap(), "allow_once")?;
+    wait_task(&core, &task);
+
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].last().unwrap().content.contains("编译用 cargo"));
+    assert!(requests[0].last().unwrap().content.contains("[记忆建议]"));
+    assert!(!requests[1].last().unwrap().content.contains("编译用 cargo"));
+    assert!(!requests[1].last().unwrap().content.contains("[记忆建议]"));
+    Ok(())
+}
+
+#[test]
+fn v1011_explicit_skill_errors_are_specific_without_local_fallback() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let task = fixture_task(&core, &repo_id, "技能错误")?;
+    {
+        let _env = fixture_model_env();
+        for (prompt, expected) in [
+            ("/skill:bad--name 审查", "技能名称无效"),
+            ("/skill:missing 审查", "技能不存在"),
+        ] {
+            core.prompt(&task, prompt)?;
+            wait_task(&core, &task);
+            let events = core.events(&task, 0)?;
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == "message.delta"
+                        && event.data["role"] == "system"
+                        && event.data["chunk"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(expected))
+                }),
+                "{prompt}: {events:?}"
+            );
+        }
+    }
+    core.prompt(&task, "/skill:review 审查")?;
+    wait_task(&core, &task);
+    assert!(core.events(&task, 0)?.iter().any(|event| {
+        event.kind == "message.delta"
+            && event.data["role"] == "system"
+            && event.data["chunk"]
+                .as_str()
+                .is_some_and(|text| text.contains("未配置模型"))
+    }));
     Ok(())
 }
 
