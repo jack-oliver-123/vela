@@ -372,6 +372,20 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
         bail!("release.yml smoke must not depend on a native-preview tag name");
     }
 
+    // The packaged vela-wsl is a Linux ELF that the Windows job cannot
+    // execute, so the Linux job must actually run it and compare its
+    // --version output; a bare `test -f` on Windows let a wrong-arch or
+    // stale core ship unnoticed.
+    if !lines
+        .iter()
+        .any(|line| line.contains("vela-wsl --version") || line.contains("vela-wsl\" --version"))
+    {
+        bail!(
+            "release.yml linux-core job must execute vela-wsl --version and compare \
+             it with the workspace version"
+        );
+    }
+
     // The preflight must verify all three version declarations agree;
     // reading only Cargo.toml let a missed Tauri/web bump ship silently.
     if !lines.iter().any(|line| line.contains("check-versions")) {
@@ -746,6 +760,168 @@ fn publish_portable_pointer(
     Ok(())
 }
 
+/// Validate the Linux core that is about to be packaged. Checking only the
+/// 4-byte ELF magic let arm64/32-bit/object/truncated files and stale
+/// `target/wsl/vela-wsl` copies from an older release into the portable
+/// package. Parse the ELF header and program headers instead: the file must
+/// be a complete 64-bit little-endian x86_64 executable (EXEC or PIE/DYN,
+/// never a relocatable .o), every file-backed segment must lie inside the
+/// file, a PT_INTERP interpreter (when present; static builds have none)
+/// must be a NUL-terminated absolute path, and the binary must carry the
+/// `vela-wsl <version>` stamp printed by `vela-wsl --version` for exactly
+/// the workspace version being packaged.
+fn validate_wsl_elf(bytes: &[u8], expected_version: &str) -> Result<()> {
+    const ELF_HEADER_LEN: usize = 64;
+    const PROGRAM_HEADER_LEN: usize = 56;
+    if bytes.len() < ELF_HEADER_LEN {
+        bail!(
+            "vela-wsl is truncated: {} bytes, smaller than a 64-bit ELF header",
+            bytes.len()
+        );
+    }
+    if bytes[..4] != [0x7f, b'E', b'L', b'F'] {
+        bail!("vela-wsl is not an ELF file (bad magic)");
+    }
+    if bytes[4] != 2 {
+        bail!("vela-wsl is not a 64-bit ELF (EI_CLASS={})", bytes[4]);
+    }
+    if bytes[5] != 1 {
+        bail!(
+            "vela-wsl is not a little-endian ELF (EI_DATA={}); x86_64 requires little-endian",
+            bytes[5]
+        );
+    }
+    if bytes[6] != 1 {
+        bail!("vela-wsl has unsupported EI_VERSION={}", bytes[6]);
+    }
+    if !matches!(bytes[7], 0 | 3) {
+        bail!(
+            "vela-wsl has unsupported EI_OSABI={} (expected System V or GNU/Linux)",
+            bytes[7]
+        );
+    }
+    let u16_at = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+    let u32_at = |offset: usize| {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    };
+    let u64_at = |offset: usize| {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[offset..offset + 8]);
+        u64::from_le_bytes(raw)
+    };
+    let e_type = u16_at(16);
+    if !matches!(e_type, 2 | 3) {
+        bail!(
+            "vela-wsl e_type={e_type} is not an executable (expected EXEC=2 or DYN=3; \
+             relocatable objects must not be packaged)"
+        );
+    }
+    let e_machine = u16_at(18);
+    if e_machine != 62 {
+        bail!("vela-wsl e_machine={e_machine} is not x86_64 (62)");
+    }
+    if u32_at(20) != 1 {
+        bail!("vela-wsl e_version={} is not 1", u32_at(20));
+    }
+    if u64_at(24) == 0 {
+        bail!("vela-wsl has a zero ELF entry point");
+    }
+    if usize::from(u16_at(52)) != ELF_HEADER_LEN {
+        bail!("vela-wsl e_ehsize={} is not 64", u16_at(52));
+    }
+    if usize::from(u16_at(54)) != PROGRAM_HEADER_LEN {
+        bail!("vela-wsl e_phentsize={} is not 56", u16_at(54));
+    }
+    let phnum = usize::from(u16_at(56));
+    if phnum == 0 || phnum == 0xffff {
+        bail!("vela-wsl has an unsupported program header count ({phnum})");
+    }
+    let phoff = usize::try_from(u64_at(32)).context("vela-wsl e_phoff overflows usize")?;
+    let table_end = phnum
+        .checked_mul(PROGRAM_HEADER_LEN)
+        .and_then(|len| phoff.checked_add(len))
+        .context("vela-wsl program header table overflows")?;
+    if phoff < ELF_HEADER_LEN || table_end > bytes.len() {
+        bail!(
+            "vela-wsl is truncated: program header table [{phoff}, {table_end}) \
+             exceeds file size {}",
+            bytes.len()
+        );
+    }
+    let mut has_executable_load = false;
+    for index in 0..phnum {
+        let header = &bytes[phoff + index * PROGRAM_HEADER_LEN..][..PROGRAM_HEADER_LEN];
+        let p_type = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let p_flags = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let field = |offset: usize| {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&header[offset..offset + 8]);
+            u64::from_le_bytes(raw)
+        };
+        let p_offset = field(8);
+        let p_filesz = field(32);
+        if p_type != 0 && p_filesz > 0 {
+            let end = p_offset
+                .checked_add(p_filesz)
+                .context("vela-wsl segment range overflows")?;
+            if end > bytes.len() as u64 {
+                bail!(
+                    "vela-wsl is truncated: segment type {p_type} spans \
+                     [{p_offset}, {end}) but the file is {} bytes",
+                    bytes.len()
+                );
+            }
+        }
+        match p_type {
+            // PT_LOAD with PF_X: there must be real executable code.
+            1 if p_flags & 1 != 0 && p_filesz > 0 => has_executable_load = true,
+            // PT_INTERP: a dynamic binary must name a usable interpreter.
+            // Static binaries legitimately have no PT_INTERP at all.
+            3 => {
+                let start = usize::try_from(p_offset).context("PT_INTERP offset overflows")?;
+                let len = usize::try_from(p_filesz).context("PT_INTERP size overflows")?;
+                let interp = &bytes[start..start + len];
+                if len < 2 || interp[len - 1] != 0 || interp[..len - 1].contains(&0) {
+                    bail!("vela-wsl PT_INTERP is not a single NUL-terminated string");
+                }
+                if interp[0] != b'/' {
+                    bail!(
+                        "vela-wsl PT_INTERP {:?} is not an absolute interpreter path",
+                        String::from_utf8_lossy(&interp[..len - 1])
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_executable_load {
+        bail!("vela-wsl has no executable PT_LOAD segment");
+    }
+    // Freshness: the exact `--version` line for the version being packaged
+    // must be embedded, with a boundary after it so that e.g. a 0.1.10101
+    // binary cannot satisfy a 0.1.1010 package by prefix match.
+    let stamp = format!("vela-wsl {expected_version}");
+    let stamped = bytes.windows(stamp.len()).enumerate().any(|(at, window)| {
+        window == stamp.as_bytes()
+            && bytes.get(at + stamp.len()).is_none_or(|next| {
+                !next.is_ascii_alphanumeric() && !matches!(*next, b'.' | b'-' | b'+')
+            })
+    });
+    if !stamped {
+        bail!(
+            "vela-wsl does not carry the version stamp {stamp:?}; it is stale or \
+             built from another release - rebuild it in WSL2 and copy it to \
+             target/wsl/vela-wsl"
+        );
+    }
+    Ok(())
+}
+
 fn build_portable(args: Vec<String>) -> Result<()> {
     let root = workspace_root()?;
     let version = workspace_version()?;
@@ -787,9 +963,8 @@ fn build_portable(args: Vec<String>) -> Result<()> {
             "Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl, or pass --win-only",
         )?;
         let bytes = fs::read(wsl_path)?;
-        if bytes.get(..4) != Some(&[0x7f, b'E', b'L', b'F']) {
-            bail!("{} is not a Linux ELF executable", wsl_path.display());
-        }
+        validate_wsl_elf(&bytes, &version)
+            .with_context(|| format!("{} is not a usable Linux core", wsl_path.display()))?;
     }
     if !label.starts_with(&format!("{version}-")) && label != version {
         bail!("Version label does not match Cargo.toml version {version}");
@@ -1012,7 +1187,7 @@ mod tests {
         assert_eq!(slugify("`Code` 标题"), "code-标题");
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -1143,6 +1318,140 @@ mod tests {
             "{\"version\": \"0.1.1010\"}",
         )
         .is_err());
+    }
+
+    /// Minimal synthetic ELF64: header + PT_LOAD(R+X) + optional PT_INTERP,
+    /// followed by the interpreter string and the version stamp.
+    fn fake_wsl_elf(e_type: u16, stamp: &str, interp: Option<&str>) -> Vec<u8> {
+        let phnum: u16 = if interp.is_some() { 2 } else { 1 };
+        let interp_at = 64 + usize::from(phnum) * 56;
+        let interp_bytes: Vec<u8> = interp
+            .map(|path| {
+                let mut raw = path.as_bytes().to_vec();
+                raw.push(0);
+                raw
+            })
+            .unwrap_or_default();
+        let stamp_at = interp_at + interp_bytes.len();
+        let total = stamp_at + stamp.len() + 1;
+        let mut bytes = vec![0u8; total];
+        bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2; // EI_CLASS = 64-bit
+        bytes[5] = 1; // EI_DATA = little-endian
+        bytes[6] = 1; // EI_VERSION
+        bytes[16..18].copy_from_slice(&e_type.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // entry
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&phnum.to_le_bytes());
+        let phdr =
+            |bytes: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, filesz: u64| {
+                let at = 64 + index * 56;
+                bytes[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+                bytes[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+                bytes[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+                bytes[at + 40..at + 48].copy_from_slice(&filesz.to_le_bytes());
+            };
+        phdr(&mut bytes, 0, 1, 5, 0, total as u64); // PT_LOAD R+X over whole file
+        if interp.is_some() {
+            phdr(
+                &mut bytes,
+                1,
+                3,
+                4,
+                interp_at as u64,
+                interp_bytes.len() as u64,
+            );
+            bytes[interp_at..stamp_at].copy_from_slice(&interp_bytes);
+        }
+        bytes[stamp_at..stamp_at + stamp.len()].copy_from_slice(stamp.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn wsl_elf_check_accepts_dynamic_and_static_x86_64() {
+        let dynamic = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&dynamic, "0.1.1010").is_ok());
+        let exec = fake_wsl_elf(2, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&exec, "0.1.1010").is_ok());
+        let static_elf = fake_wsl_elf(2, "vela-wsl 0.1.1010", None);
+        assert!(validate_wsl_elf(&static_elf, "0.1.1010").is_ok());
+    }
+
+    #[test]
+    fn wsl_elf_check_rejects_wrong_arch_class_and_object() {
+        let ok = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
+        let mut arm64 = ok.clone();
+        arm64[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert!(validate_wsl_elf(&arm64, "0.1.1010").is_err());
+        let mut class32 = ok.clone();
+        class32[4] = 1;
+        assert!(validate_wsl_elf(&class32, "0.1.1010").is_err());
+        let mut big_endian = ok.clone();
+        big_endian[5] = 2;
+        assert!(validate_wsl_elf(&big_endian, "0.1.1010").is_err());
+        // A relocatable .o carries the same magic and machine.
+        let object = fake_wsl_elf(1, "vela-wsl 0.1.1010", None);
+        assert!(validate_wsl_elf(&object, "0.1.1010").is_err());
+        assert!(validate_wsl_elf(
+            b"not an elf at all, padded to pass length.......",
+            "0.1.1010"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wsl_elf_check_rejects_truncation() {
+        let ok = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&ok[..4], "0.1.1010").is_err());
+        assert!(validate_wsl_elf(&ok[..63], "0.1.1010").is_err());
+        // Header intact but the program header table is cut off.
+        assert!(validate_wsl_elf(&ok[..100], "0.1.1010").is_err());
+        // Segment claims bytes past EOF.
+        let mut past_eof = ok.clone();
+        past_eof[64 + 32..64 + 40].copy_from_slice(&((ok.len() as u64) + 4096).to_le_bytes());
+        assert!(validate_wsl_elf(&past_eof, "0.1.1010").is_err());
+    }
+
+    #[test]
+    fn wsl_elf_check_rejects_bad_interpreter() {
+        let relative = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("ld-linux.so.2"));
+        assert!(validate_wsl_elf(&relative, "0.1.1010").is_err());
+        let mut unterminated = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld.so"));
+        let nul = unterminated
+            .windows(8)
+            .position(|window| window == b"ld.so\0ve")
+            .expect("interp terminator");
+        unterminated[nul + 5] = b'X';
+        assert!(validate_wsl_elf(&unterminated, "0.1.1010").is_err());
+    }
+
+    #[test]
+    fn wsl_elf_check_rejects_stale_or_missing_version_stamp() {
+        let stale = fake_wsl_elf(3, "vela-wsl 0.1.1009", Some("/lib64/ld-linux-x86-64.so.2"));
+        let error = validate_wsl_elf(&stale, "0.1.1010")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("vela-wsl 0.1.1010"), "{error}");
+        // A longer version must not satisfy the package by prefix match.
+        let longer = fake_wsl_elf(3, "vela-wsl 0.1.10101", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&longer, "0.1.1010").is_err());
+        let unstamped = fake_wsl_elf(3, "some other core", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&unstamped, "0.1.1010").is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_wsl_version_smoke() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: ./target/release/vela-wsl --version\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
     }
 
     #[test]

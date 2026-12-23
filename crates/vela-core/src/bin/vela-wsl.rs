@@ -1,6 +1,17 @@
+/// Exact line printed by `--version`. xtask searches the packaged ELF for
+/// this stamp so a stale `target/wsl/vela-wsl` from an older release cannot
+/// be packaged under a new label; keep the format in sync with
+/// `validate_wsl_elf` in tools/xtask.
+#[cfg(target_os = "linux")]
+const VERSION_LINE: &str = concat!("vela-wsl ", env!("CARGO_PKG_VERSION"));
+
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use vela_core::linux;
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{VERSION_LINE}");
+        return Ok(());
+    }
     linux::native_path(&std::env::current_exe()?)?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let local =
@@ -33,7 +44,7 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        _ => anyhow::bail!("用法: vela-wsl doctor | serve"),
+        _ => anyhow::bail!("用法: vela-wsl --version | doctor | serve"),
     }
 }
 
