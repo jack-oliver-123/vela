@@ -105,6 +105,23 @@ impl AppState {
         self.environment.endpoint()
     }
 
+    /// MCP 写入通道当前错误：启动失败优先；启动成功但监听后来中断
+    /// 时暴露管道健康状态（issue #142），恢复后自动消失。
+    fn mcp_error(&self) -> Option<String> {
+        if let Ok(error) = self.mcp_error.lock() {
+            if error.is_some() {
+                return error.clone();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(pipe) = self.mcp_pipe.lock() {
+            if let Some(server) = pipe.as_ref() {
+                return server.health_error();
+            }
+        }
+        None
+    }
+
     fn swap(&self, name: String, endpoint: Arc<Endpoint>) {
         let endpoint = self.environment.swap(name, endpoint);
         #[cfg(windows)]

@@ -85,7 +85,7 @@ fn environment_info(
         distros,
         distro_error,
         disconnected: endpoint.disconnected(),
-        mcp_error: state.mcp_error.lock().ok().and_then(|value| value.clone()),
+        mcp_error: state.mcp_error(),
         version: vela_core::VERSION.into(),
     }
 }
