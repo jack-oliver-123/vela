@@ -4,6 +4,7 @@ use std::{
     net::Ipv4Addr,
     process::{Child, Command, Stdio},
     sync::mpsc,
+    time::Instant,
 };
 
 pub fn distributions() -> Result<Vec<String>> {
@@ -92,6 +93,45 @@ fn missing_core(code: Option<i32>, stderr: &[u8], custom: bool) -> bool {
 
 const INSTALL: &str = include_str!("install-wsl-core.sh");
 
+/// doctor/install 是连接 WSL 的前置步骤，握手的 8 秒预算在它们之后，
+/// 保护不到这里：之前用 `Command::output` 裸等，发行版卡住（首次冷
+/// 启动、更新后首启、VM 无响应）会让 spawn_blocking 线程与设置页 busy
+/// 永久挂死（issue #144）。两者都必须有界，超时终止子进程并报错，
+/// 前端 finally 才能恢复 busy。
+/// doctor 只跑一次核心自检，60 秒足够容忍 WSL 冷启动（VM 拉起 +
+/// 发行版启动在慢盘上可达数十秒），又不至于让用户对着禁用按钮干等。
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(60);
+/// install 在冷启动之外还要经 drvfs 把核心二进制拷进发行版，
+/// 给 doctor 的两倍。
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// doctor 输出是一行 JSON、install 只回错误信息，1 MiB 绰绰有余；
+/// 超限由 run_bounded 终止并报错，stderr 截断排空不阻塞。
+const WSL_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// 有界运行一条 WSL 前置命令：超时 kill 直接子进程（命令经 job
+/// helper 启动，helper 在 KILL_ON_JOB_CLOSE 的 Job Object 内，
+/// wsl.exe 随 job 关闭被一并回收），并把超时翻译成可行动的错误。
+fn run_wsl(
+    command: &mut Command,
+    distro: &str,
+    action: &str,
+    timeout: Duration,
+) -> Result<crate::workspace::BoundedOutput> {
+    let started = Instant::now();
+    crate::workspace::run_bounded(command, timeout, WSL_OUTPUT_CAP, WSL_OUTPUT_CAP).map_err(
+        |error| {
+            if started.elapsed() >= timeout {
+                anyhow::anyhow!(
+                    "{distro}：{action}超过 {} 秒未完成，已终止；请确认该 WSL 发行版能正常启动后重试",
+                    timeout.as_secs()
+                )
+            } else {
+                error.context(format!("{distro}：{action}失败"))
+            }
+        },
+    )
+}
+
 pub fn install_core(distro: &str) -> Result<()> {
     ensure!(
         env::var_os("VELA_WSL_CORE").is_none(),
@@ -102,11 +142,12 @@ pub fn install_core(distro: &str) -> Result<()> {
         source.is_file(),
         "请使用包含 Linux 核心 vela-wsl 的完整发布包"
     );
-    let output = wsl(distro)?
+    let mut command = wsl(distro)?;
+    command
         .arg("--cd")
         .arg(source.parent().context("找不到安装目录")?)
-        .args(["--exec", "/bin/sh", "-c", INSTALL])
-        .output()?;
+        .args(["--exec", "/bin/sh", "-c", INSTALL]);
+    let output = run_wsl(&mut command, distro, "安装 WSL 核心", INSTALL_TIMEOUT)?;
     ensure!(
         output.status.success(),
         "安装失败，未覆盖已有核心：{}",
@@ -116,7 +157,8 @@ pub fn install_core(distro: &str) -> Result<()> {
 }
 
 pub fn doctor(distro: &str) -> Result<Value> {
-    let output = launch(distro, "doctor")?.output()?;
+    let mut command = launch(distro, "doctor")?;
+    let output = run_wsl(&mut command, distro, "WSL 核心检查", DOCTOR_TIMEOUT)?;
     if !output.status.success() {
         if missing_core(
             output.status.code(),
@@ -243,6 +285,40 @@ mod tests {
         assert!(!missing_core(Some(126), missing, false));
         assert!(!missing_core(Some(127), missing, true));
         assert!(!missing_core(Some(127), b"Wsl/E_ACCESSDENIED", false));
+    }
+
+    #[test]
+    fn run_wsl_kills_a_hung_child_at_the_deadline() {
+        // issue #144：doctor/install 卡住必须在期限内终止并报错，
+        // 不能让 spawn_blocking 线程与设置页 busy 永久挂死。
+        let mut command = Command::new("cmd.exe");
+        command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        let started = Instant::now();
+        let error = run_wsl(
+            &mut command,
+            "Ubuntu",
+            "WSL 核心检查",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("未完成"), "{error}");
+        assert!(error.to_string().contains("Ubuntu"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn run_wsl_returns_output_of_a_fast_child() {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/C", "echo vela"]);
+        let output = run_wsl(
+            &mut command,
+            "Ubuntu",
+            "WSL 核心检查",
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("vela"));
     }
 
     #[test]
