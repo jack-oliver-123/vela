@@ -300,7 +300,8 @@ mod tests {
             "WSL 核心检查",
             Duration::from_millis(300),
         )
-        .unwrap_err();
+        .err()
+        .expect("hung child must time out");
         assert!(error.to_string().contains("未完成"), "{error}");
         assert!(error.to_string().contains("Ubuntu"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
