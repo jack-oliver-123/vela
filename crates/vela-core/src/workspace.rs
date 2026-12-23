@@ -1224,9 +1224,8 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // silently overwrite an earlier snapshot — e.g. an unregistered
         // orphan left by a failed DB insert.
         let absent = "0".repeat(40);
-        run(&["update-ref", reference, &commit, &absent]).with_context(|| {
-            format!("创建检查点引用 {reference} 失败（已存在时拒绝覆盖）")
-        })?;
+        run(&["update-ref", reference, &commit, &absent])
+            .with_context(|| format!("创建检查点引用 {reference} 失败（已存在时拒绝覆盖）"))?;
     }
     Ok(())
 }
