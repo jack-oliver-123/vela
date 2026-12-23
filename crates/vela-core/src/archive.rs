@@ -199,9 +199,13 @@ impl Core {
                     "worktree.archive_aborted",
                     json!({"reason":reason, "worktreeMissing":missing}),
                 )?;
-                self.event(&key, "message.delta", json!({
-                    "role":"system", "chunk":chunk, "turnId":crate::id()
-                }))?;
+                self.event(
+                    &key,
+                    "message.delta",
+                    json!({
+                        "role":"system", "chunk":chunk, "turnId":crate::id()
+                    }),
+                )?;
             }
         }
         Ok(())

@@ -3757,7 +3757,13 @@ mod tests {
 
     /// 模拟归档在 Git 已移除目录后、数据库收尾前中断：
     /// archive_started 已落、目录已消失、资源记录仍在。
-    fn interrupted_archive() -> (tempfile::TempDir, tempfile::TempDir, Arc<Core>, String, Task) {
+    fn interrupted_archive() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<Core>,
+        String,
+        Task,
+    ) {
         let home = tempfile::tempdir().unwrap();
         let repo = repo();
         let core = Core::open(home.path().to_owned()).unwrap();
@@ -3824,7 +3830,10 @@ mod tests {
         // 已被警告过，手动归档即确认强制收尾：只清资源记录，分支保留。
         core.archive(&key).unwrap();
         assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
-        assert_eq!(git(repo.path(), &["rev-parse", &task.branch]).unwrap(), moved);
+        assert_eq!(
+            git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
+            moved
+        );
         assert!(!task.path.exists());
     }
 
@@ -3841,7 +3850,10 @@ mod tests {
         assert_eq!(core.task(&key).unwrap().slot, task.slot);
         core.archive(&key).unwrap();
         assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
-        assert_eq!(git(repo.path(), &["rev-parse", &task.branch]).unwrap(), moved);
+        assert_eq!(
+            git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
+            moved
+        );
     }
 
     #[test]
