@@ -1,11 +1,16 @@
-import { LayoutGroup, motion } from 'motion/react';
+import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import * as React from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import { cn } from '../../lib/utils';
 
 const ActiveTab = React.createContext<string | undefined>(undefined);
 
-export function Tabs({ value, defaultValue, onValueChange, ...props }: React.ComponentProps<typeof TabsPrimitive.Root>) {
+export function Tabs({
+  value,
+  defaultValue,
+  onValueChange,
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.Root>) {
   const [selected, setSelected] = React.useState(defaultValue);
   const group = React.useId();
   return (
@@ -31,7 +36,7 @@ export function TabsList({
   return (
     <TabsPrimitive.List
       className={cn(
-        'inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto rounded-[10px] bg-muted p-[3px] text-muted-foreground',
+        'glass-track inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto p-[3px] text-muted-foreground',
         className,
       )}
       {...props}
@@ -45,19 +50,24 @@ export function TabsTrigger({
   ...props
 }: React.ComponentProps<typeof TabsPrimitive.Trigger>) {
   const active = React.useContext(ActiveTab) === props.value;
+  const reduceMotion = useReducedMotion();
   return (
     <TabsPrimitive.Trigger
       className={cn(
-        'relative isolate inline-flex h-7 shrink-0 items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors data-[state=active]:text-foreground hover:text-foreground',
+        'relative isolate inline-flex h-[26px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground data-[state=active]:text-foreground',
         className,
       )}
       {...props}
     >
       {active && (
         <motion.span
-          layoutId="segment"
-          transition={{ type: 'spring', duration: 0.26, bounce: 0.12 }}
-          className="absolute inset-0 -z-10 rounded-[7px] bg-card shadow-segment"
+          layoutId="pill-segment"
+          transition={
+            reduceMotion
+              ? { duration: 0 }
+              : { type: 'spring', duration: 0.24, bounce: 0.08 }
+          }
+          className="glass-thumb absolute inset-0 -z-10"
         />
       )}
       {children}

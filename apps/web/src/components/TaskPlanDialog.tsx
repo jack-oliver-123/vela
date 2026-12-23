@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ListTodo } from 'lucide-react';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import { Button } from './ui/button';
@@ -10,28 +10,50 @@ interface TaskPlanDialogProps {
   applied: TaskPlan | null;
   disabled: boolean;
   onApply: (plan: TaskPlan) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
-export function TaskPlanDialog({ draft, applied, disabled, onApply }: TaskPlanDialogProps) {
-  const [open, setOpen] = useState(false);
+export function TaskPlanDialog({
+  draft,
+  applied,
+  disabled,
+  onApply,
+  open: controlledOpen,
+  onOpenChange,
+}: TaskPlanDialogProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const controlled = controlledOpen !== undefined;
+  const open = controlled ? controlledOpen : internalOpen;
   const [reviewing, setReviewing] = useState(false);
   const [plan, setPlan] = useState<TaskPlan>({ goal: '', steps: '', acceptance: '' });
+  const prevOpenRef = useRef(false);
   const prompt = buildTaskPlanPrompt(plan);
+  useEffect(() => {
+    if (controlled && open && !prevOpenRef.current) {
+      setPlan(applied ?? { goal: draft, steps: '', acceptance: '' });
+      setReviewing(false);
+    }
+    prevOpenRef.current = open;
+  }, [controlled, open, applied, draft]);
   const setOpenFresh = (next: boolean) => {
     if (next) {
       setPlan(applied ?? { goal: draft, steps: '', acceptance: '' });
       setReviewing(false);
     }
-    setOpen(next);
+    if (!controlled) setInternalOpen(next);
+    onOpenChange?.(next);
   };
 
   return (
     <Dialog open={open} onOpenChange={setOpenFresh}>
-      <DialogTrigger asChild>
-        <Button type="button" variant="ghost" size="sm" disabled={disabled}>
-          <ListTodo size={14} /> {applied ? '编辑计划' : '制定计划'}
-        </Button>
-      </DialogTrigger>
+      {!controlled && (
+        <DialogTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" disabled={disabled}>
+            <ListTodo size={14} /> {applied ? '编辑计划' : '制定计划'}
+          </Button>
+        </DialogTrigger>
+      )}
       <DialogContent className="block max-w-[600px] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{reviewing ? '审阅任务计划' : '制定任务计划'}</DialogTitle>
@@ -64,14 +86,14 @@ export function TaskPlanDialog({ draft, applied, disabled, onApply }: TaskPlanDi
           </div>
         )}
         <div className="flex flex-wrap justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
+          <Button type="button" variant="ghost" onClick={() => setOpenFresh(false)}>取消</Button>
           {reviewing ? (
             <>
               <Button type="button" variant="secondary" onClick={() => setReviewing(false)}>返回编辑</Button>
               <Button type="button" disabled={disabled || !prompt} onClick={() => {
                 if (!prompt) return;
                 onApply(plan);
-                setOpen(false);
+                setOpenFresh(false);
               }}>
                 应用计划
               </Button>

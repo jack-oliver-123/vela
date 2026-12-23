@@ -9,12 +9,17 @@ export const DialogClose = DialogPrimitive.Close;
 
 export function DialogOverlay({
   className,
+  instant,
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Overlay>) {
+}: React.ComponentProps<typeof DialogPrimitive.Overlay> & { instant?: boolean }) {
   return (
     <DialogPrimitive.Overlay
       data-radix-dialog-overlay
-      className={cn('fixed inset-0 z-50 bg-[rgb(31_30_28/26%)] dark:bg-black/45', className)}
+      data-instant-overlay={instant ? 'true' : undefined}
+      className={cn(
+        'fixed inset-0 z-50 bg-[var(--modal-scrim)] backdrop-blur-[4px]',
+        className,
+      )}
       {...props}
     />
   );
@@ -23,22 +28,27 @@ export function DialogOverlay({
 export function DialogContent({
   className,
   children,
+  instant,
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Content>) {
+}: React.ComponentProps<typeof DialogPrimitive.Content> & { instant?: boolean }) {
   return (
     <DialogPrimitive.Portal>
-      <DialogOverlay />
+      <DialogOverlay instant={instant} />
       <DialogPrimitive.Content
         data-radix-dialog-content
+        data-instant-dialog={instant ? 'true' : undefined}
         className={cn(
-          'fixed left-1/2 top-1/2 z-50 grid w-[min(92vw,720px)] max-h-[86vh] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-hidden rounded-[var(--radius-xl)] border border-border bg-card p-6 shadow-modal',
+          'glass-modal fixed left-1/2 top-1/2 z-50 grid max-h-[86vh] w-[min(92vw,720px)] gap-4 overflow-hidden rounded-[var(--radius-xl)] p-6',
           className,
         )}
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-4 top-4 rounded-[var(--radius-sm)] p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
-          <X size={16} strokeWidth={1.5} />
+        <DialogPrimitive.Close
+          aria-label="关闭"
+          className="hover-surface absolute right-4 top-4 inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground"
+        >
+          <X size={15} strokeWidth={1.5} />
           <span className="sr-only">关闭</span>
         </DialogPrimitive.Close>
       </DialogPrimitive.Content>
@@ -56,7 +66,7 @@ export function DialogTitle({
 }: React.ComponentProps<typeof DialogPrimitive.Title>) {
   return (
     <DialogPrimitive.Title
-      className={cn('text-base font-semibold tracking-tight', className)}
+      className={cn('text-base font-semibold tracking-[-0.01em]', className)}
       {...props}
     />
   );

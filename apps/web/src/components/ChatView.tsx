@@ -2,25 +2,20 @@ import { taskCapabilities } from '../lib/taskState';
 import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Archive,
+  ArrowUp,
   CheckCircle2,
   ChevronRight,
   Circle,
-  CircleStop,
-  GitBranch,
   Loader2,
   Moon,
-  PanelRight,
-  Send,
   Sun,
   XCircle,
 } from 'lucide-react';
 import type { Approval, MemorySave, Task, TranscriptRow, TranscriptState } from '../lib/types';
-import { cn, shortPath } from '../lib/utils';
-import { Badge } from './ui/badge';
+import { cn } from '../lib/utils';
 import { Button } from './ui/button';
-import { Textarea } from './ui/input';
+import { IconTooltip } from './ui/tooltip';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
 import type { HandoffPlacement } from '../lib/sessionHandoff';
@@ -72,53 +67,49 @@ interface ChatViewProps {
   };
 }
 
-function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
+function VerifyInlineRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
   const tone = verifyStatusTone(row.status, row.exit);
   const failed = tone === 'danger';
   return (
-    <div
-      className={cn(
-        'my-1.5 rounded-[var(--radius-md)] border px-3 py-2.5 text-xs',
-        failed
-          ? 'border-danger-border bg-danger-soft'
-          : 'border-border bg-card',
-      )}
-    >
-      <div className="flex items-center gap-2">
+    <details className="group text-[12px] text-faint">
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 py-0.5 transition-colors duration-150 ease-[var(--ease-out)] hover:text-muted-foreground">
         {tone === 'running' ? (
-          <Loader2 size={13} className="animate-spin text-info" />
+          <Loader2 size={12} className="animate-spin text-info" />
         ) : tone === 'danger' ? (
-          <XCircle size={13} className="text-danger" />
+          <XCircle size={12} className="text-danger" />
         ) : tone === 'success' ? (
-          <CheckCircle2 size={13} className="text-success" />
+          <CheckCircle2 size={12} className="text-success" />
         ) : (
-          <Circle size={13} className="text-muted-foreground" />
+          <Circle size={12} className="text-muted-foreground" />
         )}
-        <span className="font-medium text-foreground">{row.name}</span>
-        <Badge variant="outline">{verifyStatusLabel(row.status)}</Badge>
-        <span className="text-muted-foreground">{row.tier}</span>
-        {row.hook && <Badge variant="outline">hook</Badge>}
-        {row.optional && <Badge variant="outline">可选</Badge>}
-        <span className="ml-auto text-muted-foreground">
-          {row.duration ? `${(row.duration / 1000).toFixed(1)}s` : ''}
-          {row.exit !== null ? ` · exit ${row.exit}` : ''}
+        <span className={cn('font-mono text-[12px]', failed ? 'text-danger' : 'text-muted-foreground')}>
+          {row.name}
         </span>
-      </div>
-      {row.log && (
-        <pre className="scrollbar-thin mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground">
-          {row.log}
-        </pre>
-      )}
-      {row.files.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1">
-          {row.files.map((file) => (
-            <span key={file} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-              {file}
-            </span>
-          ))}
+        <span className="tabular-nums">
+          · {verifyStatusLabel(row.status)}
+          {row.duration ? ` · ${(row.duration / 1000).toFixed(1)}s` : ''}
+          {row.exit !== null && row.exit !== 0 ? ` · exit ${row.exit}` : ''}
+        </span>
+      </summary>
+      {(row.log || row.files.length > 0) && (
+        <div className="mt-1 ml-1.5 border-l border-border pl-3">
+          {row.log && (
+            <pre className="scrollbar-thin max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground">
+              {row.log}
+            </pre>
+          )}
+          {row.files.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {row.files.map((file) => (
+                <span key={file} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {file}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
-    </div>
+    </details>
   );
 }
 
@@ -144,30 +135,50 @@ function ApprovalCard({
       aria-label="需要你的批准"
       tabIndex={0}
       onKeyDown={handleKey}
-      className="my-2 rounded-[var(--radius-md)] border border-amber-border bg-amber-soft p-3.5 outline-none focus:ring-2 focus:ring-[#c98a1b]/25"
+      className="glass-approval my-1.5 flex flex-col gap-2.5 p-4 outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
     >
-      <div className="flex items-center gap-2 text-xs font-medium text-accent-foreground">
-        <AlertTriangle size={14} strokeWidth={1.8} />
-        需要你的批准
-        <span className="ml-auto min-w-0 break-all font-mono text-xs text-foreground">
+      <div className="flex items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-foreground">
+          <span className="status-dot bg-amber" aria-hidden="true" />
+          <span>需要你的批准</span>
+        </div>
+        <span className="rounded-[var(--radius-xs)] bg-amber/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--color-amber-ink)]">
           {approval.rule}
         </span>
       </div>
-      <div className="mt-2 whitespace-pre-wrap break-all font-mono text-xs text-foreground">{approvalTarget(approval.target)}</div>
-      <div className="mt-1 break-words text-xs leading-relaxed text-foreground">{approval.reason}</div>
+
+      <div className="overflow-x-auto rounded-[var(--radius-sm)] border border-amber-border/70 bg-card/65 px-2.5 py-2 font-mono text-[12.5px] whitespace-pre-wrap break-all text-foreground dark:bg-card/55">
+        {approvalTarget(approval.target)}
+      </div>
+
+      {approval.reason && (
+        <div className="break-words text-[12.5px] leading-relaxed text-muted-foreground">
+          {approval.reason}
+        </div>
+      )}
+
       {approval.detail?.preview !== undefined && (
-        <pre className="scrollbar-thin mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-background/60 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
+        <pre className="scrollbar-thin max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-card/60 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
           {approval.detail.preview || '（空内容）'}
         </pre>
       )}
+
       {approvalDetailMeta(approval.detail, approval.session) && (
-        <div className="mt-1.5 text-[11px] text-muted-foreground">
+        <div className="text-[11px] text-muted-foreground">
           {approvalDetailMeta(approval.detail, approval.session)}
         </div>
       )}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button size="sm" disabled={disabled} onClick={() => onDecide(approval.request, 'allow_once')}>
-          允许一次
+
+      <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={disabled}
+          onClick={() => onDecide(approval.request, 'deny')}
+          className="h-8 gap-1.5 px-3"
+        >
+          <span>拒绝</span>
+          <span aria-hidden="true" className="text-[11px] text-faint">Esc</span>
         </Button>
         {approval.session && (
           <Button
@@ -175,20 +186,20 @@ function ApprovalCard({
             variant="secondary"
             disabled={disabled}
             onClick={() => onDecide(approval.request, 'allow_session')}
+            className="h-8 px-3"
           >
             本次会话允许
           </Button>
         )}
         <Button
           size="sm"
-          variant="secondary"
-          className="text-danger"
           disabled={disabled}
-          onClick={() => onDecide(approval.request, 'deny')}
+          onClick={() => onDecide(approval.request, 'allow_once')}
+          className="h-8 gap-1.5 px-3.5"
         >
-          拒绝
+          <span>允许一次</span>
+          <span aria-hidden="true" className="text-[11px] opacity-65">↵</span>
         </Button>
-        <span className="ml-auto text-[10px] text-muted-foreground">卡片聚焦时：Enter 允许 · Esc 拒绝</span>
       </div>
     </div>
   );
@@ -199,49 +210,49 @@ function RowView({ row }: { row: TranscriptRow }) {
     case 'user':
       return (
         <div className="flex justify-end">
-          <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-[var(--radius-md)] bg-[#efebe2] px-3.5 py-2.5 text-[13px] leading-relaxed text-foreground">
+          <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-[18px] bg-muted px-4 py-2.5 text-[14px] leading-[1.6] text-foreground">
             {row.text}
           </div>
         </div>
       );
     case 'agent':
       return (
-        <div className="max-w-[90%] whitespace-pre-wrap break-words text-[13px] leading-[1.75] text-foreground">
+        <div className="whitespace-pre-wrap break-words text-[14px] leading-[1.65] text-foreground">
           {row.text}
         </div>
       );
     case 'system':
       return (
-        <div className="break-words border-l-2 border-border pl-3 text-xs leading-relaxed text-muted-foreground">
+        <div className="break-words border-l border-border pl-3 text-[12px] leading-relaxed text-faint">
           {row.text}
         </div>
       );
     case 'pending':
       return (
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1.5 text-[12px] text-faint">
           <Loader2 size={12} className="animate-spin" />
-          {row.label}
+          <span>{row.label}</span>
         </div>
       );
     case 'tool':
       return (
-        <details className="group text-xs text-muted-foreground">
-          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 py-0.5 transition-colors hover:text-foreground">
+        <details className="group text-[12px] text-faint">
+          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 py-0.5 leading-[1.4] transition-colors duration-150 ease-[var(--ease-out)] hover:text-muted-foreground">
             <ChevronRight
               size={12}
               strokeWidth={1.5}
-              className="transition-transform group-open:rotate-90"
+              className="transition-transform duration-180 ease-[var(--ease-out)] group-open:rotate-90"
             />
             <span>{row.label}</span>
-            <span className="text-muted-foreground/70">· {row.status}</span>
+            <span className="opacity-70">· {row.status}</span>
           </summary>
-          <div className="ml-1.5 mt-1 border-l border-border pl-3 font-mono text-[11px]">
-            调用编号 {row.call}
+          <div className="mt-1 ml-1.5 border-l border-border pl-3 font-mono text-[11.5px] leading-[1.6] text-muted-foreground">
+            {row.call}
           </div>
         </details>
       );
     case 'verify':
-      return <VerifyRow row={row} />;
+      return <VerifyInlineRow row={row} />;
     case 'skill':
     case 'memory':
       return null;
@@ -249,7 +260,11 @@ function RowView({ row }: { row: TranscriptRow }) {
 }
 
 export function ChatView({
-  task, transcript, busy, reviewOpen, onStop, onArchive, onToggleReview,
+  task,
+  transcript,
+  busy,
+  onStop,
+  onArchive,
   draft: {
     text,
     draftAvailable,
@@ -266,39 +281,35 @@ export function ChatView({
     onApplyHandoff,
     onSend,
   },
-  approval: {
-    approvalLocked,
-    approvalPreview,
-    onApprovalText,
-    onDecide,
-  },
-  lifecycle: {
-    lifecycleAvailable,
-    lifecycleError,
-    onRefreshLifecycle,
-    onSleep,
-    onWake,
-  },
-  rows: {
-    onSkillFeedback,
-    onReadMemory,
-    onResolveMemory,
-  },
+  approval: { approvalLocked, approvalPreview, onApprovalText, onDecide },
+  lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
+  rows: { onSkillFeedback, onReadMemory, onResolveMemory },
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
-  // A request object survives incremental events, not replacement or task navigation.
   const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
+
   const pending = transcript.approval;
-  const card = task.engine === 'vela-builtin' && transcript.task === task.id && pending?.task === task.id
-    && pending.turnId && pending.callId && pending.request ? pending : null;
+  const card =
+    task.engine === 'vela-builtin' &&
+    transcript.task === task.id &&
+    pending?.task === task.id &&
+    pending.turnId &&
+    pending.callId &&
+    pending.request
+      ? pending
+      : null;
   const choice = card || approvalReply ? approvalTextChoice(text) : null;
-  const bound = card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
-  const approvalError = !bound ? '审批已失效'
-    : choice === 'allow_session' && !card?.session ? '此操作不允许会话授权' : null;
+  const bound =
+    card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
+  const approvalError = !bound
+    ? '审批已失效'
+    : choice === 'allow_session' && !card?.session
+      ? '此操作不允许会话授权'
+      : null;
+
   const meta = taskCapabilities(task, transcript.task === task.id && !!transcript.approval);
-  const { running } = meta;
-  // Built-in /skill: commands must enter the queue; they never steer the active turn.
+  const running = meta.running;
   const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_prompts && !skillCommand;
 
@@ -317,7 +328,9 @@ export function ChatView({
       return;
     }
     const fallback: 'prompt' | 'steer' | 'queue' = running
-      ? (steerAllowed ? 'steer' : 'queue')
+      ? steerAllowed
+        ? 'steer'
+        : 'queue'
       : 'prompt';
     const resolved = running && skillCommand ? 'queue' : (mode ?? fallback);
     stickRef.current = true;
@@ -326,62 +339,75 @@ export function ChatView({
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-background px-4">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h1 className="truncate text-[14px] font-semibold tracking-tight">{task.title}</h1>
-            <Badge variant={meta.variant}>{meta.label}</Badge>
-          </div>
-          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <GitBranch size={11} strokeWidth={1.5} />
-              {task.branch || 'local'}
-            </span>
-            <span className="truncate">{shortPath(task.path, 56)}</span>
-          </div>
+      {/* Quiet contextual strip — review split toggle lives in WindowTitlebar */}
+      <header className="flex h-10 shrink-0 items-center justify-between gap-2 px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          {running && <span className="status-dot breathe bg-info" aria-hidden="true" />}
+          <h1 className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+            {task.title}
+          </h1>
+          <span className="sr-only">{meta.label}</span>
         </div>
-        <div className="flex items-center gap-1">
-          <SessionHandoffDialog source={task} targets={handoffTargets} disabled={busy || !handoffAvailable}
-            readTarget={readHandoffTarget} onApply={onApplyHandoff} />
+        <div className="flex shrink-0 items-center gap-0.5">
+          <SessionHandoffDialog
+            source={task}
+            targets={handoffTargets}
+            disabled={busy || !handoffAvailable}
+            readTarget={readHandoffTarget}
+            onApply={onApplyHandoff}
+          />
           {meta.canWake && (
-            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onWake} title="唤醒任务">
-              <Sun size={14} strokeWidth={1.5} />
-              唤醒
-            </Button>
+            <IconTooltip label="唤醒">
+              <button
+                type="button"
+                disabled={!lifecycleAvailable}
+                onClick={onWake}
+                aria-label="唤醒任务"
+                className="hover-surface inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                <Sun size={14} />
+              </button>
+            </IconTooltip>
           )}
           {meta.canSleep && (
-            <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onSleep} title="休眠任务">
-              <Moon size={14} strokeWidth={1.5} />
-              休眠
-            </Button>
+            <IconTooltip label="休眠">
+              <button
+                type="button"
+                disabled={!lifecycleAvailable}
+                onClick={onSleep}
+                aria-label="休眠任务"
+                className="hover-surface inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                <Moon size={14} />
+              </button>
+            </IconTooltip>
           )}
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busy}
-            onClick={() => {
-              if (window.confirm('归档这个任务？')) onArchive();
-            }}
-            title="归档任务"
-          >
-            <Archive size={14} strokeWidth={1.5} />
-          </Button>
-          <Button
-            variant={reviewOpen ? 'soft' : 'ghost'}
-            size="sm"
-            onClick={onToggleReview}
-            title="审查面板"
-            aria-expanded={reviewOpen}
-          >
-            <PanelRight size={14} strokeWidth={1.5} />
-            审查
-          </Button>
+          <IconTooltip label="归档">
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="归档任务"
+              onClick={() => {
+                if (window.confirm('归档这个任务？')) onArchive();
+              }}
+              className="hover-surface inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground disabled:opacity-40"
+            >
+              <Archive size={14} />
+            </button>
+          </IconTooltip>
         </div>
       </header>
+
       {lifecycleError && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
-          <p role="alert" className="min-w-0 flex-1 break-words">{lifecycleError}</p>
-          {onRefreshLifecycle && <Button size="sm" variant="ghost" disabled={busy} onClick={onRefreshLifecycle}>重新读取任务</Button>}
+        <div className="mx-5 mb-2 flex shrink-0 items-center gap-2 rounded-[var(--radius-sm)] border border-danger-border bg-danger-soft px-3 py-2 text-xs text-danger">
+          <p role="alert" className="min-w-0 flex-1 break-words">
+            {lifecycleError}
+          </p>
+          {onRefreshLifecycle && (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={onRefreshLifecycle}>
+              重新读取任务
+            </Button>
+          )}
         </div>
       )}
 
@@ -393,10 +419,10 @@ export function ChatView({
         }}
         className="scrollbar-thin min-h-0 flex-1 overflow-y-auto"
       >
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3.5 px-5 py-5">
+        <div className="mx-auto flex w-full max-w-[720px] flex-col gap-4 px-6 pt-3 pb-10">
           {transcript.rows.length === 0 && (
-            <div className="py-16 text-center text-sm text-muted-foreground">
-              发一条消息开始这个会话。
+            <div className="py-16 text-center text-[13px] text-faint">
+              发送消息开始对话
             </div>
           )}
           {transcript.rows.map((row, index) => {
@@ -423,9 +449,14 @@ export function ChatView({
           })}
           {transcript.approval && (
             <ApprovalCard
-              approval={approvalPreview?.request === transcript.approval.request
-                ? { ...transcript.approval, detail: { ...transcript.approval.detail, preview: approvalPreview.preview } }
-                : transcript.approval}
+              approval={
+                approvalPreview?.request === transcript.approval.request
+                  ? {
+                      ...transcript.approval,
+                      detail: { ...transcript.approval.detail, preview: approvalPreview.preview },
+                    }
+                  : transcript.approval
+              }
               disabled={busy || approvalLocked}
               onDecide={onDecide}
             />
@@ -433,23 +464,42 @@ export function ChatView({
         </div>
       </div>
 
-      <div className="shrink-0 border-t border-border bg-background px-4 py-3">
-        <div className="mx-auto w-full max-w-[820px]">
+      {/* Soft scroll-edge fade + 25px unified liquid glass composer */}
+      <div className="composer-dock px-5 pt-1 pb-4">
+        <div className="mx-auto w-full max-w-[720px]">
           {undoReviewAvailable && (
-            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-2 text-xs text-muted-foreground">
               <span role="status">已加入审查反馈，尚未发送。</span>
-              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoReview}>撤销审查附加</Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={busy || !draftAvailable}
+                onClick={onUndoReview}
+              >
+                撤销审查附加
+              </Button>
             </div>
           )}
           {undoHandoffAvailable && (
-            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-2 text-xs text-muted-foreground">
               <span role="status">已加入交接草稿，尚未发送。</span>
-              <Button type="button" variant="ghost" size="sm" disabled={busy || !draftAvailable} onClick={onUndoHandoff}>撤销交接</Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={busy || !draftAvailable}
+                onClick={onUndoHandoff}
+              >
+                撤销交接
+              </Button>
             </div>
           )}
-          <div className="rounded-[var(--radius-lg)] border border-border-strong bg-card p-2 shadow-[0_2px_10px_rgba(40,35,25,0.04)] focus-within:border-[#c9a25f]">
-            <Textarea
+
+          <div className="glass-composer px-4 pt-3 pb-2.5 pr-3">
+            <textarea
               value={text}
+              rows={1}
               aria-label="消息草稿"
               readOnly={busy || !draftAvailable}
               onChange={(event) => {
@@ -459,7 +509,12 @@ export function ChatView({
                 setBinding(card && reply ? { card, revision, text: next } : null);
               }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                if (
+                  event.key === 'Enter' &&
+                  !event.shiftKey &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                ) {
                   event.preventDefault();
                   if (!event.repeat) submit();
                 }
@@ -467,64 +522,99 @@ export function ChatView({
               placeholder={
                 running
                   ? skillCommand
-                    ? '排队，Enter 发送，Shift+Enter 换行'
-                    : '插话或排队，Enter 发送，Shift+Enter 换行'
-                  : '输入消息，Enter 发送'
+                    ? '排队发送…'
+                    : '继续对话，Enter 发送…'
+                  : '继续对话…'
               }
-              className="min-h-[64px] border-0 bg-transparent px-2 py-1.5 focus:ring-0"
+              className="block min-h-[28px] w-full resize-none border-0 bg-transparent pb-2 text-[14px] leading-[1.6] text-foreground outline-none"
             />
-            <div className="flex items-center gap-1.5 px-1 pb-0.5 pt-1">
-              {choice ? (
-                approvalError ? (
-                  <span role="alert" className="text-xs text-danger">{approvalError}</span>
-                ) : (
-                  <Button size="sm" disabled={busy || !draftAvailable} onClick={() => submit()}>
-                    {text.trim()}
-                  </Button>
-                )
-              ) : running ? (
-                <>
-                  {steerAllowed && (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                {choice ? (
+                  approvalError ? (
+                    <span role="alert" className="text-xs text-danger">
+                      {approvalError}
+                    </span>
+                  ) : (
                     <Button
                       size="sm"
-                      onClick={() => submit('steer')}
-                      disabled={!text.trim() || busy || !draftAvailable}
+                      disabled={busy || !draftAvailable}
+                      onClick={() => submit()}
                     >
-                      <Send size={13} strokeWidth={1.6} />
-                      插话
+                      {text.trim()}
                     </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant={steerAllowed ? 'secondary' : 'default'}
-                    onClick={() => submit('queue')}
-                    disabled={!text.trim() || busy || !draftAvailable}
-                  >
-                    排队
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <span className="text-[11px] text-muted-foreground">
-                    {task.engine === 'vela-builtin' ? 'Vela 自研内核' : task.engine}
+                  )
+                ) : running ? (
+                  <>
+                    {steerAllowed && (
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        onClick={() => submit('steer')}
+                        disabled={!text.trim() || busy || !draftAvailable}
+                        className="h-7 rounded-full px-2.5 text-[12px]"
+                      >
+                        插话
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => submit('queue')}
+                      disabled={!text.trim() || busy || !draftAvailable}
+                      className="h-7 rounded-full px-2.5 text-[12px]"
+                    >
+                      排队
+                    </Button>
+                  </>
+                ) : (
+                  <span className="text-[12px] text-faint">
+                    <span className="font-medium text-foreground">
+                      {task.engine === 'vela-builtin' ? 'vela-builtin' : task.engine}
+                    </span>
+                    <span className="ml-1.5">Auto</span>
                   </span>
-                  <Button
-                    size="sm"
-                    className="ml-auto"
-                    onClick={() => submit('prompt')}
-                    disabled={!text.trim() || busy || !draftAvailable}
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {running && text.trim() === '' ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onStop}
+                    aria-label="停止"
+                    title="停止"
+                    className="focus-fade inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                   >
-                    <Send size={13} strokeWidth={1.6} />
-                    发送
-                  </Button>
-                </>
-              )}
-              {running && (
-                <Button size="sm" variant="secondary" className="ml-auto text-danger" disabled={busy} onClick={onStop}>
-                  <CircleStop size={13} strokeWidth={1.6} />
-                  停止
-                </Button>
-              )}
+                    <span className="block size-2.5 rounded-[2px] bg-current" />
+                  </button>
+                ) : (
+                  <>
+                    {running && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={onStop}
+                        aria-label="停止"
+                        title="停止"
+                        className="hover-surface-strong inline-flex size-7 items-center justify-center rounded-full text-muted-foreground hover:text-foreground disabled:opacity-35"
+                      >
+                        <span className="block size-2.5 rounded-[2px] bg-current" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => submit()}
+                      disabled={!text.trim() || busy || !draftAvailable || Boolean(choice && approvalError)}
+                      aria-label="发送"
+                      className="focus-fade inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
+                    >
+                      <ArrowUp size={15} strokeWidth={1.8} />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         </div>
