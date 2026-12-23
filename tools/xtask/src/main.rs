@@ -1860,11 +1860,7 @@ mod tests {
     fn release_workflow_check_rejects_counting_incomplete_assets() {
         // Counting a same-name asset as published without checking its
         // state would skip re-uploading an incomplete leftover.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "          test \"$state\" = \"uploaded\"\n",
-            "",
-            1,
-        );
+        let bad = RELEASE_WORKFLOW_OK.replacen("          test \"$state\" = \"uploaded\"\n", "", 1);
         assert!(check_release_workflow_text(&bad).is_err());
     }
 
