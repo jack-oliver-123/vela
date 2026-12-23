@@ -107,6 +107,8 @@ export const api = {
     invoke<number>('vela_terminal_open', { task, rows, cols }),
   terminalWrite: (task: string, data: string) =>
     invoke<void>('vela_terminal_write', { task, data }),
+  terminalResize: (task: string, rows: number, cols: number) =>
+    invoke<void>('vela_terminal_resize', { task, rows, cols }),
   terminalFrame: (task: string) => invoke<unknown>('vela_terminal_frame', { task }),
   terminalSnapshot: (task: string) =>
     invoke<string>('vela_terminal_snapshot', { task }),
