@@ -85,3 +85,16 @@ WebSocket 连接携带 `after_seq` 时，系统 SHALL 先重放 `seq > after_seq
 - **WHEN** `apps/web` 通过 `events.seq` 投影包含 `kernel.interrupt` 或 `kernel.compacted` 的任务转录
 - **THEN** 界面以既有无边框系统文本样式单次展示明确的中断原因或压缩提示，不新增额外面板或控件
 
+### Requirement: 长会话事件分页加载与窗口渲染
+
+桌面端事件读取 SHALL 按有界页返回（单页上限由核心钳制，调用方以末条 `seq` 为游标续读），打开长任务 MUST NOT 把整段历史一次过 IPC；前端 SHALL 逐页增量应用，并只挂载最近窗口内的转录行，更早的行由用户按需展开。行渲染 SHALL 使用稳定 key 与 memo，无新事件的刷新 MUST NOT 重渲染整段转录。
+
+#### Scenario: 打开长会话
+
+- **WHEN** 用户打开事件数超过单页上限的任务
+- **THEN** 前端逐页拉取并增量应用，界面只挂载最近窗口的行，并提供展开更早行的入口
+
+#### Scenario: 无新事件的刷新
+
+- **WHEN** revision 刷新未带来游标之后的新事件
+- **THEN** 转录状态保持不变，既有行不重渲染、不重挂载

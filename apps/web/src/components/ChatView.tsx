@@ -1,6 +1,6 @@
 import { taskCapabilities } from '../lib/taskState';
 import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowUp,
@@ -20,6 +20,11 @@ import { SessionHandoffDialog } from './SessionHandoffDialog';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
 import type { HandoffPlacement } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
+import {
+  TRANSCRIPT_RENDER_WINDOW,
+  transcriptRowKey,
+  visibleTranscriptRows,
+} from '../lib/transcript';
 
 interface ChatViewProps {
   task: Task;
@@ -67,7 +72,11 @@ interface ChatViewProps {
   };
 }
 
-function VerifyInlineRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
+const VerifyInlineRow = memo(function VerifyInlineRow({
+  row,
+}: {
+  row: Extract<TranscriptRow, { kind: 'verify' }>;
+}) {
   const tone = verifyStatusTone(row.status, row.exit);
   const failed = tone === 'danger';
   return (
@@ -111,7 +120,7 @@ function VerifyInlineRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify'
       )}
     </details>
   );
-}
+});
 
 function ApprovalCard({
   approval,
@@ -203,7 +212,7 @@ function ApprovalCard({
   );
 }
 
-function RowView({ row }: { row: TranscriptRow }) {
+const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
   switch (row.kind) {
     case 'user':
       return (
@@ -255,7 +264,7 @@ function RowView({ row }: { row: TranscriptRow }) {
     case 'memory':
       return null;
   }
-}
+});
 
 export function ChatView({
   task,
@@ -285,6 +294,15 @@ export function ChatView({
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  // Only the latest window of rows is mounted; older rows expand on demand
+  // so a long session does not mount its whole history (issue #143).
+  const [renderWindow, setRenderWindow] = useState<{ task: string; limit: number } | null>(null);
+  const renderLimit =
+    renderWindow?.task === task.id ? renderWindow.limit : TRANSCRIPT_RENDER_WINDOW;
+  const { visible: visibleRows, hidden: hiddenRows } = visibleTranscriptRows(
+    transcript.rows,
+    renderLimit,
+  );
   const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
 
   const pending = transcript.approval;
@@ -423,11 +441,25 @@ export function ChatView({
               发送消息开始对话
             </div>
           )}
-          {transcript.rows.map((row, index) => {
+          {hiddenRows > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setRenderWindow({
+                  task: task.id,
+                  limit: renderLimit + TRANSCRIPT_RENDER_WINDOW,
+                })
+              }
+              className="self-center rounded-full px-3 py-1 text-[12px] text-faint transition-colors hover:text-muted-foreground"
+            >
+              显示更早的 {Math.min(hiddenRows, TRANSCRIPT_RENDER_WINDOW)} 条（还有 {hiddenRows} 条未显示）
+            </button>
+          )}
+          {visibleRows.map((row) => {
             if (row.kind === 'skill') {
               return (
                 <SkillRow
-                  key={`skill-${row.activation}`}
+                  key={transcriptRowKey(row)}
                   row={row}
                   onFeedback={onSkillFeedback}
                 />
@@ -436,14 +468,14 @@ export function ChatView({
             if (row.kind === 'memory') {
               return task.engine === 'vela-builtin' ? (
                 <MemoryCandidateRow
-                  key={`memory-${row.turnId}`}
+                  key={transcriptRowKey(row)}
                   row={row}
                   onRead={onReadMemory}
                   onResolve={onResolveMemory}
                 />
               ) : null;
             }
-            return <RowView key={index} row={row} />;
+            return <RowView key={transcriptRowKey(row)} row={row} />;
           })}
           {transcript.approval && (
             <ApprovalCard

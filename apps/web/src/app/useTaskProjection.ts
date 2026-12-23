@@ -5,6 +5,7 @@ import type { MemorySave, TranscriptRow, TranscriptState } from '../lib/types';
 import type { Workspace } from './useSnapshot';
 
 const emptyTaskTranscript = emptyTranscript();
+const EVENT_PAGE_SIZE = 1000;
 
 export function useTaskProjection({
   selectedTaskId, draftScope, refreshTick, setError, refreshAll,
@@ -27,20 +28,35 @@ export function useTaskProjection({
       return;
     }
     const previous = transcriptRef.current;
-    const cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
+    let cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
     let cancelled = false;
-    api
-      .events(taskId, cursor)
-      .then((events) => {
+    // Page through history in bounded replies and apply each page as it
+    // arrives, so opening a long task never moves or renders its whole
+    // history in one step (issue #143). A failure mid-history keeps the
+    // pages already applied; the next refresh resumes from their cursor.
+    const load = async () => {
+      for (;;) {
+        const events = await api.events(taskId, cursor, EVENT_PAGE_SIZE);
         if (cancelled) return;
-        setTranscriptSnapshot((current) => ({
-          taskKey,
-          state: applyEvents(current?.taskKey === taskKey ? current.state : emptyTranscript(), taskId, events),
-        }));
-      })
-      .catch((cause) => {
-        if (!cancelled) setError(String(cause));
-      });
+        if (events.length > 0) {
+          setTranscriptSnapshot((current) => ({
+            taskKey,
+            state: applyEvents(
+              current?.taskKey === taskKey ? current.state : emptyTranscript(),
+              taskId,
+              events,
+            ),
+          }));
+          const last = events[events.length - 1].seq;
+          if (last <= cursor) return;
+          cursor = last;
+        }
+        if (events.length < EVENT_PAGE_SIZE) return;
+      }
+    };
+    load().catch((cause) => {
+      if (!cancelled) setError(String(cause));
+    });
     return () => {
       cancelled = true;
     };

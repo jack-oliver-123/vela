@@ -427,9 +427,9 @@ async function main() {
           return {version:1,rows:[[{text:terminalFrame===1?'frame one':'frame two',fg:[12,34,56],bold:true}]]};
         case 'vela_terminal_snapshot': return 'legacy screen';
         case 'vela_events':
-          if (personal.events.has(args.task)) return personal.events.get(args.task).filter(item=>item.seq>args.cursor);
+          if (personal.events.has(args.task)) return personal.events.get(args.task).filter(item=>item.seq>args.cursor).slice(0, args.limit ?? 1000);
           if (args.task === 't1' && alphaQueueEvents !== null) {
-            const rows = alphaQueueEvents.filter((item) => item.seq > args.cursor);
+            const rows = alphaQueueEvents.filter((item) => item.seq > args.cursor).slice(0, args.limit ?? 1000);
             if (holdAlphaQueueReply) {
               const held = holdAlphaQueueReply;
               holdAlphaQueueReply = null;
