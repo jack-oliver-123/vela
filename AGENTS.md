@@ -19,6 +19,7 @@
 - 桌面构建：`pnpm --dir apps/web build && cargo +nightly build --release --locked -p vela-desktop -p vela-native`
 - 便携包：`cargo +nightly run --locked -p xtask -- build-portable`
 - 文档断链：`cargo run --locked -p xtask -- check-docs-links`
+- OpenSpec 校验：`cargo run --locked -p xtask -- check-openspec`（存量违规记账于 `openspec/known-violations.txt`，基线只许缩小）
 - 环境体检：`.\target\release\vela-native.exe doctor`
 
 ## 3. 不可逾越的工程红线

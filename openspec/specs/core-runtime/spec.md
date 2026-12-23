@@ -1,7 +1,7 @@
 # core-runtime Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1003-native-desktop. Update Purpose after archive.
+进程内核心（crates/vela-core）的运行契约：SQLite 事件与状态、脏树与路径保护、重启恢复、子进程有界停止与环境白名单。
 ## Requirements
 ### Requirement: 进程内核心与事件
 

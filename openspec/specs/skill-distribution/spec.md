@@ -1,7 +1,7 @@
 # skill-distribution Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1007-agent-tooling. Update Purpose after archive.
+内置 Skill 的真相源与分发边界：生成位置与头部元数据、不自动推送到外部技能目录，以及 Skill 内容范围。
 ## Requirements
 ### Requirement: 内置 Skill 真相源
 

@@ -1,7 +1,7 @@
 # wsl-core-bridge Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after archive.
+WSL2 内运行原生核心的边界：运行根与路径拒绝规则、一次性授权连接、环境切换状态一致，以及 Bridge 读超时分级。
 ## Requirements
 ### Requirement: WSL 原生核心与运行根
 

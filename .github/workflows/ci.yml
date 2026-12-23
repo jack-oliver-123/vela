@@ -30,6 +30,8 @@ jobs:
         run: cargo run --locked -p xtask -- check-release-workflow
       - name: Check version consistency
         run: cargo run --locked -p xtask -- check-versions
+      - name: Check OpenSpec structure
+        run: cargo run --locked -p xtask -- check-openspec
       - name: Test xtask checks
         run: cargo test --locked -p xtask
       - name: Test Codex ACP bundle verifier

@@ -1,7 +1,7 @@
 # task-hooks Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after archive.
+确定性事件钩子（.vela/hooks/PreTaskExec 与 PostTaskExec）的触发、信任与审批边界。
 ## Requirements
 ### Requirement: 确定性事件钩子
 

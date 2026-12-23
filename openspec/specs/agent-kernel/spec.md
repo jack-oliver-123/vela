@@ -1,7 +1,7 @@
 # agent-kernel Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1004-native-multitask. Update Purpose after archive.
+自研内核的上下文与运行边界：稳定上下文前缀、受控本地工具、主动上下文压缩与交接摘要、中断与重启恢复，以及长任务 Token 曲线与缓存命中观测。
 ## Requirements
 ### Requirement: 稳定上下文前缀
 

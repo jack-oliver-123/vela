@@ -1,7 +1,7 @@
 # verification Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1002-web-closure. Update Purpose after archive.
+两档验收（fast/full）与路径过滤的执行契约：失败摘要回喂、证据目录、有界输出收集，以及验收状态展示不假绿。
 ## Requirements
 ### Requirement: 两档验收与路径过滤
 

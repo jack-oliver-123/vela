@@ -1,7 +1,7 @@
 # delivery-review Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after archive.
+任务外只读预审与交付检查：临时集成区冲突检查、远程交付与失败保留，以及预审 Diff 的受保护文件拦截与审批清单。
 ## Requirements
 ### Requirement: 任务外只读预审
 

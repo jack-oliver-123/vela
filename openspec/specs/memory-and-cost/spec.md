@@ -1,7 +1,7 @@
 # memory-and-cost Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after archive.
+Markdown-first 两层记忆与编辑作用域隔离，以及成本账本、任务预算核对与 Today 汇总。
 ## Requirements
 ### Requirement: Markdown-first 记忆
 

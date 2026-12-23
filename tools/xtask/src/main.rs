@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use regex::{Captures, Regex, RegexBuilder};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -49,6 +49,7 @@ fn run() -> Result<()> {
         "check-docs-links" => check_docs_links()?,
         "check-release-workflow" => check_release_workflow()?,
         "check-versions" => check_versions()?,
+        "check-openspec" => check_openspec()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -68,6 +69,7 @@ fn print_help() {
     println!("  check-docs-links");
     println!("  check-release-workflow");
     println!("  check-versions");
+    println!("  check-openspec");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -166,6 +168,242 @@ fn check_versions() -> Result<()> {
     )?;
     println!("versions consistent: {version}");
     Ok(())
+}
+
+/// OpenSpec is declared the single source of truth for requirements
+/// (AGENTS.md), but no workflow validated it, so TBD purposes, changes
+/// missing artifacts, and proposals without an uncovered/unverified
+/// section accumulated unchecked (issue #134). This is the equivalent
+/// of `openspec validate --strict` for the rules this repository
+/// actually declares (AGENTS.md + openspec/config.yaml), without
+/// adding a Node CLI dependency to CI:
+///
+/// - every `openspec/specs/<capability>/spec.md` has a real Purpose
+///   (not empty, not the archive placeholder TBD);
+/// - every Requirement in a spec or change delta has at least one
+///   `#### Scenario:` containing WHEN and THEN;
+/// - every change (including archived ones) has the four artifacts
+///   proposal/design/tasks/specs, its proposal carries the
+///   uncovered/unverified section, and its design records the reuse
+///   search.
+///
+/// Violations that already existed when the gate landed are ledgered
+/// in `openspec/known-violations.txt`. The ledger is a ratchet: a
+/// violation outside it fails CI, and a ledger entry whose violation
+/// has been fixed also fails CI until the entry is removed, so the
+/// ledger can only shrink.
+fn check_openspec() -> Result<()> {
+    let known = check_openspec_root(&workspace_root()?)?;
+    println!("openspec check passed ({known} known violations ledgered)");
+    Ok(())
+}
+
+fn check_openspec_root(root: &Path) -> Result<usize> {
+    let violations = openspec_violations(root)?;
+    let baseline_path = root.join("openspec/known-violations.txt");
+    let baseline_text = match fs::read_to_string(&baseline_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", baseline_path.display()));
+        }
+    };
+    let mut baseline: BTreeSet<String> = BTreeSet::new();
+    for line in baseline_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !baseline.insert(line.to_owned()) {
+            bail!("openspec/known-violations.txt has a duplicate entry: {line}");
+        }
+    }
+    let new: Vec<&String> = violations.difference(&baseline).collect();
+    let stale: Vec<&String> = baseline.difference(&violations).collect();
+    if !new.is_empty() || !stale.is_empty() {
+        let mut message = String::from("openspec check failed:");
+        for violation in &new {
+            message.push_str(&format!(
+                "\n  new violation: {violation} \
+                 (fix it; do not add it to openspec/known-violations.txt)"
+            ));
+        }
+        for entry in &stale {
+            message.push_str(&format!(
+                "\n  stale ledger entry: {entry} \
+                 (violation fixed; remove this line from \
+                 openspec/known-violations.txt)"
+            ));
+        }
+        bail!("{message}");
+    }
+    Ok(baseline.len())
+}
+
+fn sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    if !dir.is_dir() {
+        return Ok(dirs);
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn relative_slash(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Requirement/Scenario structure shared by capability specs and
+/// change deltas. `label` is the repository-relative spec path used
+/// in violation ids.
+fn openspec_requirement_violations(label: &str, text: &str, violations: &mut BTreeSet<String>) {
+    let mut requirements = 0;
+    let mut current: Option<(String, bool)> = None;
+    let mut scenario: Option<(String, bool, bool)> = None;
+    let mut finish_scenario = |scenario: &mut Option<(String, bool, bool)>,
+                               violations: &mut BTreeSet<String>| {
+        if let Some((name, when, then)) = scenario.take() {
+            if !when || !then {
+                violations.insert(format!("spec-scenario-missing-when-then: {label}#{name}"));
+            }
+        }
+    };
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("### Requirement:") {
+            finish_scenario(&mut scenario, violations);
+            if let Some((name, has_scenario)) = current.take() {
+                if !has_scenario {
+                    violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
+                }
+            }
+            requirements += 1;
+            current = Some((name.trim().to_owned(), false));
+        } else if let Some(name) = line.strip_prefix("#### Scenario:") {
+            finish_scenario(&mut scenario, violations);
+            if let Some((_, has_scenario)) = current.as_mut() {
+                *has_scenario = true;
+            }
+            scenario = Some((name.trim().to_owned(), false, false));
+        } else if line.starts_with("## ") {
+            finish_scenario(&mut scenario, violations);
+            if let Some((name, has_scenario)) = current.take() {
+                if !has_scenario {
+                    violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
+                }
+            }
+        } else if let Some((_, when, then)) = scenario.as_mut() {
+            if line.contains("WHEN") {
+                *when = true;
+            }
+            if line.contains("THEN") {
+                *then = true;
+            }
+        }
+    }
+    finish_scenario(&mut scenario, violations);
+    if let Some((name, has_scenario)) = current.take() {
+        if !has_scenario {
+            violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
+        }
+    }
+    if requirements == 0 {
+        violations.insert(format!("spec-no-requirements: {label}"));
+    }
+}
+
+fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
+    let mut violations = BTreeSet::new();
+    let openspec = root.join("openspec");
+
+    for capability in sorted_subdirs(&openspec.join("specs"))? {
+        let spec = capability.join("spec.md");
+        let label = relative_slash(root, &spec);
+        if !spec.is_file() {
+            violations.insert(format!("spec-missing-file: {label}"));
+            continue;
+        }
+        let text =
+            fs::read_to_string(&spec).with_context(|| format!("read {}", spec.display()))?;
+        let mut purpose = String::new();
+        let mut in_purpose = false;
+        for line in text.lines() {
+            if line.trim() == "## Purpose" {
+                in_purpose = true;
+            } else if in_purpose && line.starts_with("## ") {
+                break;
+            } else if in_purpose {
+                purpose.push_str(line.trim());
+                purpose.push(' ');
+            }
+        }
+        let purpose = purpose.trim();
+        if purpose.is_empty() || purpose.starts_with("TBD") {
+            violations.insert(format!("spec-purpose-tbd: {label}"));
+        }
+        openspec_requirement_violations(&label, &text, &mut violations);
+    }
+
+    let mut changes = Vec::new();
+    for entry in sorted_subdirs(&openspec.join("changes"))? {
+        if entry.file_name().is_some_and(|name| name.to_str() == Some("archive")) {
+            changes.extend(sorted_subdirs(&entry)?);
+        } else {
+            changes.push(entry);
+        }
+    }
+    changes.sort();
+    for change in changes {
+        let label = relative_slash(root, &change);
+        for artifact in ["proposal", "design", "tasks"] {
+            if !change.join(format!("{artifact}.md")).is_file() {
+                violations.insert(format!("change-missing-{artifact}: {label}"));
+            }
+        }
+        let proposal = change.join("proposal.md");
+        if proposal.is_file() {
+            let text = fs::read_to_string(&proposal)
+                .with_context(|| format!("read {}", proposal.display()))?;
+            if !text.contains("未覆盖") || !text.contains("未核验") {
+                violations.insert(format!(
+                    "proposal-missing-uncovered-section: {label}/proposal.md"
+                ));
+            }
+        }
+        let design = change.join("design.md");
+        if design.is_file() {
+            let text = fs::read_to_string(&design)
+                .with_context(|| format!("read {}", design.display()))?;
+            if !text.contains("复用检索") {
+                violations.insert(format!("design-missing-reuse-search: {label}/design.md"));
+            }
+        }
+        let mut deltas = Vec::new();
+        for capability in sorted_subdirs(&change.join("specs"))? {
+            let delta = capability.join("spec.md");
+            if delta.is_file() {
+                deltas.push(delta);
+            }
+        }
+        if deltas.is_empty() {
+            violations.insert(format!("change-missing-specs: {label}"));
+        }
+        for delta in deltas {
+            let delta_label = relative_slash(root, &delta);
+            let text = fs::read_to_string(&delta)
+                .with_context(|| format!("read {}", delta.display()))?;
+            openspec_requirement_violations(&delta_label, &text, &mut violations);
+        }
+    }
+    Ok(violations)
 }
 
 fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
@@ -696,6 +934,15 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     {
         bail!(
             "ci.yml concurrency group must not use github.workflow;              called from Release it would collide with the caller group"
+        );
+    }
+    // OpenSpec is the declared source of truth for requirements; the
+    // reused CI workflow must keep validating it so neither a merge
+    // nor a release tag can ship specs that drifted from the rules
+    // (issue #134).
+    if !ci_text.lines().any(|line| line.contains("check-openspec")) {
+        bail!(
+            "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
         );
     }
 
@@ -1765,9 +2012,96 @@ mod tests {
         Ok(())
     }
 
+    fn write_openspec_tree(root: &Path) -> Result<()> {
+        let spec_dir = root.join("openspec/specs/demo");
+        fs::create_dir_all(&spec_dir)?;
+        fs::write(
+            spec_dir.join("spec.md"),
+            "# demo Specification\n\n## Purpose\n演示能力。\n\n## Requirements\n\
+             ### Requirement: 做事\n\n系统 SHALL 做事。\n\n\
+             #### Scenario: 正常\n\n- **WHEN** 触发\n- **THEN** 完成\n",
+        )?;
+        let change = root.join("openspec/changes/demo-change");
+        fs::create_dir_all(change.join("specs/demo"))?;
+        fs::write(change.join("proposal.md"), "# 提案\n\n## 未覆盖 / 未核验\n\n- 无\n")?;
+        fs::write(change.join("design.md"), "# 设计\n\n## 复用检索\n\n- 无现成方案\n")?;
+        fs::write(change.join("tasks.md"), "- [ ] 做\n")?;
+        fs::write(
+            change.join("specs/demo/spec.md"),
+            "## ADDED Requirements\n\n### Requirement: 做事\n\n系统 SHALL 做事。\n\n\
+             #### Scenario: 正常\n\n- **WHEN** 触发\n- **THEN** 完成\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn openspec_check_accepts_complete_tree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        write_openspec_tree(root.path())?;
+        assert!(openspec_violations(root.path())?.is_empty());
+        assert_eq!(check_openspec_root(root.path())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn openspec_check_reports_tbd_missing_artifacts_and_sections() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        write_openspec_tree(root.path())?;
+        fs::write(
+            root.path().join("openspec/specs/demo/spec.md"),
+            "# demo Specification\n\n## Purpose\nTBD - created by archiving change x.\n\n\
+             ## Requirements\n### Requirement: 无场景\n\n系统 SHALL 做事。\n",
+        )?;
+        fs::remove_file(root.path().join("openspec/changes/demo-change/tasks.md"))?;
+        fs::write(
+            root.path().join("openspec/changes/demo-change/proposal.md"),
+            "# 提案\n",
+        )?;
+        fs::write(
+            root.path().join("openspec/changes/demo-change/design.md"),
+            "# 设计\n",
+        )?;
+        let violations = openspec_violations(root.path())?;
+        for expected in [
+            "spec-purpose-tbd: openspec/specs/demo/spec.md",
+            "spec-requirement-no-scenario: openspec/specs/demo/spec.md#无场景",
+            "change-missing-tasks: openspec/changes/demo-change",
+            "proposal-missing-uncovered-section: openspec/changes/demo-change/proposal.md",
+            "design-missing-reuse-search: openspec/changes/demo-change/design.md",
+        ] {
+            assert!(violations.contains(expected), "missing {expected}: {violations:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn openspec_ledger_ratchets_both_ways() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        write_openspec_tree(root.path())?;
+        fs::remove_file(root.path().join("openspec/changes/demo-change/tasks.md"))?;
+        // Unledgered violation fails.
+        assert!(check_openspec_root(root.path()).is_err());
+        // Ledgered violation passes and reports the ledger size.
+        fs::write(
+            root.path().join("openspec/known-violations.txt"),
+            "# 存量\nchange-missing-tasks: openspec/changes/demo-change\n",
+        )?;
+        assert_eq!(check_openspec_root(root.path())?, 1);
+        // Fixing the violation without removing the ledger entry fails.
+        fs::write(root.path().join("openspec/changes/demo-change/tasks.md"), "- [ ] 做\n")?;
+        assert!(check_openspec_root(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_ci_without_openspec_gate() {
+        let bad_ci = CI_WORKFLOW_OK.replace("check-openspec", "check-versions");
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
     const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
-    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n";
+    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
