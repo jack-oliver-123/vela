@@ -788,9 +788,7 @@ fn split_top_level_ternary(text: &str) -> Option<(&str, &str)> {
     let mut nested = 1usize;
     for at in offsets.into_iter().filter(|&at| at > question) {
         match bytes[at] {
-            b'?' if !matches!(bytes.get(at + 1), Some(b'.' | b'?'))
-                && bytes[at - 1] != b'?' =>
-            {
+            b'?' if !matches!(bytes.get(at + 1), Some(b'.' | b'?')) && bytes[at - 1] != b'?' => {
                 nested += 1;
             }
             b':' => {
@@ -2881,10 +2879,8 @@ mod tests {
             "...(note === undefined ? { note: null } : { note })",
             "...(note !== undefined && { note })",
         ] {
-            let frontend = IPC_FRONTEND_OK.replace(
-                "{ task, runId }",
-                &format!("{{ task, runId, {spread} }}"),
-            );
+            let frontend =
+                IPC_FRONTEND_OK.replace("{ task, runId }", &format!("{{ task, runId, {spread} }}"));
             assert!(
                 ipc_contract(
                     IPC_CATALOG_OK,
@@ -2906,10 +2902,8 @@ mod tests {
             "...extra",
             "...(extra || { note })",
         ] {
-            let frontend = IPC_FRONTEND_OK.replace(
-                "{ task, runId }",
-                &format!("{{ task, runId, {spread} }}"),
-            );
+            let frontend =
+                IPC_FRONTEND_OK.replace("{ task, runId }", &format!("{{ task, runId, {spread} }}"));
             assert!(
                 ipc_contract(
                     IPC_CATALOG_OK,
