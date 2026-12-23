@@ -362,12 +362,56 @@ async fn dispatch(endpoint: &watch::Receiver<Arc<Endpoint>>, request: &Request) 
     }
 }
 
+/// 监听健康状态（issue #142）：监听循环失败不再静默退出，而是记录
+/// 连续失败次数与最近错误并退避重建；桌面端经设置页的 mcpError
+/// 暴露该状态，恢复后自动清除。
+#[derive(Default)]
+struct ListenerHealth {
+    failures: u32,
+    last_error: Option<String>,
+}
+
+type SharedHealth = Arc<Mutex<ListenerHealth>>;
+
+/// 监听重建退避：100ms 起翻倍，封顶 5 秒，避免故障时忙重试，
+/// 又能在瞬时故障后尽快恢复。
+fn retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    Duration::from_millis(100u64 << shift).min(Duration::from_secs(5))
+}
+
+fn note_failure(health: &SharedHealth, error: String) -> u32 {
+    let mut health = health.lock().unwrap_or_else(|error| error.into_inner());
+    health.failures = health.failures.saturating_add(1);
+    health.last_error = Some(error);
+    health.failures
+}
+
+fn note_recovery(health: &SharedHealth) {
+    let mut health = health.lock().unwrap_or_else(|error| error.into_inner());
+    health.failures = 0;
+    health.last_error = None;
+}
+
+fn health_error(health: &SharedHealth) -> Option<String> {
+    let health = health.lock().unwrap_or_else(|error| error.into_inner());
+    if health.failures == 0 {
+        return None;
+    }
+    Some(format!(
+        "管道监听中断（连续失败 {} 次，正在自动重建）：{}",
+        health.failures,
+        health.last_error.as_deref().unwrap_or("未知错误")
+    ))
+}
+
 pub struct Server {
     _runtime: Runtime,
     endpoint: watch::Sender<Arc<Endpoint>>,
     nonce_file: PathBuf,
     nonce: String,
     nonce_handle: Option<fs::File>,
+    health: SharedHealth,
 }
 
 impl Drop for Server {
@@ -390,7 +434,7 @@ impl Server {
             .worker_threads(1)
             .enable_all()
             .build()?;
-        let mut listener = {
+        let listener = {
             let _guard = runtime.enter();
             instance(&name, &sddl, true)?
         };
@@ -399,27 +443,65 @@ impl Server {
         let (nonce_file, nonce_handle) = publish_nonce(home, &nonce, &sddl)?;
         let (endpoint, current) = watch::channel(endpoint);
         let dedupe: Dedupe = Arc::new(Mutex::new(HashMap::new()));
+        let health: SharedHealth = Arc::new(Mutex::new(ListenerHealth::default()));
+        let listener_health = health.clone();
         runtime.spawn(async move {
+            // 监听失败不退出（issue #142）：记录健康状态后退避重建，
+            // 否则随机成分文件还在、管道已死，客户端只会误报
+            // 「请先启动桌面端」，且 GUI 下 eprintln 无人可见。
+            let mut listener = Some(listener);
             loop {
-                if let Err(error) = listener.connect().await {
-                    eprintln!("MCP 管道连接失败：{error}");
-                    break;
-                }
-                let next = match instance(&name, &sddl, false) {
-                    Ok(next) => next,
-                    Err(error) => {
-                        eprintln!("MCP 管道监听失败：{error:#}");
-                        break;
+                let Some(mut pipe) = listener.take() else {
+                    match instance(&name, &sddl, false) {
+                        Ok(next) => {
+                            listener = Some(next);
+                            if health_error(&listener_health).is_some() {
+                                note_recovery(&listener_health);
+                                eprintln!("MCP 管道监听已恢复");
+                            }
+                        }
+                        Err(error) => {
+                            let failures =
+                                note_failure(&listener_health, format!("{error:#}"));
+                            if failures == 1 {
+                                eprintln!("MCP 管道监听失败，退避重建中：{error:#}");
+                            }
+                            tokio::time::sleep(retry_delay(failures)).await;
+                        }
                     }
+                    continue;
                 };
-                let pipe = std::mem::replace(&mut listener, next);
-                let endpoint = current.clone();
-                let dedupe = dedupe.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle(pipe, endpoint, dedupe).await {
-                        eprintln!("MCP 管道通信失败：{error:#}");
+                match pipe.connect().await {
+                    Ok(()) => {
+                        // 先建下一监听实例再处理已连接客户端；创建失败
+                        // 也不丢弃本次连接，记健康状态后由循环重建监听。
+                        match instance(&name, &sddl, false) {
+                            Ok(next) => listener = Some(next),
+                            Err(error) => {
+                                let failures =
+                                    note_failure(&listener_health, format!("{error:#}"));
+                                if failures == 1 {
+                                    eprintln!("MCP 管道监听失败，退避重建中：{error:#}");
+                                }
+                            }
+                        }
+                        let endpoint = current.clone();
+                        let dedupe = dedupe.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = handle(pipe, endpoint, dedupe).await {
+                                eprintln!("MCP 管道通信失败：{error:#}");
+                            }
+                        });
                     }
-                });
+                    Err(error) => {
+                        let failures = note_failure(&listener_health, error.to_string());
+                        if failures == 1 {
+                            eprintln!("MCP 管道连接失败，退避重建中：{error}");
+                        }
+                        drop(pipe);
+                        tokio::time::sleep(retry_delay(failures)).await;
+                    }
+                }
             }
         });
         Ok(Self {
@@ -428,11 +510,18 @@ impl Server {
             nonce_file,
             nonce,
             nonce_handle: Some(nonce_handle),
+            health,
         })
     }
 
     pub fn switch(&self, endpoint: Arc<Endpoint>) {
         self.endpoint.send_replace(endpoint);
+    }
+
+    /// 监听中断且尚未恢复时返回可展示的错误（issue #142），
+    /// 供桌面端设置页的 mcpError 暴露；监听正常时为 None。
+    pub fn health_error(&self) -> Option<String> {
+        health_error(&self.health)
     }
 }
 
@@ -457,7 +546,11 @@ pub(crate) fn send(home: &Path, task: &str, text: &str, key: &str) -> Result<Pro
                     {
                         Ok(pipe) => return Ok(pipe),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            bail!("请先启动 Vela 桌面端")
+                            // 随机成分在但管道不在：桌面端未运行（残留文件），
+                            // 或监听已失效（issue #142），不要只误报前者。
+                            bail!(
+                                "无法连接 Vela 桌面端 MCP 管道：桌面端未运行，或写入通道监听已失效（可在桌面端设置页查看 MCP 通道状态，必要时重启桌面端）"
+                            )
                         }
                         Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -618,6 +711,25 @@ mod tests {
         }
         assert!(matches!(claim(&dedupe, "k1", "d2"), Claim::Conflict));
         assert!(matches!(claim(&dedupe, "k2", "d1"), Claim::Fresh));
+    }
+
+    #[test]
+    fn listener_health_records_failures_and_recovers() {
+        let health: SharedHealth = Arc::new(Mutex::new(ListenerHealth::default()));
+        assert_eq!(health_error(&health), None);
+        assert_eq!(note_failure(&health, "创建实例失败".into()), 1);
+        assert_eq!(note_failure(&health, "连接失败".into()), 2);
+        let error = health_error(&health).unwrap();
+        assert!(error.contains("连续失败 2 次"), "{error}");
+        assert!(error.contains("连接失败"), "{error}");
+        note_recovery(&health);
+        assert_eq!(health_error(&health), None);
+        // 退避翻倍且封顶，不忙重试也不无限拉长恢复时间。
+        assert_eq!(retry_delay(1), Duration::from_millis(100));
+        assert_eq!(retry_delay(2), Duration::from_millis(200));
+        assert_eq!(retry_delay(6), Duration::from_millis(3200));
+        assert_eq!(retry_delay(7), Duration::from_secs(5));
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(5));
     }
 
     #[tokio::test]
