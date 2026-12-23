@@ -2,7 +2,7 @@
 
 `v0.1.1007` 轨道 A1（`v0-1-1007-agent-tooling`，已归档）交付了本机只读 stdio MCP Server（`vela-mcp.exe`），使外部 AI 能读取任务、事件、Diff、验收证据与待审项，但尚无法向已唤醒的 Vela 任务派发新指令。轨道 A2 在保留 A1 只读直连与零网络监听前提下，补齐受既有审批策略约束的 `prompt_send` 派发能力。
 
-本 change 仅覆盖 `docs/roadmap/v0.1.1007.md` 中的**轨道 A2（派发工具 `prompt_send`）**。轨道 A3（`approval_decide` / `commit_create`）与轨道 B（多 Worktree DAG 编排）不在本 change 范围内。
+本 change 仅覆盖 v0.1.1007 规划中的**轨道 A2（派发工具 `prompt_send`）**。轨道 A3（`approval_decide` / `commit_create`）与轨道 B（多 Worktree DAG 编排）不在本 change 范围内。
 
 ## What Changes
 

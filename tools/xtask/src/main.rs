@@ -14,9 +14,12 @@ static MARKDOWN_LABEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap());
 static INLINE_CODE_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
 static INVALID_SLUG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M}\s_-]").unwrap());
+    LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M} _-]").unwrap());
 static HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#{1,6}\s+(.+?)\s*#*\s*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$").unwrap());
+static CODE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:docs|crates|apps|tools|openspec|\.github)/[A-Za-z0-9_.\-/]+").unwrap()
+});
 static HTML_ANCHOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)<a\s+[^>]*(?:id|name)=["']([^"']+)["']"#).unwrap());
 static INLINE_CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+[^`]*`+").unwrap());
@@ -185,51 +188,198 @@ fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// GitHub keeps literal underscores in heading anchors (`foo_bar` stays
+/// `foo_bar`); only paired underscore emphasis delimiters disappear from
+/// the rendered text. Strip those pairs, following CommonMark flanking
+/// rules so intraword underscores (`prompt_send`) are never delimiters.
+fn strip_underscore_emphasis(text: &str) -> String {
+    struct Run {
+        start: usize,
+        len: usize,
+        can_open: bool,
+        can_close: bool,
+        removed: usize,
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let punct =
+        |ch: Option<char>| ch.is_some_and(|ch| !ch.is_alphanumeric() && !ch.is_whitespace());
+    let mut runs: Vec<Run> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '_' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && chars[index] == '_' {
+            index += 1;
+        }
+        let prev = start.checked_sub(1).map(|at| chars[at]);
+        let next = chars.get(index).copied();
+        let left_flanking = next.is_some_and(|ch| !ch.is_whitespace())
+            && (!punct(next)
+                || prev.is_none()
+                || prev.is_some_and(|ch| ch.is_whitespace())
+                || punct(prev));
+        let right_flanking = prev.is_some_and(|ch| !ch.is_whitespace())
+            && (!punct(prev)
+                || next.is_none()
+                || next.is_some_and(|ch| ch.is_whitespace())
+                || punct(next));
+        runs.push(Run {
+            start,
+            len: index - start,
+            can_open: left_flanking && (!right_flanking || punct(prev)),
+            can_close: right_flanking && (!left_flanking || punct(next)),
+            removed: 0,
+        });
+    }
+    let mut openers: Vec<usize> = Vec::new();
+    for at in 0..runs.len() {
+        if runs[at].can_close {
+            while runs[at].removed < runs[at].len {
+                let Some(&opener) = openers.last() else {
+                    break;
+                };
+                let take =
+                    (runs[opener].len - runs[opener].removed).min(runs[at].len - runs[at].removed);
+                runs[opener].removed += take;
+                runs[at].removed += take;
+                if runs[opener].removed == runs[opener].len {
+                    openers.pop();
+                }
+            }
+        }
+        if runs[at].can_open && runs[at].removed < runs[at].len {
+            openers.push(at);
+        }
+    }
+    let mut out = String::new();
+    let mut pos = 0;
+    for run in &runs {
+        out.extend(&chars[pos..run.start]);
+        out.push_str(&"_".repeat(run.len - run.removed));
+        pos = run.start + run.len;
+    }
+    out.extend(&chars[pos..]);
+    out
+}
+
 fn slugify(text: &str) -> String {
     let text = HTML_TAG.replace_all(text, "");
     let text = MARKDOWN_LABEL.replace_all(&text, "$1");
+    let text = text.replace(['*', '~'], "");
+    let text = strip_underscore_emphasis(&text);
     let text = INLINE_CODE_TEXT.replace_all(&text, "$1");
-    let text = text.replace(['*', '_', '~'], "");
     let lower = text.trim().to_lowercase();
     let filtered = INVALID_SLUG.replace_all(&lower, "");
     filtered.replace(' ', "-")
 }
 
-fn anchors(file: &Path) -> Result<HashSet<String>> {
+/// github-slugger duplicate handling: `foo`, `foo-1`, `foo-2`, skipping
+/// suffixes already taken by a literal heading (a literal `foo-1` before
+/// two `foo` headings makes the second `foo` become `foo-2`).
+fn unique_slug(base: &str, occurrences: &mut HashMap<String, usize>) -> String {
+    let mut result = base.to_owned();
+    while occurrences.contains_key(&result) {
+        let count = occurrences.get_mut(base).expect("base slug recorded");
+        *count += 1;
+        result = format!("{base}-{count}");
+    }
+    occurrences.insert(result.clone(), 0);
+    result
+}
+
+fn is_paragraph_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || line.len() - line.trim_start().len() >= 4 {
+        return false;
+    }
+    if trimmed.starts_with(['#', '>', '|', '<']) || trimmed.contains('|') {
+        return false;
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return false;
+    }
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") ")) {
+        return false;
+    }
+    // Thematic breaks and link definitions are not heading text.
+    if trimmed
+        .chars()
+        .all(|ch| matches!(ch, '*' | '_' | '-' | ' '))
+    {
+        return false;
+    }
+    !LINK_DEFINITION.is_match(line)
+}
+
+fn anchors_from_text(text: &str) -> HashSet<String> {
     let mut found = HashSet::new();
-    let mut counts = HashMap::new();
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
     let mut fence: Option<char> = None;
-    for line in fs::read_to_string(file)?.lines() {
-        let trimmed = line.trim_start();
-        let marker = trimmed.chars().next().filter(|ch| *ch == '`' || *ch == '~');
+    let mut paragraph: Vec<&str> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    // YAML front matter is metadata, not a Setext heading.
+    let mut start = 0;
+    if lines.first().is_some_and(|line| line.trim() == "---") {
+        if let Some(end) = lines[1..]
+            .iter()
+            .position(|line| matches!(line.trim(), "---" | "..."))
+        {
+            start = end + 2;
+        }
+    }
+    for line in &lines[start..] {
+        let trimmed_start = line.trim_start();
+        let marker = trimmed_start
+            .chars()
+            .next()
+            .filter(|ch| *ch == '`' || *ch == '~');
         if let Some(ch) = marker {
-            if trimmed.chars().take_while(|item| *item == ch).count() >= 3 {
+            if trimmed_start.chars().take_while(|item| *item == ch).count() >= 3 {
                 if fence.is_none() {
                     fence = Some(ch);
                 } else if fence == Some(ch) {
                     fence = None;
                 }
+                paragraph.clear();
                 continue;
             }
         }
         if fence.is_some() {
             continue;
         }
+        let trimmed = line.trim();
+        let indent = line.len() - trimmed_start.len();
+        let setext = indent <= 3
+            && !trimmed.is_empty()
+            && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'));
+        if setext && !paragraph.is_empty() {
+            let base = slugify(&paragraph.join(" "));
+            found.insert(unique_slug(&base, &mut occurrences));
+            paragraph.clear();
+            continue;
+        }
         if let Some(captures) = HEADING.captures(line) {
             let base = slugify(&captures[1]);
-            let count = *counts.get(&base).unwrap_or(&0);
-            counts.insert(base.clone(), count + 1);
-            found.insert(if count == 0 {
-                base
-            } else {
-                format!("{base}-{count}")
-            });
+            found.insert(unique_slug(&base, &mut occurrences));
+            paragraph.clear();
+        } else if is_paragraph_line(line) {
+            paragraph.push(trimmed);
+        } else {
+            paragraph.clear();
         }
         for captures in HTML_ANCHOR.captures_iter(line) {
             found.insert(captures[1].to_owned());
         }
     }
-    Ok(found)
+    found
+}
+
+fn anchors(file: &Path) -> Result<HashSet<String>> {
+    Ok(anchors_from_text(&fs::read_to_string(file)?))
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -417,6 +567,140 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `docs/adr/` is created lazily on the first ADR, so references into it
+/// are allowed before the directory exists.
+const CODE_PATH_ALLOWLIST_PREFIXES: &[&str] = &["docs/adr/"];
+/// Paths quoted from other projects' source trees in
+/// `docs/agent-harness-evaluation.md`; they are not Vela paths.
+const CODE_PATH_ALLOWLIST: &[&str] = &["tools/approval.ts", "tools/approvals.rs"];
+
+/// Repository-relative paths worth existence-checking inside code spans
+/// and fenced blocks. Deliberately conservative to avoid false positives:
+/// a known top-level directory, a file extension, and no placeholder,
+/// glob, or build-output segments. Bare directory names (`apps/web`),
+/// MCP method names (`tools/list`), and version labels
+/// (`docs/roadmap/v0.1.1014`) are not checked.
+fn code_path_candidates(text: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for found in CODE_PATH.find_iter(text) {
+        // Embedded in a longer path or URL (`example.com/docs/x.md`,
+        // `./docs/x.md`, `my-docs/x.md`) is not a repository reference.
+        let prev = text[..found.start()].chars().next_back();
+        if prev.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '.' | '-' | '\\'))
+        {
+            continue;
+        }
+        // Truncated by a placeholder or glob (`docs/<name>.md`,
+        // `docs/*.md`) is an example shape, not a concrete path.
+        let next = text[found.end()..].chars().next();
+        if next.is_some_and(|ch| matches!(ch, '<' | '*' | '?' | '\\')) {
+            continue;
+        }
+        let path = found.as_str().trim_end_matches(['.', '/']);
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments
+            .iter()
+            .any(|segment| matches!(*segment, "" | "." | ".."))
+        {
+            continue;
+        }
+        if segments
+            .iter()
+            .any(|segment| matches!(*segment, "dist" | "build" | "target" | "node_modules"))
+        {
+            continue;
+        }
+        if path.to_lowercase().contains("xxxx") {
+            continue;
+        }
+        let Some((stem, extension)) = segments.last().and_then(|last| last.rsplit_once('.')) else {
+            continue;
+        };
+        if stem.is_empty()
+            || extension.is_empty()
+            || extension.len() > 8
+            || !extension.chars().next().is_some_and(char::is_alphabetic)
+            || !extension.chars().all(char::is_alphanumeric)
+        {
+            continue;
+        }
+        if CODE_PATH_ALLOWLIST.contains(&path)
+            || CODE_PATH_ALLOWLIST_PREFIXES
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        {
+            continue;
+        }
+        if !candidates.iter().any(|known| known == path) {
+            candidates.push(path.to_owned());
+        }
+    }
+    candidates
+}
+
+fn inline_code_spans(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+        let open_start = index;
+        while index < bytes.len() && bytes[index] == b'`' {
+            index += 1;
+        }
+        let ticks = index - open_start;
+        let content_start = index;
+        let mut scan = index;
+        let mut closing = None;
+        while scan < bytes.len() {
+            if bytes[scan] == b'`' {
+                let run_start = scan;
+                while scan < bytes.len() && bytes[scan] == b'`' {
+                    scan += 1;
+                }
+                if scan - run_start == ticks {
+                    closing = Some((run_start, scan));
+                    break;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+        let Some((content_end, after)) = closing else {
+            break;
+        };
+        spans.push(&line[content_start..content_end]);
+        index = after;
+    }
+    spans
+}
+
+fn check_code_paths(
+    root: &Path,
+    file: &str,
+    line_number: usize,
+    text: &str,
+    count: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    for path in code_path_candidates(text) {
+        *count += 1;
+        // Authors write both repository-root paths and paths relative to
+        // the document; either resolution existing is enough.
+        let from_root = root.join(&path).exists();
+        let from_file = root
+            .join(file)
+            .parent()
+            .is_some_and(|dir| dir.join(&path).exists());
+        if !from_root && !from_file {
+            errors.push(format!("{file}:{line_number}: missing code path -> {path}"));
+        }
+    }
+}
+
 fn check_docs_links() -> Result<()> {
     let root = workspace_root()?;
     let output = Command::new("git")
@@ -445,6 +729,7 @@ fn check_docs_links() -> Result<()> {
     let mut errors = Vec::new();
     let mut anchor_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut link_count = 0usize;
+    let mut code_path_count = 0usize;
 
     for file in &files {
         let file_path = root.join(file);
@@ -463,7 +748,27 @@ fn check_docs_links() -> Result<()> {
                 }
             }
             if fence.is_some() {
+                // Fenced blocks are not links, but repository paths quoted
+                // in them rot the same way; check those (issue #130).
+                check_code_paths(
+                    &root,
+                    file,
+                    index + 1,
+                    raw_line,
+                    &mut code_path_count,
+                    &mut errors,
+                );
                 continue;
+            }
+            for span in inline_code_spans(raw_line) {
+                check_code_paths(
+                    &root,
+                    file,
+                    index + 1,
+                    span,
+                    &mut code_path_count,
+                    &mut errors,
+                );
             }
             let line = INLINE_CODE_SPAN.replace_all(raw_line, |captures: &Captures<'_>| {
                 " ".repeat(captures[0].chars().count())
@@ -498,14 +803,15 @@ fn check_docs_links() -> Result<()> {
             eprintln!("{error}");
         }
         bail!(
-            "{} broken link(s) in {} Markdown files",
+            "{} broken reference(s) in {} Markdown files",
             errors.len(),
             files.len()
         );
     }
     println!(
-        "OK: {} relative links checked in {} Markdown files",
+        "OK: {} relative links and {} code paths checked in {} Markdown files",
         link_count,
+        code_path_count,
         files.len()
     );
     Ok(())
@@ -1185,6 +1491,100 @@ mod tests {
     fn slugify_matches_markdown_heading_rules() {
         assert_eq!(slugify("Hello, **World**"), "hello-world");
         assert_eq!(slugify("`Code` 标题"), "code-标题");
+    }
+
+    #[test]
+    fn slugify_keeps_literal_underscores_like_github() {
+        // GitHub anchors keep intraword underscores; only paired emphasis
+        // delimiters vanish from the rendered heading text.
+        assert_eq!(
+            slugify("foo_bar 与 session_grants"),
+            "foo_bar-与-session_grants"
+        );
+        assert_eq!(slugify("`prompt_send` 派发"), "prompt_send-派发");
+        assert_eq!(slugify("_foo_ 与 __bar__"), "foo-与-bar");
+        assert_eq!(slugify("_foo_bar_"), "foo_bar");
+        assert_eq!(slugify("_未配对"), "_未配对");
+        assert_eq!(slugify("未配对_"), "未配对_");
+    }
+
+    #[test]
+    fn anchors_deduplicate_like_github_slugger() {
+        let anchors = anchors_from_text("# Foo\n\n## Foo\n\n## Foo\n");
+        assert!(anchors.contains("foo"));
+        assert!(anchors.contains("foo-1"));
+        assert!(anchors.contains("foo-2"));
+        // A literal foo-1 heading occupies the suffix, so the second Foo
+        // skips to foo-2 instead of colliding.
+        let anchors = anchors_from_text("# Foo-1\n\n## Foo\n\n## Foo\n");
+        assert!(anchors.contains("foo-1"));
+        assert!(anchors.contains("foo"));
+        assert!(anchors.contains("foo-2"));
+        assert_eq!(anchors.len(), 3);
+    }
+
+    #[test]
+    fn anchors_recognize_setext_headings() {
+        let anchors = anchors_from_text(
+            "---\ntitle: 示例\n---\n\nSetext 标题\n===\n\n二级 setext\n---\n\n---\n\n# ATX\n\n```\n# 围栏内不是标题\n```\n",
+        );
+        assert!(anchors.contains("setext-标题"), "{anchors:?}");
+        assert!(anchors.contains("二级-setext"), "{anchors:?}");
+        assert!(anchors.contains("atx"), "{anchors:?}");
+        assert!(!anchors.contains("title-示例"), "{anchors:?}");
+        assert!(!anchors.contains("围栏内不是标题"), "{anchors:?}");
+    }
+
+    #[test]
+    fn code_path_candidates_are_conservative() {
+        assert_eq!(
+            code_path_candidates(
+                "见 `docs/roadmap/v0.1.1007.md` 与 crates/vela-core/src/lib.rs:12"
+            ),
+            ["docs/roadmap/v0.1.1007.md", "crates/vela-core/src/lib.rs"]
+        );
+        // MCP method names, bare directories, version labels, placeholders,
+        // build output, URLs, and allowlisted paths are not checked.
+        for text in [
+            "tools/list 与 tools/call",
+            "apps/web 与 crates/vela-core",
+            "docs/roadmap/v0.1.1014",
+            "docs/roadmap/v0.1.xxxx.md",
+            "openspec/specs/<capability>/spec.md",
+            "docs/*.md",
+            "apps/web/dist/index.html",
+            "https://example.com/docs/guide.md",
+            "./docs/guide.md",
+            "docs/adr/0001-first-decision.md",
+            "tools/approval.ts",
+        ] {
+            assert!(code_path_candidates(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn check_code_paths_reports_missing_and_accepts_either_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("docs/docs"))?;
+        fs::write(root.path().join("docs/guide.md"), "# Guide\n")?;
+        // Only resolvable relative to the referencing file's directory.
+        fs::write(root.path().join("docs/docs/local.md"), "# Local\n")?;
+        let mut count = 0;
+        let mut errors = Vec::new();
+        check_code_paths(
+            root.path(),
+            "docs/page.md",
+            3,
+            "docs/guide.md、docs/local.md 与 docs/missing.md",
+            &mut count,
+            &mut errors,
+        );
+        assert_eq!(count, 3);
+        assert_eq!(
+            errors,
+            ["docs/page.md:3: missing code path -> docs/missing.md"]
+        );
+        Ok(())
     }
 
     const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
