@@ -142,3 +142,17 @@ ACP 适配器的 stdout SHALL 按行设字节上限（4 MiB），超限或非 UT
 
 - **WHEN** 适配器上报的 `rawInput` 或 `rawOutput` 序列化后超过 1000 字符
 - **THEN** 事件中只保存截断后的预览并标记截断，事件库不保存完整载荷
+
+### Requirement: ACP 工具调用编号归一化
+
+`tool.call` / `tool.result` 事件的 `callId` SHALL 由核心归一化后发布：适配器给出的 `toolCallId` 为非空字符串且当前无同编号在途调用时原样保留；缺失、为空、非字符串或与在途调用重复时，核心 MUST 生成唯一内部编号，不得把空键或重复键原样写入事件。终态更新按到达顺序（FIFO）与同键在途调用对应，其 `callId` MUST 与对应 `tool.call` 的内部编号一致；无对应在途调用的终态更新 MUST 使用不匹配任何在途行的新编号。前端结算工具行时 MUST NOT 以空 `callId` 匹配，且只能结算仍在运行的行（同编号多行时按到达顺序）。
+
+#### Scenario: 适配器不给 toolCallId
+
+- **WHEN** ACP 适配器连续发出两个无 `toolCallId` 的工具调用及其终态更新
+- **THEN** 两个 `tool.call` 事件各有唯一非空 `callId`，两个 `tool.result` 分别对应先开的行，不串扰
+
+#### Scenario: 适配器并发复用 toolCallId
+
+- **WHEN** 前一工具调用未结束时适配器又以同一 `toolCallId` 发出第二个调用
+- **THEN** 第二个 `tool.call` 使用核心生成的唯一编号，终态更新按到达顺序分别结算两行

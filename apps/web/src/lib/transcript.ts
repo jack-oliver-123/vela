@@ -289,9 +289,15 @@ export function applyEvents(
         break;
       case 'tool.result': {
         const call = str(data, 'callId');
-        for (let index = next.rows.length - 1; index >= 0; index -= 1) {
+        // Issue #147: an empty key must never match (historical
+        // id-less ACP calls all share it), and only a still-running
+        // row may settle -- the earliest one, so sequential reuse of
+        // an id settles in arrival order instead of overwriting an
+        // already-finished row.
+        if (!call) break;
+        for (let index = 0; index < next.rows.length; index += 1) {
           const row = next.rows[index];
-          if (row.kind === 'tool' && row.call === call) {
+          if (row.kind === 'tool' && row.call === call && row.status === '运行中') {
             replaceRow(next.rows, index, {
               ...row,
               status: `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`,

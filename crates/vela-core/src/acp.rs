@@ -2,7 +2,7 @@ use crate::{stdio_rpc, workspace};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{BufRead, Read, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
@@ -240,6 +240,106 @@ fn event_preview(value: &Value) -> (Value, bool) {
                 .collect::<String>()),
             true,
         )
+    }
+}
+
+/// Internal `callId` assignment for ACP tool calls (issue #147).
+///
+/// Adapters are supposed to give every tool call a unique
+/// `toolCallId`, but a missing, empty, non-string, or concurrently
+/// reused id used to be copied verbatim into `tool.call` /
+/// `tool.result` events, so the transcript matched a result to the
+/// wrong row (every id-less call shared the empty key). This tracker
+/// keeps the adapter id when it is usable and not already in flight;
+/// otherwise it mints a unique internal id for the event stream.
+/// Terminal updates carry the same (possibly broken) adapter id, so
+/// open calls are queued per adapter key and settled first-in
+/// first-out -- with no distinguishing information from the adapter,
+/// arrival order is the only correlation available. An orphan
+/// terminal update (no open call) also gets a fresh id so it cannot
+/// settle an unrelated row. Start instants ride along so
+/// `tool.result` keeps a real `durationMs`, including when the first
+/// sighting is a non-terminal update.
+#[derive(Default)]
+struct ToolCalls {
+    open: BTreeMap<Option<String>, VecDeque<(String, Instant)>>,
+    /// First-sighting instant for a key with no open call yet, so a
+    /// later `tool_call` / terminal update still gets a duration.
+    early: BTreeMap<Option<String>, Instant>,
+}
+
+impl ToolCalls {
+    fn key(raw: &Value) -> Option<String> {
+        raw.as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+    }
+
+    fn internal_in_flight(&self, internal: &str) -> bool {
+        self.open
+            .values()
+            .any(|queue| queue.iter().any(|(id, _)| id == internal))
+    }
+
+    fn fresh_id(&self) -> String {
+        loop {
+            let candidate = format!("acp-{}", crate::id());
+            if !self.internal_in_flight(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Register a `tool_call` and return the internal id to publish.
+    fn begin(&mut self, raw: &Value) -> String {
+        let key = Self::key(raw);
+        let reusable = key.as_ref().filter(|id| {
+            self.open.get(&key).is_none_or(VecDeque::is_empty)
+                && !self.internal_in_flight(id)
+        });
+        let internal = match reusable {
+            Some(id) => id.clone(),
+            None => self.fresh_id(),
+        };
+        let started = self.early.remove(&key).unwrap_or_else(Instant::now);
+        self.open
+            .entry(key)
+            .or_default()
+            .push_back((internal.clone(), started));
+        internal
+    }
+
+    /// Note a non-terminal `tool_call_update`. Only the first
+    /// sighting of an unknown key starts the clock; repeated updates
+    /// must not push extra starts that a later call would inherit.
+    fn observe(&mut self, raw: &Value) {
+        let key = Self::key(raw);
+        if self.open.get(&key).is_none_or(VecDeque::is_empty) {
+            self.early.entry(key).or_insert_with(Instant::now);
+        }
+    }
+
+    /// Settle a terminal `tool_call_update`, returning the internal
+    /// id to publish and the elapsed milliseconds (0 when the start
+    /// was never observed, which percentile sampling excludes).
+    fn finish(&mut self, raw: &Value) -> (String, u64) {
+        let key = Self::key(raw);
+        let settled = self.open.get_mut(&key).and_then(VecDeque::pop_front);
+        if self.open.get(&key).is_some_and(VecDeque::is_empty) {
+            self.open.remove(&key);
+        }
+        match settled {
+            Some((internal, started)) => {
+                (internal, started.elapsed().as_millis() as u64)
+            }
+            None => {
+                let duration_ms = self
+                    .early
+                    .remove(&key)
+                    .map_or(0, |started| started.elapsed().as_millis() as u64);
+                (self.fresh_id(), duration_ms)
+            }
+        }
     }
 }
 
@@ -1002,11 +1102,12 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
     // be recorded as a sent user message.
     core.confirm_prompt_delivery(task, turn)?;
     let mut deadline = Instant::now() + Duration::from_secs(300);
-    // Start instant per external tool call, so `tool.result` can carry a
-    // real `durationMs` (including any permission-approval wait, matching
-    // the kernel caliber). A result whose start was never observed keeps
-    // `durationMs: 0`, which percentile sampling excludes.
-    let mut tool_started: BTreeMap<String, Instant> = BTreeMap::new();
+    // Internal ids + start instants per external tool call, so
+    // `tool.result` settles the row its `tool.call` opened and carries
+    // a real `durationMs` (including any permission-approval wait,
+    // matching the kernel caliber) even when the adapter's
+    // `toolCallId` is missing or reused (issue #147).
+    let mut tool_calls = ToolCalls::default();
     // Reasons already surfaced for auto-rejected unsupported
     // permission requests, so a looping adapter cannot spam the
     // transcript; every request is still answered.
@@ -1064,12 +1165,10 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                     }
                 }
                 Some("tool_call") => {
-                    if let Some(call_id) = update["toolCallId"].as_str() {
-                        tool_started.insert(call_id.to_string(), Instant::now());
-                    }
+                    let call_id = tool_calls.begin(&update["toolCallId"]);
                     let (args_preview, args_preview_truncated) = event_preview(&update["rawInput"]);
                     core.event(task, "tool.call", json!({
-                        "callId":update["toolCallId"],
+                        "callId":call_id,
                         "summaryLabel":update["title"].as_str().or_else(|| update["name"].as_str()).unwrap_or("工具调用").chars().take(500).collect::<String>(),
                         "argsPreview":args_preview,
                         "argsPreviewTruncated":args_preview_truncated
@@ -1078,10 +1177,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 Some("tool_call_update") => {
                     let status = update["status"].as_str().unwrap_or("completed");
                     if matches!(status, "completed" | "failed") {
-                        let duration_ms = update["toolCallId"]
-                            .as_str()
-                            .and_then(|call_id| tool_started.remove(call_id))
-                            .map_or(0, |started| started.elapsed().as_millis() as u64);
+                        let (call_id, duration_ms) = tool_calls.finish(&update["toolCallId"]);
                         // Same fields as kernel tool.result, always present
                         // so missing is never confused with false:
                         // `truncated` is result-level and only visible when
@@ -1098,7 +1194,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                             task,
                             "tool.result",
                             json!({
-                                "callId":update["toolCallId"],
+                                "callId":call_id,
                                 "status":status,
                                 "durationMs":duration_ms,
                                 "outputPreview":output_preview,
@@ -1106,13 +1202,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                                 "previewTruncated":preview_truncated
                             }),
                         )?;
-                    } else if let Some(call_id) = update["toolCallId"].as_str() {
+                    } else {
                         // First sighting is a non-terminal update: start
                         // timing here so the terminal update still gets a
                         // real (if slightly short) duration.
-                        tool_started
-                            .entry(call_id.to_string())
-                            .or_insert_with(Instant::now);
+                        tool_calls.observe(&update["toolCallId"]);
                     }
                 }
                 _ => {}
@@ -1337,6 +1431,77 @@ mod tests {
         let (preview, truncated) = event_preview(&Value::Null);
         assert_eq!(preview, Value::Null);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn tool_calls_keep_usable_adapter_ids() {
+        let mut calls = ToolCalls::default();
+        assert_eq!(calls.begin(&json!("call-1")), "call-1");
+        let (internal, _) = calls.finish(&json!("call-1"));
+        assert_eq!(internal, "call-1");
+        // Sequential reuse after completion keeps the adapter id.
+        assert_eq!(calls.begin(&json!("call-1")), "call-1");
+    }
+
+    #[test]
+    fn tool_calls_mint_unique_ids_for_missing_or_broken_ids() {
+        let mut calls = ToolCalls::default();
+        let first = calls.begin(&Value::Null);
+        let second = calls.begin(&json!(""));
+        let third = calls.begin(&json!(42));
+        let fourth = calls.begin(&json!("   "));
+        for internal in [&first, &second, &third, &fourth] {
+            assert!(internal.starts_with("acp-"), "{internal}");
+        }
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(third, fourth);
+        // Terminal updates with no usable id settle in arrival order,
+        // each result naming the row its call opened.
+        assert_eq!(calls.finish(&Value::Null).0, first);
+        assert_eq!(calls.finish(&json!("")).0, second);
+        assert_eq!(calls.finish(&json!(42)).0, third);
+        assert_eq!(calls.finish(&Value::Null).0, fourth);
+    }
+
+    #[test]
+    fn tool_calls_disambiguate_concurrently_reused_ids() {
+        let mut calls = ToolCalls::default();
+        let first = calls.begin(&json!("dup"));
+        let second = calls.begin(&json!("dup"));
+        assert_eq!(first, "dup");
+        assert_ne!(second, "dup");
+        assert!(second.starts_with("acp-"));
+        // Both terminal updates carry "dup"; they settle FIFO.
+        assert_eq!(calls.finish(&json!("dup")).0, first);
+        assert_eq!(calls.finish(&json!("dup")).0, second);
+    }
+
+    #[test]
+    fn tool_calls_orphan_finish_cannot_settle_an_open_row() {
+        let mut calls = ToolCalls::default();
+        let open = calls.begin(&json!("open"));
+        // A terminal update for an unknown / missing id gets a fresh
+        // id that matches no open row, and leaves the open call
+        // settleable by its own update.
+        let (orphan, duration_ms) = calls.finish(&json!("never-seen"));
+        assert_ne!(orphan, open);
+        assert_eq!(duration_ms, 0);
+        let (orphan, _) = calls.finish(&Value::Null);
+        assert_ne!(orphan, open);
+        assert_eq!(calls.finish(&json!("open")).0, open);
+    }
+
+    #[test]
+    fn tool_calls_observe_starts_timing_before_the_call() {
+        let mut calls = ToolCalls::default();
+        calls.observe(&json!("early"));
+        calls.observe(&json!("early"));
+        assert_eq!(calls.begin(&json!("early")), "early");
+        assert_eq!(calls.finish(&json!("early")).0, "early");
+        // The early start was consumed, not inherited by the next call.
+        assert_eq!(calls.begin(&json!("early")), "early");
+        assert_eq!(calls.finish(&json!("early")).0, "early");
     }
 
     #[test]
