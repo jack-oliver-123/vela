@@ -225,7 +225,7 @@ fn read_agents(cwd: &Path) -> Result<String> {
 /// 类型，打开后再查句柄类型，防校验与打开之间被换成特殊文件；
 /// Linux 以 `O_NONBLOCK` 打开，换成 FIFO 也不会阻塞在打开上。
 /// 读取本身同样封顶，文件在读取中变大也不能无界读入。
-pub(super) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let metadata = path.metadata()?;
     ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
