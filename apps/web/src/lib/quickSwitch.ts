@@ -1,13 +1,6 @@
+import { taskState } from './taskState';
 import { taskNavigation } from './taskNavigation';
 import type { Repository, Task } from './types';
-
-export const quickTaskStates = {
-  WORKING: '运行中',
-  NEEDS_YOU: '需要你',
-  VERIFYING: '验收中',
-  READY_FOR_REVIEW: '待审查',
-  SLEEPING_DONE: '已休眠',
-} as const;
 
 export type QuickSwitchChoice =
   | { kind: 'new' | 'inbox'; id: string; title: string }
@@ -39,7 +32,7 @@ export function quickSwitchChoices(
       kind: 'task', id: `task:${task.id}`, title: task.title, task,
       project: names.get(task.repo) ?? task.repo,
       recentlyOpened: rank.has(task.id),
-      state: quickTaskStates[task.state as keyof typeof quickTaskStates] ?? task.state,
+      state: taskState(task.state).label,
     })),
   ];
 }

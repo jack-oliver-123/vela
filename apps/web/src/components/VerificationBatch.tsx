@@ -1,3 +1,4 @@
+import { taskCapabilities } from '../lib/taskState';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Repository, Task } from '../lib/types';
@@ -32,8 +33,7 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
   const submitting = useRef(false);
   const byId = new Map(tasks.map(task => [task.id, task]));
   const repo = byId.get(selected[0])?.repo;
-  const available = (task: Task) => task.slot !== null && !task.terminal_open &&
-    task.state === 'READY_FOR_REVIEW' && (!repo || repo === task.repo);
+  const available = (task: Task) => taskCapabilities(task).canBatchVerify && (!repo || repo === task.repo);
   const busy = pending || batch?.phase === 'running';
 
   useEffect(() => {

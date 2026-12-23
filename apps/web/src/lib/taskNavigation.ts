@@ -1,3 +1,4 @@
+import { taskState } from './taskState';
 import type { Repository, Task } from './types';
 
 const normalize = (value: string) => value.normalize('NFKC').toLowerCase();
@@ -19,8 +20,9 @@ export function taskNavigation(
     const searchable = [task.title, names.get(task.repo) ?? task.repo, task.branch].map(normalize);
     if (!tokens.every((token) => searchable.some((field) => field.includes(token)))) continue;
 
-    if (task.state === 'WORKING' || task.state === 'VERIFYING') running.push(task);
-    else if (task.state === 'NEEDS_YOU') needsYou.push(task);
+    const meta = taskState(task.state);
+    if (meta.running) running.push(task);
+    else if (meta.needsYou) needsYou.push(task);
     else recent.push(task);
   }
 

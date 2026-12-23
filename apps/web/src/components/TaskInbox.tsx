@@ -1,7 +1,7 @@
+import { taskState } from '../lib/taskState';
 import { VerificationBatch } from './VerificationBatch';
 import { ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { stateLabels } from '../lib/taskStateLabels';
 import { workspacePortRows } from '../lib/workspacePorts';
 import { api } from '../lib/api';
 import {
@@ -15,11 +15,10 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 
 type LoadStatus = 'loading' | 'ready' | 'unavailable';
 
-const labels: Record<InboxKind, string> = {
+const labels: Record<Exclude<InboxKind, 'review'>, string> = {
   approval: '待审批',
   verifyFailed: '验收失败',
   attention: '需要处理',
-  review: '待审查',
 };
 
 export function TaskInbox({
@@ -56,7 +55,7 @@ export function TaskInbox({
   // 刷新窗口内徽章与点击目的地保持不变，逐任务读完逐个更新（issue #125）。
   useEffect(() => {
     if (!open || status !== 'ready') return;
-    const attention = pending.filter((task) => task.state === 'NEEDS_YOU');
+    const attention = pending.filter((task) => taskState(task.state).needsYou);
     loader.current!.refresh(scope, attention.map((task) => task.id));
   }, [open, status, pending, scope, revision]);
 
@@ -106,7 +105,7 @@ export function TaskInbox({
             {!managed.length && <li className="py-4 text-sm text-muted-foreground">当前没有受管工作树。</li>}
             {managed.map(task => {
               const ports = workspacePortRows(task, false).map(row => row.name + ' ' + row.value).join(' · ');
-              const state = stateLabels[task.state]?.label ?? task.state;
+              const state = taskState(task.state).label;
               return (
                 <li key={task.id} className="border-b border-border last:border-0">
                   <button type="button" className="w-full rounded-md px-2 py-2.5 text-left hover:bg-subtle"
@@ -133,6 +132,7 @@ export function TaskInbox({
               const detail = details?.get(task.id);
               const kind = inboxKind(task, detail === 'unavailable' ? undefined : detail);
               if (!kind) return null;
+              const meta = taskState(task.state);
               const repo = repos.find((entry) => entry.id === task.repo);
               return (
                 <li key={task.id} className="border-b border-border last:border-0">
@@ -153,7 +153,7 @@ export function TaskInbox({
                         <span className="block text-xs text-muted-foreground">详情暂不可读</span>
                       )}
                     </span>
-                    <Badge variant={kind === 'review' ? 'outline' : 'warning'}>{labels[kind]}</Badge>
+                    <Badge variant={meta.variant}>{kind === 'review' ? meta.label : labels[kind]}</Badge>
                     <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-muted-foreground" />
                   </button>
                 </li>

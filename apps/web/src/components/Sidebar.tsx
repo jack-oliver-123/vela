@@ -1,3 +1,4 @@
+import { StatusDot, taskState } from '../lib/taskState';
 import { useId, useRef, useState } from 'react';
 import {
   Clock3,
@@ -36,14 +37,6 @@ interface SidebarProps {
   inboxCount?: number;
 }
 
-const stateMeta: Record<string, { label: string; variant: 'info' | 'warning' | 'secondary' | 'outline' }> = {
-  WORKING: { label: '运行中', variant: 'info' },
-  NEEDS_YOU: { label: '需要你', variant: 'warning' },
-  VERIFYING: { label: '验收中', variant: 'info' },
-  READY_FOR_REVIEW: { label: '待审查', variant: 'secondary' },
-  SLEEPING_DONE: { label: '已休眠', variant: 'outline' },
-};
-
 function TaskGroup({
   title,
   tasks,
@@ -69,7 +62,7 @@ function TaskGroup({
       </div>
       <div className="space-y-0.5">
         {tasks.map((task) => {
-          const meta = stateMeta[task.state] ?? { label: task.state, variant: 'outline' as const };
+          const meta = taskState(task.state);
           const repo = repos.find((item) => item.id === task.repo);
           const starred = favorites.includes(task.id);
           return (
@@ -85,18 +78,7 @@ function TaskGroup({
                     : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
                 )}
               >
-                <span
-                  className={cn(
-                    'mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full',
-                    task.state === 'WORKING'
-                      ? 'bg-info'
-                      : task.state === 'NEEDS_YOU'
-                        ? 'bg-amber'
-                        : task.state === 'SLEEPING_DONE'
-                          ? 'bg-border-strong'
-                          : 'bg-success',
-                  )}
-                />
+                <StatusDot state={task.state} className="mt-1.5" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[13px] font-medium text-foreground">
                     {task.title}

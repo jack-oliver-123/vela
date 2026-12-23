@@ -1,4 +1,4 @@
-import { stateLabels } from '../lib/taskStateLabels';
+import { taskCapabilities } from '../lib/taskState';
 import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -296,9 +296,8 @@ export function ChatView({
   const bound = card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
   const approvalError = !bound ? '审批已失效'
     : choice === 'allow_session' && !card?.session ? '此操作不允许会话授权' : null;
-  const meta = stateLabels[task.state] ?? { label: task.state, variant: 'outline' as const };
-  const running = task.state === 'WORKING' || task.state === 'VERIFYING'
-    || (task.state === 'NEEDS_YOU' && transcript.task === task.id && !!transcript.approval);
+  const meta = taskCapabilities(task, transcript.task === task.id && !!transcript.approval);
+  const { running } = meta;
   // Built-in /skill: commands must enter the queue; they never steer the active turn.
   const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_prompts && !skillCommand;
@@ -344,13 +343,13 @@ export function ChatView({
         <div className="flex items-center gap-1">
           <SessionHandoffDialog source={task} targets={handoffTargets} disabled={busy || !handoffAvailable}
             readTarget={readHandoffTarget} onApply={onApplyHandoff} />
-          {task.state === 'SLEEPING_DONE' && task.slot === null && (
+          {meta.canWake && (
             <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onWake} title="唤醒任务">
               <Sun size={14} strokeWidth={1.5} />
               唤醒
             </Button>
           )}
-          {task.state !== 'SLEEPING_DONE' && task.slot !== null && !running && (
+          {meta.canSleep && (
             <Button variant="ghost" size="sm" disabled={!lifecycleAvailable} onClick={onSleep} title="休眠任务">
               <Moon size={14} strokeWidth={1.5} />
               休眠

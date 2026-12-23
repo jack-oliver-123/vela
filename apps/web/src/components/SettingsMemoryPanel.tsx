@@ -1,29 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import type { EnvironmentInfo, MemoryStatus, Task } from '../lib/types';
+import {
+  canSaveMemory, MEMORY_LIMIT_BYTES, memoryRefresh, scopeKey, updateMemoryScope, utf8Bytes,
+  type MemoryScopeState,
+} from '../lib/memoryEditor';
+import type { EnvironmentInfo, Task } from '../lib/types';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
-
-interface MemoryNotice {
-  error: boolean;
-  text: string;
-}
-
-export interface MemoryScopeState {
-  status: MemoryStatus | null;
-  statusLoading: boolean;
-  enabled: boolean | null;
-  toggling: boolean;
-  text: string;
-  expected: string;
-  loaded: boolean;
-  oversized: boolean;
-  loading: boolean;
-  reloading: boolean;
-  saving: boolean;
-  conflict: boolean;
-  notice: MemoryNotice | null;
-}
 
 export interface MemorySettingsModel {
   task: Task | null;
@@ -37,16 +20,7 @@ export interface MemorySettingsModel {
 }
 
 const MEMORY_WARNING_BYTES = 12 * 1024;
-const MEMORY_LIMIT_BYTES = 16 * 1024;
 const CONFLICT_TEXT = '记忆已在别处修改，请重新加载';
-
-function scopeKey(envHome: string, envEnvironment: string, taskId: string, project: boolean) {
-  return `${envHome}|${envEnvironment}|${taskId}|${project ? 'project' : 'personal'}`;
-}
-
-function utf8Bytes(text: string) {
-  return new TextEncoder().encode(text).length;
-}
 
 export function useMemorySettings(
   env: EnvironmentInfo | null,
@@ -68,11 +42,7 @@ export function useMemorySettings(
 
   const setScope = useCallback(
     (key: string, updater: (scope: MemoryScopeState) => MemoryScopeState) => {
-      setScopes((current) => {
-        const existing = current[key];
-        if (!existing) return current;
-        return { ...current, [key]: updater(existing) };
-      });
+      setScopes((current) => updateMemoryScope(current, key, updater));
     },
     [],
   );
@@ -280,19 +250,9 @@ export function useMemorySettings(
       void loadFull(activeKey, taskId, project);
       return;
     }
-    if (existing.conflict || existing.text !== existing.expected) {
-      void refreshStatus(activeKey, taskId, project);
-      return;
-    }
-    if (!existing.loaded && !existing.oversized) {
-      if (!existing.loading && !existing.reloading) void loadFull(activeKey, taskId, project);
-      return;
-    }
-    if (existing.oversized) {
-      void refreshStatus(activeKey, taskId, project);
-      return;
-    }
-    if (!existing.loading && !existing.reloading) void loadFull(activeKey, taskId, project);
+    const refresh = memoryRefresh(existing);
+    if (refresh === 'status') void refreshStatus(activeKey, taskId, project);
+    if (refresh === 'full') void loadFull(activeKey, taskId, project);
   }, [activeKey, taskId, project, loadFull, refreshStatus]);
 
   const toggleEnabled = useCallback(
@@ -341,20 +301,7 @@ export function useMemorySettings(
     if (!taskId) return;
     const key = scopeKey(envHome, envEnvironment, taskId, project);
     const existing = scopesRef.current[key];
-    if (!existing) return;
-    if (
-      existing.saving ||
-      existing.conflict ||
-      existing.oversized ||
-      !existing.loaded ||
-      existing.enabled !== true ||
-      existing.loading ||
-      existing.reloading ||
-      existing.toggling ||
-      utf8Bytes(existing.text) > MEMORY_LIMIT_BYTES
-    ) {
-      return;
-    }
+    if (!existing || !canSaveMemory(existing)) return;
     const { expected, text } = existing;
     updateScope(key, { saving: true, notice: null });
     void (async () => {
@@ -438,24 +385,9 @@ export function SettingsMemoryPanel({
   const reloading = scope?.reloading ?? false;
   const loading = scope?.loading ?? false;
   const toggling = scope?.toggling ?? false;
-  const statusLoading = scope?.statusLoading ?? false;
-  const conflict = scope?.conflict ?? false;
   const loaded = scope?.loaded ?? false;
   const reloadDisabled = busy || !scope || loading || reloading || saving || toggling;
-  const saveDisabled =
-    busy ||
-    !scope ||
-    !knownEnabled ||
-    !enabled ||
-    oversized ||
-    !loaded ||
-    loading ||
-    reloading ||
-    saving ||
-    toggling ||
-    statusLoading ||
-    conflict ||
-    overLimit;
+  const saveDisabled = busy || !scope || !canSaveMemory(scope);
 
   return (
     <div className="space-y-3">
