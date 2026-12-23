@@ -3459,7 +3459,12 @@ mod tests {
         let repo_id = core.register(repo.path())?;
         let task = core.create(&repo_id, "分页", false)?;
         for index in 0..3 {
-            append(&core.db()?, &task, "message.delta", json!({"role": "agent", "chunk": index}))?;
+            append(
+                &core.db()?,
+                &task,
+                "message.delta",
+                json!({"role": "agent", "chunk": index}),
+            )?;
         }
         let first = core.events_page(&task, 0, 2)?;
         assert_eq!(first.len(), 2);
