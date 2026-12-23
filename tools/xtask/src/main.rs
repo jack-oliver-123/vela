@@ -545,6 +545,26 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
         );
     }
 
+    // The tool layer must be exercised, not just compiled: xtask unit
+    // tests and the Codex ACP bundle verifier tests guard release
+    // checks and a security identity check, so preflight runs both
+    // before any packaging starts.
+    if !lines
+        .iter()
+        .any(|line| line.contains("cargo test") && line.contains("-p xtask"))
+    {
+        bail!("release.yml preflight must run the xtask unit tests (cargo test -p xtask)");
+    }
+    if !lines
+        .iter()
+        .any(|line| line.contains("test-verify-codex-acp-bundle.py"))
+    {
+        bail!(
+            "release.yml preflight must run tools/test-verify-codex-acp-bundle.py \
+             so the bundle identity verifier cannot regress silently"
+        );
+    }
+
     // Only the exact version label is a formal release; any "-<suffix>"
     // (rc, uppercase PREVIEW, native-preview, ...) must publish as a
     // prerelease. Keying --prerelease on a lowercase "preview" substring
@@ -1587,7 +1607,7 @@ mod tests {
         Ok(())
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -1660,6 +1680,22 @@ mod tests {
     fn release_workflow_check_rejects_missing_version_consistency_check() {
         let bad = RELEASE_WORKFLOW_OK.replacen(
             "      - run: cargo run -p xtask -- check-versions\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_xtask_tests() {
+        let bad = RELEASE_WORKFLOW_OK.replacen("      - run: cargo test -p xtask\n", "", 1);
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_bundle_verifier_tests() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: python3 tools/test-verify-codex-acp-bundle.py\n",
             "",
             1,
         );

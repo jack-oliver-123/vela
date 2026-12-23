@@ -29,6 +29,8 @@ jobs:
         run: cargo run --locked -p xtask -- check-versions
       - name: Test xtask checks
         run: cargo test --locked -p xtask
+      - name: Test Codex ACP bundle verifier
+        run: python3 tools/test-verify-codex-acp-bundle.py
 
   native-linux:
     runs-on: ubuntu-24.04

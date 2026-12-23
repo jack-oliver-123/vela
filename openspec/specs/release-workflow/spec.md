@@ -102,3 +102,17 @@
 
 - **WHEN** 链接指向含字面下划线的标题、重复标题的编号锚点或 Setext 标题
 - **THEN** 检查按 GitHub 锚点规则判定其存在，不误报缺失锚点
+
+### Requirement: 工具层测试在 CI 与 Release 运行
+
+CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`cargo test -p xtask`）与 Codex ACP bundle 身份校验脚本的测试（`tools/test-verify-codex-acp-bundle.py`），MUST NOT 只编译不运行或仅靠文档手工运行；`xtask check-release-workflow` MUST 守护 release.yml 中存在这两个 preflight 步骤，使工具层与安全校验脚本的回归在合并与打包发布前被拦截。
+
+#### Scenario: bundle 校验脚本回归
+
+- **WHEN** `tools/verify-codex-acp-bundle.py` 的身份校验逻辑被改坏、其测试用例失败
+- **THEN** CI 失败，Release preflight 同样失败、不进入打包
+
+#### Scenario: xtask 检查回归
+
+- **WHEN** xtask 的 release/docs/versions 检查逻辑被改坏、其单元测试失败
+- **THEN** CI 失败，Release preflight 同样失败、不进入打包

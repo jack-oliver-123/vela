@@ -20,6 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify Cargo, Tauri and web versions agree
         run: cargo run --quiet --locked -p xtask -- check-versions
+      - name: Test xtask checks
+        run: cargo test --locked -p xtask
+      - name: Test Codex ACP bundle verifier
+        run: python3 tools/test-verify-codex-acp-bundle.py
       - name: Verify the tag matches the Cargo workspace version
         run: |
           set -euo pipefail
