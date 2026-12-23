@@ -30,7 +30,7 @@ cargo +nightly build --release --locked -p vela-core --bin vela-mcp
 
 ```powershell
 cargo +nightly fmt --all -- --check
-cargo +nightly clippy --workspace --all-targets -- -D warnings
+cargo +nightly clippy --locked --workspace --all-targets -- -D warnings
 pnpm --dir apps/web typecheck
 pnpm --dir apps/web test
 pnpm --dir apps/web build

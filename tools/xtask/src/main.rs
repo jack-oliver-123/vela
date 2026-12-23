@@ -50,6 +50,7 @@ fn run() -> Result<()> {
         "check-release-workflow" => check_release_workflow()?,
         "check-versions" => check_versions()?,
         "check-openspec" => check_openspec()?,
+        "check-workflow-pins" => check_workflow_pins()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -70,6 +71,7 @@ fn print_help() {
     println!("  check-release-workflow");
     println!("  check-versions");
     println!("  check-openspec");
+    println!("  check-workflow-pins");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -947,6 +949,11 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
             "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
         );
     }
+    if !ci_text.lines().any(|line| line.contains("check-workflow-pins")) {
+        bail!(
+            "ci.yml must run xtask check-workflow-pins so actions and              toolchains cannot drift back to floating refs"
+        );
+    }
 
     // Publishing must be rerunnable: if the release already exists
     // (e.g. an earlier upload died midway), only the missing assets
@@ -990,6 +997,172 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
              state is \"uploaded\" as published, so an incomplete \
              leftover asset is re-uploaded instead of skipped"
         );
+    }
+    Ok(())
+}
+
+/// Floating refs (`actions/checkout@v4`, `rust-toolchain@nightly`,
+/// `windows-latest`, pnpm `11`) let a green tree go red, or a release
+/// become unreproducible, with no code change at all. Every action is
+/// pinned to a full commit SHA, every toolchain to an exact version,
+/// and Dependabot proposes the bumps as reviewable PRs instead.
+fn check_workflow_pins() -> Result<()> {
+    let root = workspace_root()?;
+    let workflows = root.join(".github/workflows");
+    let mut names: Vec<PathBuf> = fs::read_dir(&workflows)
+        .with_context(|| format!("read {}", workflows.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("yml" | "yaml")
+            )
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        bail!("no workflow files under {}", workflows.display());
+    }
+    let mut pnpm_versions: Vec<String> = Vec::new();
+    for path in &names {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("workflow");
+        pnpm_versions.extend(check_workflow_pins_text(name, &text)?);
+    }
+    let dependabot_path = root.join(".github/dependabot.yml");
+    let dependabot = fs::read_to_string(&dependabot_path)
+        .with_context(|| format!("read {}", dependabot_path.display()))?;
+    check_dependabot_text(&dependabot)?;
+    let nvmrc = fs::read_to_string(root.join(".nvmrc")).context("read .nvmrc")?;
+    if !is_exact_version(nvmrc.trim()) {
+        bail!(".nvmrc must pin an exact Node version (x.y.z), got {nvmrc:?}");
+    }
+    let package = fs::read_to_string(root.join("apps/web/package.json"))
+        .context("read apps/web/package.json")?;
+    let manager = package
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"packageManager\": \"pnpm@"))
+        .and_then(|rest| rest.split('"').next())
+        .context("apps/web/package.json must pin packageManager pnpm@x.y.z")?;
+    if !is_exact_version(manager) {
+        bail!("packageManager must pin an exact pnpm version, got pnpm@{manager}");
+    }
+    if pnpm_versions.iter().any(|version| version != manager) {
+        bail!(
+            "workflow pnpm version(s) {pnpm_versions:?} must match              packageManager pnpm@{manager}"
+        );
+    }
+    Ok(())
+}
+
+fn is_exact_version(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn is_pinned_toolchain(value: &str) -> bool {
+    if is_exact_version(value) {
+        return true;
+    }
+    let Some(date) = value.strip_prefix("nightly-") else {
+        return false;
+    };
+    let parts: Vec<&str> = date.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts
+            .iter()
+            .all(|part| part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// Returns the pnpm versions the workflow pins, for cross-checking
+/// against `packageManager`.
+fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
+    let mut pnpm_versions = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim().trim_start_matches("- ").trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let at = format!("{name}:{}", index + 1);
+        if let Some(value) = trimmed.strip_prefix("uses:") {
+            let value = value.trim();
+            if value.starts_with("./") {
+                continue;
+            }
+            let pinned = value
+                .rsplit_once('@')
+                .is_some_and(|(_, reference)| {
+                    let sha = reference.split_whitespace().next().unwrap_or("");
+                    sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
+                });
+            if !pinned {
+                bail!("{at} action must be pinned to a full commit SHA: {value}");
+            }
+        }
+        if let Some(value) = trimmed.strip_prefix("runs-on:") {
+            if value.trim().ends_with("-latest") {
+                bail!("{at} runner must be pinned, not floating: {}", value.trim());
+            }
+        }
+        for key in ["toolchain:", "RUSTUP_TOOLCHAIN:"] {
+            if let Some(value) = trimmed.strip_prefix(key) {
+                if !is_pinned_toolchain(value.trim()) {
+                    bail!(
+                        "{at} Rust toolchain must be exact (x.y.z or                          nightly-YYYY-MM-DD): {}",
+                        value.trim()
+                    );
+                }
+            }
+        }
+        if let Some(value) = trimmed.strip_prefix("node-version:") {
+            if !is_exact_version(value.trim()) {
+                bail!("{at} node-version must be exact (x.y.z): {}", value.trim());
+            }
+        }
+        if let Some(value) = trimmed.strip_prefix("version:") {
+            let value = value.trim();
+            if value.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+                if !is_exact_version(value) {
+                    bail!("{at} tool version must be exact (x.y.z): {value}");
+                }
+                pnpm_versions.push(value.to_owned());
+            }
+        }
+        if (trimmed.contains("cargo +nightly") && !trimmed.contains("cargo +nightly-"))
+            || trimmed.contains("cargo +stable")
+        {
+            bail!(
+                "{at} bare cargo +nightly/+stable overrides the pinned                  RUSTUP_TOOLCHAIN; use plain cargo"
+            );
+        }
+        if trimmed.contains("cargo") && trimmed.contains("clippy") && !trimmed.contains("--locked")
+        {
+            bail!("{at} clippy must run with --locked so it checks the shipped dependency set");
+        }
+    }
+    Ok(pnpm_versions)
+}
+
+fn check_dependabot_text(text: &str) -> Result<()> {
+    for ecosystem in ["github-actions", "cargo", "npm"] {
+        if !text
+            .lines()
+            .any(|line| line.trim() == format!("- package-ecosystem: {ecosystem}"))
+        {
+            bail!(
+                ".github/dependabot.yml must watch {ecosystem} so pinned                  refs get bump PRs instead of going stale"
+            );
+        }
     }
     Ok(())
 }
@@ -1711,7 +1884,6 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     run_cargo(
         &root,
         &[
-            "+nightly",
             "build",
             "--release",
             "--locked",
@@ -1724,7 +1896,6 @@ fn build_portable(args: Vec<String>) -> Result<()> {
     run_cargo(
         &root,
         &[
-            "+nightly",
             "build",
             "--release",
             "--locked",
@@ -1876,11 +2047,16 @@ fn ensure_web_dist(root: &Path) -> Result<PathBuf> {
 }
 
 fn run_cargo(root: &Path, args: &[&str]) -> Result<()> {
-    let status = Command::new("cargo")
-        .args(args)
-        .current_dir(root)
-        .status()
-        .context("run cargo")?;
+    // A bare `+nightly` argument would override the exact toolchain CI
+    // pins through RUSTUP_TOOLCHAIN and silently build the release with
+    // whatever nightly is current. Respect the pin when present; local
+    // runs without one keep the historical nightly channel.
+    let mut command = Command::new("cargo");
+    command.args(args).current_dir(root);
+    if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
+        command.env("RUSTUP_TOOLCHAIN", "nightly");
+    }
+    let status = command.status().context("run cargo")?;
     if !status.success() {
         bail!("cargo {} failed", args.join(" "));
     }
@@ -2115,7 +2291,48 @@ mod tests {
 
     const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
-    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n";
+    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n      - run: cargo run --locked -p xtask -- check-workflow-pins\n";
+
+    #[test]
+    fn workflow_pins_check_accepts_pinned_refs() {
+        let ok = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
+                  RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
+                  actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
+                  - uses: ./.github/workflows/ci.yml\n        with:\n          \
+                  toolchain: 1.100.1\n          version: 11.29.1\n      - run: cargo \
+                  clippy --release --locked --workspace -- -D warnings\n";
+        assert_eq!(
+            check_workflow_pins_text("ci.yml", ok).unwrap(),
+            vec!["11.29.1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn workflow_pins_check_rejects_floating_refs() {
+        for bad in [
+            "      - uses: actions/checkout@v4\n",
+            "    runs-on: windows-latest\n",
+            "          toolchain: nightly\n",
+            "      RUSTUP_TOOLCHAIN: stable\n",
+            "          node-version: 24\n",
+            "          version: 11\n",
+            "      - run: cargo +nightly build --locked\n",
+            "      - run: cargo clippy --workspace -- -D warnings\n",
+        ] {
+            assert!(
+                check_workflow_pins_text("ci.yml", bad).is_err(),
+                "must reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn dependabot_check_requires_all_ecosystems() {
+        let ok = "updates:\n  - package-ecosystem: github-actions\n  \
+                  - package-ecosystem: cargo\n  - package-ecosystem: npm\n";
+        assert!(check_dependabot_text(ok).is_ok());
+        assert!(check_dependabot_text("updates:\n  - package-ecosystem: cargo\n").is_err());
+    }
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {

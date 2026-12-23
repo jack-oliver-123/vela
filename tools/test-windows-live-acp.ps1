@@ -107,13 +107,16 @@ try {
     $env:VELA_WINDOWS_ACP_ADAPTER_SHA256 = $sha256
     $env:VELA_WINDOWS_ACP_ISOLATED = '1'
     $env:VELA_WINDOWS_ACP_LIVE_AUTHORIZED = '1'
-    & cargo.exe +nightly build --offline --locked --release -p vela-native
+    # Respect a pinned RUSTUP_TOOLCHAIN (CI) instead of forcing the
+    # floating nightly channel; locally keep the old nightly default.
+    if (-not $env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN = 'nightly' }
+    & cargo.exe build --offline --locked --release -p vela-native
     if ($LASTEXITCODE -ne 0) { throw 'The offline build of the Windows helper failed.' }
     $env:VELA_NATIVE_HELPER = Join-Path $env:CARGO_TARGET_DIR 'release\vela-native.exe'
     if (-not (Test-Path -LiteralPath $env:VELA_NATIVE_HELPER -PathType Leaf)) {
         throw 'The newly built Windows helper was not found.'
     }
-    $output = & cargo.exe +nightly test --offline --locked --release -p vela-core --test windows_live_acp_acceptance live_acp_preserves_approval_and_local_worktree_boundaries -- --ignored --exact --nocapture --test-threads=1
+    $output = & cargo.exe test --offline --locked --release -p vela-core --test windows_live_acp_acceptance live_acp_preserves_approval_and_local_worktree_boundaries -- --ignored --exact --nocapture --test-threads=1
     $code = $LASTEXITCODE
     $output | Write-Output
     if ($code -ne 0 -or -not ($output -match 'test result: ok\. 1 passed; 0 failed')) {
