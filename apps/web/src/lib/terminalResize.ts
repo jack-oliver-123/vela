@@ -33,8 +33,11 @@ export class TerminalResizeTracker {
    * undefined（无需发送）；否则返回凭据，调用方须以 succeed/fail 结算。
    */
   tryBegin(size: TerminalSize): TerminalResizeAttempt | undefined {
-    if (sameTerminalSize(this.applied, size)) return undefined;
     if (this.pending && sameTerminalSize(this.pending.size, size)) return undefined;
+    // Returning to the applied size while a different resize is still
+    // pending must queue a revert, or that resize landing would leave
+    // ConPTY at the intermediate size with nothing rechecking the pane.
+    if (!this.pending && sameTerminalSize(this.applied, size)) return undefined;
     const attempt: TerminalResizeAttempt = { size, epoch: this.epoch, seq: ++this.seq };
     this.pending = attempt;
     return attempt;

@@ -48,6 +48,18 @@ describe('终端 resize 记账', () => {
     expect(tracker.tryBegin(narrow)).toBeDefined();
   });
 
+  it('在飞 resize 期间面板回到已生效尺寸时排队回退，不停在中间尺寸', () => {
+    const tracker = new TerminalResizeTracker();
+    tracker.markApplied(opened);
+    const intermediate = tracker.tryBegin(narrow)!;
+    const revert = tracker.tryBegin(opened);
+    expect(revert).toBeDefined();
+    expect(tracker.tryBegin(opened)).toBeUndefined();
+    tracker.succeed(intermediate);
+    tracker.succeed(revert!);
+    expect(tracker.tryBegin(opened)).toBeUndefined();
+  });
+
   it('关闭成功 reset 后旧凭据结算不污染新会话', () => {
     const tracker = new TerminalResizeTracker();
     tracker.markApplied(opened);
