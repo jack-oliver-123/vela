@@ -54,7 +54,7 @@
 
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`、同 ref 串行的顶层 concurrency、preflight 的 tag ref 与 release notes 前置校验、publish 幂等补传且不用 `--clobber`；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
@@ -116,3 +116,49 @@ CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`c
 
 - **WHEN** xtask 的 release/docs/versions 检查逻辑被改坏、其单元测试失败
 - **THEN** CI 失败，Release preflight 同样失败、不进入打包
+
+### Requirement: 手动触发只接受标签 ref 且快速失败
+
+发布工作流的 `workflow_dispatch` 无版本输入，ref 本身即版本标签。`preflight` job SHALL 在 checkout 与工具链安装之前校验 `GITHUB_REF_TYPE` 为 `tag` 且 `GITHUB_REF_NAME` 以 `v` 开头；从分支（如 `main`）触发时 MUST 立即失败并提示在 Run workflow 时选择标签 ref，MUST NOT 等到版本匹配或构建阶段才失败。
+
+#### Scenario: 从分支手动触发
+
+- **WHEN** 在 GitHub 上以 `workflow_dispatch` 从 `main` 分支触发发布工作流
+- **THEN** preflight 第一步即失败并说明须选择标签 ref，不进入 checkout、工具链与构建
+
+#### Scenario: 从标签手动触发
+
+- **WHEN** 以 `workflow_dispatch` 选择 `v` 开头的版本标签 ref 触发
+- **THEN** preflight 继续校验版本号一致、release notes 与标签版本匹配
+
+### Requirement: release notes 前置校验
+
+`preflight` job SHALL 在 checkout 后、任何构建之前校验 publish 步将读取的 release notes 文件（`docs/release/` 下以标签命名的 Markdown 文件）存在且非空；缺失或为空时 MUST 立即失败并指出期望路径，MUST NOT 等 Windows 全量构建完成后才在 publish 步失败。preflight MUST NOT 为此持有 GitHub token；已有 Release 的检查由 publish 步的幂等逻辑兜底。
+
+#### Scenario: notes 缺失
+
+- **WHEN** 推送版本标签但仓库中没有对应的 release notes 文件或文件为空
+- **THEN** preflight 在构建前失败并指出缺失路径，不进入打包
+
+### Requirement: 同标签串行
+
+发布工作流 SHALL 设置顶层 concurrency，按 ref 分组（同一标签同一组）且不取消进行中的运行，使同一标签的两次运行串行执行、MUST NOT 并发竞态创建或上传同一 Release；不同标签 MAY 并行。
+
+#### Scenario: 同一标签重复触发
+
+- **WHEN** 同一标签的发布运行尚未结束时再次触发同一标签
+- **THEN** 第二次运行排队等待第一次结束，不与第一次并发发布
+
+### Requirement: 发布幂等可重跑
+
+`publish` job SHALL 先查询该标签是否已有 Release：不存在时按原方式创建（标题、notes、带后缀标签一律 prerelease）；已存在时 MUST 只补传缺失的 zip 与 sha256 资产，MUST NOT 覆盖已上传资产（不用 `--clobber`），资产齐全时直接跳过上传；同名资产存在但状态不是 `uploaded`（上传中途失败的残留）时 MUST NOT 把它算作已发布，须先删除该残留资产再补传。已有 Release 是 draft 时，补齐资产后 MUST 将其发布，MUST NOT 在未真正发布时报告成功。已有 Release 的 prerelease 标记与标签判定不一致时，带后缀标签 MUST 校正为 prerelease；精确版本标签被误标 prerelease 时因 `gh release edit` 无明确的取消标记 flag，SHALL 警告提示人工处理而非使发布失败。查询 Release 因鉴权、网络等非「不存在」原因失败时 MUST 直接失败，MUST NOT 误走创建路径。
+
+#### Scenario: 资产上传中途失败后重跑
+
+- **WHEN** 上一次发布已创建 Release 但 zip 或 sha256 上传中途失败，修复后重跑同一标签
+- **THEN** publish 只补传缺失资产并完成发布，不因 Release 已存在而失败
+
+#### Scenario: 完整发布后重跑
+
+- **WHEN** 该标签的 Release 与两个资产都已完整存在时重跑
+- **THEN** publish 跳过上传并成功结束，不覆盖已有资产
