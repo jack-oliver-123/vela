@@ -331,8 +331,7 @@ fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
             violations.insert(format!("spec-missing-file: {label}"));
             continue;
         }
-        let text =
-            fs::read_to_string(&spec).with_context(|| format!("read {}", spec.display()))?;
+        let text = fs::read_to_string(&spec).with_context(|| format!("read {}", spec.display()))?;
         let mut purpose = String::new();
         let mut in_purpose = false;
         for line in text.lines() {
@@ -354,7 +353,10 @@ fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
 
     let mut changes = Vec::new();
     for entry in sorted_subdirs(&openspec.join("changes"))? {
-        if entry.file_name().is_some_and(|name| name.to_str() == Some("archive")) {
+        if entry
+            .file_name()
+            .is_some_and(|name| name.to_str() == Some("archive"))
+        {
             changes.extend(sorted_subdirs(&entry)?);
         } else {
             changes.push(entry);
@@ -398,8 +400,8 @@ fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
         }
         for delta in deltas {
             let delta_label = relative_slash(root, &delta);
-            let text = fs::read_to_string(&delta)
-                .with_context(|| format!("read {}", delta.display()))?;
+            let text =
+                fs::read_to_string(&delta).with_context(|| format!("read {}", delta.display()))?;
             openspec_requirement_violations(&delta_label, &text, &mut violations);
         }
     }
@@ -2023,8 +2025,14 @@ mod tests {
         )?;
         let change = root.join("openspec/changes/demo-change");
         fs::create_dir_all(change.join("specs/demo"))?;
-        fs::write(change.join("proposal.md"), "# 提案\n\n## 未覆盖 / 未核验\n\n- 无\n")?;
-        fs::write(change.join("design.md"), "# 设计\n\n## 复用检索\n\n- 无现成方案\n")?;
+        fs::write(
+            change.join("proposal.md"),
+            "# 提案\n\n## 未覆盖 / 未核验\n\n- 无\n",
+        )?;
+        fs::write(
+            change.join("design.md"),
+            "# 设计\n\n## 复用检索\n\n- 无现成方案\n",
+        )?;
         fs::write(change.join("tasks.md"), "- [ ] 做\n")?;
         fs::write(
             change.join("specs/demo/spec.md"),
@@ -2069,7 +2077,10 @@ mod tests {
             "proposal-missing-uncovered-section: openspec/changes/demo-change/proposal.md",
             "design-missing-reuse-search: openspec/changes/demo-change/design.md",
         ] {
-            assert!(violations.contains(expected), "missing {expected}: {violations:?}");
+            assert!(
+                violations.contains(expected),
+                "missing {expected}: {violations:?}"
+            );
         }
         Ok(())
     }
@@ -2088,7 +2099,10 @@ mod tests {
         )?;
         assert_eq!(check_openspec_root(root.path())?, 1);
         // Fixing the violation without removing the ledger entry fails.
-        fs::write(root.path().join("openspec/changes/demo-change/tasks.md"), "- [ ] 做\n")?;
+        fs::write(
+            root.path().join("openspec/changes/demo-change/tasks.md"),
+            "- [ ] 做\n",
+        )?;
         assert!(check_openspec_root(root.path()).is_err());
         Ok(())
     }
