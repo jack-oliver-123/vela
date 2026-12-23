@@ -949,7 +949,10 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
             "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
         );
     }
-    if !ci_text.lines().any(|line| line.contains("check-workflow-pins")) {
+    if !ci_text
+        .lines()
+        .any(|line| line.contains("check-workflow-pins"))
+    {
         bail!(
             "ci.yml must run xtask check-workflow-pins so actions and              toolchains cannot drift back to floating refs"
         );
@@ -1025,8 +1028,7 @@ fn check_workflow_pins() -> Result<()> {
     }
     let mut pnpm_versions: Vec<String> = Vec::new();
     for path in &names {
-        let text =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -1099,12 +1101,10 @@ fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
             if value.starts_with("./") {
                 continue;
             }
-            let pinned = value
-                .rsplit_once('@')
-                .is_some_and(|(_, reference)| {
-                    let sha = reference.split_whitespace().next().unwrap_or("");
-                    sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
-                });
+            let pinned = value.rsplit_once('@').is_some_and(|(_, reference)| {
+                let sha = reference.split_whitespace().next().unwrap_or("");
+                sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
+            });
             if !pinned {
                 bail!("{at} action must be pinned to a full commit SHA: {value}");
             }
