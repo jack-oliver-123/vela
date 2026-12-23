@@ -270,7 +270,7 @@ fn openspec_requirement_violations(label: &str, text: &str, violations: &mut BTr
     let mut current: Option<(String, bool)> = None;
     let mut scenario: Option<(String, bool, bool)> = None;
     let finish_scenario = |scenario: &mut Option<(String, bool, bool)>,
-                               violations: &mut BTreeSet<String>| {
+                           violations: &mut BTreeSet<String>| {
         if let Some((name, when, then)) = scenario.take() {
             if !when || !then {
                 violations.insert(format!("spec-scenario-missing-when-then: {label}#{name}"));
