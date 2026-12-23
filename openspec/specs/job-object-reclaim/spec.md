@@ -1,7 +1,7 @@
 # job-object-reclaim Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1003-native-desktop. Update Purpose after archive.
+Windows 子进程的 Job Object 绑定与进程树回收，以及 Linux supervisor 的终止清理。
 ## Requirements
 ### Requirement: Job Object 绑定与进程树回收
 

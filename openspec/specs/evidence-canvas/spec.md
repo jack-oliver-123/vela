@@ -1,7 +1,7 @@
 # evidence-canvas Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1005-wsl-quality. Update Purpose after archive.
+证据的挂载、浏览与验收呈现：按任务与轮次组织截图、日志与报告，验收汇总与重新运行，证据过滤、相册与授权边界。
 ## Requirements
 ### Requirement: 证据挂载与按轮次浏览
 

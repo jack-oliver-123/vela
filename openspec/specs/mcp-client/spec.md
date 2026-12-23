@@ -1,7 +1,7 @@
 # mcp-client Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1004-native-multitask. Update Purpose after archive.
+统一 MCP 客户端与预置模板的启用边界，以及 MCP 输入上限。
 ## Requirements
 ### Requirement: 统一 MCP 客户端与预置模板
 

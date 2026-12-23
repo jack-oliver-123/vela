@@ -1,7 +1,7 @@
 # multi-task-orchestration Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1004-native-multitask. Update Purpose after archive.
+并发受管任务的编排边界：多个受管 Worktree 并发运行的隔离要求，以及任务休眠与唤醒。
 ## Requirements
 ### Requirement: 并发受管任务
 

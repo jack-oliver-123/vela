@@ -1,7 +1,7 @@
 # builtin-kernel-tools Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1007-builtin-kernel-tools. Update Purpose after archive.
+内置内核工具的开放范围与安全边界：Vela 自身查询与建任务工具、不开放的高危动作、注册表驱动分发前裁决、调用事件留痕，以及仓库配置、钩子与受保护内容不对模型暴露。
 ## Requirements
 ### Requirement: 内置内核的 Vela 自身查询工具
 

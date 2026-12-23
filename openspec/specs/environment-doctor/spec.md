@@ -1,7 +1,7 @@
 # environment-doctor Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1003-native-desktop. Update Purpose after archive.
+原生环境诊断（vela-native.exe doctor）与 WSL 诊断的检查范围和退出码契约。
 ## Requirements
 ### Requirement: 原生环境诊断
 

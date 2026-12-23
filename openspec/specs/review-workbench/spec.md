@@ -1,7 +1,7 @@
 # review-workbench Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1002-web-closure. Update Purpose after archive.
+审查工作台的 Diff 呈现与批注契约：文件树与大文件按需加载、行级批注打包、只读 Shell 面板与 IDE 跳转、Diff 解析的路径与内容行区分。
 ## Requirements
 ### Requirement: Diff 文件树与大文件按需加载
 

@@ -1,7 +1,7 @@
 # checkpoint-rollback Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1002-web-closure. Update Purpose after archive.
+按轮次回滚到隐藏 Git Checkpoint 的契约，包括回滚时对暂存区的保护，以及 Checkpoint 不留存受保护文件内容。
 ## Requirements
 ### Requirement: 按轮次回滚到 Checkpoint
 

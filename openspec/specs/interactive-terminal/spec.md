@@ -1,7 +1,7 @@
 # interactive-terminal Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1004-native-multitask. Update Purpose after archive.
+专注态交互终端的契约：与只读 Shell 输出分离、文本输入防护、打开不阻塞核心且失败不留孤儿进程、结构化帧异常时回退纯文本快照。
 ## Requirements
 ### Requirement: 专注态交互终端
 

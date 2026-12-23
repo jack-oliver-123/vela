@@ -1,7 +1,7 @@
 # agent-tool-surface Specification
 
 ## Purpose
-TBD - created by archiving change v0-1-1007-agent-tooling. Update Purpose after archive.
+Vela 对外暴露的本机工具面：默认关闭的 stdio MCP Server、只读工具与只读模式元数据、工具调用审计，以及 prompt_send 的审计先行、幂等去重与管道服务端身份校验。
 ## Requirements
 ### Requirement: 默认关闭的本机 stdio MCP Server
 
