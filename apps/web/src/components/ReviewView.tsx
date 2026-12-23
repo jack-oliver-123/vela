@@ -28,8 +28,10 @@ interface ReviewViewProps {
   inlineScope: string | null;
   reviewPlacement?: ReviewDraftPlacement;
   navigation?: { tab: 'review' | 'verify'; nonce: number };
-  onChanged: () => void;
-  onError: (message: string) => void;
+  sync: {
+    onChanged: () => void;
+    onError: (message: string) => void;
+  };
 }
 
 function DiffView({ diff, inlineScope, ready, revision, reviewPlacement }: {
@@ -164,7 +166,7 @@ function DiffView({ diff, inlineScope, ready, revision, reviewPlacement }: {
   );
 }
 
-export function ReviewView({ task, transcript, portSource, inlineScope, reviewPlacement, navigation, onChanged, onError }: ReviewViewProps) {
+export function ReviewView({ task, transcript, portSource, inlineScope, reviewPlacement, navigation, sync: { onChanged, onError } }: ReviewViewProps) {
   const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
   const [verifyRunId, setVerifyRunId] = useState('');
   const requestedTab = navigation?.tab;

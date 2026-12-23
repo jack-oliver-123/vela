@@ -1,0 +1,127 @@
+import { useCallback, useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { api } from '../lib/api';
+import { RevisionPollWatch } from '../lib/connectionWatch';
+import { retainedTaskSelection, type SnapshotStatus } from '../lib/taskNavigation';
+import { sessionDraftScope } from '../lib/sessionHandoff';
+import type { Snapshot } from '../lib/types';
+import { createSnapshotRefresh } from './snapshotRefresh';
+
+export type Workspace = ReturnType<typeof useSnapshot>;
+
+export function useSnapshot() {
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const env = snapshot?.environment ?? null;
+  const tasks = snapshot?.tasks ?? [];
+  const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
+  const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [inboxStatus, setInboxStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+  const [refreshTick, setRefreshTick] = useState(0);
+  // 最近一次快照刷新结果：选中任务不在列表时区分载入中与载入失败（issue #102）。
+  const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>('loading');
+
+  const [syncError, setSyncError] = useState('');
+  const [notice, setNotice] = useState<{ message: string; refresh: boolean } | null>(null);
+  const setError = useCallback((message: string) => {
+    setNotice(message ? { message, refresh: false } : null);
+  }, []);
+
+  const [refresh] = useState(() => createSnapshotRefresh(
+    api.snapshot,
+    (next) => {
+      const { environment, repositories, tasks: taskList, engines: engineList } = next;
+      setSnapshot(next);
+      setSnapshotStatus(environment.disconnected ? 'failed' : 'ready');
+      setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
+      setSelectedTaskId((current) =>
+        retainedTaskSelection(current, taskList, environment.disconnected));
+      setSelectedRepoId((current) =>
+        current && repositories.some((repo) => repo.id === current)
+          ? current
+          : (repositories[0]?.id ?? null),
+      );
+      setSelectedEngineId((current) =>
+        engineList.some((engine) => engine.id === current)
+          ? current
+          : (engineList.find((engine) => engine.id === 'vela-builtin')?.id ??
+            engineList[0]?.id ??
+            'vela-builtin'),
+      );
+      setRefreshTick((value) => value + 1);
+      if (!environment.disconnected) {
+        setSyncError('');
+        setNotice((current) => current?.refresh ? null : current);
+      }
+    },
+    (cause, reportError) => {
+      setSnapshotStatus('failed');
+      setInboxStatus('unavailable');
+      if (reportError) setNotice({ message: String(cause), refresh: true });
+    },
+  ));
+
+  const refreshAll = useCallback((reportError = true) => {
+    setSnapshotStatus('loading');
+    return refresh(reportError);
+  }, [refresh]);
+
+  useEffect(() => {
+    refreshAll();
+    let dispose: (() => void) | null = null;
+    let cancelled = false;
+    listen<number>('vela://changed', () => {
+      refreshAll();
+    })
+      .then((unlisten) => {
+        // cleanup 先于 Promise resolve 时立即退订，不泄漏监听。
+        if (cancelled) unlisten();
+        else dispose = unlisten;
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setSyncError(`实时更新监听失败，界面将靠轮询更新：${String(cause)}`);
+        }
+      });
+    let lastRevision: number | null = null;
+    const watch = new RevisionPollWatch();
+    const timer = window.setInterval(async () => {
+      try {
+        const revision = await api.revision();
+        if (cancelled) return;
+        const recovering = watch.recordSuccess();
+        if (recovering || lastRevision !== revision) {
+          lastRevision = revision;
+          refreshAll();
+        }
+      } catch (cause) {
+        // 连续失败判定断连后置 unavailable 并提示，不再静默吞掉；
+        // 单次抖动不打扰，恢复时由 recordSuccess 触发刷新确认。
+        if (cancelled) return;
+        const message = watch.recordFailure(cause);
+        if (message) {
+          setInboxStatus('unavailable');
+          setSyncError(message);
+        }
+      }
+    }, 1200);
+    return () => {
+      cancelled = true;
+      dispose?.();
+      window.clearInterval(timer);
+    };
+  }, [refreshAll]);
+  const reloadInbox = () => {
+    setInboxStatus('loading');
+    void refreshAll();
+  };
+
+  return {
+    env, tasks, repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
+    mcps: snapshot?.mcpServers ?? [], templates: snapshot?.mcpTemplates ?? [],
+    selectedRepoId, setSelectedRepoId, selectedEngineId, setSelectedEngineId,
+    selectedTaskId, setSelectedTaskId, selectedTask: tasks.find((task) => task.id === selectedTaskId) ?? null,
+    draftScope: sessionDraftScope(env), refreshTick, snapshotStatus, inboxStatus, reloadInbox,
+    refreshAll, error: notice?.message ?? '', setError, syncError, setSyncError,
+  };
+}
