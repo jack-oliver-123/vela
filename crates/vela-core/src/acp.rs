@@ -315,7 +315,10 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
         if workspace::safe_path(cwd, &relative).is_err() {
             return unsupported("ACP 审批目标不安全".into());
         }
-        if target.as_ref().is_some_and(|previous| previous != &relative) {
+        if target
+            .as_ref()
+            .is_some_and(|previous| previous != &relative)
+        {
             return unsupported("ACP 审批目标不一致".into());
         }
         target = Some(relative);
@@ -1126,7 +1129,9 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                         }))?;
                     }
                     let outcome = permission_outcome(&value, "reject_once");
-                    process.send(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}))?;
+                    process.send(
+                        json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}),
+                    )?;
                     continue;
                 }
             };
