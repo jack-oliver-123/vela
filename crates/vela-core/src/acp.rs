@@ -294,8 +294,7 @@ impl ToolCalls {
     fn begin(&mut self, raw: &Value) -> String {
         let key = Self::key(raw);
         let reusable = key.as_ref().filter(|id| {
-            self.open.get(&key).is_none_or(VecDeque::is_empty)
-                && !self.internal_in_flight(id)
+            self.open.get(&key).is_none_or(VecDeque::is_empty) && !self.internal_in_flight(id)
         });
         let internal = match reusable {
             Some(id) => id.clone(),
@@ -329,9 +328,7 @@ impl ToolCalls {
             self.open.remove(&key);
         }
         match settled {
-            Some((internal, started)) => {
-                (internal, started.elapsed().as_millis() as u64)
-            }
+            Some((internal, started)) => (internal, started.elapsed().as_millis() as u64),
             None => {
                 let duration_ms = self
                     .early
