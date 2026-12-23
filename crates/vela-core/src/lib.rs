@@ -3460,7 +3460,7 @@ mod tests {
         let task = core.create(&repo_id, "分页", false)?;
         for index in 0..3 {
             append(
-                &core.db()?,
+                &*core.db()?,
                 &task,
                 "message.delta",
                 json!({"role": "agent", "chunk": index}),
