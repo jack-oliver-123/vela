@@ -252,8 +252,8 @@ fn collect_frontend_sources(
         // strings; only shipped sources issue real invokes.
         if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.contains(".test.") {
             let label = relative_slash(root, &path);
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             out.push((label, text));
         }
     }
@@ -304,7 +304,9 @@ fn check_ipc_contract_texts(
             };
             let sent: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
             if sent.len() != keys.len() {
-                errors.push(format!("{source}: invoke('{name}') sends a duplicate argument"));
+                errors.push(format!(
+                    "{source}: invoke('{name}') sends a duplicate argument"
+                ));
             }
             for key in &keys {
                 if !params.iter().any(|(param, _)| param == key) {
@@ -482,7 +484,10 @@ fn parse_catalog_commands(text: &str) -> Result<HashMap<String, IpcParams>> {
         rest = &rest[at + 1..];
         let Some(end) = rest.find(']') else { break };
         let name = &rest[..end];
-        if !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
             continue;
         }
         let after = rest[end + 1..].trim_start();
@@ -579,7 +584,9 @@ fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<S
         let at = index + found;
         index = at + "invoke".len();
         let before_ok = at == 0
-            || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.');
+            || !(bytes[at - 1].is_ascii_alphanumeric()
+                || bytes[at - 1] == b'_'
+                || bytes[at - 1] == b'.');
         if !before_ok {
             continue;
         }
@@ -679,9 +686,7 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
             .unwrap_or(segment.len());
         let rest = segment[ident_len..].trim_start();
         if ident_len == 0 || !(rest.is_empty() || rest.starts_with(':')) {
-            bail!(
-                "{source}: cannot parse argument '{segment}' in invoke('{command}')"
-            );
+            bail!("{source}: cannot parse argument '{segment}' in invoke('{command}')");
         }
         keys.push(segment[..ident_len].to_string());
     }
@@ -1508,7 +1513,10 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     // IPC command names are strings on the frontend; without this
     // gate a rename on one side passes every other check and only
     // fails at runtime (issue #148).
-    if !ci_text.lines().any(|line| line.contains("check-ipc-contract")) {
+    if !ci_text
+        .lines()
+        .any(|line| line.contains("check-ipc-contract"))
+    {
         bail!(
             "ci.yml must run xtask check-ipc-contract so IPC command \
              names and arguments cannot drift unchecked"
