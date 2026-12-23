@@ -451,7 +451,7 @@ impl Server {
             // 「请先启动桌面端」，且 GUI 下 eprintln 无人可见。
             let mut listener = Some(listener);
             loop {
-                let Some(mut pipe) = listener.take() else {
+                let Some(pipe) = listener.take() else {
                     match instance(&name, &sddl, false) {
                         Ok(next) => {
                             listener = Some(next);
