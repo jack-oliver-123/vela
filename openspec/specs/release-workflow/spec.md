@@ -54,7 +54,7 @@
 
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`、同 ref 串行的顶层 concurrency、preflight 的 tag ref 与 release notes 前置校验、publish 幂等补传且不用 `--clobber`；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`、同 ref 串行的顶层 concurrency、preflight 的 tag ref 与 release notes 前置校验、标签 commit 在 main 上且打包前复用 CI 全量门禁（ci-gates）、publish 幂等补传且不用 `--clobber`；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
@@ -162,3 +162,17 @@ CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`c
 
 - **WHEN** 该标签的 Release 与两个资产都已完整存在时重跑
 - **THEN** publish 跳过上传并成功结束，不覆盖已有资产
+
+### Requirement: Release 门禁不弱于 CI 且标签指向 main
+
+发布工作流 SHALL 在 `preflight` 校验标签 commit 是 `main` 的祖先（全量历史 checkout 后 `git merge-base --is-ancestor` 对 `origin/main`），不在 main 上的任意 commit 打标签 MUST 在构建前失败。打包 job 之前 SHALL 以可复用工作流方式运行完整 CI（`ci-gates` job 复用 `.github/workflows/ci.yml`，只持 `contents: read`），使 docs-links、ade-headless、前端 typecheck/test/build、Windows 验收等合并门禁在标签 commit 上全部通过后才开始打包；Release MUST NOT 只跑弱于 CI 的子集。CI 工作流 SHALL 声明 `workflow_call`，其 concurrency group MUST NOT 以 `github.workflow` 为键——被 Release 调用时该值是调用方名称，会与 Release 的同 ref 串行组冲突而自取消。仅手动触发 CI 时启用的 WSL/浏览器烟雾 MUST NOT 因 Release 的 `workflow_dispatch` 被连带启用。`xtask check-release-workflow` MUST 守护以上接线。
+
+#### Scenario: 标签打在未合并 commit 上
+
+- **WHEN** 对不在 `main` 上的 commit 打 `v<版本>` 标签触发发布
+- **THEN** preflight 在构建前失败并说明须先合并到 main 再打标签，不进入打包与发布
+
+#### Scenario: 标签 commit 未过完整 CI 门禁
+
+- **WHEN** 标签在 main 上，但该 commit 的 docs-links、ade-headless 或前端测试失败
+- **THEN** ci-gates 失败，linux-core/windows-portable/publish 均不运行，不发布未过门禁的代码

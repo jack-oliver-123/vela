@@ -2,6 +2,9 @@ name: CI
 
 on:
   workflow_dispatch:
+  # Release reuses this workflow as its gate job so a tag cannot ship
+  # code that skipped docs-links/ade-headless/frontend tests.
+  workflow_call:
   pull_request:
     branches: [main]
   push:
@@ -11,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p vela-core
       - name: Prepare isolated Ubuntu filesystem for WSL2
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
         run: |
           cargo build --release --locked -p vela-core --bin vela-wsl
           docker run --name vela-smoke ubuntu:24.04 bash -ec '
@@ -57,7 +60,7 @@ jobs:
           docker cp target/release/vela-wsl vela-smoke:/usr/local/bin/vela-wsl
           docker export --output=ubuntu.tar vela-smoke
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
         with:
           name: wsl-smoke
           path: ubuntu.tar
@@ -210,7 +213,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Smoke test the optional browser MCP server
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
         timeout-minutes: 6
         env:
           PLAYWRIGHT_MCP_BROWSER: chromium
@@ -224,7 +227,7 @@ jobs:
           cargo +nightly test --release --locked -p vela-core --lib live_playwright -- --ignored --nocapture
 
   wsl-smoke:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
     needs: native-linux
     runs-on: windows-latest
     timeout-minutes: 20

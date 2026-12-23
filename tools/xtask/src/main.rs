@@ -423,12 +423,16 @@ fn percent_decode(value: &str) -> Result<String> {
 /// may hold `contents: write`, and no checkout may persist credentials into
 /// `.git/config` where a poisoned build script could read them.
 fn check_release_workflow() -> Result<()> {
-    let path = workspace_root()?.join(".github/workflows/release.yml");
+    let root = workspace_root()?;
+    let path = root.join(".github/workflows/release.yml");
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    check_release_workflow_text(&text)
+    let ci_path = root.join(".github/workflows/ci.yml");
+    let ci_text =
+        fs::read_to_string(&ci_path).with_context(|| format!("read {}", ci_path.display()))?;
+    check_release_workflow_text(&text, &ci_text)
 }
 
-fn check_release_workflow_text(text: &str) -> Result<()> {
+fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     let lines: Vec<&str> = text.lines().collect();
     let jobs_at = lines
         .iter()
@@ -635,6 +639,70 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
         bail!(
             "release.yml preflight must verify the release notes exist \
              and are non-empty (test -s docs/release/<tag>.md) before building"
+        );
+    }
+
+
+    // The release gates must not be weaker than the merge gates: the
+    // tagged commit has to be on main (branch protection does not
+    // constrain tags), and packaging only starts after the full CI
+    // workflow is green on that exact commit. Reusing ci.yml keeps
+    // docs-links/ade-headless/frontend tests in the release path
+    // without duplicating their definitions.
+    if !preflight
+        .iter()
+        .any(|line| line.trim() == "fetch-depth: 0")
+        || !preflight.iter().any(|line| {
+            line.contains("merge-base --is-ancestor") && line.contains("origin/main")
+        })
+    {
+        bail!(
+            "release.yml preflight must check out full history              (fetch-depth: 0) and verify the tag commit is on main              (git merge-base --is-ancestor ... origin/main)"
+        );
+    }
+    let Some((_, ci_gates)) = jobs.iter().find(|(name, _)| *name == "ci-gates") else {
+        bail!("release.yml has no ci-gates job reusing the CI workflow");
+    };
+    if !ci_gates
+        .iter()
+        .any(|line| line.trim() == "uses: ./.github/workflows/ci.yml")
+        || !ci_gates.iter().any(|line| {
+            line.trim_start().starts_with("needs:") && line.contains("preflight")
+        })
+        || !ci_gates
+            .iter()
+            .any(|line| line.trim() == "contents: read")
+    {
+        bail!(
+            "release.yml ci-gates job must need preflight, reuse              ./.github/workflows/ci.yml and hold only contents: read"
+        );
+    }
+    let Some((_, linux_core)) = jobs.iter().find(|(name, _)| *name == "linux-core") else {
+        bail!("release.yml has no linux-core job");
+    };
+    if !linux_core.iter().any(|line| {
+        line.trim_start().starts_with("needs:") && line.contains("ci-gates")
+    }) {
+        bail!(
+            "release.yml linux-core must need ci-gates so packaging              starts only after the full CI gates pass on the tag"
+        );
+    }
+    // The reused CI workflow must stay callable, and its concurrency
+    // group must not key on github.workflow: when called from Release
+    // that is the caller's name, so the group would collide with the
+    // release caller group and cancel the run itself.
+    if !ci_text
+        .lines()
+        .any(|line| line.trim() == "workflow_call:")
+    {
+        bail!("ci.yml must declare workflow_call so Release can reuse it as ci-gates");
+    }
+    if ci_text
+        .lines()
+        .any(|line| line.contains("group:") && line.contains("github.workflow"))
+    {
+        bail!(
+            "ci.yml concurrency group must not use github.workflow;              called from Release it would collide with the caller group"
         );
     }
 
@@ -1704,23 +1772,25 @@ mod tests {
         Ok(())
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+
+    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK).is_ok());
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, CI_WORKFLOW_OK).is_ok());
     }
 
     #[test]
     fn release_workflow_check_rejects_top_level_write() {
         let bad = RELEASE_WORKFLOW_OK.replacen("contents: read", "contents: write", 1);
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
     fn release_workflow_check_rejects_persisted_checkout_credentials() {
         let bad = RELEASE_WORKFLOW_OK.replacen("persist-credentials: false\n", "", 1);
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1730,7 +1800,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1742,7 +1812,7 @@ mod tests {
             "      - run: |\n          case \"$GITHUB_REF_NAME\" in\n            v*-native-preview.*) cargo run -p xtask -- smoke-native-preview release/folder ;;\n            *) \"release/folder/vela-native.exe\" doctor ;;\n          esac\n",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1750,7 +1820,7 @@ mod tests {
         // The pre-#111 shape: only lowercase "preview" labels were
         // prereleases, so rc/uppercase-PREVIEW tags published as Latest.
         let bad = RELEASE_WORKFLOW_OK.replacen("*-*)", "*preview*)", 1);
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1760,7 +1830,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1770,7 +1840,7 @@ mod tests {
             "- run: cargo build\n        env:\n          GH_TOKEN: token",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1780,13 +1850,13 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
     fn release_workflow_check_rejects_missing_xtask_tests() {
         let bad = RELEASE_WORKFLOW_OK.replacen("      - run: cargo test -p xtask\n", "", 1);
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1796,7 +1866,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1807,7 +1877,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1819,7 +1889,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1831,7 +1901,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1843,7 +1913,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1853,7 +1923,7 @@ mod tests {
             "gh release upload \"$GITHUB_REF_NAME\" missing.zip --clobber",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
@@ -1861,7 +1931,51 @@ mod tests {
         // Counting a same-name asset as published without checking its
         // state would skip re-uploading an incomplete leftover.
         let bad = RELEASE_WORKFLOW_OK.replacen("          test \"$state\" = \"uploaded\"\n", "", 1);
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
+    }
+
+
+    #[test]
+    fn release_workflow_check_rejects_tag_not_checked_against_main() {
+        // The pre-#133 shape: any commit could be tagged and released.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_ci_gates() {
+        // The pre-#133 shape: release skipped docs-links/ade-headless
+        // and the frontend tests that CI requires.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "    uses: ./.github/workflows/ci.yml\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "    needs: [preflight, ci-gates]\n",
+            "    needs: preflight\n",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_uncallable_ci() {
+        let bad_ci = CI_WORKFLOW_OK.replacen("  workflow_call:\n", "", 1);
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+        // Keying the CI group on github.workflow self-cancels when
+        // Release calls it (the caller name is "Release").
+        let bad_ci = CI_WORKFLOW_OK.replacen(
+            "group: ci-${{ github.ref }}",
+            "group: ${{ github.workflow }}-${{ github.ref }}",
+            1,
+        );
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
     }
 
     const CARGO_TOML_OK: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.1.1010\"\nedition = \"2021\"\n";
@@ -2049,7 +2163,7 @@ mod tests {
             "",
             1,
         );
-        assert!(check_release_workflow_text(&bad).is_err());
+        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
     #[test]
