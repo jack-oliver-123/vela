@@ -1854,10 +1854,16 @@ async function main() {
       checkpointFixture.holdDiff = heldDiff;
       await refreshDiff.click();
       await waitRequested(heldDiff);
-      assert.equal(await commit.count(),0,'manual Diff refresh must immediately drop a rendered commit preview');
-      assert.equal(await line('stale-commit-snapshot').count(),0);
+      // Issue #146: refreshing the working diff must not discard the
+      // commit preview (or its draft) the user is reading.
+      assert.equal(await commit.count(),1,'manual Diff refresh must keep a rendered commit preview');
+      assert.equal(await line('stale-commit-snapshot').count(),1);
+      assert.equal(await commitDraft.inputValue(),'验收提交草稿');
       assert.deepEqual(operations(),[]);
       heldDiff.release.resolve();
+      await delay(100);
+      assert.equal(await commit.count(),1,'preview survives the background diff refresh');
+      await reviewPanel.getByRole('button',{name:'取消',exact:true}).click();
       await line('working-before-checkpoint').waitFor();
       assert.equal(await commit.count(),0);
       await openReviewAction('创建检查点');
