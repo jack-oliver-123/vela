@@ -269,7 +269,7 @@ fn openspec_requirement_violations(label: &str, text: &str, violations: &mut BTr
     let mut requirements = 0;
     let mut current: Option<(String, bool)> = None;
     let mut scenario: Option<(String, bool, bool)> = None;
-    let mut finish_scenario = |scenario: &mut Option<(String, bool, bool)>,
+    let finish_scenario = |scenario: &mut Option<(String, bool, bool)>,
                                violations: &mut BTreeSet<String>| {
         if let Some((name, when, then)) = scenario.take() {
             if !when || !then {
