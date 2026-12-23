@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { launchSession } from '../lib/sessionLaunch';
+import { launchSession, NEED_REPO_TO_START } from '../lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from '../lib/configPreview';
 import { inboxTasks, type InboxDestination } from '../lib/taskInbox';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from '../lib/recentSessions';
@@ -15,7 +15,7 @@ export function useSessionNavigation(
 ) {
   const {
     env, tasks, selectedTaskId, selectedTask, setSelectedTaskId, selectedRepoId, setSelectedRepoId,
-    selectedEngineId, draftScope, inboxStatus, reloadInbox,
+    selectedEngineId, draftScope, inboxStatus, reloadInbox, setError,
   } = workspace;
   const [preview, setPreview] = useState<ConfigPreviewState | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -32,6 +32,7 @@ export function useSessionNavigation(
   const [reviewNavigation, setReviewNavigation] = useState<{ taskId: string; tab: 'review' | 'verify'; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [homeEpoch, setHomeEpoch] = useState(0);
   const previewRepoId = selectedTaskId ? null : selectedRepoId;
   useEffect(() => {
     const repoId = previewRepoId;
@@ -93,6 +94,7 @@ export function useSessionNavigation(
   const newSession = () => {
     setReviewOpen(false);
     setSidebarCollapsed(false);
+    setHomeEpoch((value) => value + 1);
     navigateSession(null);
   };
 
@@ -136,7 +138,10 @@ export function useSessionNavigation(
   };
 
   const createTask = async (text: string, managed: boolean, baseRef?: string) => {
-    if (!selectedRepoId) return false;
+    if (!selectedRepoId) {
+      setError(NEED_REPO_TO_START);
+      return false;
+    }
     let created = false;
     await run(async () => {
       const outcome = await launchSession(
@@ -208,7 +213,8 @@ export function useSessionNavigation(
       reloadInbox();
       return;
     }
-    navigateSession(choice.kind === 'task' ? choice.task.id : null);
+    if (choice.kind === 'task') navigateSession(choice.task.id);
+    else newSession();
   };
 
   return {
@@ -236,6 +242,7 @@ export function useSessionNavigation(
       preview: selectedPreview, previewLoading,
       previewError: selectedPreviewState?.status === 'failed' ? selectedPreviewState.error : null,
       onReloadPreview: reloadPreview, onRegister: register, onTrust: trust, onCreate: createTask,
+      homeEpoch,
     },
   };
 }

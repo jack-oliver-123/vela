@@ -11,7 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { canLaunchSession } from '../lib/sessionLaunch';
+import { canOfferSessionLaunch, homepageShowsAddRepoCard } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
 import { VelaHeroLogo } from './VelaLogo';
@@ -39,6 +39,7 @@ interface HomeViewProps {
   onRegister: (path: string) => Promise<boolean>;
   onTrust: () => void;
   onCreate: (text: string, managed: boolean, baseRef?: string) => Promise<boolean>;
+  homeEpoch?: number;
 }
 
 export function HomeView({
@@ -58,6 +59,7 @@ export function HomeView({
   onRegister,
   onTrust,
   onCreate,
+  homeEpoch = 0,
 }: HomeViewProps) {
   const [path, setPath] = useState('');
   const [draft, setDraft] = useState('');
@@ -126,7 +128,18 @@ export function HomeView({
   const selectedEngine = engines.find((engine) => engine.id === selectedEngineId);
   const plannedPrompt = appliedPlan ? buildTaskPlanPrompt(appliedPlan) : null;
   const outgoing = plannedPrompt ?? draft;
-  const canSubmit = canLaunchSession(outgoing, trusted, selectedEngine?.status, busy);
+  const canSubmit = canOfferSessionLaunch(
+    outgoing,
+    selectedRepoId,
+    trusted,
+    selectedEngine?.status,
+    busy,
+  );
+  const showAddRepoCard = homepageShowsAddRepoCard(addingRepo);
+
+  useEffect(() => {
+    setAddingRepo(false);
+  }, [homeEpoch]);
 
   const submit = async () => {
     if (!canSubmit || submitting.current) return;
@@ -169,7 +182,7 @@ export function HomeView({
           </div>
         )}
 
-        {(repos.length === 0 || addingRepo) && (
+        {showAddRepoCard && (
           <div className="glass-composer w-full p-5">
             <div className="flex items-center gap-2 text-sm font-medium text-foreground">
               <FolderGit2 size={16} />
@@ -189,16 +202,14 @@ export function HomeView({
               <Button onClick={register} disabled={!path.trim() || busy}>
                 接入
               </Button>
-              {repos.length > 0 && (
-                <Button variant="ghost" onClick={() => setAddingRepo(false)}>
-                  取消
-                </Button>
-              )}
+              <Button variant="ghost" onClick={() => setAddingRepo(false)}>
+                取消
+              </Button>
             </div>
           </div>
         )}
 
-        {repos.length > 0 && !addingRepo && (
+        {!showAddRepoCard && (
           <div className="w-full">
             {selectedRepo && !preview && previewError && (
               <div className="glass-approval mb-4 p-4">
