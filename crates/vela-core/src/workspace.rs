@@ -1579,7 +1579,9 @@ pub(crate) const DIFF_DISPLAY_LIMIT: usize = 2 * 1024 * 1024;
 /// Diff 本体，尾注在截断标记之后原样保留，不能被截断吞掉，
 /// 否则被隐藏的受保护变更在大 Diff 下不再被披露。
 fn truncate_diff_for_display(diff: String, files: &[String], notice: &str) -> String {
-    if diff.len() + notice.len() <= DIFF_DISPLAY_LIMIT {
+    // 上限只量 Diff 本体：尾注是披露文本（与截断标记一样附在上限之外），
+    // 计入上限会让恰好装得下的 Diff 进入截断路径丢掉最后一行。
+    if diff.len() <= DIFF_DISPLAY_LIMIT {
         let mut text = diff;
         if !notice.is_empty() && !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -2218,6 +2220,16 @@ mod review_diff_tests {
         // 未超限时注记原样附在 Diff 之后，缺换行时补齐分隔。
         let small = truncate_diff_for_display("+x".to_owned(), &["a".to_owned()], notice);
         assert_eq!(small, format!("+x\n{notice}"));
+        // Diff 本体装得下、加上注记才超上限时不截断：最后一行保留，
+        // 不误报为过大 Diff 截断。
+        let mut near = line.repeat(DIFF_DISPLAY_LIMIT / line.len());
+        near.push_str("+final");
+        assert!(near.len() <= DIFF_DISPLAY_LIMIT);
+        assert!(near.len() + notice.len() > DIFF_DISPLAY_LIMIT);
+        let kept = truncate_diff_for_display(near, &["big.txt".to_owned()], notice);
+        assert!(kept.contains("+final\n"));
+        assert!(!kept.contains("[Diff 过大已截断："));
+        assert!(kept.ends_with(notice));
     }
 
     #[cfg(windows)]
