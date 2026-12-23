@@ -3755,6 +3755,111 @@ mod tests {
         assert_eq!(core.task(&key).unwrap().slot, task.slot);
     }
 
+    /// 模拟归档在 Git 已移除目录后、数据库收尾前中断：
+    /// archive_started 已落、目录已消失、资源记录仍在。
+    fn interrupted_archive() -> (tempfile::TempDir, tempfile::TempDir, Arc<Core>, String, Task) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core.create(&repo_id, "归档中断", true).unwrap();
+        let task = core.task(&key).unwrap();
+        core.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF worktree_path ON tasks
+             WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
+            )
+            .unwrap();
+        assert!(core.archive(&key).is_err());
+        assert!(!task.path.exists());
+        core.db()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_archive")
+            .unwrap();
+        (home, repo, core, key, task)
+    }
+
+    fn move_task_branch(repo: &Path, task: &Task) -> String {
+        fs::write(repo.join("moved.txt"), "moved\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        git(repo, &["commit", "-m", "moved"]).unwrap();
+        git(repo, &["branch", "-f", &task.branch, "HEAD"]).unwrap();
+        git(repo, &["rev-parse", &task.branch]).unwrap()
+    }
+
+    #[test]
+    fn archive_recovery_mismatch_stops_retrying_and_manual_archive_forces_finish() {
+        let (home, repo, core, key, task) = interrupted_archive();
+        let moved = move_task_branch(repo.path(), &task);
+        drop(core);
+        // 目录已消失但分支已移动：恢复对账失败须落 aborted 停止自动
+        // 重试，保留资源记录，不能每次启动重复同一失败。
+        let core = Core::open(home.path().to_owned()).unwrap();
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+        let failures = |core: &Core| {
+            core.events(&key, 0)
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event.kind == "message.delta"
+                        && event.data["chunk"]
+                            .as_str()
+                            .is_some_and(|chunk| chunk.contains("归档恢复失败"))
+                })
+                .count()
+        };
+        assert_eq!(failures(&core), 1);
+        assert!(core
+            .events(&key, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "worktree.archive_aborted"));
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        assert_eq!(failures(&core), 1, "落了 aborted 后不得再次自动重试");
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+        // 已被警告过，手动归档即确认强制收尾：只清资源记录，分支保留。
+        core.archive(&key).unwrap();
+        assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+        assert_eq!(git(repo.path(), &["rev-parse", &task.branch]).unwrap(), moved);
+        assert!(!task.path.exists());
+    }
+
+    #[test]
+    fn manual_archive_warns_once_before_forcing_a_missing_worktree() {
+        let (_home, repo, core, key, task) = interrupted_archive();
+        let moved = move_task_branch(repo.path(), &task);
+        // 第一次手动归档只警告并保留记录，第二次才强制收尾。
+        let error = core.archive(&key).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("再次归档将强制收尾"),
+            "{error:#}"
+        );
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+        core.archive(&key).unwrap();
+        assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+        assert_eq!(git(repo.path(), &["rev-parse", &task.branch]).unwrap(), moved);
+    }
+
+    #[test]
+    fn archive_never_force_clears_a_recreated_worktree_directory() {
+        let (home, _repo, core, key, task) = interrupted_archive();
+        fs::create_dir(&task.path).unwrap();
+        fs::write(task.path.join("keep.txt"), "other").unwrap();
+        drop(core);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+        assert!(core.archive(&key).is_err());
+        assert_eq!(core.task(&key).unwrap().slot, task.slot);
+        assert_eq!(
+            fs::read_to_string(task.path.join("keep.txt")).unwrap(),
+            "other"
+        );
+    }
+
     #[test]
     fn sleep_releases_the_slot_but_wake_rechecks_the_worktree_and_trust() {
         let home = tempfile::tempdir().unwrap();
