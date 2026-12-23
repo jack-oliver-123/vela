@@ -246,20 +246,25 @@ fn event_preview(value: &Value) -> (Value, bool) {
 /// Internal `callId` assignment for ACP tool calls (issue #147).
 ///
 /// Adapters are supposed to give every tool call a unique
-/// `toolCallId`, but a missing, empty, non-string, or concurrently
-/// reused id used to be copied verbatim into `tool.call` /
-/// `tool.result` events, so the transcript matched a result to the
-/// wrong row (every id-less call shared the empty key). This tracker
-/// keeps the adapter id when it is usable and not already in flight;
-/// otherwise it mints a unique internal id for the event stream.
-/// Terminal updates carry the same (possibly broken) adapter id, so
-/// open calls are queued per adapter key and settled first-in
-/// first-out -- with no distinguishing information from the adapter,
-/// arrival order is the only correlation available. An orphan
-/// terminal update (no open call) also gets a fresh id so it cannot
-/// settle an unrelated row. Start instants ride along so
-/// `tool.result` keeps a real `durationMs`, including when the first
-/// sighting is a non-terminal update.
+/// `toolCallId`, but a missing, empty, non-string, or reused id used
+/// to be copied verbatim into `tool.call` / `tool.result` events, so
+/// the transcript matched a result to the wrong row (every id-less
+/// call shared the empty key). The adapter id is therefore only an
+/// internal correlation key here: every call publishes a freshly
+/// minted unique internal id. Republishing a usable adapter id
+/// would still collide across turns -- this tracker is recreated per
+/// run, so an id reused next turn would settle a row the previous
+/// turn abandoned without a terminal update. Terminal updates carry
+/// the same (possibly broken) adapter id, so open calls are queued
+/// per adapter key and settled first-in first-out -- with no
+/// distinguishing information from the adapter, arrival order is
+/// the only correlation available. An orphan terminal update (no
+/// open call) also gets a fresh id so it cannot settle an unrelated
+/// row. Start instants ride along so `tool.result` keeps a real
+/// `durationMs`, including when the first sighting is a non-terminal
+/// update -- but only a recent one: an early sighting that never
+/// became this call must not inflate a later call's duration, and
+/// id-less sightings share no key to attribute a start to.
 #[derive(Default)]
 struct ToolCalls {
     open: BTreeMap<Option<String>, VecDeque<(String, Instant)>>,
@@ -290,17 +295,28 @@ impl ToolCalls {
         }
     }
 
+    /// How long a non-terminal first sighting may precede its call
+    /// and still count as that call's start. The update and the call
+    /// travel the same stream, so a genuine early sighting is
+    /// near-simultaneous; anything older belongs to some other (or
+    /// abandoned) call and would only inflate `durationMs`.
+    const EARLY_MAX_AGE: Duration = Duration::from_secs(30);
+
+    /// Take the early start for `key` if it is still fresh enough to
+    /// belong to the call now beginning or finishing.
+    fn take_early(&mut self, key: &Option<String>) -> Option<Instant> {
+        self.early
+            .remove(key)
+            .filter(|started| started.elapsed() <= Self::EARLY_MAX_AGE)
+    }
+
     /// Register a `tool_call` and return the internal id to publish.
+    /// Always freshly minted, even for a usable adapter id, so a
+    /// later turn reusing that id cannot settle an abandoned row.
     fn begin(&mut self, raw: &Value) -> String {
         let key = Self::key(raw);
-        let reusable = key.as_ref().filter(|id| {
-            self.open.get(&key).is_none_or(VecDeque::is_empty) && !self.internal_in_flight(id)
-        });
-        let internal = match reusable {
-            Some(id) => id.clone(),
-            None => self.fresh_id(),
-        };
-        let started = self.early.remove(&key).unwrap_or_else(Instant::now);
+        let internal = self.fresh_id();
+        let started = self.take_early(&key).unwrap_or_else(Instant::now);
         self.open
             .entry(key)
             .or_default()
@@ -311,8 +327,17 @@ impl ToolCalls {
     /// Note a non-terminal `tool_call_update`. Only the first
     /// sighting of an unknown key starts the clock; repeated updates
     /// must not push extra starts that a later call would inherit.
+    /// Id-less sightings are not timed: they all share the `None`
+    /// key, so the start could belong to a different call. Stale
+    /// sightings are pruned here so the map cannot grow unboundedly
+    /// on keys that never become calls.
     fn observe(&mut self, raw: &Value) {
         let key = Self::key(raw);
+        if key.is_none() {
+            return;
+        }
+        self.early
+            .retain(|_, started| started.elapsed() <= Self::EARLY_MAX_AGE);
         if self.open.get(&key).is_none_or(VecDeque::is_empty) {
             self.early.entry(key).or_insert_with(Instant::now);
         }
@@ -331,8 +356,7 @@ impl ToolCalls {
             Some((internal, started)) => (internal, started.elapsed().as_millis() as u64),
             None => {
                 let duration_ms = self
-                    .early
-                    .remove(&key)
+                    .take_early(&key)
                     .map_or(0, |started| started.elapsed().as_millis() as u64);
                 (self.fresh_id(), duration_ms)
             }
@@ -1431,13 +1455,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_keep_usable_adapter_ids() {
+    fn tool_calls_never_republish_adapter_ids() {
         let mut calls = ToolCalls::default();
-        assert_eq!(calls.begin(&json!("call-1")), "call-1");
+        let first = calls.begin(&json!("call-1"));
+        assert_ne!(first, "call-1");
+        assert!(first.starts_with("acp-"), "{first}");
         let (internal, _) = calls.finish(&json!("call-1"));
-        assert_eq!(internal, "call-1");
-        // Sequential reuse after completion keeps the adapter id.
-        assert_eq!(calls.begin(&json!("call-1")), "call-1");
+        assert_eq!(internal, first);
+        // Sequential reuse after completion mints a new internal id,
+        // so a later turn reusing the adapter id cannot settle a row
+        // an earlier turn abandoned without a terminal update.
+        let second = calls.begin(&json!("call-1"));
+        assert_ne!(second, first);
+        assert_eq!(calls.finish(&json!("call-1")).0, second);
     }
 
     #[test]
@@ -1466,9 +1496,9 @@ mod tests {
         let mut calls = ToolCalls::default();
         let first = calls.begin(&json!("dup"));
         let second = calls.begin(&json!("dup"));
-        assert_eq!(first, "dup");
+        assert_ne!(first, "dup");
         assert_ne!(second, "dup");
-        assert!(second.starts_with("acp-"));
+        assert_ne!(first, second);
         // Both terminal updates carry "dup"; they settle FIFO.
         assert_eq!(calls.finish(&json!("dup")).0, first);
         assert_eq!(calls.finish(&json!("dup")).0, second);
@@ -1494,11 +1524,40 @@ mod tests {
         let mut calls = ToolCalls::default();
         calls.observe(&json!("early"));
         calls.observe(&json!("early"));
-        assert_eq!(calls.begin(&json!("early")), "early");
-        assert_eq!(calls.finish(&json!("early")).0, "early");
+        let first = calls.begin(&json!("early"));
+        assert_eq!(calls.finish(&json!("early")).0, first);
         // The early start was consumed, not inherited by the next call.
-        assert_eq!(calls.begin(&json!("early")), "early");
-        assert_eq!(calls.finish(&json!("early")).0, "early");
+        let second = calls.begin(&json!("early"));
+        assert_ne!(second, first);
+        assert_eq!(calls.finish(&json!("early")).0, second);
+    }
+
+    #[test]
+    fn tool_calls_ignore_stale_or_id_less_early_timing() {
+        let mut calls = ToolCalls::default();
+        // A sighting far older than any same-stream reordering must
+        // not become this call's start.
+        calls.early.insert(
+            Some("stale".to_owned()),
+            Instant::now() - ToolCalls::EARLY_MAX_AGE - Duration::from_secs(60),
+        );
+        let internal = calls.begin(&json!("stale"));
+        let (settled, duration_ms) = calls.finish(&json!("stale"));
+        assert_eq!(settled, internal);
+        assert!(duration_ms < 1_000, "{duration_ms}");
+        // Id-less sightings share no attributable key, so none is
+        // recorded for a later id-less call to inherit.
+        calls.observe(&Value::Null);
+        calls.observe(&json!(""));
+        assert!(calls.early.is_empty());
+        // A fresh sighting is still adopted as the start.
+        calls.early.insert(
+            Some("fresh".to_owned()),
+            Instant::now() - Duration::from_secs(2),
+        );
+        calls.begin(&json!("fresh"));
+        let (_, duration_ms) = calls.finish(&json!("fresh"));
+        assert!(duration_ms >= 2_000, "{duration_ms}");
     }
 
     #[test]
