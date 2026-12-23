@@ -303,3 +303,26 @@ fn diff_and_checkpoint_never_carry_protected_content() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn checkpoint_retry_never_overwrites_unregistered_orphan_ref() -> Result<()> {
+    // issue #137: a snapshot whose DB registration failed leaves an
+    // unregistered ref; the retry must use a fresh unique ref and leave
+    // the orphan untouched instead of overwriting it.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let orphan = format!("refs/vela/checkpoints/{id}/1");
+    let head = git(&task.path, &["rev-parse", "HEAD"])?;
+    git(&task.path, &["update-ref", &orphan, &head])?;
+    fs::write(task.path.join("tracked.txt"), "retry\n")?;
+    let reference = core.checkpoint(&id, false)?;
+    assert_ne!(reference, orphan);
+    assert_eq!(git(&task.path, &["rev-parse", &orphan])?, head);
+    assert_eq!(
+        git(&task.path, &["show", &format!("{reference}:tracked.txt")])?,
+        "retry"
+    );
+    let second = core.checkpoint(&id, false)?;
+    assert_ne!(second, reference);
+    Ok(())
+}
