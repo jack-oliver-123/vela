@@ -668,6 +668,19 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
              assets, and gh release create only when none exists"
         );
     }
+    // An upload that died midway can leave a same-name asset whose
+    // state is not "uploaded"; counting it as present would report a
+    // successful publish over an incomplete asset.
+    if !publish
+        .iter()
+        .any(|line| line.contains("state") && line.contains("\"uploaded\""))
+    {
+        bail!(
+            "release.yml publish must only count existing assets whose \
+             state is \"uploaded\" as published, so an incomplete \
+             leftover asset is re-uploaded instead of skipped"
+        );
+    }
     Ok(())
 }
 
@@ -1691,7 +1704,7 @@ mod tests {
         Ok(())
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -1838,6 +1851,18 @@ mod tests {
         let bad = RELEASE_WORKFLOW_OK.replacen(
             "gh release upload \"$GITHUB_REF_NAME\" missing.zip",
             "gh release upload \"$GITHUB_REF_NAME\" missing.zip --clobber",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_counting_incomplete_assets() {
+        // Counting a same-name asset as published without checking its
+        // state would skip re-uploading an incomplete leftover.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "          test \"$state\" = \"uploaded\"\n",
+            "",
             1,
         );
         assert!(check_release_workflow_text(&bad).is_err());

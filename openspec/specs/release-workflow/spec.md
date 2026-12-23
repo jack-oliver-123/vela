@@ -151,7 +151,7 @@ CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`c
 
 ### Requirement: 发布幂等可重跑
 
-`publish` job SHALL 先查询该标签是否已有 Release：不存在时按原方式创建（标题、notes、带后缀标签一律 prerelease）；已存在时 MUST 只补传缺失的 zip 与 sha256 资产，MUST NOT 覆盖已上传资产（不用 `--clobber`），资产齐全时直接跳过上传。已有 Release 的 prerelease 标记与标签判定不一致时，带后缀标签 MUST 校正为 prerelease；精确版本标签被误标 prerelease 时因 `gh release edit` 无明确的取消标记 flag，SHALL 警告提示人工处理而非使发布失败。查询 Release 因鉴权、网络等非「不存在」原因失败时 MUST 直接失败，MUST NOT 误走创建路径。
+`publish` job SHALL 先查询该标签是否已有 Release：不存在时按原方式创建（标题、notes、带后缀标签一律 prerelease）；已存在时 MUST 只补传缺失的 zip 与 sha256 资产，MUST NOT 覆盖已上传资产（不用 `--clobber`），资产齐全时直接跳过上传；同名资产存在但状态不是 `uploaded`（上传中途失败的残留）时 MUST NOT 把它算作已发布，须先删除该残留资产再补传。已有 Release 是 draft 时，补齐资产后 MUST 将其发布，MUST NOT 在未真正发布时报告成功。已有 Release 的 prerelease 标记与标签判定不一致时，带后缀标签 MUST 校正为 prerelease；精确版本标签被误标 prerelease 时因 `gh release edit` 无明确的取消标记 flag，SHALL 警告提示人工处理而非使发布失败。查询 Release 因鉴权、网络等非「不存在」原因失败时 MUST 直接失败，MUST NOT 误走创建路径。
 
 #### Scenario: 资产上传中途失败后重跑
 

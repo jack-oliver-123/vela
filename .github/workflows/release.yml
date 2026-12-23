@@ -206,14 +206,30 @@ jobs:
           # release early; this step is the fallback that makes a
           # rerun safe.
           view_err="$(mktemp)"
-          if release_info="$(gh release view "$GITHUB_REF_NAME" --json assets,isPrerelease --jq '(.isPrerelease | tostring), (.assets[].name)' 2>"$view_err")"; then
-            is_prerelease="$(printf '%s\n' "$release_info" | head -n 1)"
-            existing_assets="$(printf '%s\n' "$release_info" | tail -n +2)"
+          if release_info="$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft,isPrerelease --jq '(.isPrerelease | tostring), (.isDraft | tostring), (.assets[] | [.state, .name, .apiUrl] | @tsv)' 2>"$view_err")"; then
+            is_prerelease="$(printf '%s\n' "$release_info" | sed -n '1p')"
+            is_draft="$(printf '%s\n' "$release_info" | sed -n '2p')"
+            existing_assets="$(printf '%s\n' "$release_info" | tail -n +3)"
             missing=()
             for asset in "$folder.zip" "$folder.zip.sha256"; do
-              if ! printf '%s\n' "$existing_assets" | grep -Fxq "$(basename "$asset")"; then
-                missing+=("$asset")
-              fi
+              base="$(basename "$asset")"
+              uploaded=""
+              while IFS="$(printf '\t')" read -r state name api_url; do
+                [ "$name" = "$base" ] || continue
+                if [ "$state" = "uploaded" ]; then
+                  uploaded=1
+                else
+                  # An upload that died midway can leave a same-name
+                  # asset in a non-uploaded (starter) state. Counting
+                  # it as present would report success over an
+                  # incomplete asset, and uploading over it without
+                  # --clobber fails on the name clash, so delete the
+                  # incomplete leftover and re-upload it below.
+                  echo "Removing incomplete asset $base (state: $state) before re-upload."
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${api_url##*/}"
+                fi
+              done <<< "$existing_assets"
+              [ -n "$uploaded" ] || missing+=("$asset")
             done
             if [ "${#missing[@]}" -eq 0 ]; then
               echo "Release $GITHUB_REF_NAME already has both assets; nothing to upload."
@@ -228,6 +244,11 @@ jobs:
               # gh release edit has no documented flag to clear the
               # prerelease mark; warn instead of failing the publish.
               echo "::warning::Release $GITHUB_REF_NAME is marked prerelease but label '$label' is an exact version; clear the prerelease mark manually."
+            fi
+            if [ "$is_draft" = "true" ]; then
+              # A pre-created draft for this tag must not turn the run
+              # green while nothing is actually published.
+              gh release edit "$GITHUB_REF_NAME" --draft=false
             fi
           elif grep -qi "release not found" "$view_err"; then
             gh release create "$GITHUB_REF_NAME" \
