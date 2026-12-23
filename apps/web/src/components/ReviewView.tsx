@@ -14,6 +14,7 @@ import { api } from '../lib/api';
 import type { CommitPreview, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
 import {
+  diffDisplayNotices,
   DiffRefreshScheduler,
   filterReviewFiles,
   groupReviewDiff,
@@ -98,6 +99,11 @@ function DiffView({
     () => new Map(allLines.map((line, index) => [line, rowPositions.get(index)])),
     [allLines, rowPositions],
   );
+  // Truncation / hidden-file disclosures live on the diff's last lines,
+  // which the 400-line cap below hides on oversized diffs; surface them
+  // in a banner that is always visible (file menu counts only headers
+  // that survived truncation, so the banner carries the full list).
+  const notices = useMemo(() => diffDisplayNotices(diff), [diff]);
   const active = files.find((file) => file.path === selectedFile);
   const lines = active?.lines ?? allLines;
   const visible = lines.length > 2000 && !expanded ? lines.slice(0, 400) : lines;
@@ -135,6 +141,16 @@ function DiffView({
           </Button>
         </div>
       )}
+
+      {notices.map((notice) => (
+        <div
+          key={notice}
+          role="note"
+          className="shrink-0 border-b border-border bg-[var(--diff-note-bg)] px-4 py-1.5 text-xs break-words whitespace-pre-wrap text-[var(--color-amber-ink)]"
+        >
+          {notice}
+        </div>
+      ))}
 
       <div key={active?.id ?? 'all'} className="scrollbar-thin min-h-0 flex-1 overflow-auto pb-20">
         {diff.trim() === '' ? (
@@ -398,6 +414,12 @@ export function ReviewView({
       scheduler.cancel();
       pendingDiff.invalidate();
       pendingPreview.invalidate();
+      // The refresh effect records what it handled before the request
+      // settles; this cleanup invalidates that request, so forget the
+      // record too. Otherwise a StrictMode effect replay (or any
+      // remount reusing these refs) sees the preserved record, skips
+      // the initial load, and leaves an empty diff until the next event.
+      handledDiff.current = null;
     };
   }, []);
 

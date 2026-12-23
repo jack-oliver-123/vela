@@ -1575,12 +1575,20 @@ pub(crate) const DIFF_DISPLAY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// 把过大的展示 Diff 在行边界截断并显式标记，保留改动文件清单，
 /// 避免用户把截断结果误认为完整 Diff。`files` 为展示用路径清单。
-fn truncate_diff_for_display(diff: String, files: &[String]) -> String {
-    if diff.len() <= DIFF_DISPLAY_LIMIT {
-        return diff;
+/// `notice` 是必须披露的尾注（如受保护文件已隐藏）：截断只作用于
+/// Diff 本体，尾注在截断标记之后原样保留，不能被截断吞掉，
+/// 否则被隐藏的受保护变更在大 Diff 下不再被披露。
+fn truncate_diff_for_display(diff: String, files: &[String], notice: &str) -> String {
+    if diff.len() + notice.len() <= DIFF_DISPLAY_LIMIT {
+        let mut text = diff;
+        if !notice.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(notice);
+        return text;
     }
     let total = diff.len();
-    let boundary = diff.floor_char_boundary(DIFF_DISPLAY_LIMIT);
+    let boundary = diff.floor_char_boundary(DIFF_DISPLAY_LIMIT.min(diff.len()));
     // 回退到上一行边界，避免半行内容被误读为完整行；无换行时用字符边界。
     let cut = diff[..boundary]
         .rfind('\n')
@@ -1605,6 +1613,7 @@ fn truncate_diff_for_display(diff: String, files: &[String]) -> String {
         files.len(),
         listed.join("、"),
     ));
+    kept.push_str(notice);
     kept
 }
 
@@ -1649,7 +1658,7 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
             base,
             "--",
         ])?;
-        return Ok(truncate_diff_for_display(text, &visible_files));
+        return Ok(truncate_diff_for_display(text, &visible_files, ""));
     }
     let specs: Vec<String> = excluded
         .iter()
@@ -1670,22 +1679,21 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
         ".",
     ];
     args.extend(specs.iter().map(String::as_str));
-    let mut diff = run(&args)?;
-    if !diff.is_empty() && !diff.ends_with('\n') {
-        diff.push('\n');
-    }
+    let diff = run(&args)?;
     let listed: Vec<String> = excluded.iter().take(50).map(|p| display_path(p)).collect();
     let suffix = if excluded.len() > listed.len() {
         format!(" 等 {} 个文件", excluded.len())
     } else {
         String::new()
     };
-    diff.push_str(&format!(
+    // 隐藏注记作为尾注单独传入：Diff 过大被截断时也必须保留，
+    // 不能先拼到 Diff 末尾再被截断切掉。
+    let notice = format!(
         "[已隐藏受保护或仓库配置文件的变更内容：{}{}]\n",
         listed.join("、"),
         suffix
-    ));
-    Ok(truncate_diff_for_display(diff, &visible_files))
+    );
+    Ok(truncate_diff_for_display(diff, &visible_files, &notice))
 }
 
 /// Diff prepared for the read-only model review (issue #98). The file list
@@ -1813,7 +1821,7 @@ pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
         task: task.id.clone(),
         head,
         tree,
-        diff: truncate_diff_for_display(diff, &changed),
+        diff: truncate_diff_for_display(diff, &changed, ""),
     })
 }
 
@@ -2166,7 +2174,7 @@ mod review_diff_tests {
     fn display_diff_under_limit_is_unchanged() {
         let text = "diff --git a/a b/a\n+hello\n".to_owned();
         assert_eq!(
-            truncate_diff_for_display(text.clone(), &["a".to_owned()]),
+            truncate_diff_for_display(text.clone(), &["a".to_owned()], ""),
             text
         );
     }
@@ -2176,7 +2184,7 @@ mod review_diff_tests {
         let line = format!("+{}\n", "界".repeat(100));
         let text = line.repeat(DIFF_DISPLAY_LIMIT / line.len() + 10);
         let files: Vec<String> = (0..105).map(|index| format!("f{index}.txt")).collect();
-        let kept = truncate_diff_for_display(text.clone(), &files);
+        let kept = truncate_diff_for_display(text.clone(), &files, "");
         assert!(kept.len() < text.len());
         assert!(kept.starts_with(&line));
         // 截断点在行边界：标记前一行是完整行，标记显式说明并保留清单。
@@ -2192,9 +2200,24 @@ mod review_diff_tests {
     #[test]
     fn display_diff_single_huge_line_still_bounded() {
         let text = format!("+{}", "x".repeat(DIFF_DISPLAY_LIMIT + 100));
-        let kept = truncate_diff_for_display(text, &["big.txt".to_owned()]);
+        let kept = truncate_diff_for_display(text, &["big.txt".to_owned()], "");
         assert!(kept.len() <= DIFF_DISPLAY_LIMIT + 512, "{}", kept.len());
         assert!(kept.contains("改动文件共 1 个：big.txt"));
+    }
+
+    #[test]
+    fn display_diff_truncation_keeps_hidden_file_notice() {
+        // 受保护文件隐藏注记不能被截断吞掉：大 Diff 下仍须披露
+        // 哪些受保护变更被隐藏（截断标记的文件清单只列可见文件）。
+        let notice = "[已隐藏受保护或仓库配置文件的变更内容：.env]\n";
+        let line = "+changed\n";
+        let text = line.repeat(DIFF_DISPLAY_LIMIT / line.len() + 10);
+        let kept = truncate_diff_for_display(text, &["big.txt".to_owned()], notice);
+        assert!(kept.contains("[Diff 过大已截断："));
+        assert!(kept.ends_with(notice), "隐藏注记须保留在截断标记之后");
+        // 未超限时注记原样附在 Diff 之后，缺换行时补齐分隔。
+        let small = truncate_diff_for_display("+x".to_owned(), &["a".to_owned()], notice);
+        assert_eq!(small, format!("+x\n{notice}"));
     }
 
     #[cfg(windows)]

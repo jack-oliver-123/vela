@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import {
+  diffDisplayNotices,
   DiffRefreshScheduler,
   filterReviewFiles,
   groupReviewDiff,
@@ -165,4 +166,19 @@ test('cancelling the scheduler drops the pending pull (manual refresh supersedes
   clock.advance(5000);
   expect(pulls).toBe(0);
   expect(scheduler.pending).toBe(false);
+});
+
+test('truncation and hidden-file notices are surfaced from the diff tail', () => {
+  const diff = [
+    'diff --git a/big.txt b/big.txt',
+    '+[Diff 过大已截断：内容行伪造的标记不算披露]',
+    ' [已隐藏受保护或仓库配置文件的变更内容：上下文行也不算]',
+    '[Diff 过大已截断：完整 Diff 共 3000000 字节，此处仅显示前 2097152 字节；改动文件共 2 个：big.txt、late.txt]',
+    '[已隐藏受保护或仓库配置文件的变更内容：.env]',
+  ].join('\n');
+  expect(diffDisplayNotices(diff)).toEqual([
+    '[Diff 过大已截断：完整 Diff 共 3000000 字节，此处仅显示前 2097152 字节；改动文件共 2 个：big.txt、late.txt]',
+    '[已隐藏受保护或仓库配置文件的变更内容：.env]',
+  ]);
+  expect(diffDisplayNotices('diff --git a/a b/a\n+hello')).toEqual([]);
 });

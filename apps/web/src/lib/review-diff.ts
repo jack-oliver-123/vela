@@ -115,3 +115,22 @@ export class DiffRefreshScheduler {
     this.firstPendingAt = null;
   }
 }
+
+/**
+ * Backend disclosure lines appended after the diff body: the truncation
+ * marker (with the full byte count and changed-file list) and the
+ * hidden protected-file notice. They sit on the last lines, which the
+ * line cap collapses away on exactly the oversized diffs they describe,
+ * so the view surfaces them in a banner above the diff instead of
+ * relying on the tail being visible. Diff content lines are prefixed
+ * (+/-/space), so a column-0 bracket line only comes from the backend.
+ */
+export function diffDisplayNotices(diff: string): string[] {
+  return diff
+    .split('\n')
+    .filter(
+      (line) =>
+        line.startsWith('[Diff 过大已截断：') ||
+        line.startsWith('[已隐藏受保护或仓库配置文件的变更内容：'),
+    );
+}
