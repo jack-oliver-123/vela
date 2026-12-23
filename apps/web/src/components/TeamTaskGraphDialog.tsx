@@ -40,13 +40,25 @@ function loadDraft(key: string | null): { nodes: TaskGraphNode[]; error: string 
   }
 }
 
-export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
-  repoId: string; storageScope?: string; disabled: boolean;
+export function TeamTaskGraphDialog({
+  repoId,
+  storageScope,
+  disabled,
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  repoId: string;
+  storageScope?: string;
+  disabled: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const key = storageScope ? taskGraphStorageKey(storageScope, repoId) : null;
   const [initial] = useState(() => loadDraft(key));
   const [nodes, setNodes] = useState<TaskGraphNode[]>(initial.nodes);
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const controlled = controlledOpen !== undefined;
+  const open = controlled ? controlledOpen : internalOpen;
   const [preview, setPreview] = useState<PreviewState>({status:'idle'});
   const [rehearsal, setRehearsal] = useState<RehearsalState>({status:'idle'});
   const [storageError, setStorageError] = useState(initial.error);
@@ -79,7 +91,8 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
       setRehearsal({status:'idle'});
       setPreview((current) => current.status === 'pending' ? {status:'idle'} : current);
     }
-    setOpen(value);
+    if (!controlled) setInternalOpen(value);
+    onOpenChange?.(value);
   }
 
   function save() {
@@ -145,11 +158,13 @@ export function TeamTaskGraphDialog({ repoId, storageScope, disabled }: {
 
   return (
     <Dialog open={open} onOpenChange={openChanged}>
-      <DialogTrigger asChild>
-        <Button type="button" variant="ghost" size="sm" disabled={disabled}>
-          <GitBranch size={14} aria-hidden="true" /> 团队依赖计划
-        </Button>
-      </DialogTrigger>
+      {!controlled && (
+        <DialogTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" disabled={disabled}>
+            <GitBranch size={14} aria-hidden="true" /> 团队依赖计划
+          </Button>
+        </DialogTrigger>
+      )}
       <DialogContent className="w-[min(92vw,680px)]">
         <DialogHeader>
           <DialogTitle>团队依赖计划</DialogTitle>

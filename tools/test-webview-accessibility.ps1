@@ -267,9 +267,9 @@ if ($Mission) {
         $null = Wait-VelaText "写文件 $($tasks[$i].title)" $true
         Invoke-VelaControl $choices[$i]
         $null = Wait-VelaText '需要你的批准' $false
-        $null = Wait-VelaText '休眠' $true
-        Invoke-VelaControl '休眠'
-        $null = Wait-VelaText '唤醒' $true
+        $null = Wait-VelaText '休眠任务' $true
+        Invoke-VelaControl '休眠任务'
+        $null = Wait-VelaText '唤醒任务' $true
     }
     exit 0
 }

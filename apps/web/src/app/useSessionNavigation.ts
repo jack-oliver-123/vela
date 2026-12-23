@@ -31,7 +31,7 @@ export function useSessionNavigation(
   const [inboxOpen, setInboxOpen] = useState(false);
   const [reviewNavigation, setReviewNavigation] = useState<{ taskId: string; tab: 'review' | 'verify'; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(true);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const previewRepoId = selectedTaskId ? null : selectedRepoId;
   useEffect(() => {
     const repoId = previewRepoId;
@@ -78,6 +78,7 @@ export function useSessionNavigation(
   function navigateSession(id: string | null, knownRepo?: string, destination: InboxDestination = 'conversation') {
     if (id && destination !== 'conversation') {
       setReviewOpen(true);
+      setSidebarCollapsed(true);
       setReviewNavigation((previous) => ({
         taskId: id, tab: destination, nonce: (previous?.nonce ?? 0) + 1,
       }));
@@ -88,6 +89,36 @@ export function useSessionNavigation(
     setRecentIntent(rememberScope && id && repo ? {scope: rememberScope, repo, id} : null);
     setSelectedTaskId(id);
   }
+
+  const newSession = () => {
+    setReviewOpen(false);
+    setSidebarCollapsed(false);
+    navigateSession(null);
+  };
+
+  const toggleReview = () => {
+    setReviewOpen((value) => {
+      const next = !value;
+      if (next) setSidebarCollapsed(true);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== 'b') return;
+      if (event.repeat || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      const focused = document.activeElement;
+      if (isQuickSwitchEditor(event.target) || isQuickSwitchEditor(focused)) return;
+      if ((focused instanceof Element && focused.closest('[data-quick-switch-approval]')) ||
+          document.querySelector('[role="dialog"][data-state="open"]')) return;
+      event.preventDefault();
+      setSidebarCollapsed((value) => !value);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const register = (path: string) =>
     run(async () => {
@@ -121,7 +152,7 @@ export function useSessionNavigation(
         }));
       }
       navigateSession(outcome.id, selectedRepoId);
-      setReviewOpen(true);
+      setReviewOpen(false);
     });
     return created;
   };
@@ -181,7 +212,7 @@ export function useSessionNavigation(
   };
 
   return {
-    navigateSession, reviewOpen, toggleReview: () => setReviewOpen((value) => !value),
+    navigateSession, newSession, reviewOpen, toggleReview,
     reviewNavigation: reviewNavigation?.taskId === selectedTaskId ? reviewNavigation : undefined,
     initialPromptFailure, retryInitialPrompt,
     sidebar: {

@@ -18,6 +18,8 @@ import type {
   McpTemplate,
   Task,
 } from '../lib/types';
+import type { MaterialMode, ThemeMode } from '../lib/appearance';
+import { cn } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import {
@@ -41,6 +43,10 @@ interface SettingsDialogProps {
   templates: McpTemplate[];
   selectedTask: Task | null;
   onChanged: () => void;
+  theme?: ThemeMode;
+  material?: MaterialMode;
+  onThemeChange?: (mode: ThemeMode) => void;
+  onMaterialChange?: (mode: MaterialMode) => void;
 }
 
 const statusVariant = (status: string) =>
@@ -55,6 +61,10 @@ export function SettingsDialog({
   templates,
   selectedTask,
   onChanged,
+  theme = 'system',
+  material = 'glass',
+  onThemeChange,
+  onMaterialChange,
 }: SettingsDialogProps) {
   const [errorMessage, setErrorMessage] = useState('');
   const [policyList, setPolicyList] = useState<PolicyListState | null>(null);
@@ -561,7 +571,55 @@ export function SettingsDialog({
             </div>
           </TabsContent>
 
-          <TabsContent value="about" className="scrollbar-thin overflow-auto">
+          <TabsContent value="about" className="scrollbar-thin space-y-3 overflow-auto">
+            {(onThemeChange || onMaterialChange) && (
+              <div className="rounded-[var(--radius-md)] border border-border bg-card p-3.5 text-xs">
+                <div className="mb-2.5 text-[13px] font-medium text-foreground">外观</div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-muted-foreground">主题</span>
+                  <div className="glass-track inline-flex p-[2px]">
+                    {([
+                      ['system', '跟随系统'],
+                      ['light', '浅色'],
+                      ['dark', '深色'],
+                    ] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => onThemeChange?.(value)}
+                        className={cn(
+                          'h-6 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150',
+                          theme === value ? 'glass-thumb text-foreground' : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-muted-foreground">材质</span>
+                  <div className="glass-track inline-flex p-[2px]">
+                    {([
+                      ['glass', '玻璃'],
+                      ['reduced', '减弱透明'],
+                    ] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => onMaterialChange?.(value)}
+                        className={cn(
+                          'h-6 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150',
+                          material === value ? 'glass-thumb text-foreground' : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
               <div>版本：{env?.version ?? '0.1.1010'}</div>
               <div className="mt-1 break-all font-mono text-muted-foreground">

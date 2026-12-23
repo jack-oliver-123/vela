@@ -47,8 +47,8 @@ export function ReviewSplit({ conversation, review }: { conversation: ReactNode;
           aria-valuetext={`${reviewWidth} 像素`}
           aria-disabled={bounds.min === bounds.max || undefined}
           tabIndex={bounds.min === bounds.max ? -1 : 0}
-          className="group grid shrink-0 touch-none cursor-col-resize select-none place-items-center border-x border-border/50 bg-subtle/40 focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-          style={{width: reviewPaneLayout.separator}}
+          className="group relative grid shrink-0 touch-none cursor-col-resize select-none place-items-center bg-transparent focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+          style={{ width: reviewPaneLayout.separator }}
           onKeyDown={(event) => {
             const delta = event.key === 'ArrowLeft' ? reviewPaneLayout.keyStep : -reviewPaneLayout.keyStep;
             let requested: number;
@@ -78,7 +78,8 @@ export function ReviewSplit({ conversation, review }: { conversation: ReactNode;
             if (drag.current?.pointer === event.pointerId) drag.current = null;
           }}
         >
-          <span aria-hidden className="h-5 w-0.5 rounded-full bg-muted-foreground/25 group-hover:bg-muted-foreground/70 group-focus-visible:bg-primary" />
+          <span aria-hidden className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border transition-colors duration-150 group-hover:bg-border-strong group-focus-visible:bg-primary" />
+          <span aria-hidden className="relative h-6 w-[3px] rounded-full bg-transparent transition-colors duration-150 group-hover:bg-faint/60 group-focus-visible:bg-primary" />
         </div>
       )}
       {review && (

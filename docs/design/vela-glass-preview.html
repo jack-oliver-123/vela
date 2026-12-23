@@ -1,0 +1,2961 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-screen="home" data-backdrop="linen" data-focused="true" data-reduced-transparency="false" data-sidebar="open">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vela · 暖光玻璃拟态原型</title>
+  <style>
+    /* =====================================================================
+       Vela Warm Optical Glass × Paper Craft
+       Strictly aligned with DESIGN.md §1–§5
+       ===================================================================== */
+    *, *::before, *::after { box-sizing: border-box; }
+
+    :root {
+      color-scheme: light;
+
+      /* Typography — DESIGN.md §3.1 */
+      --font-sans: "Inter Variable", "Inter", "Microsoft YaHei UI", "Segoe UI Variable", system-ui, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+      /* Core warm paper-white tokens — DESIGN.md §2.1 */
+      --color-card: #FFFFFF;
+      --color-background: #F7F7F6;
+      --color-muted: #F2F1EE;
+      --color-active: #ECEAE6;
+      --color-foreground: #1F1E1C;
+      --color-muted-foreground: #6B6862;
+      --color-faint: #9C9890;
+      --color-border: #E8E6E1;
+      --color-border-strong: #D8D5CE;
+      --color-primary: #1F1E1C;
+      --color-primary-foreground: #FFFFFF;
+      --color-focus: #8C877E;
+
+      /* Strict semantic status tokens — DESIGN.md §2.2 */
+      --color-amber: #D97706;
+      --color-amber-soft: #FDF8F0;
+      --color-amber-border: #F2D9B1;
+      --color-amber-ink: #924E06;
+      --color-info: #4F46E5;
+      --color-info-soft: #EEF2FF;
+      --color-cyan: #0891B2;
+      --color-success: #047857;
+      --color-success-soft: #ECFDF5;
+      --color-danger: #BE123C;
+      --color-danger-soft: #FFF1F2;
+      --color-danger-border: #FECDD3;
+      --color-sleeping: #8C8881;
+
+      /* Diff tokens — DESIGN.md §2.2 */
+      --diff-add-bg: #F0FDF4;
+      --diff-add-fg: #14532D;
+      --diff-del-bg: #FFF1F2;
+      --diff-del-fg: #9F1239;
+      --diff-note-bg: #FFF4DD;
+      --diff-hunk-bg: #F5F4F0;
+      --diff-hunk-fg: #6B6862;
+
+      /* Concentric radii — DESIGN.md §3.2 */
+      --radius-xs: 6px;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-xl: 16px;
+      --radius-composer: 25px;
+      --radius-pill: 9999px;
+
+      /* Three-Layer Warm Optical Glass tokens */
+      /* Layer 0: Mica Shell (titlebar + sidebar) */
+      --glass-shell-bg: rgba(247, 247, 246, 0.72);
+      --glass-shell-blur: blur(28px) saturate(165%);
+      --glass-shell-border: rgba(31, 30, 28, 0.08);
+      --glass-grain-opacity: 0.024;
+
+      /* Layer 1: Anchored Paper Content Sheet */
+      --sheet-home-bg: rgba(255, 255, 255, 0.88);
+      --sheet-content-bg: rgba(255, 255, 255, 0.95);
+      --sheet-border: rgba(31, 30, 28, 0.07);
+      --specular: rgba(255, 255, 255, 0.78);
+      --specular-strong: rgba(255, 255, 255, 0.92);
+
+      /* Layer 2: Elevated Liquid Glass Chrome */
+      --glass-composer-bg: rgba(255, 255, 255, 0.76);
+      --glass-composer-blur: blur(24px) saturate(185%);
+      --glass-composer-border: rgba(255, 255, 255, 0.75);
+      --glass-composer-ring: rgba(31, 30, 28, 0.09);
+
+      --glass-popover-bg: rgba(255, 255, 255, 0.82);
+      --glass-popover-blur: blur(26px) saturate(185%);
+      --glass-popover-border: rgba(255, 255, 255, 0.78);
+
+      --glass-track-bg: rgba(236, 234, 229, 0.64);
+      --glass-track-border: rgba(31, 30, 28, 0.06);
+      --glass-thumb-bg: rgba(255, 255, 255, 0.94);
+
+      --glass-approval-bg: rgba(253, 248, 240, 0.86);
+      --glass-approval-border: rgba(242, 217, 177, 0.95);
+
+      --glass-float-pill-bg: rgba(31, 30, 28, 0.84);
+      --glass-float-pill-fg: #FAF9F6;
+      --glass-float-pill-border: rgba(255, 255, 255, 0.16);
+
+      --glass-modal-bg: rgba(255, 255, 255, 0.84);
+      --glass-modal-blur: blur(30px) saturate(190%);
+      --modal-scrim: rgba(31, 30, 28, 0.22);
+
+      /* Elevation — DESIGN.md §3.3 */
+      --shadow-segment: 0 1px 3px rgba(31, 30, 28, 0.08), 0 0 0 0.5px rgba(31, 30, 28, 0.05), inset 0 1px 0 var(--specular-strong);
+      --shadow-panel: 0 10px 30px -10px rgba(31, 30, 28, 0.11), 0 2px 8px -1px rgba(31, 30, 28, 0.05), 0 0 0 0.5px var(--glass-composer-ring), inset 0 1px 0 var(--specular-strong);
+      --shadow-modal: 0 24px 60px -14px rgba(31, 30, 28, 0.22), 0 4px 16px -2px rgba(31, 30, 28, 0.08), 0 0 0 0.5px rgba(31, 30, 28, 0.09), inset 0 1px 0 var(--specular-strong);
+      --shadow-window: 0 32px 80px -20px rgba(31, 28, 22, 0.24), 0 10px 28px -8px rgba(31, 28, 22, 0.12), 0 0 0 1px rgba(31, 28, 22, 0.10);
+
+      /* Motion curves — DESIGN.md §3.3 */
+      --spring-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+      --spring-snappy: cubic-bezier(0.2, 0.9, 0.25, 1.06);
+      --ease-press: cubic-bezier(0.23, 1, 0.32, 1);
+
+      /* Layout */
+      --sidebar-w: 228px;
+      --titlebar-h: 44px;
+
+      /* Stage dock */
+      --dock-bg: rgba(255, 255, 255, 0.72);
+      --dock-border: rgba(31, 30, 28, 0.09);
+      --dock-fg: #1F1E1C;
+      --dock-muted: #6B6862;
+    }
+
+    /* Dark theme — Warm Charcoal Craft */
+    [data-theme="dark"] {
+      color-scheme: dark;
+
+      --color-card: #1A1918;
+      --color-background: #22211F;
+      --color-muted: #2F2D2A;
+      --color-active: #3A3733;
+      --color-foreground: #F2F1EE;
+      --color-muted-foreground: #C8C5BE;
+      --color-faint: #9E9A92;
+      --color-border: #3D3A36;
+      --color-border-strong: #524E48;
+      --color-primary: #F2F1EE;
+      --color-primary-foreground: #1A1918;
+      --color-focus: #9E9A92;
+
+      --color-amber: #F5B765;
+      --color-amber-soft: #3D311E;
+      --color-amber-border: #7A5C2E;
+      --color-amber-ink: #F7D19A;
+      --color-info: #ABA5FF;
+      --color-info-soft: #25234A;
+      --color-cyan: #71D6E4;
+      --color-success: #72D6AB;
+      --color-success-soft: #183328;
+      --color-danger: #FF98A9;
+      --color-danger-soft: #3B2227;
+      --color-danger-border: #6B373E;
+      --color-sleeping: #9A968E;
+
+      --diff-add-bg: #183328;
+      --diff-add-fg: #A7F3D0;
+      --diff-del-bg: #3B2227;
+      --diff-del-fg: #FF98A9;
+      --diff-note-bg: #3D311E;
+      --diff-hunk-bg: #272523;
+      --diff-hunk-fg: #9E9A92;
+
+      --glass-shell-bg: rgba(34, 33, 31, 0.76);
+      --glass-shell-border: rgba(255, 255, 255, 0.08);
+      --glass-grain-opacity: 0.032;
+
+      --sheet-home-bg: rgba(26, 25, 24, 0.90);
+      --sheet-content-bg: rgba(26, 25, 24, 0.95);
+      --sheet-border: rgba(255, 255, 255, 0.07);
+      --specular: rgba(255, 255, 255, 0.09);
+      --specular-strong: rgba(255, 255, 255, 0.14);
+
+      --glass-composer-bg: rgba(40, 38, 36, 0.76);
+      --glass-composer-border: rgba(255, 255, 255, 0.12);
+      --glass-composer-ring: rgba(0, 0, 0, 0.42);
+
+      --glass-popover-bg: rgba(38, 36, 34, 0.84);
+      --glass-popover-border: rgba(255, 255, 255, 0.13);
+
+      --glass-track-bg: rgba(47, 45, 42, 0.68);
+      --glass-track-border: rgba(255, 255, 255, 0.06);
+      --glass-thumb-bg: rgba(68, 65, 60, 0.88);
+
+      --glass-approval-bg: rgba(61, 49, 30, 0.80);
+      --glass-approval-border: rgba(122, 92, 46, 0.90);
+
+      --glass-float-pill-bg: rgba(242, 241, 238, 0.90);
+      --glass-float-pill-fg: #1A1918;
+      --glass-float-pill-border: rgba(255, 255, 255, 0.55);
+
+      --glass-modal-bg: rgba(34, 32, 30, 0.84);
+      --modal-scrim: rgba(0, 0, 0, 0.42);
+
+      --shadow-segment: 0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--specular-strong);
+      --shadow-panel: 0 12px 34px -10px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32), 0 0 0 0.5px rgba(255, 255, 255, 0.06), inset 0 1px 0 var(--specular-strong);
+      --shadow-modal: 0 28px 68px -12px rgba(0, 0, 0, 0.66), 0 4px 18px rgba(0, 0, 0, 0.38), 0 0 0 0.5px rgba(255, 255, 255, 0.08), inset 0 1px 0 var(--specular-strong);
+      --shadow-window: 0 36px 90px -20px rgba(0, 0, 0, 0.68), 0 10px 30px -8px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.09);
+
+      --dock-bg: rgba(34, 33, 31, 0.78);
+      --dock-border: rgba(255, 255, 255, 0.10);
+      --dock-fg: #F2F1EE;
+      --dock-muted: #C8C5BE;
+    }
+
+    /* Inactive window — Fluent 2 Mica fallback + DESIGN.md §1.3 失焦降饱和 */
+    [data-focused="false"] {
+      --glass-shell-bg: var(--color-background);
+      --glass-shell-blur: none;
+      --sheet-home-bg: var(--color-card);
+      --sheet-content-bg: var(--color-card);
+      --glass-composer-bg: var(--color-card);
+      --glass-composer-blur: none;
+      --glass-popover-bg: var(--color-card);
+      --glass-popover-blur: none;
+      --glass-modal-bg: var(--color-card);
+      --glass-modal-blur: none;
+      --glass-grain-opacity: 0;
+    }
+    [data-focused="false"] .vela-window {
+      box-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.22), 0 0 0 1px var(--color-border-strong);
+    }
+    [data-focused="false"] .session-item.is-active {
+      background: var(--color-muted);
+      color: var(--color-muted-foreground);
+    }
+    [data-focused="false"] .status-dot,
+    [data-focused="false"] .mode-badge,
+    [data-focused="false"] .btn-send {
+      filter: saturate(0.28);
+      opacity: 0.72;
+    }
+    [data-focused="false"] .composer:focus-within {
+      box-shadow: var(--shadow-panel);
+    }
+    [data-focused="false"] .breathe {
+      animation: none;
+    }
+
+    /* Accessibility: Reduced transparency — live toggle & OS media query */
+    [data-reduced-transparency="true"] {
+      --glass-shell-bg: var(--color-background);
+      --glass-shell-blur: none;
+      --sheet-home-bg: var(--color-card);
+      --sheet-content-bg: var(--color-card);
+      --glass-composer-bg: var(--color-card);
+      --glass-composer-blur: none;
+      --glass-composer-border: var(--color-border-strong);
+      --glass-popover-bg: var(--color-card);
+      --glass-popover-blur: none;
+      --glass-popover-border: var(--color-border-strong);
+      --glass-track-bg: var(--color-muted);
+      --glass-thumb-bg: var(--color-card);
+      --glass-approval-bg: var(--color-amber-soft);
+      --glass-float-pill-bg: var(--color-primary);
+      --glass-modal-bg: var(--color-card);
+      --glass-modal-blur: none;
+      --glass-grain-opacity: 0;
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      :root, [data-theme="dark"] {
+        --glass-shell-bg: var(--color-background);
+        --glass-shell-blur: none;
+        --sheet-home-bg: var(--color-card);
+        --sheet-content-bg: var(--color-card);
+        --glass-composer-bg: var(--color-card);
+        --glass-composer-blur: none;
+        --glass-composer-border: var(--color-border-strong);
+        --glass-popover-bg: var(--color-card);
+        --glass-popover-blur: none;
+        --glass-popover-border: var(--color-border-strong);
+        --glass-track-bg: var(--color-muted);
+        --glass-thumb-bg: var(--color-card);
+        --glass-approval-bg: var(--color-amber-soft);
+        --glass-float-pill-bg: var(--color-primary);
+        --glass-modal-bg: var(--color-card);
+        --glass-modal-blur: none;
+        --glass-grain-opacity: 0;
+      }
+    }
+
+    @media (prefers-contrast: more) {
+      :root, [data-theme="dark"] {
+        --sheet-border: var(--color-border-strong);
+        --glass-composer-border: var(--color-border-strong);
+        --glass-popover-border: var(--color-border-strong);
+      }
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      color: var(--color-foreground);
+      font-optical-sizing: auto;
+      font-feature-settings: "cv11", "ss03";
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input, textarea {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      background: none;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease, transform 140ms var(--ease-press), border-color 140ms ease;
+    }
+    button:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+    :is(button, input, textarea, [tabindex]):focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--color-focus) 58%, transparent);
+      outline-offset: 2px;
+    }
+
+    ::selection {
+      background: rgba(217, 119, 6, 0.16);
+    }
+    ::placeholder {
+      color: var(--color-faint);
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+
+    svg.lucide {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    svg.lucide-sm { width: 13px; height: 13px; }
+    svg.lucide-lg { width: 17px; height: 17px; }
+
+    /* Quiet scrollbars */
+    .scroll-y {
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--color-border-strong) transparent;
+    }
+    .scroll-y::-webkit-scrollbar { width: 7px; height: 7px; }
+    .scroll-y::-webkit-scrollbar-thumb {
+      background: var(--color-border-strong);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: content-box;
+    }
+    .scroll-y::-webkit-scrollbar-track { background: transparent; }
+
+    /* =====================================================================
+       DESKTOP STAGE BACKDROP (Architectural, zero neon/purple)
+       ===================================================================== */
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px 16px 64px;
+      overflow: hidden;
+      transition: background 420ms var(--spring-smooth);
+    }
+
+    /* Backdrop 1: 暖纸日光 (warm ivory, sunlit sand, soft taupe) */
+    [data-backdrop="linen"] .stage {
+      background:
+        radial-gradient(ellipse 62% 58% at 14% 18%, rgba(255, 241, 214, 0.92), transparent 68%),
+        radial-gradient(ellipse 58% 55% at 86% 24%, rgba(226, 215, 198, 0.85), transparent 65%),
+        radial-gradient(ellipse 70% 60% at 62% 88%, rgba(212, 193, 166, 0.72), transparent 66%),
+        radial-gradient(ellipse 46% 42% at 24% 82%, rgba(235, 224, 206, 0.80), transparent 62%),
+        linear-gradient(145deg, #F0EBE1 0%, #E5DDD0 48%, #DDD4C6 100%);
+    }
+
+    /* Backdrop 2: 晨雾石青 (muted architectural stone / sage-slate daylight) */
+    [data-backdrop="mist"] .stage {
+      background:
+        radial-gradient(ellipse 58% 52% at 18% 16%, rgba(230, 238, 235, 0.95), transparent 66%),
+        radial-gradient(ellipse 60% 56% at 84% 22%, rgba(196, 211, 208, 0.82), transparent 65%),
+        radial-gradient(ellipse 68% 60% at 56% 90%, rgba(173, 189, 188, 0.72), transparent 66%),
+        radial-gradient(ellipse 44% 40% at 16% 80%, rgba(224, 218, 206, 0.65), transparent 60%),
+        linear-gradient(150deg, #E7ECEB 0%, #D8E0DF 52%, #CBD5D4 100%);
+    }
+
+    /* Backdrop 3: 深空玄石 (warm charcoal, bronze amber dusk) */
+    [data-backdrop="obsidian"] .stage {
+      background:
+        radial-gradient(ellipse 56% 52% at 16% 18%, rgba(122, 90, 56, 0.42), transparent 68%),
+        radial-gradient(ellipse 60% 56% at 86% 20%, rgba(74, 68, 60, 0.62), transparent 64%),
+        radial-gradient(ellipse 64% 58% at 64% 92%, rgba(96, 76, 52, 0.34), transparent 66%),
+        radial-gradient(ellipse 46% 42% at 22% 84%, rgba(56, 60, 58, 0.50), transparent 62%),
+        linear-gradient(145deg, #1E1C19 0%, #151412 52%, #0F0E0D 100%);
+    }
+
+    /* Subtle architectural light bands on desktop so glass refraction is legible */
+    .stage::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        linear-gradient(118deg, transparent 22%, rgba(255, 255, 255, 0.16) 44%, transparent 62%),
+        radial-gradient(circle at 74% 64%, rgba(217, 119, 6, 0.08), transparent 34%);
+      opacity: 0.75;
+    }
+    [data-backdrop="obsidian"] .stage::before {
+      background:
+        linear-gradient(118deg, transparent 20%, rgba(245, 183, 101, 0.08) 44%, transparent 62%),
+        radial-gradient(circle at 76% 62%, rgba(217, 119, 6, 0.12), transparent 36%);
+    }
+
+    /* =====================================================================
+       VELA DESKTOP WINDOW SHELL (Layer 0: Mica)
+       ===================================================================== */
+    .vela-window {
+      position: relative;
+      z-index: 1;
+      width: min(1280px, 100%);
+      height: min(780px, 100%);
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--glass-shell-bg);
+      backdrop-filter: var(--glass-shell-blur);
+      -webkit-backdrop-filter: var(--glass-shell-blur);
+      box-shadow: var(--shadow-window);
+      transition: background-color 260ms var(--spring-smooth), box-shadow 260ms var(--spring-smooth);
+    }
+
+    /* Subtle physical grain over Mica shell — single layer, non-interactive */
+    .vela-window::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      opacity: var(--glass-grain-opacity);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.9'/%3E%3C/svg%3E");
+    }
+
+    /* Specular top rim along desktop window edge */
+    .vela-window::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 40;
+      box-shadow: inset 0 1px 0 var(--specular);
+    }
+
+    /* ---- WindowTitlebar (44px unified borderless Win11 bar) ---- */
+    .titlebar {
+      position: relative;
+      z-index: 10;
+      height: var(--titlebar-h);
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding-left: 10px;
+      user-select: none;
+    }
+
+    .titlebar-left,
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+    }
+    .titlebar-right {
+      justify-content: flex-end;
+      height: 100%;
+    }
+
+    .titlebar-center {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      letter-spacing: -0.005em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 0 12px;
+    }
+    .titlebar-center .crumb-sep {
+      margin: 0 6px;
+      color: var(--color-faint);
+    }
+    .titlebar-center .crumb-current {
+      color: var(--color-foreground);
+      font-weight: 500;
+    }
+
+    .icon-btn {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-sm);
+      color: var(--color-muted-foreground);
+    }
+    .icon-btn:hover {
+      background: rgba(128, 124, 116, 0.12);
+      color: var(--color-foreground);
+    }
+    .icon-btn.is-active {
+      background: var(--color-active);
+      color: var(--color-foreground);
+    }
+
+    /* Native Windows 11 window control cluster */
+    .win-controls {
+      display: flex;
+      align-items: stretch;
+      height: 100%;
+      margin-left: 6px;
+    }
+    .win-ctrl {
+      width: 42px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--color-muted-foreground);
+      border-radius: 0;
+    }
+    .win-ctrl:hover {
+      background: rgba(128, 124, 116, 0.14);
+      color: var(--color-foreground);
+    }
+    .win-ctrl.is-close:hover {
+      background: #C42B1C;
+      color: #FFFFFF;
+    }
+
+    /* Tooltip via data-tip */
+    [data-tip] {
+      position: relative;
+    }
+    [data-tip]::after {
+      content: attr(data-tip);
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 50%;
+      transform: translateX(-50%) translateY(-2px);
+      padding: 4px 8px;
+      border-radius: var(--radius-xs);
+      background: var(--color-primary);
+      color: var(--color-primary-foreground);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.25;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 120ms ease, transform 120ms ease;
+      z-index: 60;
+    }
+    [data-tip-pos="top"]::after {
+      top: auto;
+      bottom: calc(100% + 8px);
+    }
+    [data-tip]:hover::after {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* =====================================================================
+       BODY LAYOUT: SINGLE COLLAPSIBLE SIDEBAR + INSET PAPER SHEET
+       ===================================================================== */
+    .shell-body {
+      position: relative;
+      z-index: 1;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    /* Single collapsible sidebar (228px -> 0px) */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      transition: width 320ms var(--spring-smooth), opacity 220ms ease;
+    }
+    [data-sidebar="closed"] .sidebar {
+      width: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .sidebar-inner {
+      width: var(--sidebar-w);
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 2px 0 8px;
+    }
+
+    /* ModeSegmented — full-pill capsule toggle */
+    .mode-seg-wrap {
+      padding: 2px 12px 12px;
+    }
+    .segmented {
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: center;
+      padding: 3px;
+      border-radius: var(--radius-pill);
+      background: var(--glass-track-bg);
+      border: 1px solid var(--glass-track-border);
+    }
+    .segmented-thumb {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 3px;
+      width: calc(50% - 3px);
+      border-radius: var(--radius-pill);
+      background: var(--glass-thumb-bg);
+      box-shadow: var(--shadow-segment);
+      transition: transform 260ms var(--spring-snappy);
+      pointer-events: none;
+    }
+    .segmented[data-index="1"] .segmented-thumb {
+      transform: translateX(100%);
+    }
+    .segmented button {
+      position: relative;
+      z-index: 1;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      white-space: nowrap;
+    }
+    .segmented button[aria-selected="true"] {
+      color: var(--color-foreground);
+    }
+    .segmented button:active { transform: scale(0.98); }
+
+    .vela-mini-mark {
+      width: 15px;
+      height: 15px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .vela-mini-mark svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+    }
+
+    .mode-badge {
+      min-width: 16px;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: var(--radius-pill);
+      background: var(--color-amber);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 16px;
+      text-align: center;
+      transition: opacity 180ms ease, transform 200ms var(--spring-snappy);
+    }
+    .mode-badge.is-hidden {
+      display: none;
+    }
+
+    /* Repo-grouped session list */
+    .session-scroll {
+      flex: 1;
+      min-height: 0;
+      padding: 0 0 8px;
+    }
+    .repo-group {
+      margin-bottom: 10px;
+    }
+    .repo-header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      text-align: left;
+    }
+    .repo-header:hover {
+      color: var(--color-foreground);
+    }
+    .repo-chevron {
+      width: 12px;
+      height: 12px;
+      transition: transform 180ms var(--spring-smooth);
+      color: var(--color-faint);
+    }
+    .repo-group.is-collapsed .repo-chevron {
+      transform: rotate(-90deg);
+    }
+    .repo-group.is-collapsed .repo-list {
+      display: none;
+    }
+
+    .session-item {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 1px 8px;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      line-height: 1.35;
+      color: var(--color-foreground);
+      text-align: left;
+      width: calc(100% - 16px);
+      cursor: pointer;
+    }
+    .session-item:hover {
+      background: rgba(128, 124, 116, 0.08);
+    }
+    .session-item.is-active {
+      background: var(--color-active);
+      font-weight: 500;
+    }
+    .session-title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .session-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .session-time {
+      font-size: 11px;
+      color: var(--color-faint);
+      line-height: 1;
+    }
+    .session-star {
+      display: none;
+      width: 18px;
+      height: 18px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 5px;
+      color: var(--color-faint);
+    }
+    .session-star:hover {
+      color: var(--color-amber);
+      background: rgba(128, 124, 116, 0.12);
+    }
+    .session-star.is-starred {
+      display: inline-flex;
+      color: var(--color-amber);
+    }
+    .session-item:hover .session-star {
+      display: inline-flex;
+    }
+    .session-item:hover .session-time {
+      display: none;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .status-dot.is-working {
+      background: var(--color-info);
+    }
+    .status-dot.is-amber {
+      background: var(--color-amber);
+    }
+    .status-dot.is-success {
+      background: var(--color-success);
+    }
+    .status-dot.is-cyan {
+      background: var(--color-cyan);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .breathe {
+        animation: breathe 1800ms ease-in-out infinite;
+      }
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.38; transform: scale(0.88); }
+    }
+
+    /* SidebarFooter — icon-only */
+    .sidebar-footer {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px 2px;
+      flex-shrink: 0;
+    }
+    .archive-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      color: var(--color-muted-foreground);
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .archive-btn:hover {
+      background: rgba(128, 124, 116, 0.10);
+      color: var(--color-foreground);
+    }
+    .archive-count {
+      min-width: 16px;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: var(--radius-pill);
+      background: rgba(128, 124, 116, 0.13);
+      color: var(--color-muted-foreground);
+      line-height: 16px;
+      text-align: center;
+    }
+
+    /* =====================================================================
+       LAYER 1: ANCHORED PAPER CONTENT SHEET
+       ===================================================================== */
+    .canvas-sheet {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      margin: 0 8px 8px 0;
+      border-radius: 12px;
+      border: 1px solid var(--sheet-border);
+      background: var(--sheet-content-bg);
+      box-shadow: inset 0 1px 0 var(--specular), 0 1px 3px rgba(31, 30, 28, 0.04);
+      overflow: hidden;
+      display: flex;
+      transition: margin 320ms var(--spring-smooth), background-color 240ms ease;
+    }
+    [data-sidebar="closed"] .canvas-sheet {
+      margin-left: 8px;
+    }
+    [data-screen="home"] .canvas-sheet {
+      background: var(--sheet-home-bg);
+    }
+
+    .screen-view {
+      display: none;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
+    }
+    [data-screen="home"] .screen-home,
+    [data-screen="chat"] .screen-chat,
+    [data-screen="diff"] .screen-split,
+    [data-screen="verify"] .screen-split {
+      display: flex;
+    }
+
+    /* =====================================================================
+       SCREEN 1: HOME (>= 75% whitespace, Hero + Logo + Single Composer)
+       ===================================================================== */
+    .screen-home {
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 32px 64px;
+    }
+    .home-stack {
+      width: 100%;
+      max-width: 680px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      transform: translateY(-20px);
+    }
+    .vela-hero-logo {
+      width: 56px;
+      height: 56px;
+      border-radius: 15px;
+      overflow: hidden;
+      margin-bottom: 18px;
+      box-shadow: 0 10px 26px -10px rgba(31, 30, 28, 0.28), 0 2px 6px rgba(31, 30, 28, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #1B1A18;
+    }
+    .vela-hero-logo img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .home-title {
+      margin: 0 0 26px;
+      font-size: 28px;
+      line-height: 1.18;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--color-foreground);
+      text-align: center;
+    }
+
+    /* =====================================================================
+       LAYER 2: UNIFIED LIQUID GLASS COMPOSER (NO internal horizontal divider)
+       ===================================================================== */
+    .composer-wrap {
+      position: relative;
+      width: 100%;
+    }
+    .composer {
+      position: relative;
+      width: 100%;
+      border-radius: var(--radius-composer);
+      background: var(--glass-composer-bg);
+      backdrop-filter: var(--glass-composer-blur);
+      -webkit-backdrop-filter: var(--glass-composer-blur);
+      border: 1px solid var(--glass-composer-border);
+      box-shadow: var(--shadow-panel);
+      padding: 16px 14px 12px 18px;
+      transition: box-shadow 180ms ease, border-color 180ms ease, background-color 220ms ease;
+    }
+    .composer:focus-within {
+      box-shadow: var(--shadow-panel), 0 0 0 4px color-mix(in srgb, var(--color-focus) 14%, transparent);
+    }
+    .composer textarea {
+      width: 100%;
+      min-height: 44px;
+      max-height: 180px;
+      border: none;
+      outline: none;
+      resize: none;
+      background: transparent;
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--color-foreground);
+      padding: 0 4px 10px 0;
+      display: block;
+    }
+    .composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .composer-left,
+    .composer-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .composer-plus {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--radius-pill);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--color-muted-foreground);
+    }
+    .composer-plus:hover,
+    .composer-plus[aria-expanded="true"] {
+      background: rgba(128, 124, 116, 0.12);
+      color: var(--color-foreground);
+    }
+
+    .context-pill {
+      height: 28px;
+      padding: 0 11px;
+      border-radius: var(--radius-pill);
+      background: var(--color-muted);
+      color: var(--color-muted-foreground);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .context-pill:hover,
+    .context-pill[aria-expanded="true"] {
+      background: var(--color-active);
+      color: var(--color-foreground);
+    }
+    .context-pill .pill-dot {
+      color: var(--color-faint);
+    }
+
+    .engine-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .engine-label:hover {
+      background: rgba(128, 124, 116, 0.10);
+    }
+    .engine-name {
+      color: var(--color-foreground);
+      font-weight: 500;
+    }
+    .engine-mode {
+      color: var(--color-faint);
+      font-weight: 400;
+    }
+
+    .btn-send {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-pill);
+      background: var(--color-primary);
+      color: var(--color-primary-foreground);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 2px 6px rgba(31, 30, 28, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+    .btn-send:hover {
+      opacity: 0.9;
+    }
+    .btn-send.is-streaming .icon-up { display: none; }
+    .btn-send.is-streaming .icon-stop { display: block; }
+    .btn-send .icon-stop {
+      display: none;
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: currentColor;
+    }
+
+    /* =====================================================================
+       GLASS POPOVERS (No backdrop scrim, anchored transform-origin)
+       ===================================================================== */
+    .glass-popover {
+      position: absolute;
+      z-index: 50;
+      min-width: 224px;
+      padding: 6px;
+      border-radius: var(--radius-md);
+      background: var(--glass-popover-bg);
+      backdrop-filter: var(--glass-popover-blur);
+      -webkit-backdrop-filter: var(--glass-popover-blur);
+      border: 1px solid var(--glass-popover-border);
+      box-shadow: var(--shadow-panel);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(4px) scale(0.97);
+      transition: opacity 180ms ease, transform 220ms var(--spring-smooth);
+    }
+    .glass-popover.is-open {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0) scale(1);
+    }
+
+    .popover-plus {
+      left: 0;
+      bottom: calc(100% + 10px);
+      transform-origin: bottom left;
+    }
+    .popover-worktree {
+      left: 36px;
+      bottom: calc(100% + 10px);
+      transform-origin: bottom left;
+      min-width: 244px;
+    }
+    .popover-settings {
+      left: 12px;
+      right: 12px;
+      bottom: calc(100% + 8px);
+      transform-origin: bottom right;
+      min-width: 204px;
+    }
+    .popover-files {
+      right: 0;
+      top: calc(100% + 6px);
+      transform-origin: top right;
+      min-width: 220px;
+    }
+
+    .popover-seg {
+      margin: 2px 2px 6px;
+      padding: 2px;
+    }
+    .popover-seg button {
+      height: 26px;
+    }
+    .popover-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      color: var(--color-foreground);
+      text-align: left;
+    }
+    .popover-item:hover {
+      background: rgba(128, 124, 116, 0.11);
+    }
+    .popover-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .popover-item-meta {
+      font-size: 11px;
+      color: var(--color-faint);
+    }
+    .popover-divider {
+      height: 1px;
+      background: var(--color-border);
+      margin: 5px 6px;
+    }
+
+    /* Settings mini tabs inside footer popover */
+    .settings-pills {
+      display: flex;
+      gap: 2px;
+      padding: 2px;
+      margin-bottom: 6px;
+      border-radius: var(--radius-sm);
+      background: var(--color-muted);
+    }
+    .settings-pills button {
+      flex: 1;
+      height: 24px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+    }
+    .settings-pills button.is-active {
+      background: var(--color-card);
+      color: var(--color-foreground);
+      box-shadow: 0 1px 2px rgba(31, 30, 28, 0.08);
+    }
+
+    /* =====================================================================
+       SCREEN 2 & LEFT PANE OF SPLIT: CHAT STREAM
+       ===================================================================== */
+    .screen-chat {
+      flex-direction: column;
+      min-height: 0;
+    }
+    .chat-scroll {
+      flex: 1;
+      min-height: 0;
+      padding: 28px 28px 34px;
+    }
+    .chat-column {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    /* User message — right-aligned borderless warm muted pill */
+    .msg-user-row {
+      display: flex;
+      justify-content: flex-end;
+    }
+    .msg-user {
+      max-width: 82%;
+      padding: 10px 16px;
+      border-radius: 18px;
+      background: var(--color-muted);
+      color: var(--color-foreground);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    /* AI prose — sits directly on paper, no bubble */
+    .msg-ai {
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--color-foreground);
+    }
+    .msg-ai p {
+      margin: 0 0 10px;
+    }
+    .msg-ai p:last-child { margin-bottom: 0; }
+    .msg-ai code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--color-muted);
+    }
+
+    /* ToolFoldRow — borderless inline faint text */
+    .tool-fold-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .tool-fold-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 0;
+      font-size: 12px;
+      color: var(--color-faint);
+      line-height: 1.4;
+      text-align: left;
+      width: fit-content;
+    }
+    .tool-fold-toggle:hover {
+      color: var(--color-muted-foreground);
+    }
+    .tool-chevron {
+      width: 12px;
+      height: 12px;
+      transition: transform 200ms var(--spring-snappy);
+      flex-shrink: 0;
+    }
+    .tool-fold[data-open="true"] .tool-chevron {
+      transform: rotate(90deg);
+    }
+    .tool-fold-body {
+      display: none;
+      margin: 4px 0 6px 5px;
+      padding-left: 12px;
+      border-left: 1px solid var(--color-border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--color-muted-foreground);
+    }
+    .tool-fold[data-open="true"] .tool-fold-body {
+      display: block;
+    }
+    .stat-add { color: var(--color-success); }
+    .stat-del { color: var(--color-danger); }
+
+    /* ApprovalCard — frosted warm cream glass */
+    .approval-card {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: var(--glass-approval-bg);
+      backdrop-filter: blur(18px) saturate(150%);
+      -webkit-backdrop-filter: blur(18px) saturate(150%);
+      border: 1px solid var(--glass-approval-border);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 6px 20px -10px rgba(217, 119, 6, 0.16);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: opacity 220ms ease, transform 240ms var(--spring-smooth);
+    }
+    [data-theme="dark"] .approval-card {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 22px -10px rgba(0, 0, 0, 0.45);
+    }
+    .approval-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .approval-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--color-foreground);
+    }
+    .approval-rule {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-amber-ink);
+      padding: 2px 7px;
+      border-radius: var(--radius-xs);
+      background: rgba(217, 119, 6, 0.11);
+    }
+    .approval-cmd {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.65);
+      border: 1px solid rgba(242, 217, 177, 0.75);
+      color: var(--color-foreground);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    [data-theme="dark"] .approval-cmd {
+      background: rgba(26, 25, 24, 0.56);
+      border-color: rgba(122, 92, 46, 0.55);
+    }
+    .approval-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn-ghost-outline {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      background: var(--color-card);
+      border: 1px solid var(--color-border-strong);
+      color: var(--color-foreground);
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-ghost-outline:hover {
+      background: var(--color-muted);
+    }
+    .btn-primary-rect {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      background: var(--color-primary);
+      color: var(--color-primary-foreground);
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-primary-rect:hover { opacity: 0.9; }
+    .kbd-hint {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      opacity: 0.62;
+    }
+    .approval-resolved {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--color-muted-foreground);
+    }
+
+    /* Soft scroll-edge blur/fade above floating composer */
+    .composer-dock {
+      position: relative;
+      flex-shrink: 0;
+      padding: 6px 24px 18px;
+    }
+    .composer-dock::before {
+      content: "";
+      position: absolute;
+      inset: -34px 0 auto 0;
+      height: 34px;
+      pointer-events: none;
+      background: linear-gradient(to bottom, transparent, var(--sheet-content-bg));
+    }
+    .composer-dock-inner {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+    }
+
+    /* =====================================================================
+       SCREEN 3: FOCUS SPLIT (Left 40% Chat / Right 60% Diff & Verify)
+       ===================================================================== */
+    .screen-split {
+      flex-direction: row;
+      min-height: 0;
+    }
+    .split-left {
+      flex: 0 0 40%;
+      min-width: 280px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-right: 1px solid var(--color-border);
+    }
+    .split-left .chat-scroll {
+      padding: 20px 18px 26px;
+    }
+    .split-left .composer-dock {
+      padding: 6px 14px 14px;
+    }
+
+    .split-right {
+      position: relative;
+      flex: 1 1 60%;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    /* ReviewHeader (44px) */
+    .review-header {
+      position: relative;
+      z-index: 5;
+      height: 44px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--color-border);
+      background: color-mix(in srgb, var(--sheet-content-bg) 88%, transparent);
+    }
+    .review-header .segmented {
+      width: 158px;
+    }
+    .review-header .segmented button {
+      height: 24px;
+      font-size: 12px;
+      padding: 0 8px;
+    }
+    .review-file-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .file-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--color-foreground);
+    }
+    .file-switcher:hover {
+      background: rgba(128, 124, 116, 0.10);
+    }
+    .diff-stats {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      display: inline-flex;
+      gap: 6px;
+    }
+
+    .review-pane {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      position: relative;
+    }
+    [data-screen="diff"] .pane-diff,
+    [data-screen="verify"] .pane-verify {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* DiffCodeBlock */
+    .diff-scroll {
+      flex: 1;
+      min-height: 0;
+      padding: 12px 0 80px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+    .diff-hunk {
+      padding: 5px 16px;
+      background: var(--diff-hunk-bg);
+      color: var(--diff-hunk-fg);
+      font-size: 11.5px;
+      margin: 6px 0 2px;
+      border-top: 1px solid var(--color-border);
+      border-bottom: 1px solid var(--color-border);
+    }
+    .diff-hunk:first-child { margin-top: 0; border-top: none; }
+    .diff-row {
+      display: grid;
+      grid-template-columns: 42px 42px 20px minmax(0, 1fr);
+      padding-right: 16px;
+      cursor: pointer;
+      transition: background-color 110ms ease;
+    }
+    .diff-row:hover {
+      filter: brightness(0.985);
+    }
+    .diff-row.is-add {
+      background: var(--diff-add-bg);
+      color: var(--diff-add-fg);
+    }
+    .diff-row.is-del {
+      background: var(--diff-del-bg);
+      color: var(--diff-del-fg);
+    }
+    .diff-row.is-noted {
+      background: var(--diff-note-bg);
+    }
+    .diff-ln {
+      padding: 0 8px 0 0;
+      text-align: right;
+      color: var(--color-faint);
+      font-size: 11px;
+      user-select: none;
+    }
+    .diff-sig {
+      text-align: center;
+      color: var(--color-faint);
+      user-select: none;
+    }
+    .diff-row.is-add .diff-sig { color: var(--color-success); }
+    .diff-row.is-del .diff-sig { color: var(--color-danger); }
+    .diff-code {
+      white-space: pre;
+      overflow-x: auto;
+    }
+    .diff-inline-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 2px 16px 4px 104px;
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--diff-note-bg);
+      border: 1px solid var(--color-amber-border);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      color: var(--color-amber-ink);
+    }
+    .diff-inline-note button {
+      color: var(--color-amber-ink);
+      opacity: 0.7;
+      display: inline-flex;
+    }
+    .diff-inline-note button:hover { opacity: 1; }
+
+    /* ReviewFloatPill — smoked charcoal liquid glass, NO scrim */
+    .review-float-pill {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%) translateY(0) scale(1);
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 38px;
+      padding: 0 8px 0 16px;
+      border-radius: var(--radius-pill);
+      background: var(--glass-float-pill-bg);
+      backdrop-filter: blur(20px) saturate(160%);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      border: 1px solid var(--glass-float-pill-border);
+      color: var(--glass-float-pill-fg);
+      box-shadow: 0 14px 32px -10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      z-index: 20;
+      transition: opacity 220ms ease, transform 280ms var(--spring-snappy);
+    }
+    .review-float-pill.is-hidden {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(-50%) translateY(12px) scale(0.94);
+    }
+    .pill-send-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.12);
+      color: inherit;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    [data-theme="dark"] .pill-send-btn {
+      background: rgba(0, 0, 0, 0.08);
+    }
+    .pill-send-btn:hover { background: rgba(255, 255, 255, 0.2); }
+    .pill-clear-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: inherit;
+      opacity: 0.62;
+    }
+    .pill-clear-btn:hover { opacity: 1; background: rgba(255, 255, 255, 0.12); }
+
+    /* VerifyEvidence */
+    .verify-scroll {
+      flex: 1;
+      min-height: 0;
+      padding: 18px 20px 80px;
+    }
+    .verify-row {
+      border-bottom: 1px solid var(--color-border);
+    }
+    .verify-row:last-child { border-bottom: none; }
+    .verify-trigger {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 4px;
+      font-size: 13px;
+      text-align: left;
+    }
+    .verify-trigger:hover {
+      background: rgba(128, 124, 116, 0.05);
+    }
+    .verify-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .verify-check {
+      color: var(--color-success);
+      display: inline-flex;
+    }
+    .verify-cmd {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--color-foreground);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .verify-meta {
+      color: var(--color-faint);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .verify-log {
+      display: none;
+      margin: 0 0 12px 24px;
+      padding: 10px 12px;
+      border-left: 1px solid var(--color-border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--color-muted-foreground);
+      white-space: pre-wrap;
+    }
+    .verify-row[data-open="true"] .verify-log {
+      display: block;
+    }
+    .verify-footer {
+      position: absolute;
+      right: 20px;
+      bottom: 18px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .delivery-toast {
+      font-size: 12px;
+      color: var(--color-success);
+      opacity: 0;
+      transition: opacity 200ms ease;
+    }
+    .delivery-toast.is-show { opacity: 1; }
+
+    /* =====================================================================
+       ⌘K QUICK SWITCH MODAL (Scrim + Thick Glass)
+       ===================================================================== */
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 15vh;
+      background: var(--modal-scrim);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+    .modal-overlay.is-open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .modal-card {
+      width: min(520px, calc(100vw - 32px));
+      border-radius: var(--radius-xl);
+      background: var(--glass-modal-bg);
+      backdrop-filter: var(--glass-modal-blur);
+      -webkit-backdrop-filter: var(--glass-modal-blur);
+      border: 1px solid var(--glass-popover-border);
+      box-shadow: var(--shadow-modal);
+      overflow: hidden;
+      transform: translateY(-6px) scale(0.97);
+      transition: transform 240ms var(--spring-smooth);
+    }
+    .modal-overlay.is-open .modal-card {
+      transform: translateY(0) scale(1);
+    }
+    .modal-search {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--color-border);
+    }
+    .modal-search input {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      font-size: 14px;
+      color: var(--color-foreground);
+    }
+    .modal-list {
+      padding: 6px;
+      max-height: 290px;
+      overflow-y: auto;
+    }
+
+    /* =====================================================================
+       OUTSIDE-THE-WINDOW PREVIEW CONTROL DOCK
+       ===================================================================== */
+    .stage-dock {
+      position: fixed;
+      left: 50%;
+      bottom: 14px;
+      transform: translateX(-50%);
+      z-index: 70;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px;
+      border-radius: var(--radius-pill);
+      background: var(--dock-bg);
+      backdrop-filter: blur(22px) saturate(165%);
+      -webkit-backdrop-filter: blur(22px) saturate(165%);
+      border: 1px solid var(--dock-border);
+      box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.18), inset 0 1px 0 var(--specular);
+      color: var(--dock-fg);
+      font-size: 12px;
+      max-width: calc(100vw - 24px);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .stage-dock::-webkit-scrollbar { display: none; }
+    .dock-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .dock-sep {
+      width: 1px;
+      height: 16px;
+      background: var(--dock-border);
+      margin: 0 2px;
+      flex-shrink: 0;
+    }
+    .dock-btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--dock-muted);
+      white-space: nowrap;
+    }
+    .dock-btn:hover {
+      color: var(--dock-fg);
+      background: rgba(128, 124, 116, 0.12);
+    }
+    .dock-btn.is-active {
+      color: var(--color-foreground);
+      background: var(--glass-thumb-bg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 5px;
+      vertical-align: -1px;
+      border: 1px solid rgba(0, 0, 0, 0.14);
+    }
+
+    @media (max-width: 960px) {
+      .stage { padding: 8px 8px 62px; }
+      .split-left { min-width: 240px; }
+      .home-stack { transform: translateY(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 150ms !important;
+        animation: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <!-- ==================== VELA DESKTOP WINDOW ==================== -->
+    <div class="vela-window" role="application" aria-label="Vela Desktop">
+      <!-- Unified 44px Titlebar -->
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <button class="icon-btn" id="btn-toggle-sidebar" data-tip="收起侧栏 Ctrl+B" aria-label="收起侧栏">
+            <svg class="lucide" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-quick-search" data-tip="搜索 ⌘K" aria-label="搜索">
+            <svg class="lucide" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-new-session" data-tip="新建会话" aria-label="新建会话">
+            <svg class="lucide" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+
+        <div class="titlebar-center" id="titlebar-center">Vela</div>
+
+        <div class="titlebar-right">
+          <button class="icon-btn" id="btn-toggle-split" data-tip="分屏 Diff" aria-label="分屏 Diff" style="display:none;">
+            <svg class="lucide" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg>
+          </button>
+          <div class="win-controls" aria-hidden="true">
+            <button class="win-ctrl" tabindex="-1"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+            <button class="win-ctrl" tabindex="-1"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
+            <button class="win-ctrl is-close" tabindex="-1"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Main Body -->
+      <div class="shell-body">
+        <!-- Single Collapsible Sidebar (228px) -->
+        <aside class="sidebar" aria-label="会话列表">
+          <div class="sidebar-inner">
+            <!-- ModeSegmented -->
+            <div class="mode-seg-wrap">
+              <div class="segmented" id="mode-segmented" role="tablist" aria-label="模式切换" data-index="0">
+                <span class="segmented-thumb" aria-hidden="true"></span>
+                <button role="tab" aria-selected="true" data-mode="vela">
+                  <span class="vela-mini-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <path d="M4.2 15.8c-1.5-2.6 0.2-7.8 2.8-6.4 3.4 1.8 6.4 8.2 10 6.8 2.4-.9 3.6-4.7 2.2-7.2-1.5-2.7-4.8-1-7.4 1.8-2.5 2.7-5.6 8.3-7.6 5Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <span>Vela</span>
+                </button>
+                <button role="tab" aria-selected="false" data-mode="agents">
+                  <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7Z"/></svg>
+                  <span>Agents</span>
+                  <span class="mode-badge tabular" id="agents-badge">1</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Repo-grouped Sessions -->
+            <div class="session-scroll scroll-y" id="session-list">
+              <div class="repo-group" data-repo="vela">
+                <button class="repo-header" type="button">
+                  <svg class="lucide repo-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  <span>vela</span>
+                </button>
+                <div class="repo-list">
+                  <div class="session-item" data-session="vela-release" role="button" tabindex="0">
+                    <span class="session-title">发布桌面版并检查打包</span>
+                    <span class="session-meta">
+                      <span class="status-dot is-working breathe" aria-label="运行中"></span>
+                      <span class="session-time tabular">16m</span>
+                      <button class="session-star" aria-label="星标"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9Z"/></svg></button>
+                    </span>
+                  </div>
+                  <div class="session-item" data-session="vela-glass" role="button" tabindex="0">
+                    <span class="session-title">暖光玻璃拟态令牌梳理</span>
+                    <span class="session-meta">
+                      <span class="session-time tabular">4h</span>
+                      <button class="session-star" aria-label="星标"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9Z"/></svg></button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="repo-group" data-repo="order-service">
+                <button class="repo-header" type="button">
+                  <svg class="lucide repo-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  <span>order-service</span>
+                </button>
+                <div class="repo-list">
+                  <div class="session-item" data-session="refund-state" role="button" tabindex="0">
+                    <span class="session-title">修复退款锁超时释放</span>
+                    <span class="session-meta">
+                      <span class="status-dot is-amber" id="refund-dot" aria-label="待审批"></span>
+                      <span class="session-time tabular">2h</span>
+                      <button class="session-star" aria-label="星标"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9Z"/></svg></button>
+                    </span>
+                  </div>
+                  <div class="session-item" data-session="order-cache" role="button" tabindex="0">
+                    <span class="session-title">缓存 TTL 改为配置项</span>
+                    <span class="session-meta">
+                      <span class="session-time tabular">1d</span>
+                      <button class="session-star" aria-label="星标"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9Z"/></svg></button>
+                    </span>
+                  </div>
+                  <div class="session-item" data-session="db-migrate" role="button" tabindex="0">
+                    <span class="session-title">补充索引迁移与回滚测试</span>
+                    <span class="session-meta">
+                      <span class="session-time tabular">2d</span>
+                      <button class="session-star" aria-label="星标"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9Z"/></svg></button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- SidebarFooter — icon-only -->
+            <div class="sidebar-footer">
+              <button class="archive-btn" type="button" data-tip="归档" data-tip-pos="top" aria-label="归档 4">
+                <svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg>
+                <span class="archive-count tabular">4</span>
+              </button>
+              <button class="icon-btn" id="btn-settings" type="button" data-tip="设置" data-tip-pos="top" aria-label="设置" aria-expanded="false">
+                <svg class="lucide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+              </button>
+
+              <!-- Settings Glass Popover -->
+              <div class="glass-popover popover-settings" id="popover-settings" role="dialog" aria-label="设置">
+                <div class="settings-pills" role="tablist">
+                  <button class="is-active" data-stab="env">环境</button>
+                  <button data-stab="engine">引擎</button>
+                  <button data-stab="policy">策略</button>
+                </div>
+                <div id="settings-body"></div>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Layer 1: Anchored Paper Content Sheet -->
+        <main class="canvas-sheet">
+          <!-- ========== SCREEN 1: HOME ========== -->
+          <section class="screen-view screen-home" aria-label="首页">
+            <div class="home-stack">
+              <div class="vela-hero-logo" aria-hidden="true">
+                <img src="../assets/vela-logo-512.png" alt="Vela" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" />
+                <svg style="display:none;width:36px;height:36px;" viewBox="0 0 48 48" fill="none">
+                  <path d="M9 31.5c-3-5.2.5-15.6 5.6-12.8 6.8 3.6 12.8 16.4 20 13.6 4.8-1.8 7.2-9.4 4.4-14.4-3-5.4-9.6-2-14.8 3.6C19.2 26.9 13 38.1 9 31.5Z" stroke="#F7F6F2" stroke-width="4.2" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <h1 class="home-title">今天推进什么？</h1>
+
+              <!-- Unified Glass Composer -->
+              <div class="composer-wrap">
+                <div class="composer">
+                  <textarea id="home-input" rows="2" placeholder="输入任务…"></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-left">
+                      <button class="composer-plus" id="home-plus-btn" type="button" aria-label="更多操作" aria-expanded="false">
+                        <svg class="lucide" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                      </button>
+                      <button class="context-pill" id="home-wt-btn" type="button" aria-expanded="false">
+                        <svg class="lucide lucide-sm" id="home-wt-icon" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8.5v7a2.5 2.5 0 0 0 2.5 2.5H15.5M18 8.5v7"/></svg>
+                        <span id="home-wt-label">vela <span class="pill-dot">·</span> main</span>
+                      </button>
+                    </div>
+                    <div class="composer-right">
+                      <button class="engine-label" type="button">
+                        <span class="engine-name">vela-builtin</span>
+                        <span class="engine-mode">Auto</span>
+                      </button>
+                      <button class="btn-send" id="home-send-btn" type="button" aria-label="发送">
+                        <svg class="lucide icon-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                        <span class="icon-stop"></span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- + Quick Action Popover -->
+                <div class="glass-popover popover-plus" id="popover-plus">
+                  <button class="popover-item" type="button" data-action="plan">
+                    <span class="popover-item-left"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h5M8 17h3"/></svg>任务计划</span>
+                  </button>
+                  <button class="popover-item" type="button" data-action="graph">
+                    <span class="popover-item-left"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.3 11 7.4-3.8M8.3 13l7.4 3.8"/></svg>多 Agent 任务图</span>
+                  </button>
+                  <div class="popover-divider"></div>
+                  <button class="popover-item" type="button" data-action="repo">
+                    <span class="popover-item-left"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>添加仓库</span>
+                  </button>
+                </div>
+
+                <!-- WorktreePopover (pure-icon GitBranch | Folder toggle, zero prose) -->
+                <div class="glass-popover popover-worktree" id="popover-worktree">
+                  <div class="segmented popover-seg" id="wt-mode-seg" role="tablist" data-index="0">
+                    <span class="segmented-thumb" aria-hidden="true"></span>
+                    <button role="tab" aria-selected="true" data-wtmode="branch" aria-label="分支">
+                      <svg class="lucide lucide-sm" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8.5v7a2.5 2.5 0 0 0 2.5 2.5H15.5M18 8.5v7"/></svg>
+                    </button>
+                    <button role="tab" aria-selected="false" data-wtmode="folder" aria-label="目录">
+                      <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+                    </button>
+                  </div>
+                  <div id="wt-options"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SCREEN 2: CHAT ========== -->
+          <section class="screen-view screen-chat" aria-label="对话">
+            <div class="chat-scroll scroll-y" id="chat-scroll">
+              <div class="chat-column" id="chat-stream"></div>
+            </div>
+            <div class="composer-dock">
+              <div class="composer-dock-inner">
+                <div class="composer">
+                  <textarea id="chat-input" rows="1" placeholder="继续对话…"></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-left">
+                      <button class="composer-plus" type="button" aria-label="更多操作">
+                        <svg class="lucide" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                      </button>
+                      <button class="context-pill" type="button">
+                        <svg class="lucide lucide-sm" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8.5v7a2.5 2.5 0 0 0 2.5 2.5H15.5M18 8.5v7"/></svg>
+                        <span>order-service <span class="pill-dot">·</span> feat/refund</span>
+                      </button>
+                    </div>
+                    <div class="composer-right">
+                      <button class="engine-label" type="button">
+                        <span class="engine-name">vela-builtin</span>
+                        <span class="engine-mode">Auto</span>
+                      </button>
+                      <button class="btn-send" id="chat-send-btn" type="button" aria-label="发送">
+                        <svg class="lucide icon-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                        <span class="icon-stop"></span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SCREEN 3: FOCUS SPLIT (Diff | Verify) ========== -->
+          <section class="screen-view screen-split" aria-label="分屏审查">
+            <div class="split-left">
+              <div class="chat-scroll scroll-y" id="split-chat-scroll">
+                <div class="chat-column" id="split-chat-stream"></div>
+              </div>
+              <div class="composer-dock">
+                <div class="composer">
+                  <textarea id="split-input" rows="1" placeholder="继续对话…"></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-left">
+                      <button class="composer-plus" type="button" aria-label="更多操作">
+                        <svg class="lucide" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                      </button>
+                    </div>
+                    <div class="composer-right">
+                      <button class="engine-label" type="button">
+                        <span class="engine-name">vela-builtin</span>
+                        <span class="engine-mode">Auto</span>
+                      </button>
+                      <button class="btn-send" id="split-send-btn" type="button" aria-label="发送">
+                        <svg class="lucide icon-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                        <span class="icon-stop"></span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="split-right">
+              <div class="review-header">
+                <div class="segmented" id="review-segmented" role="tablist" data-index="0">
+                  <span class="segmented-thumb" aria-hidden="true"></span>
+                  <button role="tab" aria-selected="true" data-rtab="diff">Diff</button>
+                  <button role="tab" aria-selected="false" data-rtab="verify">
+                    <span>Verify</span>
+                    <span class="status-dot is-success" aria-label="通过"></span>
+                  </button>
+                </div>
+
+                <div class="review-file-wrap">
+                  <button class="file-switcher" id="file-switcher-btn" type="button" aria-expanded="false">
+                    <span id="active-file-name">refund_state.rs</span>
+                    <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <span class="diff-stats tabular" id="active-file-stats">
+                    <span class="stat-add">+28</span>
+                    <span class="stat-del">-6</span>
+                  </span>
+
+                  <div class="glass-popover popover-files" id="popover-files">
+                    <button class="popover-item" type="button" data-file="refund_state.rs">
+                      <span class="popover-item-left mono" style="font-size:12px;">refund_state.rs</span>
+                      <span class="diff-stats tabular"><span class="stat-add">+28</span><span class="stat-del">-6</span></span>
+                    </button>
+                    <button class="popover-item" type="button" data-file="lock_guard.rs">
+                      <span class="popover-item-left mono" style="font-size:12px;">lock_guard.rs</span>
+                      <span class="diff-stats tabular"><span class="stat-add">+14</span><span class="stat-del">-3</span></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Diff Pane -->
+              <div class="review-pane pane-diff">
+                <div class="diff-scroll scroll-y" id="diff-container"></div>
+                <div class="review-float-pill" id="review-float-pill" role="status">
+                  <span class="tabular" id="review-pill-count">2 条意见</span>
+                  <button class="pill-send-btn" id="review-send-btn" type="button">
+                    <span>发送给 Agent</span>
+                    <span class="kbd-hint">↵</span>
+                  </button>
+                  <button class="pill-clear-btn" id="review-clear-btn" type="button" aria-label="清空意见">
+                    <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Verify Pane -->
+              <div class="review-pane pane-verify">
+                <div class="verify-scroll scroll-y" id="verify-list"></div>
+                <div class="verify-footer">
+                  <span class="delivery-toast" id="delivery-toast">已提交交付</span>
+                  <button class="btn-primary-rect" id="btn-deliver" type="button">交付改动</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- ==================== ⌘K QUICK SWITCH MODAL ==================== -->
+    <div class="modal-overlay" id="modal-quick" role="dialog" aria-modal="true" aria-label="快速切换">
+      <div class="modal-card">
+        <div class="modal-search">
+          <svg class="lucide" style="color:var(--color-faint);" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="quick-input" type="text" placeholder="切换会话或页面…" />
+          <span class="kbd-hint mono" style="font-size:11px;color:var(--color-faint);">Esc</span>
+        </div>
+        <div class="modal-list" id="quick-list"></div>
+      </div>
+    </div>
+
+    <!-- ==================== OUTSIDE PREVIEW CONTROL DOCK ==================== -->
+    <nav class="stage-dock" aria-label="原型切换条">
+      <div class="dock-group" id="dock-screens">
+        <button class="dock-btn is-active" data-set-screen="home">首页</button>
+        <button class="dock-btn" data-set-screen="chat">对话</button>
+        <button class="dock-btn" data-set-screen="diff">分屏 Diff</button>
+        <button class="dock-btn" data-set-screen="verify">分屏 Verify</button>
+      </div>
+      <span class="dock-sep"></span>
+      <div class="dock-group">
+        <button class="dock-btn is-active" id="dock-theme-light" data-set-theme="light">浅色</button>
+        <button class="dock-btn" id="dock-theme-dark" data-set-theme="dark">深色</button>
+      </div>
+      <span class="dock-sep"></span>
+      <div class="dock-group">
+        <button class="dock-btn is-active" data-set-backdrop="linen"><span class="swatch" style="background:#E6DEC9;"></span>暖纸日光</button>
+        <button class="dock-btn" data-set-backdrop="mist"><span class="swatch" style="background:#CFD9D8;"></span>晨雾石青</button>
+        <button class="dock-btn" data-set-backdrop="obsidian"><span class="swatch" style="background:#2A2621;"></span>深空玄石</button>
+      </div>
+      <span class="dock-sep"></span>
+      <div class="dock-group">
+        <button class="dock-btn is-active" id="dock-focus-btn">窗口激活</button>
+        <button class="dock-btn" id="dock-trans-btn">玻璃材质</button>
+      </div>
+    </nav>
+  </div>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const state = {
+        screen: "home",
+        theme: "light",
+        backdrop: "linen",
+        focused: true,
+        reducedTransparency: false,
+        sidebar: "open",
+        approval: "pending", // pending | allowed | denied
+        wtMode: "branch",
+        wtSelected: "vela · main",
+        activeFile: "refund_state.rs",
+        notes: [
+          { file: "refund_state.rs", line: 47, text: "锁超时后需显式释放连接" },
+          { file: "lock_guard.rs", line: 19, text: "Drop 中避免阻塞当前运行时" }
+        ],
+        streamingTimer: null,
+        extraMessages: [],
+        settingsTab: "env"
+      };
+
+      const wtData = {
+        branch: [
+          { label: "vela · main", meta: "当前" },
+          { label: "vela · feat/glass-tokens", meta: "2h" },
+          { label: "order-service · feat/refund", meta: "16m" }
+        ],
+        folder: [
+          { label: "D:\\Code\\vela", meta: "仓库" },
+          { label: "D:\\Code\\order-service", meta: "仓库" }
+        ]
+      };
+
+      const diffFiles = {
+        "refund_state.rs": {
+          stats: [28, 6],
+          hunks: [
+            {
+              header: "@@ -39,18 +39,24 @@ impl RefundCoordinator",
+              rows: [
+                { o: 39, n: 39, t: " ", c: "pub async fn commit_refund(&self, id: OrderId) -> Result<Receipt> {" },
+                { o: 40, n: 40, t: " ", c: "    let mut lease = self.locks.acquire(id, LOCK_TTL).await?;" },
+                { o: 41, n: 41, t: " ", c: "    let tx = self.pool.begin().await?;" },
+                { o: 42, n: "", t: "-", c: "    if lease.is_expired() {" },
+                { o: 43, n: "", t: "-", c: "        return Err(Error::LockTimeout);" },
+                { o: 44, n: "", t: "-", c: "    }" },
+                { o: "", n: 42, t: "+", c: "    if lease.remaining() < SAFE_COMMIT_MARGIN {" },
+                { o: "", n: 43, t: "+", c: "        tx.rollback().await?;" },
+                { o: "", n: 44, t: "+", c: "        lease.release_quietly().await;" },
+                { o: "", n: 45, t: "+", c: "        return Err(Error::LockTimeout);" },
+                { o: "", n: 46, t: "+", c: "    }" },
+                { o: 45, n: 47, t: " ", c: "    let receipt = apply_refund_ledger(&tx, id).await?;" },
+                { o: 46, n: 48, t: " ", c: "    tx.commit().await?;" },
+                { o: "", n: 49, t: "+", c: "    lease.release_quietly().await;" },
+                { o: 47, n: 50, t: " ", c: "    Ok(receipt)" },
+                { o: 48, n: 51, t: " ", c: "}" }
+              ]
+            }
+          ]
+        },
+        "lock_guard.rs": {
+          stats: [14, 3],
+          hunks: [
+            {
+              header: "@@ -12,14 +12,19 @@ impl LockLease",
+              rows: [
+                { o: 12, n: 12, t: " ", c: "pub async fn release_quietly(&mut self) {" },
+                { o: 13, n: 13, t: " ", c: "    if self.released {" },
+                { o: 14, n: 14, t: " ", c: "        return;" },
+                { o: 15, n: 15, t: " ", c: "    }" },
+                { o: 16, n: "", t: "-", c: "    let _ = self.client.del(&self.key).await;" },
+                { o: "", n: 16, t: "+", c: "    self.released = true;" },
+                { o: "", n: 17, t: "+", c: "    if let Err(err) = self.client.release_cas(&self.key, &self.token).await {" },
+                { o: "", n: 18, t: "+", c: "        tracing::warn!(?err, key = %self.key, \"lock release failed\");" },
+                { o: "", n: 19, t: "+", c: "    }" },
+                { o: 17, n: 20, t: " ", c: "}" }
+              ]
+            }
+          ]
+        }
+      };
+
+      const verifyChecks = [
+        {
+          cmd: "cargo test -p order-service",
+          meta: "3.8s",
+          log: "running 18 tests\ntest refund_state::releases_connection_on_timeout ... ok\ntest lock_guard::cas_release_is_idempotent ... ok\ntest result: ok. 18 passed; 0 failed; 0 ignored"
+        },
+        {
+          cmd: "cargo clippy --all-targets",
+          meta: "0 warnings",
+          log: "    Checking order-service v0.4.2\n    Finished `dev` profile in 2.1s\n0 warnings, 0 errors"
+        },
+        {
+          cmd: "Playwright UI 巡检",
+          meta: "4.4s",
+          log: "✓ /refund desktop 1280×800 — Console 0 / Network 404 0\n✓ /refund timeout toast — visible within 180ms"
+        }
+      ];
+
+      function escapeHtml(str) {
+        return str.replace(/[&<>"']/g, (m) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+        }[m]));
+      }
+
+      function setScreen(next, opts = {}) {
+        state.screen = next;
+        root.setAttribute("data-screen", next);
+
+        // DESIGN.md §4.3: Focus Split auto-collapses sidebar
+        if ((next === "diff" || next === "verify") && !opts.keepSidebar) {
+          state.sidebar = "closed";
+          root.setAttribute("data-sidebar", "closed");
+        } else if (next === "home" && !opts.keepSidebar) {
+          state.sidebar = "open";
+          root.setAttribute("data-sidebar", "open");
+        }
+
+        const titleCenter = document.getElementById("titlebar-center");
+        const splitBtn = document.getElementById("btn-toggle-split");
+        if (next === "home") {
+          titleCenter.textContent = "Vela";
+          splitBtn.style.display = "none";
+          splitBtn.classList.remove("is-active");
+        } else {
+          titleCenter.innerHTML = `order-service<span class="crumb-sep">/</span><span class="crumb-current">feat/refund</span>`;
+          splitBtn.style.display = "inline-flex";
+          splitBtn.classList.toggle("is-active", next === "diff" || next === "verify");
+        }
+
+        // Sync ReviewHeader segmented pill
+        const reviewSeg = document.getElementById("review-segmented");
+        const rIdx = next === "verify" ? "1" : "0";
+        reviewSeg.setAttribute("data-index", rIdx);
+        reviewSeg.querySelectorAll("button").forEach((b) => {
+          b.setAttribute("aria-selected", String(b.dataset.rtab === (next === "verify" ? "verify" : "diff")));
+        });
+
+        // Sync session active highlight
+        document.querySelectorAll(".session-item").forEach((el) => {
+          el.classList.toggle("is-active", next !== "home" && el.dataset.session === "refund-state");
+        });
+
+        // Sync stage dock buttons
+        document.querySelectorAll("[data-set-screen]").forEach((b) => {
+          b.classList.toggle("is-active", b.dataset.setScreen === next);
+        });
+
+        closeAllPopovers();
+        if (next === "chat" || next === "diff" || next === "verify") {
+          renderChats();
+        }
+        if (next === "diff") {
+          renderDiff();
+        }
+        if (next === "verify") {
+          renderVerify();
+        }
+      }
+
+      function renderChats() {
+        const html = buildChatHtml();
+        document.getElementById("chat-stream").innerHTML = html;
+        document.getElementById("split-chat-stream").innerHTML = html;
+        bindChatEvents(document.getElementById("chat-stream"));
+        bindChatEvents(document.getElementById("split-chat-stream"));
+      }
+
+      function buildChatHtml() {
+        const approvalHtml = state.approval === "pending" ? `
+          <div class="approval-card" data-approval-card>
+            <div class="approval-head">
+              <div class="approval-title">
+                <span class="status-dot is-amber"></span>
+                <span>允许运行本地测试？</span>
+              </div>
+              <span class="approval-rule">shell.exec</span>
+            </div>
+            <div class="approval-cmd">cargo test -p order-service --test refund_state</div>
+            <div class="approval-actions">
+              <button class="btn-ghost-outline" type="button" data-approve="denied">拒绝 <span class="kbd-hint">Esc</span></button>
+              <button class="btn-primary-rect" type="button" data-approve="allowed">允许这一次 <span class="kbd-hint">↵</span></button>
+            </div>
+          </div>` : `
+          <div class="approval-resolved">
+            <span class="status-dot ${state.approval === "allowed" ? "is-success" : "is-amber"}"></span>
+            <span>${state.approval === "allowed" ? "已允许运行本地测试" : "已拒绝运行本地测试"}</span>
+            <button type="button" data-approve="pending" style="color:var(--color-faint);text-decoration:underline;margin-left:6px;font-size:12px;">重置</button>
+          </div>`;
+
+        const extras = state.extraMessages.map((m) =>
+          m.role === "user"
+            ? `<div class="msg-user-row"><div class="msg-user">${escapeHtml(m.text)}</div></div>`
+            : `<div class="msg-ai"><p>${escapeHtml(m.text)}</p></div>`
+        ).join("");
+
+        return `
+          <div class="msg-user-row">
+            <div class="msg-user">修复 refund_state.rs 中锁超时未释放连接的问题，并补充回归测试。</div>
+          </div>
+
+          <div class="tool-fold-group">
+            <div class="tool-fold" data-open="false">
+              <button class="tool-fold-toggle" type="button">
+                <svg class="lucide tool-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+                <span>读取了 3 个文件 · 0.4s</span>
+              </button>
+              <div class="tool-fold-body">
+                src/refund_state.rs (184 lines)<br/>
+                src/lock_guard.rs (92 lines)<br/>
+                tests/refund_state.rs (140 lines)
+              </div>
+            </div>
+            <div class="tool-fold" data-open="false">
+              <button class="tool-fold-toggle" type="button">
+                <svg class="lucide tool-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+                <span>编辑了 2 个文件 · <span class="stat-add">+28</span> <span class="stat-del">-6</span></span>
+              </button>
+              <div class="tool-fold-body">
+                refund_state.rs <span class="stat-add">+28</span> <span class="stat-del">-6</span><br/>
+                lock_guard.rs <span class="stat-add">+14</span> <span class="stat-del">-3</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="msg-ai">
+            <p>已定位原因：<code>commit_refund</code> 在租约临近过期时直接返回 <code>LockTimeout</code>，未回滚事务也没有释放 Redis 锁。</p>
+            <p>已在提交前加入安全余量判断，并在 <code>release_quietly</code> 中使用 CAS 幂等释放，避免超时后的悬挂连接。</p>
+          </div>
+
+          ${approvalHtml}
+          ${extras}
+        `;
+      }
+
+      function bindChatEvents(container) {
+        container.querySelectorAll(".tool-fold-toggle").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const fold = btn.closest(".tool-fold");
+            fold.setAttribute("data-open", fold.getAttribute("data-open") === "true" ? "false" : "true");
+          });
+        });
+        container.querySelectorAll("[data-approve]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.approval = btn.dataset.approve;
+            const badge = document.getElementById("agents-badge");
+            const dot = document.getElementById("refund-dot");
+            if (state.approval === "pending") {
+              badge.classList.remove("is-hidden");
+              dot.style.display = "inline-block";
+            } else {
+              badge.classList.add("is-hidden");
+              dot.style.display = "none";
+            }
+            renderChats();
+          });
+        });
+      }
+
+      function renderDiff() {
+        const fileObj = diffFiles[state.activeFile];
+        document.getElementById("active-file-name").textContent = state.activeFile;
+        document.getElementById("active-file-stats").innerHTML =
+          `<span class="stat-add">+${fileObj.stats[0]}</span><span class="stat-del">-${fileObj.stats[1]}</span>`;
+
+        const container = document.getElementById("diff-container");
+        let html = "";
+        fileObj.hunks.forEach((hunk) => {
+          html += `<div class="diff-hunk">${escapeHtml(hunk.header)}</div>`;
+          hunk.rows.forEach((r) => {
+            const lineNum = r.n !== "" ? r.n : r.o;
+            const existingNotes = state.notes.filter((n) => n.file === state.activeFile && n.line === lineNum);
+            const cls = r.t === "+" ? "is-add" : r.t === "-" ? "is-del" : existingNotes.length ? "is-noted" : "";
+            html += `<div class="diff-row ${cls}" data-line="${lineNum}" title="点击添加或移除批注">
+              <span class="diff-ln tabular">${r.o}</span>
+              <span class="diff-ln tabular">${r.n}</span>
+              <span class="diff-sig">${r.t}</span>
+              <span class="diff-code">${escapeHtml(r.c)}</span>
+            </div>`;
+            existingNotes.forEach((note) => {
+              const idx = state.notes.indexOf(note);
+              html += `<div class="diff-inline-note">
+                <span><strong class="mono">L${note.line}</strong> · ${escapeHtml(note.text)}</span>
+                <button type="button" data-del-note="${idx}" aria-label="删除意见">
+                  <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg>
+                </button>
+              </div>`;
+            });
+          });
+        });
+        container.innerHTML = html;
+
+        container.querySelectorAll(".diff-row").forEach((row) => {
+          row.addEventListener("click", () => {
+            const line = Number(row.dataset.line);
+            const exists = state.notes.findIndex((n) => n.file === state.activeFile && n.line === line);
+            if (exists >= 0) {
+              state.notes.splice(exists, 1);
+            } else {
+              state.notes.push({ file: state.activeFile, line, text: "此处补充边界用例确认" });
+            }
+            renderDiff();
+            updateReviewPill();
+          });
+        });
+        container.querySelectorAll("[data-del-note]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.notes.splice(Number(btn.dataset.delNote), 1);
+            renderDiff();
+            updateReviewPill();
+          });
+        });
+
+        updateReviewPill();
+      }
+
+      function updateReviewPill() {
+        const pill = document.getElementById("review-float-pill");
+        const countEl = document.getElementById("review-pill-count");
+        if (state.notes.length === 0) {
+          pill.classList.add("is-hidden");
+        } else {
+          pill.classList.remove("is-hidden");
+          countEl.textContent = `${state.notes.length} 条意见`;
+        }
+      }
+
+      function renderVerify() {
+        const list = document.getElementById("verify-list");
+        list.innerHTML = verifyChecks.map((item, i) => `
+          <div class="verify-row" data-open="false">
+            <button class="verify-trigger" type="button" data-verify-idx="${i}">
+              <span class="verify-left">
+                <span class="verify-check"><svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></span>
+                <span class="verify-cmd">${escapeHtml(item.cmd)}</span>
+              </span>
+              <span class="verify-meta tabular">${escapeHtml(item.meta)}</span>
+            </button>
+            <div class="verify-log">${escapeHtml(item.log)}</div>
+          </div>
+        `).join("");
+        list.querySelectorAll(".verify-trigger").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const row = btn.closest(".verify-row");
+            row.setAttribute("data-open", row.getAttribute("data-open") === "true" ? "false" : "true");
+          });
+        });
+      }
+
+      function renderWorktreeOptions() {
+        const box = document.getElementById("wt-options");
+        box.innerHTML = wtData[state.wtMode].map((item) => {
+          const selected = item.label === state.wtSelected;
+          return `<button class="popover-item" type="button" data-wt-pick="${escapeHtml(item.label)}">
+            <span class="popover-item-left">${escapeHtml(item.label)}</span>
+            <span class="popover-item-meta tabular">${selected ? "✓" : escapeHtml(item.meta)}</span>
+          </button>`;
+        }).join("");
+        box.querySelectorAll("[data-wt-pick]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.wtSelected = btn.dataset.wtPick;
+            const labelEl = document.getElementById("home-wt-label");
+            if (state.wtSelected.includes(" · ")) {
+              const parts = state.wtSelected.split(" · ");
+              labelEl.innerHTML = `${escapeHtml(parts[0])} <span class="pill-dot">·</span> ${escapeHtml(parts[1])}`;
+            } else {
+              labelEl.textContent = state.wtSelected.split("\\").pop();
+            }
+            closeAllPopovers();
+            renderWorktreeOptions();
+          });
+        });
+      }
+
+      function renderSettingsBody() {
+        const el = document.getElementById("settings-body");
+        if (state.settingsTab === "env") {
+          el.innerHTML = `
+            <button class="popover-item" type="button"><span>Windows</span><span class="popover-item-meta">✓</span></button>
+            <button class="popover-item" type="button"><span>WSL</span><span class="popover-item-meta">未连接</span></button>
+          `;
+        } else if (state.settingsTab === "engine") {
+          el.innerHTML = `
+            <button class="popover-item" type="button"><span>vela-builtin</span><span class="popover-item-meta">✓</span></button>
+            <button class="popover-item" type="button"><span>Codex ACP</span><span class="popover-item-meta">就绪</span></button>
+          `;
+        } else {
+          el.innerHTML = `
+            <button class="popover-item" type="button"><span>shell.exec</span><span class="popover-item-meta">询问</span></button>
+            <button class="popover-item" type="button"><span>git.push</span><span class="popover-item-meta">询问</span></button>
+          `;
+        }
+      }
+
+      function closeAllPopovers() {
+        document.querySelectorAll(".glass-popover").forEach((p) => p.classList.remove("is-open"));
+        ["home-plus-btn", "home-wt-btn", "btn-settings", "file-switcher-btn"].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.setAttribute("aria-expanded", "false");
+        });
+      }
+
+      function togglePopover(popId, triggerId) {
+        const pop = document.getElementById(popId);
+        const trig = document.getElementById(triggerId);
+        const willOpen = !pop.classList.contains("is-open");
+        closeAllPopovers();
+        if (willOpen) {
+          pop.classList.add("is-open");
+          if (trig) trig.setAttribute("aria-expanded", "true");
+        }
+      }
+
+      function submitMessage(textarea, sendBtn, fromHome) {
+        const text = textarea.value.trim();
+        if (!text && !fromHome) return;
+        if (state.streamingTimer) {
+          clearTimeout(state.streamingTimer);
+          state.streamingTimer = null;
+          sendBtn.classList.remove("is-streaming");
+          return;
+        }
+        const messageText = text || "帮我检查 refund_state.rs 的超时释放路径";
+        textarea.value = "";
+        state.extraMessages.push({ role: "user", text: messageText });
+        if (fromHome) {
+          setScreen("chat");
+        } else {
+          renderChats();
+        }
+        const activeBtn = state.screen === "chat"
+          ? document.getElementById("chat-send-btn")
+          : document.getElementById("split-send-btn");
+        activeBtn.classList.add("is-streaming");
+        const scroller = state.screen === "chat"
+          ? document.getElementById("chat-scroll")
+          : document.getElementById("split-chat-scroll");
+        const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+        if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
+
+        state.streamingTimer = setTimeout(() => {
+          state.extraMessages.push({ role: "ai", text: "已确认锁余量分支与事务回滚顺序，可以直接切到右上角分屏 Diff 查看改动。" });
+          state.streamingTimer = null;
+          activeBtn.classList.remove("is-streaming");
+          renderChats();
+        }, 1400);
+      }
+
+      function renderQuickList(query = "") {
+        const items = [
+          { label: "首页", meta: "Home", action: () => setScreen("home") },
+          { label: "修复退款锁超时释放", meta: "order-service", action: () => setScreen("chat") },
+          { label: "分屏 Diff · refund_state.rs", meta: "+28 -6", action: () => setScreen("diff") },
+          { label: "Verify 门禁证据", meta: "3/3", action: () => setScreen("verify") },
+          { label: state.theme === "light" ? "切换深色" : "切换浅色", meta: "外观", action: () => setTheme(state.theme === "light" ? "dark" : "light") }
+        ].filter((i) => i.label.toLowerCase().includes(query.toLowerCase()) || i.meta.toLowerCase().includes(query.toLowerCase()));
+
+        const list = document.getElementById("quick-list");
+        list.innerHTML = items.map((i, idx) => `
+          <button class="popover-item" type="button" data-qidx="${idx}">
+            <span class="popover-item-left">${escapeHtml(i.label)}</span>
+            <span class="popover-item-meta tabular">${escapeHtml(i.meta)}</span>
+          </button>
+        `).join("") || `<div style="padding:14px;text-align:center;font-size:12px;color:var(--color-faint);">无匹配结果</div>`;
+        list.querySelectorAll("[data-qidx]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            items[Number(btn.dataset.qidx)].action();
+            closeQuickModal();
+          });
+        });
+      }
+
+      function openQuickModal() {
+        closeAllPopovers();
+        const modal = document.getElementById("modal-quick");
+        modal.classList.add("is-open");
+        const input = document.getElementById("quick-input");
+        input.value = "";
+        renderQuickList("");
+        setTimeout(() => input.focus(), 20);
+      }
+      function closeQuickModal() {
+        document.getElementById("modal-quick").classList.remove("is-open");
+      }
+
+      function setTheme(theme) {
+        state.theme = theme;
+        root.setAttribute("data-theme", theme);
+        document.getElementById("dock-theme-light").classList.toggle("is-active", theme === "light");
+        document.getElementById("dock-theme-dark").classList.toggle("is-active", theme === "dark");
+        if (theme === "dark" && state.backdrop !== "obsidian") {
+          setBackdrop("obsidian");
+        } else if (theme === "light" && state.backdrop === "obsidian") {
+          setBackdrop("linen");
+        }
+      }
+
+      function setBackdrop(backdrop) {
+        state.backdrop = backdrop;
+        root.setAttribute("data-backdrop", backdrop);
+        document.querySelectorAll("[data-set-backdrop]").forEach((b) => {
+          b.classList.toggle("is-active", b.dataset.setBackdrop === backdrop);
+        });
+      }
+
+      // Wire events
+      document.getElementById("btn-toggle-sidebar").addEventListener("click", () => {
+        state.sidebar = state.sidebar === "open" ? "closed" : "open";
+        root.setAttribute("data-sidebar", state.sidebar);
+      });
+      document.getElementById("btn-quick-search").addEventListener("click", openQuickModal);
+      document.getElementById("btn-new-session").addEventListener("click", () => setScreen("home"));
+      document.getElementById("btn-toggle-split").addEventListener("click", () => {
+        setScreen(state.screen === "chat" ? "diff" : "chat");
+      });
+
+      // ModeSegmented
+      document.getElementById("mode-segmented").querySelectorAll("button").forEach((btn, idx) => {
+        btn.addEventListener("click", () => {
+          const seg = document.getElementById("mode-segmented");
+          seg.setAttribute("data-index", String(idx));
+          seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+          if (idx === 1 && state.screen === "home") {
+            setScreen("chat");
+          }
+        });
+      });
+
+      // ReviewSegmented
+      document.getElementById("review-segmented").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => setScreen(btn.dataset.rtab, { keepSidebar: true }));
+      });
+
+      // Repo collapse & sessions
+      document.querySelectorAll(".repo-header").forEach((btn) => {
+        btn.addEventListener("click", () => btn.closest(".repo-group").classList.toggle("is-collapsed"));
+      });
+      document.querySelectorAll(".session-item").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          if (e.target.closest(".session-star")) return;
+          setScreen("chat");
+        });
+      });
+      document.querySelectorAll(".session-star").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          btn.classList.toggle("is-starred");
+        });
+      });
+
+      // Popovers
+      document.getElementById("home-plus-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        togglePopover("popover-plus", "home-plus-btn");
+      });
+      document.getElementById("home-wt-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        renderWorktreeOptions();
+        togglePopover("popover-worktree", "home-wt-btn");
+      });
+      document.getElementById("btn-settings").addEventListener("click", (e) => {
+        e.stopPropagation();
+        renderSettingsBody();
+        togglePopover("popover-settings", "btn-settings");
+      });
+      document.getElementById("file-switcher-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        togglePopover("popover-files", "file-switcher-btn");
+      });
+
+      document.getElementById("wt-mode-seg").querySelectorAll("button").forEach((btn, idx) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.wtMode = btn.dataset.wtmode;
+          const seg = document.getElementById("wt-mode-seg");
+          seg.setAttribute("data-index", String(idx));
+          seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+          renderWorktreeOptions();
+        });
+      });
+
+      document.querySelectorAll("[data-stab]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.settingsTab = btn.dataset.stab;
+          document.querySelectorAll("[data-stab]").forEach((b) => b.classList.toggle("is-active", b === btn));
+          renderSettingsBody();
+        });
+      });
+
+      document.querySelectorAll("[data-file]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeFile = btn.dataset.file;
+          closeAllPopovers();
+          renderDiff();
+        });
+      });
+
+      document.getElementById("popover-plus").querySelectorAll("[data-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          closeAllPopovers();
+          setScreen("chat");
+        });
+      });
+
+      // Composers
+      document.getElementById("home-send-btn").addEventListener("click", () =>
+        submitMessage(document.getElementById("home-input"), document.getElementById("home-send-btn"), true)
+      );
+      document.getElementById("chat-send-btn").addEventListener("click", () =>
+        submitMessage(document.getElementById("chat-input"), document.getElementById("chat-send-btn"), false)
+      );
+      document.getElementById("split-send-btn").addEventListener("click", () =>
+        submitMessage(document.getElementById("split-input"), document.getElementById("split-send-btn"), false)
+      );
+      [
+        ["home-input", "home-send-btn", true],
+        ["chat-input", "chat-send-btn", false],
+        ["split-input", "split-send-btn", false]
+      ].forEach(([inId, btnId, isHome]) => {
+        document.getElementById(inId).addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            submitMessage(e.target, document.getElementById(btnId), isHome);
+          }
+        });
+      });
+
+      // Review float pill actions
+      document.getElementById("review-send-btn").addEventListener("click", () => {
+        const summary = state.notes.map((n) => `${n.file}:${n.line} ${n.text}`).join("；");
+        state.extraMessages.push({ role: "user", text: `审查意见：${summary}` });
+        state.notes = [];
+        renderDiff();
+        renderChats();
+      });
+      document.getElementById("review-clear-btn").addEventListener("click", () => {
+        state.notes = [];
+        renderDiff();
+      });
+
+      // Deliver button
+      document.getElementById("btn-deliver").addEventListener("click", () => {
+        const toast = document.getElementById("delivery-toast");
+        toast.classList.add("is-show");
+        setTimeout(() => toast.classList.remove("is-show"), 2000);
+      });
+
+      // Quick modal
+      document.getElementById("modal-quick").addEventListener("click", (e) => {
+        if (e.target.id === "modal-quick") closeQuickModal();
+      });
+      document.getElementById("quick-input").addEventListener("input", (e) => renderQuickList(e.target.value));
+
+      // Outside click closes popovers
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest(".glass-popover")) {
+          closeAllPopovers();
+        }
+      });
+
+      // Keyboard shortcuts
+      document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          state.sidebar = state.sidebar === "open" ? "closed" : "open";
+          root.setAttribute("data-sidebar", state.sidebar);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          const modal = document.getElementById("modal-quick");
+          modal.classList.contains("is-open") ? closeQuickModal() : openQuickModal();
+        } else if (e.key === "Escape") {
+          if (document.getElementById("modal-quick").classList.contains("is-open")) {
+            closeQuickModal();
+          } else if (document.querySelector(".glass-popover.is-open")) {
+            closeAllPopovers();
+          } else if (state.screen === "chat" && state.approval === "pending") {
+            state.approval = "denied";
+            document.getElementById("agents-badge").classList.add("is-hidden");
+            document.getElementById("refund-dot").style.display = "none";
+            renderChats();
+          }
+        }
+      });
+
+      // Stage dock controls
+      document.querySelectorAll("[data-set-screen]").forEach((btn) => {
+        btn.addEventListener("click", () => setScreen(btn.dataset.setScreen));
+      });
+      document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+        btn.addEventListener("click", () => setTheme(btn.dataset.setTheme));
+      });
+      document.querySelectorAll("[data-set-backdrop]").forEach((btn) => {
+        btn.addEventListener("click", () => setBackdrop(btn.dataset.setBackdrop));
+      });
+      document.getElementById("dock-focus-btn").addEventListener("click", (e) => {
+        state.focused = !state.focused;
+        root.setAttribute("data-focused", String(state.focused));
+        e.currentTarget.classList.toggle("is-active", state.focused);
+        e.currentTarget.textContent = state.focused ? "窗口激活" : "窗口失焦";
+      });
+      document.getElementById("dock-trans-btn").addEventListener("click", (e) => {
+        state.reducedTransparency = !state.reducedTransparency;
+        root.setAttribute("data-reduced-transparency", String(state.reducedTransparency));
+        e.currentTarget.classList.toggle("is-active", !state.reducedTransparency);
+        e.currentTarget.textContent = state.reducedTransparency ? "减弱透明" : "玻璃材质";
+      });
+
+      // Initial render
+      renderWorktreeOptions();
+      renderSettingsBody();
+      renderChats();
+      renderDiff();
+      renderVerify();
+    })();
+  </script>
+</body>
+</html>

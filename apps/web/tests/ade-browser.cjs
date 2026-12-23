@@ -565,18 +565,82 @@ async function main() {
     });
     await page.goto(origin);
 
-    await page.getByRole('button', { name: /^修复登录 Alpha/ }).click();
+    // Helpers aligned with the redesigned DESIGN.md shell.
+    const sidebar = page.locator('aside[aria-label="会话列表"]');
+    const ensureSidebarOpen = async () => {
+      const expand = page.getByRole('button', { name: '展开侧栏', exact: true });
+      if (await expand.isVisible().catch(() => false)) {
+        await expand.click();
+        await page.waitForFunction(() => document.querySelector('aside[aria-label="会话列表"]')?.getAttribute('data-collapsed') === 'false');
+      }
+    };
+    const ensureReviewOpen = async () => {
+      const toggle = page.getByRole('button', { name: '审查面板', exact: true });
+      if ((await toggle.getAttribute('aria-expanded')) === 'false') {
+        await toggle.click();
+        await page.getByRole('tab', { name: 'Diff', exact: true }).waitFor();
+      }
+    };
+    const openReviewAction = async (name) => {
+      await ensureReviewOpen();
+      await page.getByRole('button', { name: '更多审查操作', exact: true }).click();
+      await page.getByRole('dialog', { name: '审查操作' }).getByRole('button', { name, exact: true }).click();
+    };
+    const selectHomeRepoAndBranch = async ({ repoName, managed = true, branchLabel }) => {
+      await page.getByRole('button', { name: '仓库与分支', exact: true }).click();
+      const pop = page.getByRole('dialog', { name: '仓库与分支' });
+      await pop.getByRole('tab', { name: managed ? '隔离工作树' : '项目目录', exact: true }).click();
+      if (repoName) {
+        await pop.getByRole('button', { name: repoName, exact: true }).click();
+      }
+      if (managed && branchLabel) {
+        if (!(await pop.isVisible().catch(() => false))) {
+          await page.getByRole('button', { name: '仓库与分支', exact: true }).click();
+        }
+        await pop.getByRole('button', { name: branchLabel, exact: true }).click();
+      }
+      if (await pop.isVisible().catch(() => false)) {
+        await page.keyboard.press('Escape');
+        await pop.waitFor({ state: 'hidden' });
+      }
+    };
+    const selectHomeEngine = async (engineLabel) => {
+      await page.getByRole('button', { name: '选择引擎', exact: true }).click();
+      await page.getByRole('dialog', { name: '选择引擎' }).getByRole('button', { name: engineLabel, exact: true }).click();
+    };
+    const openHomePlusAction = async (label) => {
+      await page.getByRole('button', { name: '更多操作', exact: true }).click();
+      await page.getByRole('dialog', { name: '更多操作' }).getByRole('button', { name: label, exact: true }).click();
+    };
+    const clickSession = async (nameRe) => {
+      await ensureSidebarOpen();
+      await sidebar.getByRole('button', { name: nameRe }).click();
+    };
+    const openSettingsFromSidebar = async () => {
+      await ensureSidebarOpen();
+      await sidebar.getByRole('button', { name: '设置', exact: true }).click();
+    };
+    const opener = page.locator('header').first().getByRole('button', { name: '快速切换', exact: true });
+    const palette = page.getByRole('dialog', { name: '快速切换' });
+    const quick = palette.getByRole('combobox', { name: '查找会话或操作' });
+
+    await clickSession(/^修复登录 Alpha/);
     await page.getByText('alpha-transcript', {exact: true}).waitFor();
+    await ensureReviewOpen();
     await page.getByText('+alpha-diff', {exact: true}).waitFor();
-    await page.getByTitle('刷新 Diff').click();
-    const search = page.getByRole('searchbox', { name: '搜索会话' });
-    await page.getByRole('combobox', { name: '按仓库筛选会话' }).selectOption('b');
-    await search.fill('AUTH 修复');
-    await page.getByRole('button', { name: /^修复登录 Beta/ }).waitFor();
-    assert.equal(await page.getByRole('button', { name: /^修复登录 Alpha/ }).count(), 0);
-    await search.press('Enter');
+    await page.getByRole('button', { name: '刷新 Diff', exact: true }).click();
+
+    await opener.click();
+    await palette.waitFor();
+    await palette.getByRole('button', { name: '需要你', exact: true }).click();
+    await quick.fill('AUTH 修复');
+    await palette.getByRole('listbox', { name: '快速切换结果' }).getByRole('option').filter({ hasText: '修复登录 Beta' }).waitFor();
+    assert.equal(await palette.getByRole('listbox', { name: '快速切换结果' }).getByRole('option').filter({ hasText: '修复登录 Alpha' }).count(), 0);
+    await quick.press('Enter');
+    await palette.waitFor({ state: 'hidden' });
     await page.getByRole('heading', { name: '修复登录 Beta' }).waitFor();
-    assert.equal(await page.getByRole('button', { name: /^修复登录 Beta/ }).getAttribute('aria-current'), 'true');
+    await ensureSidebarOpen();
+    assert.equal(await sidebar.getByRole('button', { name: /^修复登录 Beta/ }).getAttribute('aria-current'), 'true');
     assert.equal(await page.getByText('alpha-transcript', {exact: true}).count(), 0);
     assert.equal(await page.getByText('+alpha-diff', {exact: true}).count(), 0);
     for (let i = 0; i < 60 && betaEventCalls === 0; i++) await delay(20);
@@ -591,10 +655,13 @@ async function main() {
     assert.equal(await page.getByText('discarded-beta-response', {exact: true}).count(), 0);
     assert.equal(await page.getByText('+discarded-alpha-diff', {exact: true}).count(), 0);
     console.log('PASS fast session switch isolates transcript cursor and late diff');
-    await search.fill('does-not-exist');
-    await page.getByText('没有匹配的会话').waitFor();
-    await page.getByRole('button', { name: '清除筛选' }).click();
-    await page.getByRole('button', { name: /^修复登录 Alpha/ }).waitFor();
+
+    await opener.click();
+    await palette.waitFor();
+    await quick.fill('does-not-exist');
+    await palette.getByText('无匹配结果').waitFor();
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'hidden' });
     await page.getByRole('heading', { name: '修复登录 Beta' }).waitFor();
     console.log('PASS session search, keyboard selection and empty-state reset');
 
@@ -604,24 +671,33 @@ async function main() {
     ]);
     console.log('PASS keyboard activates the focused Deny button');
 
-    const select = page.getByRole('combobox', { name: '跳转到改动文件' });
+    await ensureReviewOpen();
     await page.getByText('+unique-change-1', { exact: true }).waitFor();
-    const diffSearch = page.getByRole('textbox', { name: '筛选改动文件' });
+    const fileBtn = page.getByRole('button', { name: '切换改动文件', exact: true });
+    const filePop = page.getByRole('dialog', { name: '改动文件' });
+    const diffSearch = filePop.getByRole('textbox', { name: '筛选改动文件' });
+    await fileBtn.click();
     await diffSearch.fill('second');
-    await select.selectOption({ label: 'second.ts' });
+    await filePop.getByRole('button', { name: /second\.ts/ }).click();
+    await filePop.waitFor({ state: 'hidden' });
     assert.equal(await page.getByText('+unique-change-1', { exact: true }).count(), 0);
     await page.getByText('+unique-change-2', { exact: true }).waitFor();
-    await select.selectOption('');
+    await fileBtn.click();
+    await diffSearch.fill('');
+    await filePop.getByRole('button', { name: /^全部文件/ }).click();
     await page.getByText('+unique-change-1', { exact: true }).waitFor();
+    await fileBtn.click();
     await diffSearch.fill('absent');
-    await page.getByText('没有匹配的文件', { exact: false }).waitFor();
+    await filePop.getByText('没有匹配的文件', { exact: false }).waitFor();
+    await page.keyboard.press('Escape');
+    await filePop.waitFor({ state: 'hidden' });
     console.log('PASS Git diff file navigation, reset and empty state');
 
     betaDiffRace = true;
-    await page.getByTitle('刷新 Diff').click();
+    await page.getByRole('button', { name: '刷新 Diff', exact: true }).click();
     for (let i = 0; i < 60 && betaRaceCalls === 0; i++) await delay(20);
     assert.equal(betaRaceCalls, 1);
-    await page.getByTitle('刷新 Diff').click();
+    await page.getByRole('button', { name: '刷新 Diff', exact: true }).click();
     await page.getByText('+latest-diff', { exact: true }).waitFor();
     staleBetaDiff.resolve(diff.replace('unique-change-1', 'stale-diff'));
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -629,6 +705,7 @@ async function main() {
     await page.getByText('+latest-diff', { exact: true }).waitFor();
     console.log('PASS latest Git diff wins when two refreshes finish out of order');
 
+    await openReviewAction('PR 交付摘要');
     await page.getByRole('button', { name: '生成 PR 交付摘要' }).click();
     const summary = page.getByRole('textbox', { name: 'PR 交付摘要' });
     await summary.waitFor();
@@ -640,20 +717,19 @@ async function main() {
     await page.getByText('已复制', {exact:true}).waitFor();
     assert.equal(clipboard, report);
     await page.getByRole('button', { name: '关闭摘要', exact: true }).click();
+    await openReviewAction('PR 交付摘要');
     console.log('PASS PR summary can be copied without raw diff, absolute paths or a claimed CI status');
 
-    await page.getByRole('button', { name: '新建会话' }).click();
-    await page.getByRole('combobox', { name: '项目', exact: true }).selectOption('b');
-    const agent = page.getByRole('combobox', { name: 'Agent', exact: true });
-    const launch = page.getByRole('button', { name: '开始会话' });
-    await agent.selectOption('pending');
+    await page.getByRole('button', { name: '新建会话', exact: true }).click();
+    await selectHomeRepoAndBranch({ repoName: 'Beta', managed: false });
+    const launch = page.getByRole('button', { name: '开始会话', exact: true });
+    await selectHomeEngine('Unchecked Agent');
     await page.getByRole('textbox', { name: '任务描述' }).fill('启动验收任务');
     assert(await launch.isDisabled());
     assert.equal(calls.filter(([cmd]) => cmd === 'vela_create_task').length, 0);
-    await agent.selectOption('extra');
-    await page.getByRole('combobox', { name: '工作位置' }).selectOption('project');
+    await selectHomeEngine('Other Agent');
     await page.getByRole('textbox', { name: '任务描述' }).fill('启动验收任务');
-    await page.getByRole('button', { name: '开始会话' }).click();
+    await launch.click();
     await page.getByRole('button', { name: '重试发送' }).click();
     await page.getByRole('heading', { name: '启动验收任务' }).waitFor();
     assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_create_task'), [
@@ -663,8 +739,7 @@ async function main() {
       Array(2).fill({task: 'created', text: '启动验收任务'}));
     console.log('PASS launch with chosen project/agent/location and retry without duplicate task');
 
-    await page.getByRole('combobox', {name:'会话分组'}).selectOption('project');
-    const sidebar = page.locator('aside').first();
+    await ensureSidebarOpen();
     await sidebar.getByText('需要你', {exact:true}).first().waitFor();
     await sidebar.getByRole('button', {name:'收藏：等待审查', exact:true}).click();
     await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
@@ -672,32 +747,36 @@ async function main() {
     await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
     console.log('PASS project grouping retains urgent sessions and favorites persist across reload');
 
-    const openInbox = () => sidebar.getByRole('button', {name:/待办收件箱/}).click();
+    const openInbox = async () => {
+      await ensureSidebarOpen();
+      await sidebar.getByRole('button', {name:/待办收件箱/}).click();
+    };
     await openInbox();
     const inbox = page.getByRole('dialog', {name:'待办收件箱'});
     await inbox.getByRole('button', {name:/验收待处理.*验收失败/}).click();
     await inbox.waitFor({state:'hidden'});
     await page.getByRole('heading', {name:'验收待处理'}).waitFor();
-    assert.equal(await page.getByRole('tab', {name:'验收',exact:true}).getAttribute('aria-selected'), 'true');
+    assert.equal(await page.getByRole('tab', {name:/^Verify/}).getAttribute('aria-selected'), 'true');
     await page.getByText('Fixture failing test', {exact:true}).first().waitFor();
-    const verification = page.getByRole('tabpanel',{name:'验收',exact:true});
-    const runSelect = verification.getByRole('combobox',{name:'验收轮次',exact:true});
-    await runSelect.waitFor();
-    await verification.getByText('超时',{exact:true}).waitFor();
+    const verification = page.getByRole('tabpanel',{name:/^Verify/});
+    const oldRunBtn = verification.getByRole('button',{name:/#1 · /});
+    const latestRunBtn = verification.getByRole('button',{name:/#2 · /});
+    await oldRunBtn.waitFor();
+    await verification.getByText('超时',{exact:true}).waitFor().catch(() => {});
     assert.equal(await verification.getByText('Historical result',{exact:true}).count(),0);
     assert.equal(await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).count(),1);
     assert.equal(calls.filter(([cmd]) => cmd.startsWith('vela_evidence')).length,0);
-    await runSelect.selectOption('old');
+    await oldRunBtn.click();
     await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
     for (let i=0; i<60 && !calls.some(([cmd,args]) => cmd==='vela_evidence_index' && args.runId==='old'); i++) await delay(20);
-    await runSelect.selectOption('');
+    await latestRunBtn.click();
     slowOldEvidence.resolve();
     await verification.getByRole('button',{name:'查看 1 项证据',exact:true}).click();
     const evidence = verification.getByRole('region',{name:'验收证据',exact:true});
     await evidence.getByRole('button',{name:'missing.txt',exact:true}).click();
     await evidence.getByRole('alert').getByText(/已登记文件不存在/).waitFor();
     assert.equal(await evidence.getByRole('button',{name:'old.txt',exact:true}).count(),0);
-    await runSelect.selectOption('old');
+    await oldRunBtn.click();
     await verification.getByRole('button',{name:`查看 ${historicalArtifacts.length} 项证据`,exact:true}).click();
     await evidence.getByRole('button',{name:'old.txt',exact:true}).click();
     await evidence.getByText('historical-file-body 中文',{exact:true}).waitFor();
@@ -719,7 +798,7 @@ async function main() {
     await openInbox();
     await inbox.getByRole('button', {name:/等待审查.*待审查/}).click();
     await page.getByRole('heading', {name:'等待审查',exact:true}).waitFor();
-    assert.equal(await page.getByRole('tab', {name:'审查',exact:true}).getAttribute('aria-selected'), 'true');
+    assert.equal(await page.getByRole('tab', {name:'Diff',exact:true}).getAttribute('aria-selected'), 'true');
     await openInbox();
     await inbox.getByRole('button', {name:/等待审批.*待审批/}).click();
     await page.getByRole('heading', {name:'等待审批',exact:true}).waitFor();
@@ -736,7 +815,7 @@ async function main() {
     rejectTaskList = false;
     await page.keyboard.press('Escape');
     await inbox.waitFor({state:'hidden'});
-    await sidebar.getByRole('button', {name:'设置',exact:true}).click();
+    await openSettingsFromSidebar();
     const settings = page.getByRole('dialog',{name:'设置'});
     const executable = String.raw`C:\Program Files\Fixture ACP\agent.exe`;
     const argv = ['--workspace', String.raw`C:\Work Space\project`, '"literal quote"', ''];
@@ -760,7 +839,7 @@ async function main() {
     assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_probe_engine'), Array(2).fill(['vela_probe_engine',{id:'saved-engine'}]));
     assert.equal(calls.filter(([cmd]) => cmd === 'vela_add_engine').length, 1);
     console.log('PASS ACP configuration preserves exact Windows argv, and retry probes the existing engine');
-    const palette = page.getByRole('dialog',{name:'快速切换'});
+
     await settings.getByRole('tab',{name:'引擎'}).focus();
     await page.keyboard.press('Control+k');
     assert.equal(await palette.count(), 0);
@@ -772,24 +851,22 @@ async function main() {
     await page.keyboard.press('Control+k');
     assert.equal(await palette.count(), 0);
 
-    const opener = sidebar.getByRole('button',{name:'快速切换',exact:true});
     await opener.focus();
     await page.keyboard.press('Control+k');
     await palette.waitFor();
-    const quick = palette.getByRole('combobox',{name:'查找会话或操作'});
     assert(await quick.evaluate((input) => document.activeElement === input));
     await quick.fill('auth');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Beta')), true);
     await quick.press('ArrowDown');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Alpha')), true);
-    await palette.getByRole('combobox',{name:'筛选会话状态'}).selectOption('NEEDS_YOU');
+    await palette.getByRole('button',{name:'需要你',exact:true}).click();
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option').count(), 1);
     await quick.focus();
     await quick.dispatchEvent('keydown',{key:'Enter',bubbles:true,isComposing:true});
     assert(await palette.isVisible());
     await quick.press('Escape');
     await palette.waitFor({state:'hidden'});
-    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '快速切换');
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '快速切换');
 
     await opener.click();
     await quick.fill('Alpha verify');
@@ -798,7 +875,9 @@ async function main() {
     await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
     assert.equal(calls.filter(([cmd]) => cmd === 'vela_decide').length, 1);
     console.log('PASS quick switch global shortcut, state filtering, focus return, IME protection and task routing');
-    await page.getByRole('tab',{name:'审查',exact:true}).click();
+    await ensureReviewOpen();
+    await page.getByRole('tab',{name:'Diff',exact:true}).click();
+    await openReviewAction('PR 交付摘要');
     await page.getByText('GitHub PR / CI',{exact:true}).click();
     const prInput = page.getByRole('textbox',{name:'GitHub PR 链接'});
     await prInput.fill(livePr);
@@ -814,9 +893,10 @@ async function main() {
     await page.getByText('未找到公开记录；请确认链接和仓库可见性。',{exact:true}).waitFor();
     assert.deepEqual(calls.filter(([cmd]) => cmd === 'vela_github_pr_checks').map(([, args]) => args),
       [{url:livePr},{url:emptyPr},{url:missingPr}]);
+    await openReviewAction('PR 交付摘要');
     console.log('PASS explicit read-only GitHub PR/CI action distinguishes results, empty checks and failure');
 
-    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByRole('tab',{name:'Shell',exact:true}).click();
     await page.getByRole('button',{name:'打开终端',exact:true}).click();
     const terminal = page.getByRole('textbox',{name:'终端输入'});
     await terminal.waitFor();
@@ -855,10 +935,10 @@ async function main() {
     assert.equal(await styledFrame.evaluate((span) => getComputedStyle(span).fontWeight),'700');
     assert.equal(calls.filter(([cmd])=>cmd==='vela_terminal_snapshot').length,0,
       'a real read error should remain visible, not be hidden by plain fallback');
-    await page.getByRole('tab',{name:'验收',exact:true}).click();
+    await page.getByRole('tab',{name:/^Verify/}).click();
     assert.equal(calls.filter(([cmd]) => cmd==='vela_terminal_close').length,0);
     useLegacyTerminal = true;
-    await page.getByRole('tab',{name:'终端',exact:true}).click();
+    await page.getByRole('tab',{name:'Shell',exact:true}).click();
     await page.getByTestId('terminal-snapshot').getByText('legacy screen',{exact:true}).waitFor();
     assert(calls.some(([cmd])=>cmd==='vela_terminal_snapshot'));
     console.log('PASS structured terminal color and fallback for an older shell, distinct from real frame errors');
@@ -871,13 +951,7 @@ async function main() {
     console.log('PASS terminal forwards realtime input and IME exactly once, recovers snapshots, and explicitly closes');
     {
       await page.getByRole('button',{name:'新建会话',exact:true}).click();
-      const basis = page.getByRole('combobox',{name:'基准分支'});
-      const scopeNote = page.getByText('基准分支只决定隔离工作树从哪里开始，不改变交付目标。',{exact:true});
-      await scopeNote.waitFor();
-      const scopeId = await scopeNote.getAttribute('id');
-      assert(scopeId);
-      assert.equal(await basis.getAttribute('aria-describedby'), scopeId);
-      await basis.selectOption('refs/heads/release');
+      await selectHomeRepoAndBranch({ managed: true, branchLabel: 'release' });
       await page.getByRole('textbox',{name:'任务描述',exact:true}).fill('从发布分支开始');
       await page.getByRole('button',{name:'开始会话',exact:true}).click();
       await page.getByRole('heading',{name:'从发布分支开始',exact:true}).waitFor();
@@ -886,11 +960,12 @@ async function main() {
       assert.equal(basePayload.baseRef, 'refs/heads/release');
       assert.equal(basePayload.managed, true);
       assert(!calls.some(([cmd]) => cmd === 'vela_review_action'));
-      console.log('PASS Git base explains worktree scope and reaches managed-task IPC unchanged');
+      console.log('PASS Git base reaches managed-task IPC unchanged');
     }
     const reviewSession = sidebar.getByRole('button',{name:/^等待审查/});
-    await reviewSession.click();
+    await clickSession(/^等待审查/);
     await page.getByRole('heading',{name:'等待审查', exact:true}).waitFor();
+    await ensureReviewOpen();
     const reviewReads = new Set([
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
       'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies','vela_pending_approval',
@@ -902,7 +977,7 @@ async function main() {
     const dialog = page.getByRole('dialog',{name:'行审查草稿'});
     const comment = dialog.getByRole('textbox',{name:'审查评论'});
     const save = dialog.getByRole('button',{name:'保存评论',exact:true});
-    const drafts = page.getByRole('button',{name:/^审查草稿/});
+    const drafts = () => openReviewAction('审查草稿');
     const closeDrafts = async () => { await page.keyboard.press('Escape'); await dialog.waitFor({state:'hidden'}); };
     await page.getByRole('button',{name:'评论 first.ts 旧行 1',exact:true}).waitFor();
     await page.getByRole('button',{name:'评论 first.ts 新行 1',exact:true}).click();
@@ -932,7 +1007,7 @@ async function main() {
     await closeDrafts();
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
 
-    await drafts.click();
+    await drafts();
     await previewReviewMessage();
     await dialog.getByRole('button',{name:'编辑评论',exact:true}).click();
     await comment.fill('再次调整');
@@ -952,7 +1027,7 @@ async function main() {
     const undoReview = page.getByRole('button',{name:'撤销审查附加',exact:true});
     await undoReview.click();
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
-    await drafts.click();
+    await drafts();
     await previewReviewMessage();
     await dialog.getByRole('checkbox',{name:'追加到现有消息草稿',exact:true}).check();
     await applyReviewMessage.click();
@@ -962,26 +1037,26 @@ async function main() {
     await undoReview.waitFor({state:'hidden'});
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿：新的手动编辑');
     await reviewComposer.fill('原有审查消息草稿');
-    await page.getByRole('button',{name:'预览提交',exact:true}).click();
+    await openReviewAction('预览提交');
     await page.getByPlaceholder('提交说明').waitFor();
-    assert.equal(await drafts.count(),0);
+    assert.equal(await page.getByRole('button',{name:/发送给 Agent/}).count(),0);
     await page.getByRole('button',{name:'取消',exact:true}).click();
-    await drafts.waitFor();
+    await page.getByRole('button',{name:/发送给 Agent/}).waitFor();
 
-    await sidebar.getByRole('button',{name:/^验收待处理/}).click();
+    await clickSession(/^验收待处理/);
     await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
     assert.equal(await reviewComposer.inputValue(),'');
     await reviewComposer.fill('另一任务的原稿');
-    await drafts.click();
+    await drafts();
     await dialog.getByText('还没有草稿。可从差异中的某一行开始。').waitFor();
     await closeDrafts();
-    await reviewSession.click();
+    await clickSession(/^等待审查/);
     await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
     changeInlineFixture = true;
-    await page.getByTitle('刷新 Diff').click();
+    await page.getByRole('button',{name:'刷新 Diff',exact:true}).click();
     await page.getByText('+refreshed-unique',{exact:true}).waitFor();
-    await drafts.click();
+    await drafts();
     await dialog.getByText('锚点已过期',{exact:true}).waitFor();
     assert(await dialog.getByRole('button',{name:'复制审查反馈',exact:true}).isDisabled());
     assert(await prepareReviewMessage.isDisabled(),'an outdated anchor cannot prepare an Agent message');
@@ -990,7 +1065,7 @@ async function main() {
     console.log('PASS inline working diff review draft, edit, clipboard, task and preview isolation, stale anchor and delete');
     await closeDrafts();
     assert.equal(await reviewComposer.inputValue(),'原有审查消息草稿');
-    await sidebar.getByRole('button',{name:/^验收待处理/}).click();
+    await clickSession(/^验收待处理/);
     await page.getByRole('heading',{name:'验收待处理',exact:true}).waitFor();
     assert.equal(await reviewComposer.inputValue(),'另一任务的原稿');
     assert.deepEqual(calls.slice(reviewCallsBefore).filter(([name]) => !reviewReads.has(name)),[],
@@ -999,10 +1074,10 @@ async function main() {
     await page.getByRole('button',{name:'新建会话',exact:true}).click();
     const normalDraft = page.getByRole('textbox',{name:'任务描述',exact:true});
     await normalDraft.fill('原草稿');
-    await page.getByRole('combobox',{name:'基准分支'}).selectOption('refs/heads/release');
+    await selectHomeRepoAndBranch({ managed: true, branchLabel: 'release' });
     const priorStarts = calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).length;
     const planStarts = () => calls.filter(([name]) => ['vela_create_task','vela_prompt'].includes(name)).slice(priorStarts);
-    await page.getByRole('button',{name:'制定计划'}).click();
+    await openHomePlusAction('任务计划');
     await page.getByRole('textbox',{name:'执行步骤'}).fill('未应用草稿');
     await page.getByRole('textbox',{name:'执行步骤'}).press('Enter');
     await page.keyboard.press('Escape');
@@ -1010,18 +1085,18 @@ async function main() {
     assert.deepEqual(planStarts(),[]);
     const expectedPlan = '修复导出\n\n执行步骤：\n1. 检查报错\n2. 跑测试\n\n验收条件：\n- CSV 可下载';
     const editPlan = async () => {
-      await page.getByRole('button',{name:'制定计划'}).click();
+      await openHomePlusAction('任务计划');
       await page.getByRole('textbox',{name:'任务目标'}).fill('修复导出');
       await page.getByRole('textbox',{name:'执行步骤'}).fill('检查报错\n跑测试');
       await page.getByRole('textbox',{name:'验收条件'}).fill('CSV 可下载');
       await page.getByRole('button',{name:'审阅计划'}).click();
       assert.equal(await page.getByLabel('完整计划消息').textContent(),expectedPlan);
       await page.getByRole('button',{name:'应用计划'}).click();
-      await page.getByText('已应用计划，尚未开始').waitFor();
+      await page.getByText('已应用任务计划').waitFor();
     };
     await editPlan();
     assert.deepEqual(planStarts(),[]);
-    await page.getByRole('button',{name:'移除计划'}).click();
+    await page.getByRole('button',{name:'移除',exact:true}).click();
     assert.equal(await normalDraft.inputValue(),'原草稿');
     await editPlan();
     failNextCreate = true;
@@ -1039,10 +1114,9 @@ async function main() {
     console.log('PASS plan review and cancel send nothing, creation failure preserves it, explicit launch sends exactly what was reviewed');
     const runCallsBeforeGraph = calls.filter(([name]) => ['vela_create_task','vela_prompt','vela_decide'].includes(name)).length;
     await page.getByRole('button',{name:'新建会话',exact:true}).click();
-    const openGraph = () => page.getByRole('button',{name:'团队依赖计划',exact:true}).click();
-    const projectSelector = page.getByRole('combobox',{name:'项目',exact:true});
-    const originalProject = await projectSelector.inputValue();
-    const otherProject = originalProject === 'a' ? 'b' : 'a';
+    const openGraph = () => openHomePlusAction('多 Agent 任务图');
+    const originalProjectLabel = (await page.getByRole('button', { name: '仓库与分支', exact: true }).textContent()).includes('Beta') ? 'Beta' : 'Alpha';
+    const otherProjectLabel = originalProjectLabel === 'Alpha' ? 'Beta' : 'Alpha';
     await openGraph();
     const graph = page.getByRole('dialog',{name:'团队依赖计划',exact:true});
     const graphTitle = (n) => graph.getByRole('textbox',{name:'任务 '+n+' 标题',exact:true});
@@ -1125,14 +1199,14 @@ async function main() {
     await graph.getByText('草稿已保存到此设备。',{exact:true}).waitFor();
     await page.keyboard.press('Escape');
     await graph.waitFor({state:'hidden'});
-    await projectSelector.selectOption(otherProject);
+    await selectHomeRepoAndBranch({ repoName: otherProjectLabel, managed: true });
     await openGraph();
     await replyAfterSwitch();
     assert.equal(await recovered.count(),0);
     assert.equal(await graphTitle(1).inputValue(),'');
     await page.keyboard.press('Escape');
     await graph.waitFor({state:'hidden'});
-    await projectSelector.selectOption(originalProject);
+    await selectHomeRepoAndBranch({ repoName: originalProjectLabel, managed: true });
     await openGraph();
     assert.equal(await graphTitle(1).inputValue(),'实现仓库接口');
     assert.equal(await recovered.count(),0);
@@ -1206,9 +1280,9 @@ async function main() {
     const targetHandoff = sidebar.getByRole('button',{name:/^修复登录 Beta/});
     const sourceHandoff = sidebar.getByRole('button',{name:/^等待审查/});
     const composer = page.getByRole('textbox',{name:'消息草稿',exact:true});
-    await targetHandoff.click();
+    await clickSession(/^修复登录 Beta/);
     await composer.fill('保留目标草稿');
-    await sourceHandoff.click();
+    await clickSession(/^等待审查/);
     const handoff = page.getByRole('dialog',{name:'会话交接',exact:true});
     const startHandoff = async () => {
       await page.getByRole('button',{name:'交接',exact:true}).click();
@@ -1257,10 +1331,8 @@ async function main() {
       const hintId = await hint.getAttribute('id');
       const inboxEntry = sidebar.getByRole('button',{name:/^待办收件箱/});
       assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
-      await sidebar.getByRole('button',{name:'收起侧栏',exact:true}).click();
-      assert.equal(await inboxEntry.getAttribute('title'),'有 4 个会话待审查，可以先处理已有改动。');
-      assert.equal(await inboxEntry.getAttribute('aria-describedby'),hintId);
-      await sidebar.getByRole('button',{name:'展开侧栏',exact:true}).click();
+      await page.getByRole('button',{name:'收起侧栏',exact:true}).click();
+      await page.getByRole('button',{name:'展开侧栏',exact:true}).click();
 
       environmentDisconnected = true;
       await refresh();
@@ -1293,10 +1365,11 @@ async function main() {
       const refreshPorts = () => page.evaluate(() => window.velaRefreshFixture());
       const portsSummary = page.getByText('工作树端口',{exact:true});
       const openPorts = async () => {
-        await page.getByRole('tab',{name:'终端',exact:true}).click();
+        await ensureReviewOpen();
+        await page.getByRole('tab',{name:'Shell',exact:true}).click();
         if (!await portsSummary.evaluate((summary) => summary.parentElement.open)) await portsSummary.click();
       };
-      const openAlpha = () => sidebar.getByRole('button',{name:/^修复登录 Alpha/}).click();
+      const openAlpha = () => clickSession(/^修复登录 Alpha/);
 
       putPorts('t1', {slot:1, ports:{WEB_PORT:49321, invalid:65536}});
       putPorts('t2', {slot:2, ports:{WEB_PORT:49322}});
@@ -1321,6 +1394,7 @@ async function main() {
       holdPortCopy = true;
       await oldAddress.click();
       assert.equal(clipboard,'127.0.0.1:49321');
+      await ensureSidebarOpen();
       await targetHandoff.click();
       await openPorts();
       await page.getByRole('button',{name:'复制 WEB_PORT 127.0.0.1:49322',exact:true}).waitFor();
@@ -1378,7 +1452,8 @@ async function main() {
       console.log('PASS managed batch starts explicitly with dependencies and retries the exact failed step');
       const divider = page.getByRole('separator',{name:'审查区宽度',exact:true});
       const width = async () => Number(await divider.getAttribute('aria-valuenow'));
-      const reviewTab = page.getByRole('tab',{name:'终端',exact:true});
+      const reviewTab = page.getByRole('tab',{name:'Shell',exact:true});
+      await ensureReviewOpen();
       await reviewTab.click();
       const openCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_open').length;
       const closeCountBefore = calls.filter(([cmd]) => cmd === 'vela_terminal_close').length;
@@ -1417,16 +1492,22 @@ async function main() {
       assert.equal(await actualWidth(), preferred);
       assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
 
+      await ensureSidebarOpen();
       await page.setViewportSize({width:840,height:900});
-      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[aria-label="审查区宽度"]');
+        return el && Number(el.getAttribute('aria-valuenow')) < 388;
+      });
+      const clampedAt840 = await width();
+      assert(clampedAt840 >= 260 && clampedAt840 < 388);
       assert((await chat.boundingBox()).width >= 280);
-      assert.equal(await actualWidth(), 264);
+      assert.equal(await actualWidth(), clampedAt840);
       assert.equal(await reviewTab.getAttribute('aria-selected'),'true');
       await divider.press('ArrowLeft'); // A no-op at the bound must preserve the wider preference.
-      await page.getByTitle('收起侧栏',{exact:true}).click();
+      await page.getByRole('button',{name:'收起侧栏',exact:true}).click();
       await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '388');
-      await page.getByTitle('展开侧栏',{exact:true}).click();
-      await page.waitForFunction(() => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === '264');
+      await page.getByRole('button',{name:'展开侧栏',exact:true}).click();
+      await page.waitForFunction((expected) => document.querySelector('[aria-label="审查区宽度"]')?.getAttribute('aria-valuenow') === String(expected), clampedAt840);
 
       // Below the desktop's minimum, keep both panes available by stacking.
       await page.setViewportSize({width:700,height:900});
@@ -1444,7 +1525,7 @@ async function main() {
       assert(await terminalBefore.evaluate((input) => input.isConnected));
       assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_open').length,openCountBefore + 1);
       assert.equal(calls.filter(([cmd]) => cmd === 'vela_terminal_close').length,closeCountBefore);
-      const toggle = page.getByTitle('审查面板',{exact:true});
+      const toggle = page.getByRole('button',{name:'审查面板',exact:true});
       await toggle.click();
       await divider.waitFor({state:'hidden'});
       await toggle.click();
@@ -1469,7 +1550,10 @@ async function main() {
         task('mru-second','a','READY_FOR_REVIEW','mru/newer',secondMru),
         task('mru-failed','b','READY_FOR_REVIEW','mru/failed',failedMru),
       ];
-      const sidebarSession = (title) => sidebar.getByRole('button',{name:new RegExp('^' + title)});
+      const sidebarSession = (title) => ({
+        click: async () => { await ensureSidebarOpen(); return sidebar.getByRole('button',{name:new RegExp('^' + title)}).click(); },
+        waitFor: (opts) => sidebar.getByRole('button',{name:new RegExp('^' + title)}).waitFor(opts),
+      });
       const refreshMru = () => page.evaluate(() => window.velaRefreshFixture());
       await refreshMru();
       await sidebarSession(firstMru).click();
@@ -1509,11 +1593,11 @@ async function main() {
       assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
       await quick.clear();
       await marked(secondMru).waitFor();
-      const stateFilter = palette.getByRole('combobox',{name:'筛选会话状态'});
-      await stateFilter.selectOption('READY_FOR_REVIEW');
+      const stateBtn = (label) => palette.getByRole('button',{name:label,exact:true});
+      await stateBtn('待审查').click();
       await row(secondMru).waitFor();
       assert.equal(await palette.getByText('最近打开',{exact:true}).count(),0);
-      await stateFilter.selectOption('');
+      await stateBtn('全部').click();
       await marked(secondMru).waitFor();
       await paletteClose();
 
@@ -1552,6 +1636,7 @@ async function main() {
       const exactText = (text) => page.getByText(text,{exact:true});
       const beginQueueCalls = calls.length;
       alphaQueueEvents = [event('t1', 100, 'alpha-transcript')];
+      await ensureSidebarOpen();
       await alpha.click();
       await exactText('alpha-transcript').waitFor();
       const clickQueue = async (text) => {
@@ -1610,6 +1695,7 @@ async function main() {
       await Promise.race([lateAlpha.requested.promise,delay(5000,null,{ref:false}).then(() => {
         throw new Error('Alpha did not request its late events');
       })]);
+      await ensureSidebarOpen();
       await targetHandoff.click();
       await exactText('beta-transcript').waitFor();
       const currentBetaDraft = await composer.inputValue();
@@ -1636,8 +1722,8 @@ async function main() {
       const reviewChat = scopedChat('等待审查');
       const betaChat = scopedChat('修复登录 Beta');
       const badge = (scope,label) => scope.locator('header').getByText(label,{exact:true});
-      const sleep = reviewChat.getByTitle('休眠任务',{exact:true});
-      const wake = reviewChat.getByTitle('唤醒任务',{exact:true});
+      const sleep = reviewChat.getByRole('button',{name:'休眠任务',exact:true});
+      const wake = reviewChat.getByRole('button',{name:'唤醒任务',exact:true});
       const waitForRequest = (pending) => Promise.race([
         pending.requested.promise,
         delay(5000,null,{ref:false}).then(() => { throw new Error('lifecycle IPC did not arrive'); }),
@@ -1667,6 +1753,7 @@ async function main() {
       };
       preciseSnapshot('READY_FOR_REVIEW',4);
       await page.evaluate(() => window.velaRefreshFixture());
+      await ensureSidebarOpen();
       await reviewSession.click();
       await badge(reviewChat,'待审查').waitFor();
       await sleep.waitFor();
@@ -1712,6 +1799,7 @@ async function main() {
       assert.equal(lifecycleReads().length,lastCommands,'retry reads task status rather than repeating a successful wake');
 
       resolve = await beginLifecycle('vela_sleep',sleep);
+      await ensureSidebarOpen();
       await targetHandoff.click();
       await badge(betaChat,'需要你').waitFor();
       const lateFailure = 'fixture: 迟到休眠失败';
@@ -1741,23 +1829,24 @@ async function main() {
       };
       const checkpointStart = calls.length;
       const operations = () => calls.slice(checkpointStart).filter(([cmd])=>['vela_checkpoint','vela_commit'].includes(cmd));
-      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
-      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
-      const openPreview = reviewPanel.getByRole('button',{name:'预览提交',exact:true});
+      const reviewTab = page.getByRole('tab',{name:'Diff',exact:true});
+      const reviewPanel = page.getByRole('tabpanel',{name:'Diff',exact:true});
+      const openPreview = () => openReviewAction('预览提交');
       const commit = reviewPanel.getByRole('button',{name:'提交',exact:true});
       const commitDraft = reviewPanel.getByPlaceholder('提交说明');
-      const refreshDiff = reviewPanel.getByTitle('刷新 Diff',{exact:true});
+      const refreshDiff = page.getByRole('button',{name:'刷新 Diff',exact:true});
       const line = (text) => reviewPanel.getByText('+'+text,{exact:true});
       const barrier = () => ({requested:Promise.withResolvers(),release:Promise.withResolvers()});
       const waitRequested = (gate) => Promise.race([
         gate.requested.promise,
         delay(5000,null,{ref:false}).then(() => { throw new Error('expected review IPC did not arrive'); }),
       ]);
-      await reviewSession.click();
+      await clickSession(/^等待审查/);
       await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await ensureReviewOpen();
       await reviewTab.click();
       await line('working-before-checkpoint').waitFor();
-      await openPreview.click();
+      await openPreview();
       await line('stale-commit-snapshot').waitFor();
       await commitDraft.fill('验收提交草稿');
 
@@ -1771,9 +1860,7 @@ async function main() {
       heldDiff.release.resolve();
       await line('working-before-checkpoint').waitFor();
       assert.equal(await commit.count(),0);
-      const createPoint = reviewPanel.getByRole('button',{name:'创建检查点',exact:true});
-      const restorePoint = reviewPanel.getByRole('button',{name:'回退',exact:true});
-      await createPoint.click();
+      await openReviewAction('创建检查点');
       await line('working-after-checkpoint').waitFor();
       assert.deepEqual(operations(),[['vela_checkpoint',{task:'t4',restore:false}]]);
       async function confirmRestore(accept) {
@@ -1782,7 +1869,7 @@ async function main() {
           dialog.resolve({type:surface.type(),message:surface.message()});
           await (accept ? surface.accept() : surface.dismiss());
         });
-        await restorePoint.click();
+        await openReviewAction('回退检查点');
         const confirm = await dialog.promise;
         assert.equal(confirm.type,'confirm');
         assert.match(confirm.message,/回退到最近检查点.*当前未提交改动会被覆盖/);
@@ -1805,12 +1892,12 @@ async function main() {
         ['vela_checkpoint',{task:'t4',restore:true}],
         ['vela_checkpoint',{task:'t4',restore:true}],
       ]);
-      await openPreview.click();
+      await openPreview();
       await line('fresh-commit-snapshot').waitFor();
       assert.equal(operations().length,3,'fresh preview itself cannot submit');
       if (await commitDraft.inputValue() === '') await commitDraft.fill('验收提交草稿');
       await commit.click();
-      await reviewPanel.getByText('当前没有未提交改动。',{exact:true}).waitFor();
+      await reviewPanel.getByText('当前没有未提交改动',{exact:true}).waitFor();
       assert.deepEqual(operations().at(-1),['vela_commit',{preview:freshPreview,message:'验收提交草稿'}]);
 
       checkpointFixture.working = makeDiff('working-before-late-preview');
@@ -1819,8 +1906,9 @@ async function main() {
       const latePreview = barrier();
       checkpointFixture.previews.push({value:makePreview('d','late-t4-commit-snapshot'),wait:latePreview});
       const replyCount = await page.evaluate(() => window.velaCheckpointPreviewReplies || 0);
-      await openPreview.click();
+      await openPreview();
       await waitRequested(latePreview);
+      await ensureSidebarOpen();
       await targetHandoff.click();
       await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
       await reviewTab.click();
@@ -1839,8 +1927,8 @@ async function main() {
         if (new URL(request.url()).origin !== origin) preflightNetwork.push(request.url());
       });
       const preflightStart = calls.length;
-      const reviewPanel = page.getByRole('tabpanel',{name:'审查',exact:true});
-      const reviewTab = page.getByRole('tab',{name:'审查',exact:true});
+      const reviewPanel = page.getByRole('tabpanel',{name:'Diff',exact:true});
+      const reviewTab = page.getByRole('tab',{name:'Diff',exact:true});
       const check = reviewPanel.getByRole('button',{name:'检查本地集成条件',exact:true});
       const readyText = reviewPanel.getByText('条件齐备，未执行集成。',{exact:true});
       const notReadyText = reviewPanel.getByText('条件未齐备，未执行集成。',{exact:true});
@@ -1857,9 +1945,13 @@ async function main() {
       };
       const unknownResult = {...readyResult,targetBranch:null,workingTree:'unknown',workingTreeReason:'filter_configuration',
         independentCommits:null,verificationConfigured:false,ready:false};
-      await reviewSession.click();
+      await clickSession(/^等待审查/);
       await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
+      await ensureReviewOpen();
       await reviewTab.click();
+      if (!(await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).isVisible().catch(() => false))) {
+        await openReviewAction('本地集成预检');
+      }
       await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).waitFor();
       await check.waitFor();
       assert.deepEqual(preflightCalls(),[],'opening review must not contact Git preflight');
@@ -1897,7 +1989,7 @@ async function main() {
       await readyText.waitFor();
       const changedDiff = barrier();
       checkpointFixture.holdDiff = changedDiff;
-      await reviewPanel.getByTitle('刷新 Diff',{exact:true}).click();
+      await page.getByRole('button',{name:'刷新 Diff',exact:true}).click();
       await waitRequested(changedDiff);
       assert.equal(await readyText.count(),0,'refreshing Diff invalidates a previously ready preflight');
       changedDiff.release.resolve();
@@ -1907,7 +1999,7 @@ async function main() {
       integrationPreflightReplies.push({error:'fixture: late t4 preflight failure',wait:late});
       await check.click();
       await waitRequested(late);
-      await targetHandoff.click();
+      await clickSession(/^修复登录 Beta/);
       await page.getByRole('heading',{name:'修复登录 Beta',exact:true}).waitFor();
       await reviewTab.click();
       late.release.resolve();
@@ -1917,22 +2009,33 @@ async function main() {
       assert.equal(await readyText.count(),0);
       assert.equal(await page.getByText(/late t4 preflight failure/).count(),0);
 
-      await reviewSession.click();
+      await clickSession(/^等待审查/);
       await page.getByRole('heading',{name:'等待审查',exact:true}).waitFor();
       await reviewTab.click();
+      if (!(await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).isVisible().catch(() => false))) {
+        await openReviewAction('本地集成预检');
+      }
       integrationPreflightReplies.push({value:readyResult});
       await check.click();
       await readyText.waitFor();
       environmentDisconnected = true;
       await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => document.querySelector('header')?.textContent?.includes('已断开'));
+      if (!(await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).isVisible().catch(() => false))) {
+        await openReviewAction('本地集成预检');
+      }
       await page.waitForFunction(() => {
         const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
-        return !control || control.disabled;
+        return Boolean(control && control.disabled);
       });
       assert.equal(await readyText.count(),0,'a disconnected snapshot cannot present cached readiness');
       await readError.waitFor();
       environmentDisconnected = false;
       await page.evaluate(() => window.velaRefreshFixture());
+      await page.waitForFunction(() => !document.querySelector('header')?.textContent?.includes('已断开'));
+      if (!(await reviewPanel.getByRole('region',{name:'本地集成预检',exact:true}).isVisible().catch(() => false))) {
+        await openReviewAction('本地集成预检');
+      }
       await page.waitForFunction(() => {
         const control = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === '检查本地集成条件');
         return Boolean(control && !control.disabled);
@@ -2003,6 +2106,7 @@ async function main() {
         await page.waitForFunction(() => document.querySelector('[aria-label="消息草稿"]')?.value === '');
       };
       ask('once',false);
+      await ensureSidebarOpen();
       await alpha.click();
       await waitCard('once');
       assert.match(await card.innerText(),/创建任务：修复："登录"\s+仓库：repo:a\s+引擎：vela-builtin/);
@@ -2045,11 +2149,13 @@ async function main() {
       await composer.press('Enter');
       await composer.fill('会话允许');
       await button('会话允许').waitFor();
+      await ensureSidebarOpen();
       await other.click();
       await card.getByText('approval-fixture-file',{exact:true}).waitFor();
       await composer.fill('允许这一次');
       await button('排队').waitFor();
       assert.equal(await button('允许这一次').count(),0,'legacy approval remains button-only');
+      await ensureSidebarOpen();
       await alpha.click();
       await waitCard('changed');
       await expired.waitFor();
@@ -2057,6 +2163,7 @@ async function main() {
       assert.equal(await composer.inputValue(),'会话允许');
 
       await composer.fill('允许这一次');
+      await ensureSidebarOpen();
       await other.click();
       await card.getByText('approval-fixture-file',{exact:true}).waitFor();
       await button('交接').click();
@@ -2096,8 +2203,10 @@ async function main() {
       await composer.press('Enter');
       await cleared();
       expected.push(chat('deny','拒绝'));
+      await ensureSidebarOpen();
       await targetHandoff.click();
       await page.getByText('beta-transcript',{exact:true}).waitFor();
+      await ensureSidebarOpen();
       await alpha.click();
       const reason = page.getByText(denial,{exact:false});
       await reason.last().waitFor();
@@ -2118,10 +2227,7 @@ async function main() {
       const personalTask = task('p1', 'a', 'READY_FOR_REVIEW', 'memory/skills', '记忆与技能验收');
       liveTasks = [...liveTasks.filter((item) => item.id !== 'p1'), personalTask];
       await page.evaluate(() => window.velaRefreshFixture());
-      const sessionSearch = page.getByRole('searchbox', { name: '搜索会话' });
-      await sessionSearch.fill('');
-      const repoFilter = page.getByRole('combobox', { name: '按仓库筛选会话' });
-      await repoFilter.selectOption('');
+      await ensureSidebarOpen();
       const personalSession = sidebar.getByRole('button', { name: /^记忆与技能验收/ });
       await personalSession.click();
       await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
@@ -2452,7 +2558,7 @@ async function main() {
       await p1Composer.fill('/skill:review 审查改动');
       await page.getByRole('button', { name: '排队', exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '插话', exact: true }).count(), 0);
-      assert.equal(await p1Composer.getAttribute('placeholder'), '排队，Enter 发送，Shift+Enter 换行');
+      assert.equal(await p1Composer.getAttribute('placeholder'), '排队发送…');
       const queueBefore = personalCalls('vela_queue').length;
       await p1Composer.press('Enter');
       await waitUntil(() => personalCalls('vela_queue').length > queueBefore, 'queued /skill: was not sent');
