@@ -9,14 +9,46 @@ on:
 permissions:
   contents: read
 
+# Serialize runs for the same ref so two runs of one tag cannot race to
+# create/upload the same release; different tags still run in parallel.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # workflow_dispatch has no version input: the ref itself is the
+      # version label. Dispatching from a branch (e.g. main) can never
+      # match the Cargo version, so fail in seconds instead of after
+      # the toolchain setup. To release manually, pick the tag ref in
+      # the "Run workflow" ref selector.
+      - name: Require a version tag ref
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "Release must run from a tag ref, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'. For workflow_dispatch, select the version tag (not a branch) in the Run workflow ref selector." >&2
+            exit 1
+          fi
+          case "$GITHUB_REF_NAME" in
+            v*) ;;
+            *) echo "Release tag '$GITHUB_REF_NAME' must start with 'v' (e.g. v0.1.1011)." >&2; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The publish step reads docs/release/v<label>.md, i.e. this same
+      # file. Check it before any build so a missing notes file fails
+      # here instead of after the full Windows build.
+      - name: Verify release notes exist
+        run: |
+          set -euo pipefail
+          test -s "docs/release/${GITHUB_REF_NAME}.md" || {
+            echo "Release notes missing or empty: docs/release/${GITHUB_REF_NAME}.md" >&2
+            exit 1
+          }
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify Cargo, Tauri and web versions agree
         run: cargo run --quiet --locked -p xtask -- check-versions
@@ -164,8 +196,49 @@ jobs:
           case "$label" in
             *-*) prerelease="--prerelease" ;;
           esac
-          gh release create "$GITHUB_REF_NAME" \
-            "$folder.zip" "$folder.zip.sha256" \
-            --title "Vela $label" \
-            --notes-file "docs/release/v${label}.md" \
-            $prerelease
+          # Idempotent publish: a rerun after a partial upload must
+          # complete the existing release instead of failing on
+          # "release already exists" and leaving it incomplete.
+          # Existing assets are never overwritten (no --clobber); only
+          # the missing zip/sha256 are uploaded. The preflight job
+          # deliberately holds no token (see the publish-only write
+          # boundary above), so it cannot check for an existing
+          # release early; this step is the fallback that makes a
+          # rerun safe.
+          view_err="$(mktemp)"
+          if release_info="$(gh release view "$GITHUB_REF_NAME" --json assets,isPrerelease --jq '(.isPrerelease | tostring), (.assets[].name)' 2>"$view_err")"; then
+            is_prerelease="$(printf '%s\n' "$release_info" | head -n 1)"
+            existing_assets="$(printf '%s\n' "$release_info" | tail -n +2)"
+            missing=()
+            for asset in "$folder.zip" "$folder.zip.sha256"; do
+              if ! printf '%s\n' "$existing_assets" | grep -Fxq "$(basename "$asset")"; then
+                missing+=("$asset")
+              fi
+            done
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "Release $GITHUB_REF_NAME already has both assets; nothing to upload."
+            else
+              echo "Release $GITHUB_REF_NAME exists; uploading missing assets: ${missing[*]}"
+              gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
+            fi
+            if [ -n "$prerelease" ] && [ "$is_prerelease" != "true" ]; then
+              gh release edit "$GITHUB_REF_NAME" --prerelease
+            fi
+            if [ -z "$prerelease" ] && [ "$is_prerelease" = "true" ]; then
+              # gh release edit has no documented flag to clear the
+              # prerelease mark; warn instead of failing the publish.
+              echo "::warning::Release $GITHUB_REF_NAME is marked prerelease but label '$label' is an exact version; clear the prerelease mark manually."
+            fi
+          elif grep -qi "release not found" "$view_err"; then
+            gh release create "$GITHUB_REF_NAME" \
+              "$folder.zip" "$folder.zip.sha256" \
+              --title "Vela $label" \
+              --notes-file "docs/release/v${label}.md" \
+              $prerelease
+          else
+            # Auth/network/etc.: do not fall through to create, which
+            # would mask the real error or race an existing release.
+            cat "$view_err" >&2
+            echo "gh release view $GITHUB_REF_NAME failed for a reason other than 'release not found'; not attempting create." >&2
+            exit 1
+          fi

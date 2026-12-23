@@ -584,6 +584,84 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
              only the exact version label is a formal release"
         );
     }
+
+    // Two runs of the same tag must not race to create/upload the same
+    // release; serialize per ref without cancelling the run in flight.
+    if !top.iter().any(|line| line.trim() == "concurrency:")
+        || !top
+            .iter()
+            .any(|line| line.contains("group: release-${{ github.ref }}"))
+        || !top
+            .iter()
+            .any(|line| line.trim() == "cancel-in-progress: false")
+    {
+        bail!(
+            "release.yml must serialize runs per ref with a top-level \
+             concurrency group release-${{{{ github.ref }}}} and \
+             cancel-in-progress: false"
+        );
+    }
+
+    // workflow_dispatch carries no version input, so the ref is the
+    // version label: dispatching from a branch can never match and
+    // must fail in preflight before checkout/toolchain, not after a
+    // full build. The notes file the publish step reads must likewise
+    // be checked in preflight, after checkout but before building.
+    // Preflight holds no token, so it cannot check for an existing
+    // release; the idempotent publish step below is that fallback.
+    let Some((_, preflight)) = jobs.iter().find(|(name, _)| *name == "preflight") else {
+        bail!("release.yml has no preflight job");
+    };
+    if !preflight
+        .iter()
+        .any(|line| line.contains("GITHUB_REF_TYPE") && line.contains("\"tag\""))
+        || !preflight.iter().any(|line| line.contains("GITHUB_REF_NAME"))
+        || !preflight
+            .iter()
+            .any(|line| line.trim_start().starts_with("v*)") || line.contains("in v*)"))
+    {
+        bail!(
+            "release.yml preflight must require a v* tag ref \
+             (GITHUB_REF_TYPE/GITHUB_REF_NAME) so workflow_dispatch \
+             from a branch fails immediately"
+        );
+    }
+    if !preflight
+        .iter()
+        .any(|line| line.contains("test -s") && line.contains("docs/release/"))
+    {
+        bail!(
+            "release.yml preflight must verify the release notes exist \
+             and are non-empty (test -s docs/release/<tag>.md) before building"
+        );
+    }
+
+    // Publishing must be rerunnable: if the release already exists
+    // (e.g. an earlier upload died midway), only the missing assets
+    // are uploaded. --clobber would delete already-published assets
+    // before re-uploading, so it is banned here.
+    let Some((_, publish)) = jobs.iter().find(|(name, _)| *name == "publish") else {
+        bail!("release.yml has no publish job");
+    };
+    if publish
+        .iter()
+        .any(|line| line.contains("gh release upload") && line.contains("--clobber"))
+    {
+        bail!(
+            "release.yml publish must not use --clobber; existing \
+             release assets must never be overwritten"
+        );
+    }
+    if !publish.iter().any(|line| line.contains("gh release view"))
+        || !publish.iter().any(|line| line.contains("gh release upload"))
+        || !publish.iter().any(|line| line.contains("gh release create"))
+    {
+        bail!(
+            "release.yml publish must be idempotent: gh release view \
+             the existing release, gh release upload only missing \
+             assets, and gh release create only when none exists"
+        );
+    }
     Ok(())
 }
 
@@ -1607,7 +1685,7 @@ mod tests {
         Ok(())
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
+    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
@@ -1697,6 +1775,63 @@ mod tests {
         let bad = RELEASE_WORKFLOW_OK.replacen(
             "      - run: python3 tools/test-verify-codex-acp-bundle.py\n",
             "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_concurrency() {
+        // The pre-#132 shape: same-tag runs could race to publish.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "concurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_tag_ref_check() {
+        // The pre-#132 shape: workflow_dispatch from a branch only
+        // failed after toolchain setup on the version mismatch.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_missing_notes_check() {
+        // The pre-#132 shape: missing release notes only failed in
+        // the publish step, after the full Windows build.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_non_idempotent_publish() {
+        // The pre-#132 shape: gh release create alone, so a rerun
+        // after a partial upload failed and left the release broken.
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n",
+            "",
+            1,
+        );
+        assert!(check_release_workflow_text(&bad).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_clobber_upload() {
+        let bad = RELEASE_WORKFLOW_OK.replacen(
+            "gh release upload \"$GITHUB_REF_NAME\" missing.zip",
+            "gh release upload \"$GITHUB_REF_NAME\" missing.zip --clobber",
             1,
         );
         assert!(check_release_workflow_text(&bad).is_err());
