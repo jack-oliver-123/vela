@@ -589,7 +589,7 @@ async function main() {
     const selectHomeRepoAndBranch = async ({ repoName, managed = true, branchLabel }) => {
       await page.getByRole('button', { name: '仓库与分支', exact: true }).click();
       const pop = page.getByRole('dialog', { name: '仓库与分支' });
-      await pop.getByRole('tab', { name: managed ? '分支' : '目录', exact: true }).click();
+      await pop.getByRole('tab', { name: managed ? '隔离工作树' : '项目目录', exact: true }).click();
       if (repoName) {
         await pop.getByRole('button', { name: repoName, exact: true }).click();
       }

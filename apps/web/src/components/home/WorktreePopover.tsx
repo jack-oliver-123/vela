@@ -16,7 +16,7 @@ export function WorktreePopover({
   branches,
   selectedBranch,
   onSelectBranch,
-  showBranches,
+  branchStatus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -29,7 +29,7 @@ export function WorktreePopover({
   branches: readonly string[];
   selectedBranch: string | undefined;
   onSelectBranch: (ref: string) => void;
-  showBranches: boolean;
+  branchStatus: 'loading' | 'error' | 'ready' | 'unavailable';
 }) {
   const modeIndex = managed ? 0 : 1;
 
@@ -42,7 +42,7 @@ export function WorktreePopover({
       label="仓库与分支"
       className="min-w-[248px] max-w-[300px]"
     >
-      {/* Pure-icon segmented switch [GitBranch | Folder] — zero prose */}
+      {/* Segmented work-location switch with explicit labels */}
       <div
         role="tablist"
         aria-label="工作位置"
@@ -57,27 +57,29 @@ export function WorktreePopover({
           type="button"
           role="tab"
           aria-selected={managed}
-          aria-label="分支"
+          aria-label="隔离工作树"
           onClick={() => onChangeManaged(true)}
           className={cn(
-            'relative z-10 inline-flex h-[26px] items-center justify-center rounded-full transition-colors duration-150',
+            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150',
             managed ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
         >
           <GitBranch size={13} />
+          <span>隔离工作树</span>
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={!managed}
-          aria-label="目录"
+          aria-label="项目目录"
           onClick={() => onChangeManaged(false)}
           className={cn(
-            'relative z-10 inline-flex h-[26px] items-center justify-center rounded-full transition-colors duration-150',
+            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150',
             !managed ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
         >
           <Folder size={13} />
+          <span>项目目录</span>
         </button>
       </div>
 
@@ -101,11 +103,20 @@ export function WorktreePopover({
                 </button>
               );
             })}
-            {showBranches && <div className="my-1 h-px bg-border" />}
+            {(branchStatus === 'ready' || branchStatus === 'error') && <div className="my-1 h-px bg-border" />}
           </div>
         )}
 
-        {showBranches && (
+        {branchStatus === 'loading' && (
+          <div className="px-2.5 py-2 text-[12px] text-faint">正在读取本地分支…</div>
+        )}
+        {branchStatus === 'error' && (
+          <div className="px-2.5 py-1.5 text-[11px] leading-relaxed text-amber">
+            无法读取本地分支；仍可从当前检出开始。
+          </div>
+        )}
+
+        {(branchStatus === 'ready' || branchStatus === 'error') && (
           <div>
             <button
               type="button"
@@ -118,7 +129,7 @@ export function WorktreePopover({
               <span className="truncate">当前检出</span>
               {!selectedBranch && <Check size={13} className="shrink-0 text-foreground" />}
             </button>
-            {branches.map((ref) => {
+            {branchStatus === 'ready' && branches.map((ref) => {
               const name = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
               const active = selectedBranch === ref;
               return (
@@ -139,12 +150,18 @@ export function WorktreePopover({
           </div>
         )}
 
-        {repos.length === 1 && !showBranches && (
+        {repos.length === 1 && branchStatus === 'unavailable' && (
           <div className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[13px] text-foreground">
             <span className="truncate">{repos[0].name}</span>
             <Check size={13} className="shrink-0 text-foreground" />
           </div>
         )}
+      </div>
+
+      <div className="mt-1.5 border-t border-border px-2.5 pt-1.5 text-[11px] leading-relaxed text-faint">
+        {managed
+          ? '隔离工作树：从基准分支新建，不改动当前检出。'
+          : '项目目录：直接在当前检出修改。'}
       </div>
     </PopoverPanel>
   );

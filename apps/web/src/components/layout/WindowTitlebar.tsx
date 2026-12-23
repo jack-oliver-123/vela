@@ -81,19 +81,22 @@ export function WindowTitlebar({
     };
   }, []);
 
+  const reportWindowError = (action: string) => (error: unknown) => {
+    console.warn(`窗口操作失败：${action}`, error);
+  };
   const minimizeWindow = () => {
-    void getSafeTauriWindow()?.minimize().catch(() => {});
+    void getSafeTauriWindow()?.minimize().catch(reportWindowError('最小化'));
   };
   const toggleMaximizeWindow = () => {
-    void getSafeTauriWindow()?.toggleMaximize().catch(() => {});
+    void getSafeTauriWindow()?.toggleMaximize().catch(reportWindowError('最大化'));
   };
   const closeWindow = () => {
-    void getSafeTauriWindow()?.close().catch(() => {});
+    void getSafeTauriWindow()?.close().catch(reportWindowError('关闭'));
   };
 
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className="drag-region relative z-10 grid h-11 shrink-0 grid-cols-[1fr_auto_1fr] items-center pl-2.5 pr-0 select-none"
     >
       <div className="no-drag flex min-w-0 items-center gap-0.5">
@@ -132,11 +135,7 @@ export function WindowTitlebar({
         </IconTooltip>
       </div>
 
-      <div
-        data-tauri-drag-region
-        onDoubleClick={toggleMaximizeWindow}
-        className="flex h-full min-w-0 items-center justify-center truncate px-3 text-[12px] font-medium tracking-[-0.005em] text-muted-foreground"
-      >
+      <div className="flex h-full min-w-0 items-center justify-center truncate px-3 text-[12px] font-medium tracking-[-0.005em] text-muted-foreground">
         {selectedTask ? (
           <>
             <span className="pointer-events-none truncate">{repo?.name ?? selectedTask.repo}</span>

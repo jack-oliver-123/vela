@@ -106,10 +106,15 @@ export function useSessionNavigation(
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
-        event.preventDefault();
-        setSidebarCollapsed((value) => !value);
-      }
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== 'b') return;
+      if (event.repeat || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      const focused = document.activeElement;
+      if (isQuickSwitchEditor(event.target) || isQuickSwitchEditor(focused)) return;
+      if ((focused instanceof Element && focused.closest('[data-quick-switch-approval]')) ||
+          document.querySelector('[role="dialog"][data-state="open"]')) return;
+      event.preventDefault();
+      setSidebarCollapsed((value) => !value);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);

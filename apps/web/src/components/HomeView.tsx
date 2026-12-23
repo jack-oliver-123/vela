@@ -106,6 +106,22 @@ export function HomeView({
       ? baseRef.slice('refs/heads/'.length)
       : baseRef
     : 'HEAD';
+  const branchStatus: 'loading' | 'error' | 'ready' | 'unavailable' =
+    !managed || !trusted
+      ? 'unavailable'
+      : localBranches
+        ? localBranches.error
+          ? 'error'
+          : 'ready'
+        : 'loading';
+  const branchLabel =
+    branchStatus === 'ready'
+      ? branchShort
+      : branchStatus === 'loading'
+        ? '…'
+        : branchStatus === 'error'
+          ? '分支不可用'
+          : null;
 
   const selectedEngine = engines.find((engine) => engine.id === selectedEngineId);
   const plannedPrompt = appliedPlan ? buildTaskPlanPrompt(appliedPlan) : null;
@@ -209,6 +225,9 @@ export function HomeView({
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
                   <span>确认信任 {selectedRepo.name}</span>
+                </div>
+                <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  信任后才允许运行仓库内的 Vela 配置与钩子。
                 </div>
                 {preview.config.trim() && (
                   <details className="mt-2 text-xs text-muted-foreground">
@@ -373,10 +392,10 @@ export function HomeView({
                         {managed ? <GitBranch size={13} /> : <Folder size={13} />}
                         <span className="truncate">
                           {selectedRepo?.name ?? '选择仓库'}
-                          {managed && (
+                          {managed && branchLabel && (
                             <>
                               <span className="mx-1 text-faint">·</span>
-                              <span>{branchShort}</span>
+                              <span>{branchLabel}</span>
                             </>
                           )}
                         </span>
@@ -404,7 +423,7 @@ export function HomeView({
                         branches={localBranches?.refs ?? []}
                         selectedBranch={baseRef}
                         onSelectBranch={setBranch}
-                        showBranches={managed && trusted && Boolean(localBranches)}
+                        branchStatus={branchStatus}
                       />
                     </div>
                   </div>
@@ -479,11 +498,19 @@ export function HomeView({
               </div>
             </div>
 
-            {selectedEngine && selectedEngine.status !== 'verified' && (
+            {selectedEngine && selectedEngine.status !== 'verified' ? (
               <p className="mt-3 text-center text-[11px] text-amber">
                 {selectedEngine.reason || '请在设置中验证当前 Agent。'}
               </p>
-            )}
+            ) : selectedRepoId ? (
+              <p className="mt-3 text-center text-[11px] text-muted-foreground">
+                {managed
+                  ? branchStatus === 'error'
+                    ? '无法读取本地分支；仍可从当前检出开始。'
+                    : '基准分支只决定隔离工作树从哪里开始，不改变交付目标。'
+                  : '使用项目现有目录；修改会出现在当前检出中。'}
+              </p>
+            ) : null}
 
             <TaskPlanDialog
               draft={draft}

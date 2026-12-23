@@ -28,24 +28,29 @@ export function PopoverPanel({
   label?: string;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const focusInside = useRef(false);
 
   useEffect(() => {
     if (!open) return;
+    focusInside.current = false;
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
-      if (panelRef.current?.contains(target)) return;
+      if (panelRef.current?.contains(target)) {
+        focusInside.current = true;
+        return;
+      }
+      focusInside.current = false;
       if (triggerRef?.current?.contains(target)) return;
       onOpenChange(false);
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onOpenChange(false);
-        triggerRef?.current?.focus();
-      }
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.stopPropagation();
+      onOpenChange(false);
+      triggerRef?.current?.focus();
     };
 
     document.addEventListener('pointerdown', handlePointerDown);
@@ -53,6 +58,11 @@ export function PopoverPanel({
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      // Selection inside the panel unmounts the focused item; return focus to
+      // the trigger instead of leaving it on document.body.
+      if (focusInside.current && (document.activeElement === document.body || document.activeElement === null)) {
+        triggerRef?.current?.focus();
+      }
     };
   }, [open, onOpenChange, triggerRef]);
 
@@ -63,6 +73,9 @@ export function PopoverPanel({
       ref={panelRef}
       role="dialog"
       aria-label={label}
+      onFocusCapture={() => {
+        focusInside.current = true;
+      }}
       className={cn(
         'glass-popover absolute z-50 min-w-[216px] p-1.5',
         originClass[origin],

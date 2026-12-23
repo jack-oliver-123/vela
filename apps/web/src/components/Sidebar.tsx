@@ -158,23 +158,23 @@ function ScopedSidebar({
   storageKey,
 }: SidebarProps & { storageKey: string | null }) {
   const [mode, setMode] = useState<SidebarMode>('vela');
-  const [favoriteState, setFavoriteState] = useState<{ ids: string[]; notice: string }>(() => {
+  const [favoriteState, setFavoriteState] = useState<{ ids: string[]; notice: string; blocked: boolean }>(() => {
     try {
-      return { ids: storageKey ? readFavorites(window.localStorage, storageKey) : [], notice: '' };
+      return { ids: storageKey ? readFavorites(window.localStorage, storageKey) : [], notice: '', blocked: false };
     } catch {
-      return { ids: [], notice: '' };
+      return { ids: [], notice: '收藏读取失败，暂未保存新收藏。', blocked: true };
     }
   });
 
   const updateFavorite =
-    storageKey && !env?.disconnected
+    storageKey && !env?.disconnected && !favoriteState.blocked
       ? (taskId: string) => {
           const ids = toggleFavorite(favoriteState.ids, taskId);
           try {
             window.localStorage.setItem(storageKey, JSON.stringify(ids));
-            setFavoriteState({ ids, notice: '' });
+            setFavoriteState({ ids, notice: '', blocked: false });
           } catch {
-            setFavoriteState({ ids, notice: '收藏暂未保存。' });
+            setFavoriteState({ ids: favoriteState.ids, notice: '收藏暂未保存。', blocked: false });
           }
         }
       : undefined;
@@ -192,6 +192,7 @@ function ScopedSidebar({
       data-collapsed={collapsed ? 'true' : 'false'}
       aria-label="会话列表"
       aria-hidden={collapsed || undefined}
+      inert={collapsed || undefined}
       className="vela-sidebar"
     >
       <div className="flex h-full w-[228px] flex-col pt-0.5 pb-2">
@@ -208,6 +209,7 @@ function ScopedSidebar({
             <>
               {byRepo.urgent.length > 0 && (
                 <RepoSection
+                  key={`${mode}-urgent`}
                   id="urgent"
                   title="需要你"
                   tasks={byRepo.urgent}
@@ -219,6 +221,7 @@ function ScopedSidebar({
               )}
               {byRepo.favorite.length > 0 && (
                 <RepoSection
+                  key={`${mode}-favorites`}
                   id="favorites"
                   title="收藏"
                   tasks={byRepo.favorite}
@@ -230,7 +233,7 @@ function ScopedSidebar({
               )}
               {byRepo.projects.map((project) => (
                 <RepoSection
-                  key={project.id}
+                  key={`${mode}-${project.id}`}
                   id={project.id}
                   title={project.title}
                   tasks={project.tasks}
@@ -264,6 +267,7 @@ function ScopedSidebar({
                 </div>
               )}
               <RepoSection
+                key={`${mode}-urgent`}
                 id="agent-urgent"
                 title="需要你"
                 tasks={byStatus.urgent}
@@ -273,6 +277,17 @@ function ScopedSidebar({
                 onFavorite={updateFavorite}
               />
               <RepoSection
+                key={`${mode}-favorites`}
+                id="agent-favorites"
+                title="收藏"
+                tasks={byStatus.favorite}
+                selectedTaskId={selectedTaskId}
+                favorites={favoriteState.ids}
+                onSelectTask={onSelectTask}
+                onFavorite={updateFavorite}
+              />
+              <RepoSection
+                key={`${mode}-running`}
                 id="agent-running"
                 title="运行中"
                 tasks={byStatus.running}
@@ -282,6 +297,7 @@ function ScopedSidebar({
                 onFavorite={updateFavorite}
               />
               <RepoSection
+                key={`${mode}-review`}
                 id="agent-review"
                 title="最近"
                 tasks={byStatus.remaining}

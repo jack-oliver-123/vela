@@ -443,14 +443,21 @@
     flex-direction: column;
     min-height: 0;
     overflow: hidden;
+    visibility: visible;
     transition:
       width 240ms var(--ease-drawer),
-      opacity 180ms var(--ease-out);
+      opacity 180ms var(--ease-out),
+      visibility 0s linear 0s;
   }
   .vela-sidebar[data-collapsed="true"] {
     width: 0;
     opacity: 0;
     pointer-events: none;
+    visibility: hidden;
+    transition:
+      width 240ms var(--ease-drawer),
+      opacity 180ms var(--ease-out),
+      visibility 0s linear 240ms;
   }
 
   /* Layer 1: Anchored warm paper content sheet */

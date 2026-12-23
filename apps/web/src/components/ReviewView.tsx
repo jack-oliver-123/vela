@@ -119,7 +119,8 @@ function DiffView({
   }, [drafts]);
 
   const clearDrafts = () => {
-    if (!inlineScope) return;
+    if (!inlineScope || drafts.length === 0) return;
+    if (!window.confirm(`清空全部 ${drafts.length} 条审查意见？`)) return;
     for (const draft of drafts) {
       inlineDraftStore.remove(inlineScope, draft.id);
     }
@@ -667,6 +668,10 @@ export function ReviewView({
                 <Button size="sm" variant="ghost" onClick={() => setPreview(null)}>
                   取消
                 </Button>
+              </div>
+              <div className="mt-1.5 text-[11px] text-muted-foreground">
+                将提交当前工作树的全部改动到 {task.branch}
+                {selectedFile && activeFileObj ? '；当前仅预览所选文件。' : '。'}
               </div>
             </div>
           )}

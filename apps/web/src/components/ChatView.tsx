@@ -175,10 +175,9 @@ function ApprovalCard({
           variant="secondary"
           disabled={disabled}
           onClick={() => onDecide(approval.request, 'deny')}
-          className="h-8 gap-1.5 px-3"
+          className="h-8 px-3"
         >
-          <span>拒绝</span>
-          <span aria-hidden="true" className="text-[11px] text-faint">Esc</span>
+          拒绝
         </Button>
         {approval.session && (
           <Button
@@ -195,10 +194,9 @@ function ApprovalCard({
           size="sm"
           disabled={disabled}
           onClick={() => onDecide(approval.request, 'allow_once')}
-          className="h-8 gap-1.5 px-3.5"
+          className="h-8 px-3.5"
         >
-          <span>允许一次</span>
-          <span aria-hidden="true" className="text-[11px] opacity-65">↵</span>
+          允许一次
         </Button>
       </div>
     </div>
