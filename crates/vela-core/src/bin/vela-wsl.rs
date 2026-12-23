@@ -2,6 +2,7 @@
 /// this stamp so a stale `target/wsl/vela-wsl` from an older release cannot
 /// be packaged under a new label; keep the format in sync with
 /// `validate_wsl_elf` in tools/xtask.
+#[cfg(target_os = "linux")]
 const VERSION_LINE: &str = concat!("vela-wsl ", env!("CARGO_PKG_VERSION"));
 
 #[cfg(target_os = "linux")]
