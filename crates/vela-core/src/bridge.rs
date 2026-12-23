@@ -35,7 +35,12 @@ fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     mac
 }
 
-fn send_frame(stream: &mut TcpStream, key: &[u8; 32], counter: &mut u64, value: &Value) -> Result<()> {
+fn send_frame(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    counter: &mut u64,
+    value: &Value,
+) -> Result<()> {
     let data = serde_json::to_vec(value)?;
     ensure!(data.len() <= LIMIT, "核心消息过大");
     let tag = signature(key, *counter, &data).finalize().into_bytes();
@@ -164,9 +169,7 @@ impl RemoteInner {
         }
         if let Ok(mut pending) = self.pending.lock() {
             for (_, sender) in pending.drain() {
-                let _ = sender.send(Err(
-                    "WSL 连接中断，操作结果未知，请重新连接".to_string(),
-                ));
+                let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
             }
         }
     }
@@ -179,7 +182,7 @@ pub struct Remote {
 }
 
 impl Remote {
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), test))]
     fn new(channel: Channel) -> Result<Self> {
         Ok(Self {
             inner: spawn_reply_reader(channel)?,
@@ -279,6 +282,7 @@ impl Drop for Remote {
 /// Own the read half: match replies to waiting calls by request id. Any
 /// transport or framing failure disconnects the endpoint and fails all
 /// pending calls instead of leaving them to time out one by one.
+#[cfg(any(windows, test))]
 fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
     let (writer, mut reader) = channel.split()?;
     reader.stream.set_read_timeout(None)?;
@@ -502,7 +506,10 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
             {
                 continue
             }
-            result => ensure!(result? == json!(["connect", VERSION, PROTOCOL]), "核心版本不一致"),
+            result => ensure!(
+                result? == json!(["connect", VERSION, PROTOCOL]),
+                "核心版本不一致"
+            ),
         }
         return Ok(channel);
     }
@@ -527,11 +534,7 @@ pub fn serve() -> Result<()> {
     serve_requests(channel, move |request| dispatch(&core, request))
 }
 
-fn send_reply(
-    writer: &Mutex<ChannelWriter>,
-    id: u64,
-    result: Result<Value>,
-) {
+fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
     let response = match result {
         Ok(result) => json!({"id": id, "result": result}),
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
@@ -569,8 +572,8 @@ where
     }
     loop {
         let request = reader.read()?;
-        let (id, method, args): (u64, String, Value) = serde_json::from_value(request)
-            .context("WSL 请求格式无效")?;
+        let (id, method, args): (u64, String, Value) =
+            serde_json::from_value(request).context("WSL 请求格式无效")?;
         let request = json!([method, args]);
         if matches!(method.as_str(), "stop" | "decide" | "decide_builtin_chat") {
             let writer = writer.clone();
@@ -783,6 +786,9 @@ mod tests {
                     if let Ok(request) = server.read() {
                         std::thread::sleep(delay);
                         let _ = server.send(&json!({"id": request[0], "result": "ok"}));
+                        // Keep the connection open like the real core; the
+                        // client reader treats EOF as a disconnect.
+                        let _ = server.read();
                     }
                 }
             }
@@ -825,7 +831,6 @@ mod tests {
         Ok(())
     }
 
-
     #[cfg(not(windows))]
     #[test]
     fn concurrent_calls_do_not_block_each_other() -> Result<()> {
@@ -858,8 +863,7 @@ mod tests {
             )
         });
         seen_rx.recv_timeout(Duration::from_secs(5))?;
-        let fast: String =
-            remote.call_with_timeout("stop", Value::Null, Duration::from_secs(5))?;
+        let fast: String = remote.call_with_timeout("stop", Value::Null, Duration::from_secs(5))?;
         assert_eq!(fast, "fast");
         assert_eq!(slow.join().unwrap()?, "slow");
         Ok(())
@@ -899,10 +903,7 @@ mod tests {
         client.send(&json!([1000, "archive", null]))?;
         let busy = client.read()?;
         assert_eq!(busy["id"], 1000);
-        assert!(
-            busy["error"].as_str().unwrap().contains("繁忙"),
-            "{busy}"
-        );
+        assert!(busy["error"].as_str().unwrap().contains("繁忙"), "{busy}");
         client.send(&json!([1001, "stop", null]))?;
         let stopped = client.read()?;
         assert_eq!(stopped["id"], 1001);

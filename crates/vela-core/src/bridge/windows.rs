@@ -172,7 +172,10 @@ fn handshake(child: &mut Child) -> Result<Channel> {
                 let mut channel = Channel::new(stream, key)?;
                 match channel.read() {
                     Ok(hello) => {
-                        ensure!(hello == json!(["hello", VERSION, PROTOCOL]), "WSL 核心版本不一致");
+                        ensure!(
+                            hello == json!(["hello", VERSION, PROTOCOL]),
+                            "WSL 核心版本不一致"
+                        );
                         break channel;
                     }
                     Err(error) if start.elapsed() >= HANDSHAKE || child.try_wait()?.is_some() => {
