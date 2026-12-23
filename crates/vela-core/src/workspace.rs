@@ -294,9 +294,7 @@ impl ConfigDepthGuard {
                 budget.depth += 1;
                 cell.set(Some(budget));
                 if budget.depth > MAX_CONFIG_DEPTH {
-                    return Err(format!(
-                        "配置嵌套超过 {MAX_CONFIG_DEPTH} 层，已拒绝解析"
-                    ));
+                    return Err(format!("配置嵌套超过 {MAX_CONFIG_DEPTH} 层，已拒绝解析"));
                 }
             }
             Ok(Self)
@@ -325,7 +323,10 @@ impl<'de> Deserialize<'de> for BoundedValue {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::{self, EnumAccess, Error as _, MapAccess, SeqAccess, VariantAccess, Visitor};
+        use serde::de::{
+            self, DeserializeSeed, EnumAccess, Error as _, MapAccess, SeqAccess, VariantAccess,
+            Visitor,
+        };
 
         struct BoundedVisitor;
 
@@ -427,9 +428,7 @@ impl<'de> Deserialize<'de> for BoundedValue {
                 charge_config_node(0).map_err(A::Error::custom)?;
                 let _depth = ConfigDepthGuard::enter().map_err(A::Error::custom)?;
                 let mut mapping = serde_yaml::Mapping::new();
-                while let Some((key, value)) =
-                    data.next_entry::<BoundedValue, BoundedValue>()?
-                {
+                while let Some((key, value)) = data.next_entry::<BoundedValue, BoundedValue>()? {
                     match mapping.entry(key.0) {
                         serde_yaml::mapping::Entry::Occupied(_) => {
                             return Err(A::Error::custom(
@@ -453,10 +452,7 @@ impl<'de> Deserialize<'de> for BoundedValue {
                 impl<'de> Visitor<'de> for TagVisitor {
                     type Value = String;
 
-                    fn expecting(
-                        &self,
-                        formatter: &mut std::fmt::Formatter,
-                    ) -> std::fmt::Result {
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                         formatter.write_str("YAML tag")
                     }
 
@@ -464,18 +460,37 @@ impl<'de> Deserialize<'de> for BoundedValue {
                     where
                         E: de::Error,
                     {
-                        Ok(value.to_owned())
+                        self.visit_string(value.to_owned())
                     }
 
                     fn visit_string<E>(self, value: String) -> std::result::Result<String, E>
                     where
                         E: de::Error,
                     {
+                        if value.is_empty() {
+                            return Err(E::custom("empty YAML tag is not allowed"));
+                        }
                         Ok(value)
                     }
                 }
 
-                let (tag, contents) = data.variant_seed(TagVisitor)?;
+                struct TagSeed;
+
+                impl<'de> DeserializeSeed<'de> for TagSeed {
+                    type Value = String;
+
+                    fn deserialize<D>(
+                        self,
+                        deserializer: D,
+                    ) -> std::result::Result<String, D::Error>
+                    where
+                        D: serde::Deserializer<'de>,
+                    {
+                        deserializer.deserialize_string(TagVisitor)
+                    }
+                }
+
+                let (tag, contents) = data.variant_seed(TagSeed)?;
                 charge_config_node(tag.len()).map_err(A::Error::custom)?;
                 let _depth = ConfigDepthGuard::enter().map_err(A::Error::custom)?;
                 let value = contents.newtype_variant::<BoundedValue>()?;
@@ -1942,7 +1957,7 @@ mod config_load_tests {
     fn config_size_limit_and_unknown_fields_and_version_are_enforced() {
         // 超过 256 KiB 在读取阶段拒绝；上限内的大注释仍可解析。
         let oversized = format!("#{}\nversion: 1\n", "x".repeat(MAX_CONFIG_BYTES as usize));
-        let error = load_with(&oversized).unwrap_err().to_string();
+        let error = load_with(&oversized).err().unwrap().to_string();
         assert!(error.contains("256 KiB"), "{error}");
         let at_limit = format!(
             "#{}\nversion: 1\n",
@@ -1968,7 +1983,12 @@ mod config_load_tests {
         }
 
         // version 缺失兼容旧配置，存在时只接受整数 1。
-        for config in ["version: 999\n", "version: 2\n", "version: '1'\n", "version: 1.0\n"] {
+        for config in [
+            "version: 999\n",
+            "version: 2\n",
+            "version: '1'\n",
+            "version: 1.0\n",
+        ] {
             assert!(load_with(config).is_err(), "{config}");
         }
         assert!(load_with("version: 1\n").is_ok());
@@ -2024,7 +2044,7 @@ mod config_load_tests {
             bomb.push_str("]\n");
         }
         assert!(bomb.len() < MAX_CONFIG_BYTES as usize);
-        let error = load_with(&bomb).unwrap_err().to_string();
+        let error = load_with(&bomb).err().unwrap().to_string();
         assert!(error.contains("展开后过大"), "{error}");
 
         // 深嵌套不得让递归解析栈溢出。
