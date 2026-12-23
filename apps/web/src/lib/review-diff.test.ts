@@ -4,7 +4,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from './review-diff';
+import {
+  DiffRefreshScheduler,
+  filterReviewFiles,
+  groupReviewDiff,
+  LatestReviewRequest,
+} from './review-diff';
 
 test('navigates and filters actual worktree changes, including a spaced filename and a late file', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'vela-review-'));
@@ -65,4 +70,99 @@ test('only the latest live request can update the review', async () => {
   requests.invalidate();
   await Promise.resolve('after invalidation').then((result) => { if (pending()) rendered.push(result); });
   expect(rendered).toEqual(['latest']);
+});
+
+test('grouping counts added and removed lines per file in the same pass', () => {
+  const { files } = groupReviewDiff([
+    'diff --git a/a.txt b/a.txt',
+    '--- a/a.txt',
+    '+++ b/a.txt',
+    '@@ -1,2 +1,3 @@',
+    ' same',
+    '-old',
+    '+new',
+    '+more',
+    'diff --git a/b.txt b/b.txt',
+    '--- a/b.txt',
+    '+++ b/b.txt',
+    '@@ -1 +1 @@',
+    '-x',
+    '+y',
+  ].join('\n'));
+  expect(files.map((file) => [file.path, file.added, file.removed])).toEqual([
+    ['a.txt', 2, 1],
+    ['b.txt', 1, 1],
+  ]);
+});
+
+function fakeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map<number, { at: number; run: () => void }>();
+  return {
+    timers: {
+      now: () => now,
+      setTimeout: (run: () => void, delayMs: number) => {
+        const id = nextId++;
+        pending.set(id, { at: now + delayMs, run });
+        return id;
+      },
+      clearTimeout: (timer: unknown) => {
+        pending.delete(timer as number);
+      },
+    },
+    advance(ms: number) {
+      now += ms;
+      for (const [id, entry] of [...pending]) {
+        if (entry.at <= now) {
+          pending.delete(id);
+          entry.run();
+        }
+      }
+    },
+  };
+}
+
+test('diff refresh scheduler coalesces a burst of tool results into one pull', () => {
+  const clock = fakeTimers();
+  let pulls = 0;
+  const scheduler = new DiffRefreshScheduler(() => { pulls++; }, 800, 3000, clock.timers);
+  scheduler.request();
+  clock.advance(400);
+  scheduler.request();
+  clock.advance(400);
+  scheduler.request();
+  clock.advance(799);
+  expect(pulls).toBe(0);
+  clock.advance(1);
+  expect(pulls).toBe(1);
+  expect(scheduler.pending).toBe(false);
+});
+
+test('diff refresh scheduler caps the wait during a continuous tool chain', () => {
+  const clock = fakeTimers();
+  let pulls = 0;
+  const scheduler = new DiffRefreshScheduler(() => { pulls++; }, 800, 3000, clock.timers);
+  scheduler.request();
+  for (let step = 0; step < 7; step++) {
+    clock.advance(400);
+    scheduler.request();
+  }
+  // 2.8s elapsed with requests every 400ms: the max-wait cap fires at 3s
+  // even though the trailing delay never elapses.
+  clock.advance(199);
+  expect(pulls).toBe(0);
+  clock.advance(1);
+  expect(pulls).toBe(1);
+});
+
+test('cancelling the scheduler drops the pending pull (manual refresh supersedes)', () => {
+  const clock = fakeTimers();
+  let pulls = 0;
+  const scheduler = new DiffRefreshScheduler(() => { pulls++; }, 800, 3000, clock.timers);
+  scheduler.request();
+  scheduler.cancel();
+  clock.advance(5000);
+  expect(pulls).toBe(0);
+  expect(scheduler.pending).toBe(false);
 });

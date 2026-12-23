@@ -1568,6 +1568,46 @@ fn name_status_entries(status: &str) -> Result<Vec<(String, Vec<String>)>> {
     Ok(entries)
 }
 
+/// 上限只作用于展示/传输的 Diff（审查工作台 IPC、提交预览、模型工具的
+/// 前置文本），不作用于模型预审 `review_diff`：预审的审批哈希必须覆盖
+/// 完整 Diff，静默截断会让审批与实际发送内容脱节（issue #146）。
+pub(crate) const DIFF_DISPLAY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// 把过大的展示 Diff 在行边界截断并显式标记，保留改动文件清单，
+/// 避免用户把截断结果误认为完整 Diff。`files` 为展示用路径清单。
+fn truncate_diff_for_display(diff: String, files: &[String]) -> String {
+    if diff.len() <= DIFF_DISPLAY_LIMIT {
+        return diff;
+    }
+    let total = diff.len();
+    let boundary = diff.floor_char_boundary(DIFF_DISPLAY_LIMIT);
+    // 回退到上一行边界，避免半行内容被误读为完整行；无换行时用字符边界。
+    let cut = diff[..boundary]
+        .rfind('\n')
+        .map_or(boundary, |index| index + 1);
+    let mut kept = diff[..cut].to_owned();
+    if !kept.is_empty() && !kept.ends_with('\n') {
+        kept.push('\n');
+    }
+    const LISTED: usize = 100;
+    let listed: Vec<String> = files
+        .iter()
+        .take(LISTED)
+        .map(|name| display_path(name))
+        .collect();
+    let suffix = if files.len() > listed.len() {
+        format!(" 等 {} 个文件", files.len())
+    } else {
+        String::new()
+    };
+    kept.push_str(&format!(
+        "[Diff 过大已截断：完整 Diff 共 {total} 字节，此处仅显示前 {cut} 字节；改动文件共 {} 个：{}{suffix}]\n",
+        files.len(),
+        listed.join("、"),
+    ));
+    kept
+}
+
 pub fn diff(path: &Path, base: &str) -> Result<String> {
     let dir = index_directory(path)?;
     let temp = dir.path().join("index");
@@ -1593,15 +1633,23 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
             excluded.extend(paths.iter().cloned());
         }
     }
+    // 展示清单只列未被隐藏的文件；被隐藏者在下方注记里单独说明，
+    // 截断标记复用同一清单，保证大 Diff 下文件全貌仍可见。
+    let visible_files: Vec<String> = entries
+        .iter()
+        .filter(|(_, paths)| !paths.iter().any(|path| excluded.contains(path)))
+        .map(|(_, paths)| paths.join(" \u{2192} "))
+        .collect();
     if excluded.is_empty() {
-        return run(&[
+        let text = run(&[
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--find-renames",
             base,
             "--",
-        ]);
+        ])?;
+        return Ok(truncate_diff_for_display(text, &visible_files));
     }
     let specs: Vec<String> = excluded
         .iter()
@@ -1637,7 +1685,7 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
         listed.join("、"),
         suffix
     ));
-    Ok(diff)
+    Ok(truncate_diff_for_display(diff, &visible_files))
 }
 
 /// Diff prepared for the read-only model review (issue #98). The file list
@@ -1746,22 +1794,26 @@ pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
         "--exclude-standard",
         "-z",
     ])?;
+    let mut changed: Vec<String> = Vec::new();
     for name in files.split_terminator('\0') {
         ensure!(
             !name.split('/').any(crate::kernel::protected),
             "受保护文件不能自动提交：{name}"
         );
         safe_path(path, name)?;
+        changed.push(name.to_owned());
     }
     run(&["add", "-A", "--", "."])?;
     let tree = run(&["write-tree"])?;
     let diff = run(&["diff", "--no-ext-diff", "--no-textconv", &head, &tree, "--"])?;
     ensure!(!diff.is_empty(), "没有待提交的变更");
+    // diff 仅供展示：提交时以重新计算的 head/tree 为准校验是否过期，
+    // 截断展示文本不改变提交语义（issue #146）。
     Ok(CommitPreview {
         task: task.id.clone(),
         head,
         tree,
-        diff,
+        diff: truncate_diff_for_display(diff, &changed),
     })
 }
 
@@ -2108,6 +2160,41 @@ mod review_diff_tests {
         git(path, &["commit", "-m", "initial"])?;
         let base = git(path, &["rev-parse", "HEAD"])?;
         Ok((dir, base))
+    }
+
+    #[test]
+    fn display_diff_under_limit_is_unchanged() {
+        let text = "diff --git a/a b/a\n+hello\n".to_owned();
+        assert_eq!(
+            truncate_diff_for_display(text.clone(), &["a".to_owned()]),
+            text
+        );
+    }
+
+    #[test]
+    fn display_diff_over_limit_truncates_at_line_boundary_with_file_list() {
+        let line = format!("+{}\n", "界".repeat(100));
+        let text = line.repeat(DIFF_DISPLAY_LIMIT / line.len() + 10);
+        let files: Vec<String> = (0..105).map(|index| format!("f{index}.txt")).collect();
+        let kept = truncate_diff_for_display(text.clone(), &files);
+        assert!(kept.len() < text.len());
+        assert!(kept.starts_with(&line));
+        // 截断点在行边界：标记前一行是完整行，标记显式说明并保留清单。
+        assert!(kept.contains("[Diff 过大已截断：完整 Diff 共 "));
+        assert!(kept.contains(&format!("{} 字节", text.len())));
+        assert!(kept.contains("改动文件共 105 个：f0.txt、f1.txt"));
+        assert!(kept.contains("等 105 个文件"));
+        assert!(!kept.contains("f104.txt"));
+        let marker = kept.rfind("[Diff 过大已截断").unwrap();
+        assert!(kept[..marker].ends_with('\n'));
+    }
+
+    #[test]
+    fn display_diff_single_huge_line_still_bounded() {
+        let text = format!("+{}", "x".repeat(DIFF_DISPLAY_LIMIT + 100));
+        let kept = truncate_diff_for_display(text, &["big.txt".to_owned()]);
+        assert!(kept.len() <= DIFF_DISPLAY_LIMIT + 512, "{}", kept.len());
+        assert!(kept.contains("改动文件共 1 个：big.txt"));
     }
 
     #[cfg(windows)]

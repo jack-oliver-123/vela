@@ -13,7 +13,13 @@ import {
 import { api } from '../lib/api';
 import type { CommitPreview, Task, TranscriptState } from '../lib/types';
 import { cn } from '../lib/utils';
-import { filterReviewFiles, groupReviewDiff, LatestReviewRequest } from '../lib/review-diff';
+import {
+  DiffRefreshScheduler,
+  filterReviewFiles,
+  groupReviewDiff,
+  LatestReviewRequest,
+  type ReviewDiffFile,
+} from '../lib/review-diff';
 import { VerifyHistory } from './VerifyHistory';
 import { IntegrationPreflight } from './IntegrationPreflight';
 import { DeliverySummary } from './DeliverySummary';
@@ -48,16 +54,6 @@ interface ReviewViewProps {
   };
 }
 
-function fileStats(lines: readonly { kind: string }[]) {
-  let added = 0;
-  let removed = 0;
-  for (const line of lines) {
-    if (line.kind === '+') added++;
-    else if (line.kind === '-') removed++;
-  }
-  return { added, removed };
-}
-
 function baseName(path: string) {
   const parts = path.split('/');
   return parts[parts.length - 1] || path;
@@ -65,6 +61,8 @@ function baseName(path: string) {
 
 function DiffView({
   diff,
+  files,
+  allLines,
   inlineScope,
   ready,
   revision,
@@ -75,6 +73,8 @@ function DiffView({
   onDraftDialogChange,
 }: {
   diff: string;
+  files: ReviewDiffFile[];
+  allLines: ReviewDiffFile['lines'];
   inlineScope?: string;
   ready: boolean;
   revision: number;
@@ -94,7 +94,6 @@ function DiffView({
   }, [diff, inlineScope]);
   const [expanded, setExpanded] = useState(false);
 
-  const { files, lines: allLines } = useMemo(() => groupReviewDiff(diff), [diff]);
   const positionsByLine = useMemo(
     () => new Map(allLines.map((line, index) => [line, rowPositions.get(index)])),
     [allLines, rowPositions],
@@ -340,13 +339,19 @@ export function ReviewView({
   const actionsBtnRef = useRef<HTMLButtonElement>(null);
   const diffRequest = useRef(new LatestReviewRequest());
   const previewRequest = useRef(new LatestReviewRequest());
+  const loadDiffRef = useRef<() => Promise<void>>(async () => {});
+  const diffScheduler = useRef(
+    new DiffRefreshScheduler(() => void loadDiffRef.current()),
+  );
 
+  // Refreshing the working diff must not discard a commit preview the
+  // user is reading (issue #146): the preview stays until cancelled,
+  // committed, or superseded by a checkpoint action, and the backend
+  // revalidates head/tree at commit time if the tree moved meanwhile.
   const loadDiff = useCallback(async () => {
+    diffScheduler.current.cancel();
     const isCurrent = diffRequest.current.begin();
-    previewRequest.current.invalidate();
     invalidatePreflight((epoch) => epoch + 1);
-    setPreview(null);
-    setDiffReady(false);
     try {
       const nextDiff = await api.diff(task.id);
       if (isCurrent()) {
@@ -364,14 +369,37 @@ export function ReviewView({
   }, [task.id, onError, inlineScope]);
 
   useEffect(() => {
-    loadDiff();
+    loadDiffRef.current = loadDiff;
+  }, [loadDiff]);
+
+  const handledDiff = useRef<{ task: string; diffSeq: number; urgentSeq: number } | null>(null);
+  useEffect(() => {
+    const previous = handledDiff.current;
+    const urgent =
+      !previous || previous.task !== task.id || previous.urgentSeq !== transcript.diffUrgentSeq;
+    const changed =
+      !previous || previous.task !== task.id || previous.diffSeq !== transcript.diffSeq;
+    handledDiff.current = {
+      task: task.id,
+      diffSeq: transcript.diffSeq,
+      urgentSeq: transcript.diffUrgentSeq,
+    };
+    // Settlement (and first load / task switch) refreshes now; bursts of
+    // tool results coalesce into one pull (issue #146).
+    if (urgent) void loadDiff();
+    else if (changed) diffScheduler.current.request();
+  }, [task.id, transcript.diffSeq, transcript.diffUrgentSeq, loadDiff]);
+
+  useEffect(() => {
+    const scheduler = diffScheduler.current;
     const pendingDiff = diffRequest.current;
     const pendingPreview = previewRequest.current;
     return () => {
+      scheduler.cancel();
       pendingDiff.invalidate();
       pendingPreview.invalidate();
     };
-  }, [task.id, transcript.diffSeq, loadDiff]);
+  }, []);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -390,8 +418,17 @@ export function ReviewView({
   const filteredFiles = useMemo(() => filterReviewFiles(files, fileQuery), [files, fileQuery]);
   const activeFileObj = files.find((file) => file.path === selectedFile);
   const stats = useMemo(
-    () => fileStats(activeFileObj?.lines ?? allLines),
-    [activeFileObj, allLines],
+    () =>
+      activeFileObj
+        ? { added: activeFileObj.added, removed: activeFileObj.removed }
+        : files.reduce(
+            (total, file) => ({
+              added: total.added + file.added,
+              removed: total.removed + file.removed,
+            }),
+            { added: 0, removed: 0 },
+          ),
+    [activeFileObj, files],
   );
 
   const verifyRows = transcript.rows.filter(
@@ -496,7 +533,7 @@ export function ReviewView({
                         {!selectedFile && <Check size={12} />}
                       </button>
                       {filteredFiles.map((file) => {
-                        const s = fileStats(file.lines);
+                        const s = { added: file.added, removed: file.removed };
                         const active = file.path === selectedFile;
                         return (
                           <button
@@ -577,6 +614,7 @@ export function ReviewView({
                       setActionsOpen(false);
                       void run(async () => {
                         await api.checkpoint(task.id, false);
+                        setPreview(null);
                         await loadDiff();
                       });
                     }}
@@ -593,6 +631,7 @@ export function ReviewView({
                       void run(async () => {
                         if (!window.confirm('回退到最近检查点？当前未提交改动会被覆盖。可备份的改动会先另存为检查点。')) return;
                         await api.checkpoint(task.id, true);
+                        setPreview(null);
                         await loadDiff();
                       });
                     }}
@@ -694,6 +733,8 @@ export function ReviewView({
           <DiffView
             key={`${task.id}:${preview ? 'preview' : 'working'}`}
             diff={activeDiff}
+            files={files}
+            allLines={allLines}
             inlineScope={preview ? undefined : (inlineScope ?? undefined)}
             reviewPlacement={reviewPlacement}
             ready={diffReady}
