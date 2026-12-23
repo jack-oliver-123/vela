@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvents, applyMemoryCandidate, emptyTranscript, parseDiff } from './transcript';
+import {
+  TRANSCRIPT_RENDER_WINDOW,
+  applyEvents,
+  applyMemoryCandidate,
+  emptyTranscript,
+  parseDiff,
+  transcriptRowKey,
+  visibleTranscriptRows,
+} from './transcript';
 import type { Event } from './types';
 
 function event(seq: number, kind: string, data: Record<string, unknown> = {}): Event {
@@ -450,5 +458,60 @@ describe('task and approval isolation', () => {
     expect(applyEvents(stale, 't1', [
       event(83, 'permission.decision', { reqId: 'r1', decision: 'deny' }),
     ]).approval).toBeNull();
+  });
+});
+
+describe('long transcript bounds (issue #143)', () => {
+  it('returns the same state when a refresh brings no new events', () => {
+    const first = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'message.delta', { role: 'user', chunk: '你好' }),
+    ]);
+    expect(applyEvents(first, 't1', [])).toBe(first);
+    expect(
+      applyEvents(first, 't1', [event(1, 'message.delta', { role: 'user', chunk: '你好' })]),
+    ).toBe(first);
+  });
+
+  it('keeps row keys stable across coalescing, tool updates and pending removal', () => {
+    const first = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'prompt.queued', { queueId: 'q1', text: '稍后' }),
+      event(2, 'message.delta', { role: 'agent', chunk: '你' }),
+      event(3, 'tool.call', { callId: 'c1', summaryLabel: '读文件' }),
+    ]);
+    const agentKey = transcriptRowKey(first.rows[1]);
+    const toolKey = transcriptRowKey(first.rows[2]);
+    const next = applyEvents(first, 't1', [
+      event(4, 'message.delta', { role: 'user', chunk: '追问', queueId: 'q1' }),
+      event(5, 'tool.result', { callId: 'c1', status: 'completed', durationMs: 1 }),
+    ]);
+    // Pending row removed (indexes shift), agent/tool rows keep their keys.
+    expect(next.rows.map((row) => row.kind)).toEqual(['agent', 'tool', 'user']);
+    expect(transcriptRowKey(next.rows[0])).toBe(agentKey);
+    expect(transcriptRowKey(next.rows[1])).toBe(toolKey);
+    const partial = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'message.delta', { role: 'agent', chunk: '你' }),
+    ]);
+    const partialKey = transcriptRowKey(partial.rows[0]);
+    const coalesced = applyEvents(partial, 't1', [
+      event(2, 'message.delta', { role: 'agent', chunk: '好' }),
+    ]);
+    expect(coalesced.rows).toHaveLength(1);
+    expect(transcriptRowKey(coalesced.rows[0])).toBe(partialKey);
+  });
+
+  it('windows rendered rows to the latest entries and reports the hidden count', () => {
+    const rows = Array.from({ length: TRANSCRIPT_RENDER_WINDOW + 50 }, (_, index) => ({
+      kind: 'system' as const,
+      text: `行 ${index}`,
+    }));
+    const first = visibleTranscriptRows(rows, TRANSCRIPT_RENDER_WINDOW);
+    expect(first.visible).toHaveLength(TRANSCRIPT_RENDER_WINDOW);
+    expect(first.hidden).toBe(50);
+    expect(first.visible[0]).toBe(rows[50]);
+    const expanded = visibleTranscriptRows(rows, TRANSCRIPT_RENDER_WINDOW * 2);
+    expect(expanded.hidden).toBe(0);
+    expect(expanded.visible).toBe(rows);
+    // A limit below the window never shrinks it further.
+    expect(visibleTranscriptRows(rows, 10).visible).toHaveLength(TRANSCRIPT_RENDER_WINDOW);
   });
 });

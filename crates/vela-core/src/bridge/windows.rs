@@ -274,7 +274,7 @@ mod tests {
         remote.prompt(&task, "写文件")?;
         let start = std::time::Instant::now();
         while !remote
-            .events(&task, 0)?
+            .events_page(&task, 0, 5_000)?
             .iter()
             .any(|event| event.kind == "permission.request")
         {
@@ -297,7 +297,7 @@ mod tests {
             .iter()
             .any(|entry| entry.id == repo));
         assert!(restored
-            .events(&task, 0)?
+            .events_page(&task, 0, 5_000)?
             .iter()
             .any(|event| event.kind == "permission.decision" && event.data["decision"] == "deny"));
         Ok(())

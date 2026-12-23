@@ -2537,6 +2537,14 @@ impl Core {
         self.event_page(task, cursor, -1)
     }
 
+    /// One bounded page of events for the desktop frontend (issue #143):
+    /// opening a long task must not move its whole history over IPC in a
+    /// single reply. The limit is clamped so no caller can ask for an
+    /// unbounded page; callers page with the last returned seq as cursor.
+    pub fn events_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
+        self.event_page(task, cursor, limit.clamp(1, 5_000))
+    }
+
     fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
         Self::query_events(&*self.db()?, task, cursor, limit)
     }
@@ -3438,6 +3446,34 @@ mod tests {
             PromptDispatchResult::Dispatched { .. }
         ));
         wait(&core, &task);
+        Ok(())
+    }
+
+    #[test]
+    fn events_page_is_bounded_and_pages_by_cursor() -> Result<()> {
+        // Issue #143: the desktop events operation must never return a
+        // task's whole history in one reply, whatever limit is asked for.
+        let home = tempfile::tempdir()?;
+        let repo = repo();
+        let core = Core::open(home.path().into())?;
+        let repo_id = core.register(repo.path())?;
+        let task = core.create(&repo_id, "分页", false)?;
+        for index in 0..3 {
+            append(
+                &*core.db()?,
+                &task,
+                "message.delta",
+                json!({"role": "agent", "chunk": index}),
+            )?;
+        }
+        let first = core.events_page(&task, 0, 2)?;
+        assert_eq!(first.len(), 2);
+        let rest = core.events_page(&task, first[1].seq, 2)?;
+        assert_eq!(rest.len(), 1);
+        assert!(rest[0].seq > first[1].seq);
+        // Non-positive and oversized limits clamp instead of unbounding.
+        assert_eq!(core.events_page(&task, 0, 0)?.len(), 1);
+        assert_eq!(core.events_page(&task, 0, i64::MAX)?.len(), 3);
         Ok(())
     }
 

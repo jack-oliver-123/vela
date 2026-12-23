@@ -1,5 +1,40 @@
 import type { Event, TranscriptRow, TranscriptState } from './types';
 
+// Stable React keys per row object (issue #143): rows are append-mostly, but
+// pending/memory removal shifts indexes, so index keys remount unrelated
+// rows. Identity survives in-place replacement (agent coalescing, tool and
+// verify updates) by transferring the key to the replacement object.
+const rowKeys = new WeakMap<TranscriptRow, string>();
+let nextRowKey = 1;
+
+export function transcriptRowKey(row: TranscriptRow): string {
+  let key = rowKeys.get(row);
+  if (!key) {
+    key = `row-${nextRowKey}`;
+    nextRowKey += 1;
+    rowKeys.set(row, key);
+  }
+  return key;
+}
+
+function replaceRow(rows: TranscriptRow[], index: number, row: TranscriptRow) {
+  const previous = rows[index];
+  if (previous) rowKeys.set(row, transcriptRowKey(previous));
+  rows[index] = row;
+}
+
+/** Rows actually mounted in the chat view; older rows expand on demand. */
+export const TRANSCRIPT_RENDER_WINDOW = 300;
+
+export function visibleTranscriptRows(
+  rows: TranscriptRow[],
+  limit: number,
+): { visible: TranscriptRow[]; hidden: number } {
+  const bounded = Math.max(TRANSCRIPT_RENDER_WINDOW, limit);
+  if (rows.length <= bounded) return { visible: rows, hidden: 0 };
+  return { visible: rows.slice(rows.length - bounded), hidden: rows.length - bounded };
+}
+
 export function emptyTranscript(): TranscriptState {
   return {
     task: null,
@@ -82,6 +117,11 @@ export function applyEvents(
   events: Event[],
 ): TranscriptState {
   if (state.task !== task) state = emptyTranscript();
+  // A refresh with no new events returns the same state, so memoized rows
+  // and the chat view do not re-render the whole transcript (issue #143).
+  if (!events.some((event) => event.task === task && event.seq > state.cursor)) {
+    return state.task === task ? state : { ...state, task };
+  }
   const next: TranscriptState = {
     ...state,
     task,
@@ -223,7 +263,10 @@ export function applyEvents(
           }
           const last = next.rows[next.rows.length - 1];
           if (last?.kind === 'agent') {
-            next.rows[next.rows.length - 1] = { kind: 'agent', text: last.text + text };
+            replaceRow(next.rows, next.rows.length - 1, {
+              kind: 'agent',
+              text: last.text + text,
+            });
           } else {
             next.rows.push({ kind: 'agent', text });
           }
@@ -249,10 +292,10 @@ export function applyEvents(
         for (let index = next.rows.length - 1; index >= 0; index -= 1) {
           const row = next.rows[index];
           if (row.kind === 'tool' && row.call === call) {
-            next.rows[index] = {
+            replaceRow(next.rows, index, {
               ...row,
               status: `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`,
-            };
+            });
             break;
           }
         }
@@ -282,10 +325,10 @@ export function applyEvents(
           const row = next.rows[index];
           if (row.kind !== 'skill' || row.activation !== activation) continue;
           if (row.feedback === null) {
-            next.rows[index] = {
+            replaceRow(next.rows, index, {
               ...row,
               feedback: bool(data, 'useful') ? 'useful' : 'useless',
-            };
+            });
           }
           break;
         }
@@ -361,7 +404,7 @@ export function applyEvents(
         const existing = next.rows.findIndex(
           (item) => item.kind === 'verify' && item.key === key,
         );
-        if (existing >= 0) next.rows[existing] = row;
+        if (existing >= 0) replaceRow(next.rows, existing, row);
         else next.rows.push(row);
         break;
       }
@@ -390,7 +433,7 @@ export function applyMemoryCandidate(
   const row = state.rows[index];
   if (row.kind === 'memory' && row.text === value) return state;
   const rows = [...state.rows];
-  rows[index] = { kind: 'memory', turnId, text: value };
+  replaceRow(rows, index, { kind: 'memory', turnId, text: value });
   return { ...state, rows };
 }
 

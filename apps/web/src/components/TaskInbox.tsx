@@ -8,7 +8,7 @@ import {
   InboxDetailLoader, inboxDestination, inboxKind, inboxTasks,
   type InboxDestination, type InboxDetails, type InboxKind,
 } from '../lib/taskInbox';
-import type { Repository, Task } from '../lib/types';
+import type { Event, Repository, Task } from '../lib/types';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -43,7 +43,20 @@ export function TaskInbox({
   const loader = useRef<InboxDetailLoader | null>(null);
   if (!loader.current) {
     loader.current = new InboxDetailLoader(
-      (taskId, cursor) => api.events(taskId, cursor),
+      async (taskId, cursor) => {
+        // Bounded pages (issue #143); the inbox still scans to the end so
+        // its detail derivation sees the same events as before.
+        const all: Event[] = [];
+        let next = cursor;
+        for (;;) {
+          const page = await api.events(taskId, next, 1000);
+          all.push(...page);
+          if (page.length < 1000) return all;
+          const last = page[page.length - 1].seq;
+          if (last <= next) return all;
+          next = last;
+        }
+      },
       (detailScope, details) => setDetailState({ scope: detailScope, details }),
     );
   }
