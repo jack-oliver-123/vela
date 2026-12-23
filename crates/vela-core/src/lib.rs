@@ -2896,9 +2896,7 @@ impl Core {
             Ok(())
         })();
         registered.with_context(|| {
-            format!(
-                "检查点快照已保留在 {reference}，但登记失败；重试会创建新快照，不会覆盖它"
-            )
+            format!("检查点快照已保留在 {reference}，但登记失败；重试会创建新快照，不会覆盖它")
         })?;
         self.changed();
         if let Some(last) = restore_from {
