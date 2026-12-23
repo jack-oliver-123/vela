@@ -264,7 +264,7 @@ struct ParseBudget {
 
 thread_local! {
     static CONFIG_PARSE_BUDGET: std::cell::Cell<Option<ParseBudget>> =
-        std::cell::Cell::new(None);
+        const { std::cell::Cell::new(None) };
 }
 
 fn charge_config_node(scalar_bytes: usize) -> std::result::Result<(), String> {
@@ -513,7 +513,7 @@ fn parse_config_value(bytes: &[u8], name: &str) -> Result<serde_yaml::Value> {
     CONFIG_PARSE_BUDGET.with(|cell| cell.set(previous));
     parsed
         .map(|value| value.0)
-        .with_context(|| format!("{name} 解析失败"))
+        .map_err(|error| anyhow::anyhow!("{name} 解析失败：{error}"))
 }
 
 /// 逐文件校验顶层字段与版本：未知顶层字段（如拼写错误的 `verfy:`、
