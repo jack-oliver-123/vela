@@ -241,8 +241,8 @@ fn strip_underscore_emphasis(text: &str) -> String {
                 let Some(&opener) = openers.last() else {
                     break;
                 };
-                let take = (runs[opener].len - runs[opener].removed)
-                    .min(runs[at].len - runs[at].removed);
+                let take =
+                    (runs[opener].len - runs[opener].removed).min(runs[at].len - runs[at].removed);
                 runs[opener].removed += take;
                 runs[at].removed += take;
                 if runs[opener].removed == runs[opener].len {
@@ -302,13 +302,14 @@ fn is_paragraph_line(line: &str) -> bool {
         return false;
     }
     let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0
-        && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
-    {
+    if digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") ")) {
         return false;
     }
     // Thematic breaks and link definitions are not heading text.
-    if trimmed.chars().all(|ch| matches!(ch, '*' | '_' | '-' | ' ')) {
+    if trimmed
+        .chars()
+        .all(|ch| matches!(ch, '*' | '_' | '-' | ' '))
+    {
         return false;
     }
     !LINK_DEFINITION.is_match(line)
@@ -585,9 +586,8 @@ fn code_path_candidates(text: &str) -> Vec<String> {
         // Embedded in a longer path or URL (`example.com/docs/x.md`,
         // `./docs/x.md`, `my-docs/x.md`) is not a repository reference.
         let prev = text[..found.start()].chars().next_back();
-        if prev.is_some_and(|ch| {
-            ch.is_alphanumeric() || matches!(ch, '_' | '/' | '.' | '-' | '\\')
-        }) {
+        if prev.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '.' | '-' | '\\'))
+        {
             continue;
         }
         // Truncated by a placeholder or glob (`docs/<name>.md`,
@@ -613,9 +613,7 @@ fn code_path_candidates(text: &str) -> Vec<String> {
         if path.to_lowercase().contains("xxxx") {
             continue;
         }
-        let Some((stem, extension)) =
-            segments.last().and_then(|last| last.rsplit_once('.'))
-        else {
+        let Some((stem, extension)) = segments.last().and_then(|last| last.rsplit_once('.')) else {
             continue;
         };
         if stem.is_empty()
@@ -1540,7 +1538,9 @@ mod tests {
     #[test]
     fn code_path_candidates_are_conservative() {
         assert_eq!(
-            code_path_candidates("见 `docs/roadmap/v0.1.1007.md` 与 crates/vela-core/src/lib.rs:12"),
+            code_path_candidates(
+                "见 `docs/roadmap/v0.1.1007.md` 与 crates/vela-core/src/lib.rs:12"
+            ),
             ["docs/roadmap/v0.1.1007.md", "crates/vela-core/src/lib.rs"]
         );
         // MCP method names, bare directories, version labels, placeholders,
@@ -1580,7 +1580,10 @@ mod tests {
             &mut errors,
         );
         assert_eq!(count, 3);
-        assert_eq!(errors, ["docs/page.md:3: missing code path -> docs/missing.md"]);
+        assert_eq!(
+            errors,
+            ["docs/page.md:3: missing code path -> docs/missing.md"]
+        );
         Ok(())
     }
 
