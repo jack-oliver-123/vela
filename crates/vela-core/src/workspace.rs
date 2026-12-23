@@ -185,11 +185,30 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// 单个配置文件（`.vela.yaml` / `.vela.local.yaml`）的大小上限。
+/// 配置在信任预览阶段就会被读取，未信任仓库的大文件不得在预览时
+/// 就耗尽资源（issue #141）；256 KiB 对声明式配置绰绰有余。
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// 别名展开后的节点数上限：serde_yaml 0.9 没有展开预算，锚点嵌套
+/// 别名（billion laughs）能把几 KiB 文件展开成无界内存，大小上限
+/// 本身挡不住，必须在解析时按展开后的节点计数（issue #141）。
+const MAX_CONFIG_NODES: usize = 50_000;
+/// 别名展开后的标量总字节上限（与节点数上限一起封顶展开内存）。
+const MAX_CONFIG_SCALAR_BYTES: usize = 4 * 1024 * 1024;
+/// 嵌套深度上限：配置实际深度约 5 层；深嵌套（含别名自引用展开）
+/// 会让递归反序列化栈溢出，必须在解析时拒绝。
+const MAX_CONFIG_DEPTH: usize = 64;
+
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     #[serde(skip)]
     pub(crate) hooks: BTreeMap<String, String>,
+    /// 配置格式版本；缺失按版本 1 兼容旧配置，存在时只接受 1
+    /// （逐文件校验见 `validate_config_mapping`，合并后在 `load`
+    /// 再校验一次）。未知字段一律报错，拼写错误（如 `verfy:`）
+    /// 不得静默忽略后按错误配置完成信任。
+    version: Option<u64>,
     worktree: Worktree,
     isolation: Isolation,
     #[serde(rename = "mcpServers")]
@@ -198,27 +217,28 @@ pub struct Config {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct Worktree {
     shared_directories: Vec<String>,
     copy_files: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct Isolation {
     ports: BTreeMap<String, Port>,
     env: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Port {
     base: u16,
     stride: Option<u16>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub name: String,
     pub run: String,
@@ -230,6 +250,292 @@ pub struct Step {
     pub optional: bool,
     #[serde(default)]
     pub artifacts: Vec<String>,
+}
+
+/// 解析预算：按别名展开后的节点数、标量字节与嵌套深度计数。
+/// serde_yaml 解析别名时重放锚点事件，所以展开量会逐节点经过
+/// `BoundedValue` 的 Visitor，超限即中止解析，内存始终有界。
+#[derive(Clone, Copy, Default)]
+struct ParseBudget {
+    nodes: usize,
+    scalar_bytes: usize,
+    depth: usize,
+}
+
+thread_local! {
+    static CONFIG_PARSE_BUDGET: std::cell::Cell<Option<ParseBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn charge_config_node(scalar_bytes: usize) -> std::result::Result<(), String> {
+    CONFIG_PARSE_BUDGET.with(|cell| {
+        let Some(mut budget) = cell.get() else {
+            return Ok(());
+        };
+        budget.nodes += 1;
+        budget.scalar_bytes += scalar_bytes;
+        cell.set(Some(budget));
+        if budget.nodes > MAX_CONFIG_NODES || budget.scalar_bytes > MAX_CONFIG_SCALAR_BYTES {
+            return Err(format!(
+                "配置展开后过大（节点或标量超过上限：{MAX_CONFIG_NODES} 节点 / {} MiB 标量），已拒绝解析",
+                MAX_CONFIG_SCALAR_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(())
+    })
+}
+
+struct ConfigDepthGuard;
+
+impl ConfigDepthGuard {
+    fn enter() -> std::result::Result<Self, String> {
+        CONFIG_PARSE_BUDGET.with(|cell| {
+            if let Some(mut budget) = cell.get() {
+                budget.depth += 1;
+                cell.set(Some(budget));
+                if budget.depth > MAX_CONFIG_DEPTH {
+                    return Err(format!("配置嵌套超过 {MAX_CONFIG_DEPTH} 层，已拒绝解析"));
+                }
+            }
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for ConfigDepthGuard {
+    fn drop(&mut self) {
+        CONFIG_PARSE_BUDGET.with(|cell| {
+            if let Some(mut budget) = cell.get() {
+                budget.depth = budget.depth.saturating_sub(1);
+                cell.set(Some(budget));
+            }
+        });
+    }
+}
+
+/// 有界版 `serde_yaml::Value`：与原 Value 语义一致（标量类型、
+/// 标签、锚点/别名均保留），但展开量受 `ParseBudget` 封顶，
+/// 且同一映射内的重复键明确报错而非后写覆盖先写。
+struct BoundedValue(serde_yaml::Value);
+
+impl<'de> Deserialize<'de> for BoundedValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{
+            self, DeserializeSeed, EnumAccess, Error as _, MapAccess, SeqAccess, VariantAccess,
+            Visitor,
+        };
+
+        struct BoundedVisitor;
+
+        impl<'de> Visitor<'de> for BoundedVisitor {
+            type Value = BoundedValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("any YAML value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Number(value.into())))
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(value.len()).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(value.len()).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::String(value)))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<BoundedValue, E>
+            where
+                E: de::Error,
+            {
+                charge_config_node(0).map_err(E::custom)?;
+                Ok(BoundedValue(serde_yaml::Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> std::result::Result<BoundedValue, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                BoundedValue::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut data: A) -> std::result::Result<BoundedValue, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                charge_config_node(0).map_err(A::Error::custom)?;
+                let _depth = ConfigDepthGuard::enter().map_err(A::Error::custom)?;
+                let mut sequence = serde_yaml::Sequence::new();
+                while let Some(item) = data.next_element::<BoundedValue>()? {
+                    sequence.push(item.0);
+                }
+                Ok(BoundedValue(serde_yaml::Value::Sequence(sequence)))
+            }
+
+            fn visit_map<A>(self, mut data: A) -> std::result::Result<BoundedValue, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                charge_config_node(0).map_err(A::Error::custom)?;
+                let _depth = ConfigDepthGuard::enter().map_err(A::Error::custom)?;
+                let mut mapping = serde_yaml::Mapping::new();
+                while let Some((key, value)) = data.next_entry::<BoundedValue, BoundedValue>()? {
+                    match mapping.entry(key.0) {
+                        serde_yaml::mapping::Entry::Occupied(_) => {
+                            return Err(A::Error::custom(
+                                "配置存在重复键，后写覆盖先写会静默丢失配置，已拒绝",
+                            ));
+                        }
+                        serde_yaml::mapping::Entry::Vacant(entry) => {
+                            entry.insert(value.0);
+                        }
+                    }
+                }
+                Ok(BoundedValue(serde_yaml::Value::Mapping(mapping)))
+            }
+
+            fn visit_enum<A>(self, data: A) -> std::result::Result<BoundedValue, A::Error>
+            where
+                A: EnumAccess<'de>,
+            {
+                struct TagVisitor;
+
+                impl<'de> Visitor<'de> for TagVisitor {
+                    type Value = String;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str("YAML tag")
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<String, E>
+                    where
+                        E: de::Error,
+                    {
+                        self.visit_string(value.to_owned())
+                    }
+
+                    fn visit_string<E>(self, value: String) -> std::result::Result<String, E>
+                    where
+                        E: de::Error,
+                    {
+                        if value.is_empty() {
+                            return Err(E::custom("empty YAML tag is not allowed"));
+                        }
+                        Ok(value)
+                    }
+                }
+
+                struct TagSeed;
+
+                impl<'de> DeserializeSeed<'de> for TagSeed {
+                    type Value = String;
+
+                    fn deserialize<D>(
+                        self,
+                        deserializer: D,
+                    ) -> std::result::Result<String, D::Error>
+                    where
+                        D: serde::Deserializer<'de>,
+                    {
+                        deserializer.deserialize_string(TagVisitor)
+                    }
+                }
+
+                let (tag, contents) = data.variant_seed(TagSeed)?;
+                charge_config_node(tag.len()).map_err(A::Error::custom)?;
+                let _depth = ConfigDepthGuard::enter().map_err(A::Error::custom)?;
+                let value = contents.newtype_variant::<BoundedValue>()?;
+                Ok(BoundedValue(serde_yaml::Value::Tagged(Box::new(
+                    serde_yaml::value::TaggedValue {
+                        tag: serde_yaml::value::Tag::new(tag),
+                        value: value.0,
+                    },
+                ))))
+            }
+        }
+
+        deserializer.deserialize_any(BoundedVisitor)
+    }
+}
+
+fn parse_config_value(bytes: &[u8], name: &str) -> Result<serde_yaml::Value> {
+    let previous = CONFIG_PARSE_BUDGET.with(|cell| cell.replace(Some(ParseBudget::default())));
+    let parsed = serde_yaml::from_slice::<BoundedValue>(bytes);
+    CONFIG_PARSE_BUDGET.with(|cell| cell.set(previous));
+    parsed
+        .map(|value| value.0)
+        .map_err(|error| anyhow::anyhow!("{name} 解析失败：{error}"))
+}
+
+/// 逐文件校验顶层字段与版本：未知顶层字段（如拼写错误的 `verfy:`、
+/// 不存在的 `hooks:`）与不支持的 `version` 必须明确报错，不能等
+/// 合并后被 `.vela.local.yaml` 覆盖掩盖，也不能静默忽略。
+fn validate_config_mapping(name: &str, mapping: &serde_yaml::Mapping) -> Result<()> {
+    for (key, value) in mapping {
+        let Some(key) = key.as_str() else {
+            bail!("{name} 顶层键必须是字符串字段名");
+        };
+        match key {
+            "version" => ensure!(
+                value.as_u64() == Some(1),
+                "{name} 的 version 不受支持（仅支持 version: 1；缺失时按版本 1 处理）"
+            ),
+            "worktree" | "isolation" | "mcpServers" | "verify" => {}
+            other => bail!(
+                "{name} 存在未知字段 `{other}`（支持的字段：version、worktree、isolation、mcpServers、verify）"
+            ),
+        }
+    }
+    Ok(())
 }
 
 fn merge(base: &mut serde_yaml::Value, next: serde_yaml::Value) {
@@ -252,15 +558,29 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
             continue;
         }
         ensure!(!linked(&path.symlink_metadata()?), "配置不允许使用链接");
-        let bytes = fs::read(path)?;
+        // 有界读取：只读普通文件且不超过上限，读取本身封顶，
+        // 大文件/FIFO/特殊文件在信任预览阶段即被拒绝（issue #141）。
+        let bytes = crate::kernel::read_regular_bytes(
+            &path,
+            MAX_CONFIG_BYTES,
+            &format!("{name} 超过 256 KiB 大小上限"),
+        )?;
         hash.update(format!("{}:{name}{}:", name.len(), bytes.len()));
         hash.update(&bytes);
-        let value: serde_yaml::Value = serde_yaml::from_slice(&bytes)?;
-        if !value.is_null() {
-            merge(&mut raw, value);
+        match parse_config_value(&bytes, name)? {
+            serde_yaml::Value::Null => {}
+            serde_yaml::Value::Mapping(mapping) => {
+                validate_config_mapping(name, &mapping)?;
+                merge(&mut raw, serde_yaml::Value::Mapping(mapping));
+            }
+            _ => bail!("{name} 顶层必须是映射（字段键值对）"),
         }
     }
     let mut config: Config = serde_yaml::from_value(raw)?;
+    ensure!(
+        matches!(config.version, None | Some(1)),
+        "配置 version 不受支持（仅支持 version: 1；缺失时按版本 1 处理）"
+    );
     for event in ["PreTaskExec", "PostTaskExec"] {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
@@ -1631,6 +1951,105 @@ mod config_load_tests {
         ] {
             assert!(load_with(config).is_ok(), "{config}");
         }
+    }
+
+    #[test]
+    fn config_size_limit_and_unknown_fields_and_version_are_enforced() {
+        // 超过 256 KiB 在读取阶段拒绝；上限内的大注释仍可解析。
+        let oversized = format!("#{}\nversion: 1\n", "x".repeat(MAX_CONFIG_BYTES as usize));
+        let error = load_with(&oversized).err().unwrap().to_string();
+        assert!(error.contains("256 KiB"), "{error}");
+        let at_limit = format!(
+            "#{}\nversion: 1\n",
+            "x".repeat(MAX_CONFIG_BYTES as usize - 16)
+        );
+        assert!(load_with(&at_limit).is_ok());
+
+        // 未知字段（拼写错误、单数形式、不存在的 hooks 段）与嵌套
+        // 未知字段都必须明确报错，不得静默忽略。
+        for config in [
+            "verfy:\n  fast: []\n",
+            "mcpServer: [serena]\n",
+            "hooks: secret-cmd\n",
+            "worktree:\n  copyFile: [.env.local]\n",
+            "isolation:\n  port: {}\n",
+            "isolation:\n  ports:\n    WEB_PORT: { base: 18512, strides: 2 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeout: 5 }\n",
+            "version: 1\nversion: 1\n",
+            "- just-a-list\n",
+            "just-a-scalar\n",
+        ] {
+            assert!(load_with(config).is_err(), "{config}");
+        }
+
+        // version 缺失兼容旧配置，存在时只接受整数 1。
+        for config in [
+            "version: 999\n",
+            "version: 2\n",
+            "version: '1'\n",
+            "version: 1.0\n",
+        ] {
+            assert!(load_with(config).is_err(), "{config}");
+        }
+        assert!(load_with("version: 1\n").is_ok());
+        assert!(load_with("verify:\n  fast: []\n").is_ok());
+
+        // 全部合法字段（含嵌套）不受严格化影响。
+        let full = "version: 1\nworktree:\n  sharedDirectories: [node_modules]\n  copyFiles: [.env.local]\nisolation:\n  ports:\n    WEB_PORT: { base: 18512, stride: 10 }\n  env:\n    APP_MODE: dev\nmcpServers: [serena]\nverify:\n  fast:\n    - name: check\n      run: 'echo ok'\n      cwd: sub\n      timeoutSec: 60\n      when: ['src/**']\n      optional: true\n      artifacts: [out.log]\n";
+        let (config, _) = load_with(full).unwrap();
+        assert_eq!(config.mcp_servers, ["serena"]);
+        assert_eq!(config.verify["fast"][0].timeout_sec, Some(60));
+    }
+
+    #[test]
+    fn local_config_is_validated_per_file_not_masked_by_merge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // 基础配置 version 不合法，即使 local 覆盖成 1 也必须报错。
+        fs::write(dir.path().join(".vela.yaml"), "version: 999\n")?;
+        fs::write(dir.path().join(".vela.local.yaml"), "version: 1\n")?;
+        assert!(load(dir.path()).is_err());
+        // local 的未知字段同样报错。
+        fs::write(dir.path().join(".vela.yaml"), "version: 1\n")?;
+        fs::write(dir.path().join(".vela.local.yaml"), "verfy:\n  fast: []\n")?;
+        assert!(load(dir.path()).is_err());
+        // local 合法覆盖仍可合并。
+        fs::write(
+            dir.path().join(".vela.local.yaml"),
+            "verify:\n  fast:\n    - { name: a, run: 'echo a' }\n",
+        )?;
+        let (config, _) = load(dir.path())?;
+        assert_eq!(config.verify["fast"].len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn alias_expansion_and_deep_nesting_are_bounded() {
+        // 小规模锚点/别名复用是合法 YAML，继续放行。
+        let anchored = "verify:\n  fast: &fast\n    - { name: a, run: 'echo a' }\n  full: *fast\n";
+        let (config, _) = load_with(anchored).unwrap();
+        assert_eq!(config.verify["full"].len(), 1);
+
+        // billion laughs：每层 10 倍展开，文件远小于大小上限，
+        // 必须靠展开预算在解析时拒绝，而不是 OOM。
+        let mut bomb = String::from("x0: &x0 [\"0123456789\"");
+        for _ in 1..10 {
+            bomb.push_str(", \"0123456789\"");
+        }
+        bomb.push_str("]\n");
+        for level in 1..=7 {
+            bomb.push_str(&format!("x{level}: &x{level} [*x{}", level - 1));
+            for _ in 1..10 {
+                bomb.push_str(&format!(", *x{}", level - 1));
+            }
+            bomb.push_str("]\n");
+        }
+        assert!(bomb.len() < MAX_CONFIG_BYTES as usize);
+        let error = load_with(&bomb).err().unwrap().to_string();
+        assert!(error.contains("展开后过大"), "{error}");
+
+        // 深嵌套不得让递归解析栈溢出。
+        let deep = format!("verify: {}{}\n", "[".repeat(200), "]".repeat(200));
+        assert!(load_with(&deep).is_err());
     }
 }
 
