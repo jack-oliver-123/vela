@@ -92,7 +92,7 @@ impl Core {
             return self.finish_archive(key);
         }
         if !task.path.try_exists()? {
-            return self.reconcile_archive(&task);
+            return self.archive_missing_worktree(&task);
         }
         let root = self.repo(&task.repo)?.root;
         self.check_worktree(&task)?;
@@ -166,27 +166,130 @@ impl Core {
         for key in pending {
             let task = self.task(&key)?;
             if let Err(error) = self.reconcile_archive(&task) {
-                if task.path.try_exists()? {
-                    self.event(
-                        &key,
-                        "worktree.archive_aborted",
-                        json!({"reason":"工作树仍存在"}),
-                    )?;
-                }
-                self.event(&key, "message.delta", json!({
-                    "role":"system", "chunk":format!("归档恢复失败，保留资源记录：{error:#}"), "turnId":crate::id()
-                }))?;
+                // 无论目录是否还在，都落 archive_aborted 结束自动重试：
+                // 目录已消失但对账不符（分支移动、端口占用、Git 仍登记、
+                // 证据不符）时若不落 aborted，每次启动都会重复同一失败，
+                // 且手动归档走同一对账，任务既不能归档也不能唤醒。
+                // aborted 后保留资源记录，人工处置见 archive_missing_worktree。
+                let (missing, reason, chunk) = match task.path.symlink_metadata() {
+                    Ok(_) => (
+                        false,
+                        format!("工作树仍存在：{error:#}"),
+                        format!(
+                            "归档恢复失败，工作树仍存在，保留资源记录，可修复后手动重试归档：{error:#}"
+                        ),
+                    ),
+                    Err(metadata) if metadata.kind() == ErrorKind::NotFound => (
+                        true,
+                        format!("工作树目录已消失但对账不符：{error:#}"),
+                        format!(
+                            "归档恢复失败，保留资源记录：{error:#}。确认无误后再次手动归档可强制收尾（仅清除资源记录，不删除分支）"
+                        ),
+                    ),
+                    Err(metadata) => (
+                        false,
+                        format!("无法确认工作树目录状态：{metadata}；{error:#}"),
+                        format!(
+                            "归档恢复失败，无法确认工作树目录状态，保留资源记录：{error:#}"
+                        ),
+                    ),
+                };
+                self.event(
+                    &key,
+                    "worktree.archive_aborted",
+                    json!({"reason":reason, "worktreeMissing":missing}),
+                )?;
+                self.event(
+                    &key,
+                    "message.delta",
+                    json!({
+                        "role":"system", "chunk":chunk, "turnId":crate::id()
+                    }),
+                )?;
             }
         }
         Ok(())
     }
 
+    /// 手动归档一个目录已消失的受管工作树。
+    ///
+    /// 先按证据对账；对账不符时不直接清记录，而是落一条带
+    /// `worktreeMissing` 的 archive_aborted 并报错，把不符原因告诉用户。
+    /// 用户看过原因后再次手动归档，才视为确认强制收尾：只清除
+    /// slot/worktree_path/ports 记录，不删除分支、不触碰仍占用的端口
+    /// 进程与 Git 登记（分支保留，可人工恢复或 prune）。
+    /// 没有 archive_started 证据（目录被外部移除）时永不强制收尾；
+    /// 目录仍存在时也不走强制路径，避免误清仍在用的工作树。
+    fn archive_missing_worktree(&self, task: &Task) -> Result<()> {
+        let error = match self.reconcile_archive(task) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let missing = matches!(
+            task.path.symlink_metadata(),
+            Err(metadata) if metadata.kind() == ErrorKind::NotFound
+        );
+        if !missing || !self.has_archive_started(&task.id)? {
+            return Err(error);
+        }
+        if self.archive_force_warned(&task.id)? {
+            self.event(&task.id, "message.delta", json!({
+                "role":"system",
+                "chunk":format!("对账仍不符，按确认强制收尾，仅清除资源记录，分支保留：{error:#}"),
+                "turnId":crate::id()
+            }))?;
+            return self.finish_archive(&task.id);
+        }
+        self.event(
+            &task.id,
+            "worktree.archive_aborted",
+            json!({
+                "reason":format!("工作树目录已消失但对账不符：{error:#}"),
+                "worktreeMissing":true
+            }),
+        )?;
+        Err(error.context(
+            "工作树目录已消失但对账不符，保留资源记录；确认无误后再次归档将强制收尾（仅清除资源记录，不删除分支）",
+        ))
+    }
+
+    fn has_archive_started(&self, key: &str) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?
+             AND kind='worktree.archive_started')",
+            [key],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// 最近一条归档事件是否为「目录已消失但对账不符」的警告。
+    fn archive_force_warned(&self, key: &str) -> Result<bool> {
+        let latest: Option<(String, Value)> = self
+            .db()?
+            .query_row(
+                "SELECT kind,payload_json FROM events WHERE task_id=? AND kind IN
+                 ('worktree.archive_started','worktree.archive_aborted')
+                 ORDER BY seq DESC LIMIT 1",
+                [key],
+                |row| Ok((row.get(0)?, super::json_column(row, 1)?)),
+            )
+            .optional()?;
+        Ok(matches!(
+            latest,
+            Some((kind, payload))
+                if kind == "worktree.archive_aborted"
+                    && payload["worktreeMissing"] == json!(true)
+        ))
+    }
+
     fn reconcile_archive(&self, task: &Task) -> Result<()> {
+        // 证据只认最近一次 archive_started；archive_aborted 是失败/警告
+        // 记录，不作证据，否则落了 aborted 后手动重试永远对不上账。
         let evidence: Value = self
             .db()?
             .query_row(
-                "SELECT payload_json FROM events WHERE task_id=? AND kind IN
-             ('worktree.archive_started','worktree.archive_aborted') ORDER BY seq DESC LIMIT 1",
+                "SELECT payload_json FROM events WHERE task_id=?
+                 AND kind='worktree.archive_started' ORDER BY seq DESC LIMIT 1",
                 [&task.id],
                 |row| super::json_column(row, 0),
             )
