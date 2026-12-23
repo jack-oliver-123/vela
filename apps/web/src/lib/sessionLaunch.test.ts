@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { canLaunchSession, launchSession, previewForRepository } from './sessionLaunch';
+import {
+  canLaunchSession,
+  canOfferSessionLaunch,
+  homepageShowsAddRepoCard,
+  launchSession,
+  NEED_REPO_TO_START,
+  previewForRepository,
+} from './sessionLaunch';
 
 describe('会话启动', () => {
   it('切换项目后不沿用上一个项目的配置预览或信任哈希', () => {
@@ -16,6 +23,20 @@ describe('会话启动', () => {
     expect(canLaunchSession('修复回归', true, 'failed', false)).toBe(false);
     expect(canLaunchSession('修复回归', true, undefined, false)).toBe(false);
     expect(canLaunchSession('修复回归', true, 'verified', true)).toBe(false);
+  });
+
+  it('没有仓库时首页仍显示任务输入，添加仓库卡只在主动打开时出现', () => {
+    expect(homepageShowsAddRepoCard(false)).toBe(false);
+    expect(homepageShowsAddRepoCard(true)).toBe(true);
+  });
+
+  it('未绑定仓库时允许提交非空任务，以便说明需要先添加仓库', () => {
+    expect(NEED_REPO_TO_START).toBe('开始这个任务需要先添加仓库。');
+    expect(canOfferSessionLaunch('先看一下现状', null, false, 'verified', false)).toBe(true);
+    expect(canOfferSessionLaunch('   ', null, false, 'verified', false)).toBe(false);
+    expect(canOfferSessionLaunch('先看一下现状', null, false, 'verified', true)).toBe(false);
+    expect(canOfferSessionLaunch('先看一下现状', 'repo-1', false, 'verified', false)).toBe(false);
+    expect(canOfferSessionLaunch('先看一下现状', 'repo-1', true, 'verified', false)).toBe(true);
   });
 
   it('创建失败时不发送消息，调用者保留原草稿', async () => {
