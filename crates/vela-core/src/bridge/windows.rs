@@ -211,7 +211,16 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
             Stdio::null()
         })
         .spawn()?;
-    let channel = handshake(&mut child)?;
+    // A failed handshake must not leak the serve child: Remote's Drop
+    // only reaps it once construction succeeds.
+    let channel = match handshake(&mut child) {
+        Ok(channel) => channel,
+        Err(error) => {
+            let _ = crate::workspace::terminate(&mut child);
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     Ok(Endpoint::Wsl(Remote::new(channel, child)?))
 }
 

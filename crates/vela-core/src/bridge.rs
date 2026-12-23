@@ -190,11 +190,15 @@ impl Remote {
     }
 
     #[cfg(windows)]
-    fn new(channel: Channel, child: std::process::Child) -> Result<Self> {
-        Ok(Self {
-            inner: spawn_reply_reader(channel)?,
-            child,
-        })
+    fn new(channel: Channel, mut child: std::process::Child) -> Result<Self> {
+        match spawn_reply_reader(channel) {
+            Ok(inner) => Ok(Self { inner, child }),
+            Err(error) => {
+                let _ = crate::workspace::terminate(&mut child);
+                let _ = child.wait();
+                Err(error)
+            }
+        }
     }
 
     fn call_with_timeout<T: serde::de::DeserializeOwned>(
@@ -540,7 +544,14 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
     };
     if let Ok(mut writer) = writer.lock() {
-        let _ = writer.send(&response);
+        if writer.send(&response).is_err()
+            && serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT)
+        {
+            // Oversize replies fail before any byte is written; answer
+            // with a small error frame instead of leaving the caller to
+            // hang until its budget expires and disconnects everything.
+            let _ = writer.send(&json!({"id": id, "error": "核心消息过大"}));
+        }
     }
 }
 
@@ -924,6 +935,19 @@ mod tests {
         );
         drop(client);
         let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn oversize_reply_gets_an_error_frame_instead_of_silence() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, _reader) = server.split()?;
+        send_reply(&Mutex::new(writer), 9, Ok(json!("x".repeat(LIMIT + 1))));
+        let reply = client.read()?;
+        assert_eq!(reply["id"], 9);
+        assert!(reply["error"].as_str().unwrap().contains("过大"), "{reply}");
         Ok(())
     }
 
