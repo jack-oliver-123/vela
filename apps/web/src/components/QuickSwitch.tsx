@@ -1,7 +1,8 @@
+import { taskStateOptions } from '../lib/taskState';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Inbox, Plus, Search } from 'lucide-react';
 import type { Repository, Task } from '../lib/types';
-import { nextQuickChoice, quickSwitchChoices, quickTaskStates, type QuickSwitchChoice } from '../lib/quickSwitch';
+import { nextQuickChoice, quickSwitchChoices, type QuickSwitchChoice } from '../lib/quickSwitch';
 import { cn } from '../lib/utils';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
@@ -46,7 +47,7 @@ function QuickSwitchContent({ tasks, repos, onChoose, recentIds }: {
   const [query, setQuery] = useState('');
   const [state, setState] = useState('');
   const [activeId, setActiveId] = useState('');
-  const states = new Map<string, string>(Object.entries(quickTaskStates));
+  const states = new Map<string, string>(taskStateOptions);
   for (const task of tasks) if (task.state && !states.has(task.state)) states.set(task.state, task.state);
   if (state && !states.has(state)) states.set(state, state);
   const listId = useId();

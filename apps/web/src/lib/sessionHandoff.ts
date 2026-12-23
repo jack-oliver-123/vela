@@ -1,7 +1,7 @@
+import { taskState } from './taskState';
 import type { EnvironmentInfo, Task } from './types';
 
 export const MAX_HANDOFF_LENGTH = 8000;
-const unavailableStates = new Set(['SLEEPING_DONE', 'ARCHIVED', 'ARCHIVING']);
 
 export function sessionDraftScope(environment: EnvironmentInfo | null): string | null {
   return environment?.home && !environment.disconnected
@@ -13,7 +13,7 @@ export function sessionDraftKey(scope: string, task: Pick<Task, 'id' | 'repo'>):
 }
 
 export function handoffTargets(source: Pick<Task, 'id' | 'repo'>, tasks: readonly Task[]): Task[] {
-  return tasks.filter((task) => task.id !== source.id && task.repo === source.repo && !unavailableStates.has(task.state));
+  return tasks.filter((task) => task.id !== source.id && task.repo === source.repo && taskState(task.state).canReceiveHandoff);
 }
 
 export function handoffContent(value: string): string | null {

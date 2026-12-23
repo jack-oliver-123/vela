@@ -1,3 +1,4 @@
+import { taskState } from './taskState';
 import type { Event, Task } from './types';
 
 export type InboxKind = 'approval' | 'verifyFailed' | 'attention' | 'review';
@@ -14,13 +15,13 @@ const REVIEW_SOFT_LIMIT = 3;
 
 export function reviewBacklog(tasks: readonly Pick<Task, 'state'>[], available: boolean): number | null {
   if (!available) return null;
-  const count = tasks.filter(({ state }) => state === 'READY_FOR_REVIEW').length;
+  const count = tasks.filter(({ state }) => taskState(state).canReview).length;
   return count > REVIEW_SOFT_LIMIT ? count : null;
 }
 
 export function inboxTasks(tasks: readonly Task[]) {
-  return tasks.filter(({ state }) => state === 'NEEDS_YOU' || state === 'READY_FOR_REVIEW')
-    .sort((a, b) => Number(b.state === 'NEEDS_YOU') - Number(a.state === 'NEEDS_YOU') || b.updated - a.updated);
+  return tasks.filter(task => inboxKind(task) !== null)
+    .sort((a, b) => Number(taskState(b.state).needsYou) - Number(taskState(a.state).needsYou) || b.updated - a.updated);
 }
 
 export function applyInboxEvents(
@@ -40,16 +41,17 @@ export function applyInboxEvents(
     } else if (event.kind === 'task.state_changed') {
       next.state = typeof data.nextState === 'string' ? data.nextState : '';
       next.reason = typeof data.reason === 'string' ? data.reason : '';
-      if (next.state !== 'NEEDS_YOU') next.request = null;
+      if (!taskState(next.state).needsYou) next.request = null;
     }
   }
   return next;
 }
 
 export function inboxKind(task: Pick<Task, 'state'>, detail?: InboxEventState): InboxKind | null {
-  if (task.state === 'READY_FOR_REVIEW') return 'review';
-  if (task.state !== 'NEEDS_YOU') return null;
-  if (detail?.state === 'NEEDS_YOU') {
+  const meta = taskState(task.state);
+  if (meta.canReview) return 'review';
+  if (!meta.needsYou) return null;
+  if (detail && taskState(detail.state).needsYou) {
     if (detail.reason === '验收失败') return 'verifyFailed';
     if (detail.reason === '等待批准' && detail.request) return 'approval';
   }

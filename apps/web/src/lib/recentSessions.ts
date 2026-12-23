@@ -1,3 +1,4 @@
+import { taskState } from './taskState';
 import type { Task } from './types';
 
 export interface SessionVisit { scope: string; repo: string; id: string }
@@ -5,10 +6,6 @@ export interface SessionVisit { scope: string; repo: string; id: string }
 const GLOBAL_LIMIT = 48;
 const PROJECT_LIMIT = 6;
 const sameProject = (left: SessionVisit, right: SessionVisit) => left.scope === right.scope && left.repo === right.repo;
-
-function usable(task: Pick<Task, 'state'>) {
-  return task.state !== 'ARCHIVED' && task.state !== 'ARCHIVING';
-}
 
 export function rememberSession(trail: readonly SessionVisit[], target: SessionVisit): readonly SessionVisit[] {
   const [first] = trail;
@@ -27,7 +24,7 @@ export function pruneSessions(trail: readonly SessionVisit[], scope: string, tas
   const next = trail.filter((item) => {
     if (item.scope !== scope) return true;
     const task = byId.get(item.id);
-    return task && task.repo === item.repo && usable(task);
+    return task && task.repo === item.repo && taskState(task.state).canRemember;
   });
   return next.length === trail.length ? trail : next;
 }
@@ -45,7 +42,7 @@ export function canRememberSession(
   visit: SessionVisit, currentScope: string | null, currentTask: Pick<Task, 'id' | 'repo' | 'state'> | null,
   activeTranscriptKey: string | null, ready: boolean,
 ): boolean {
-  return ready && !!currentTask && usable(currentTask) && visit.scope === currentScope
+  return ready && !!currentTask && taskState(currentTask.state).canRemember && visit.scope === currentScope
     && visit.repo === currentTask.repo && visit.id === currentTask.id
     && activeTranscriptKey === JSON.stringify([visit.scope, visit.id]);
 }
