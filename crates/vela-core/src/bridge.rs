@@ -4,10 +4,14 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
+    collections::HashMap,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -15,6 +19,14 @@ const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
 /// Read budget for ordinary bridge calls.
 const CALL_TIMEOUT: Duration = Duration::from_secs(65);
+/// Wire protocol revision. Requests carry an id and replies may arrive out
+/// of order, so a peer speaking the old serial protocol must fail the
+/// handshake instead of desyncing mid-session.
+const PROTOCOL: u64 = 2;
+/// Ordinary operations run on a bounded worker pool; stop/decide bypass it
+/// so a long probe/archive/commit cannot block cancelling or approving.
+const DISPATCH_WORKERS: usize = 8;
+const DISPATCH_QUEUE: usize = 64;
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -23,10 +35,46 @@ fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     mac
 }
 
+fn send_frame(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    counter: &mut u64,
+    value: &Value,
+) -> Result<()> {
+    let data = serde_json::to_vec(value)?;
+    ensure!(data.len() <= LIMIT, "核心消息过大");
+    let tag = signature(key, *counter, &data).finalize().into_bytes();
+    stream.write_all(&(data.len() as u32).to_be_bytes())?;
+    stream.write_all(&tag)?;
+    stream.write_all(&data)?;
+    *counter += 1;
+    Ok(())
+}
+
+fn read_frame(stream: &mut TcpStream, key: &[u8; 32], counter: &mut u64) -> Result<Value> {
+    let mut size = [0; 4];
+    stream.read_exact(&mut size)?;
+    let len = u32::from_be_bytes(size) as usize;
+    ensure!(len <= LIMIT, "核心消息过大");
+    let mut tag = [0; 32];
+    stream.read_exact(&mut tag)?;
+    let mut data = vec![0; len];
+    stream.read_exact(&mut data)?;
+    signature(key, *counter, &data)
+        .verify_slice(&tag)
+        .map_err(|_| anyhow::anyhow!("WSL 授权无效"))?;
+    *counter += 1;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+/// One authenticated connection. Send and receive counters are independent
+/// per direction, so frames may be sent and received concurrently and
+/// replies may overtake each other; each direction still rejects replays.
 struct Channel {
     stream: TcpStream,
     key: [u8; 32],
-    counter: u64,
+    send_counter: u64,
+    recv_counter: u64,
 }
 
 impl Channel {
@@ -38,37 +86,57 @@ impl Channel {
         Ok(Self {
             stream,
             key,
-            counter: 0,
+            send_counter: 0,
+            recv_counter: 0,
         })
     }
 
     fn send(&mut self, value: &Value) -> Result<()> {
-        let data = serde_json::to_vec(value)?;
-        ensure!(data.len() <= LIMIT, "核心消息过大");
-        let tag = signature(&self.key, self.counter, &data)
-            .finalize()
-            .into_bytes();
-        self.stream.write_all(&(data.len() as u32).to_be_bytes())?;
-        self.stream.write_all(&tag)?;
-        self.stream.write_all(&data)?;
-        self.counter += 1;
-        Ok(())
+        send_frame(&mut self.stream, &self.key, &mut self.send_counter, value)
     }
 
     fn read(&mut self) -> Result<Value> {
-        let mut size = [0; 4];
-        self.stream.read_exact(&mut size)?;
-        let len = u32::from_be_bytes(size) as usize;
-        ensure!(len <= LIMIT, "核心消息过大");
-        let mut tag = [0; 32];
-        self.stream.read_exact(&mut tag)?;
-        let mut data = vec![0; len];
-        self.stream.read_exact(&mut data)?;
-        signature(&self.key, self.counter, &data)
-            .verify_slice(&tag)
-            .map_err(|_| anyhow::anyhow!("WSL 授权无效"))?;
-        self.counter += 1;
-        Ok(serde_json::from_slice(&data)?)
+        read_frame(&mut self.stream, &self.key, &mut self.recv_counter)
+    }
+
+    fn split(self) -> Result<(ChannelWriter, ChannelReader)> {
+        let reader_stream = self.stream.try_clone()?;
+        Ok((
+            ChannelWriter {
+                stream: self.stream,
+                key: self.key,
+                counter: self.send_counter,
+            },
+            ChannelReader {
+                stream: reader_stream,
+                key: self.key,
+                counter: self.recv_counter,
+            },
+        ))
+    }
+}
+
+struct ChannelWriter {
+    stream: TcpStream,
+    key: [u8; 32],
+    counter: u64,
+}
+
+impl ChannelWriter {
+    fn send(&mut self, value: &Value) -> Result<()> {
+        send_frame(&mut self.stream, &self.key, &mut self.counter, value)
+    }
+}
+
+struct ChannelReader {
+    stream: TcpStream,
+    key: [u8; 32],
+    counter: u64,
+}
+
+impl ChannelReader {
+    fn read(&mut self) -> Result<Value> {
+        read_frame(&mut self.stream, &self.key, &mut self.counter)
     }
 }
 
@@ -77,57 +145,183 @@ pub enum Endpoint {
     Wsl(Remote),
 }
 
+type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
+
+struct RemoteInner {
+    writer: Mutex<Option<ChannelWriter>>,
+    pending: Mutex<HashMap<u64, PendingReply>>,
+    next_id: AtomicU64,
+    disconnected: AtomicBool,
+}
+
+impl RemoteInner {
+    /// Mark the endpoint disconnected, close the socket and fail every
+    /// in-flight call. Nothing is resent: an interrupted operation may or
+    /// may not have executed, so callers must reconnect and confirm state.
+    fn disconnect(&self) {
+        if self.disconnected.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut writer) = self.writer.lock() {
+            if let Some(writer) = writer.take() {
+                let _ = writer.stream.shutdown(Shutdown::Both);
+            }
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, sender) in pending.drain() {
+                let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
+            }
+        }
+    }
+}
+
 pub struct Remote {
-    channel: Mutex<Option<Channel>>,
+    inner: Arc<RemoteInner>,
     #[cfg(windows)]
     child: std::process::Child,
 }
 
 impl Remote {
+    #[cfg(all(not(windows), test))]
+    fn new(channel: Channel) -> Result<Self> {
+        Ok(Self {
+            inner: spawn_reply_reader(channel)?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn new(channel: Channel, mut child: std::process::Child) -> Result<Self> {
+        match spawn_reply_reader(channel) {
+            Ok(inner) => Ok(Self { inner, child }),
+            Err(error) => {
+                let _ = crate::workspace::terminate(&mut child);
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
     fn call_with_timeout<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         args: Value,
         timeout: Duration,
     ) -> Result<T> {
-        let mut stored = self
-            .channel
+        let inner = &self.inner;
+        ensure!(
+            !inner.disconnected.load(Ordering::SeqCst),
+            "WSL 已断开，请重新连接"
+        );
+        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = mpsc::channel();
+        inner
+            .pending
             .lock()
-            .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
-        let mut channel = stored.take().context("WSL 已断开，请重新连接")?;
-        // On any failure below the channel is dropped instead of restored:
-        // framing and the HMAC counter may no longer line up with a late
-        // reply, so the endpoint stays explicitly disconnected until the
-        // user reconnects, and the interrupted operation is not resent.
-        channel
-            .stream
-            .set_read_timeout(Some(timeout))
-            .context("WSL 连接中断，操作结果未知，请重新连接")?;
-        channel
-            .send(&json!([method, args]))
-            .context("WSL 连接中断，操作结果未知，请重新连接")?;
-        let reply = channel.read().map_err(|error| {
-            let timed_out = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                )
-            });
-            if timed_out {
-                anyhow::anyhow!(
+            .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?
+            .insert(id, sender);
+        if inner.disconnected.load(Ordering::SeqCst) {
+            if let Ok(mut pending) = inner.pending.lock() {
+                pending.remove(&id);
+            }
+            bail!("WSL 已断开，请重新连接");
+        }
+        // The writer lock is held only while the frame is written, never
+        // while waiting for the reply, so a long operation cannot block
+        // stop/decide/revision behind it.
+        let sent = {
+            let mut writer = inner
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
+            match writer.as_mut() {
+                Some(writer) => writer.send(&json!([id, method, args])),
+                None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
+            }
+        };
+        if let Err(error) = sent {
+            if let Ok(mut pending) = inner.pending.lock() {
+                pending.remove(&id);
+            }
+            inner.disconnect();
+            return Err(error.context("WSL 连接中断，操作结果未知，请重新连接"));
+        }
+        let reply = match receiver.recv_timeout(timeout) {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(message)) => bail!("{message}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut pending) = inner.pending.lock() {
+                    pending.remove(&id);
+                }
+                // A reply arriving after its budget means the core is
+                // stuck or desynced; keep the established semantics:
+                // disconnect explicitly and never resend.
+                inner.disconnect();
+                bail!(
                     "WSL 操作 {method} 超过 {} 秒未返回，连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
                     timeout.as_secs()
-                )
-            } else {
-                error.context("WSL 连接中断，操作结果未知，请重新连接")
+                );
             }
-        })?;
-        *stored = Some(channel);
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("WSL 连接中断，操作结果未知，请重新连接")
+            }
+        };
         if let Some(error) = reply["error"].as_str() {
             bail!("{error}");
         }
         Ok(serde_json::from_value(reply["result"].clone())?)
     }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.inner.disconnect();
+        #[cfg(windows)]
+        {
+            let _ = crate::workspace::terminate(&mut self.child);
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Own the read half: match replies to waiting calls by request id. Any
+/// transport or framing failure disconnects the endpoint and fails all
+/// pending calls instead of leaving them to time out one by one.
+#[cfg(any(windows, test))]
+fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
+    let (writer, mut reader) = channel.split()?;
+    reader.stream.set_read_timeout(None)?;
+    let inner = Arc::new(RemoteInner {
+        writer: Mutex::new(Some(writer)),
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(0),
+        disconnected: AtomicBool::new(false),
+    });
+    let worker = inner.clone();
+    std::thread::spawn(move || loop {
+        match reader.read() {
+            Ok(reply) => {
+                let Some(id) = reply["id"].as_u64() else {
+                    worker.disconnect();
+                    break;
+                };
+                let sender = worker
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut pending| pending.remove(&id));
+                if let Some(sender) = sender {
+                    let _ = sender.send(Ok(reply));
+                }
+                // A reply with no waiter belongs to a call that already
+                // timed out and disconnected; drop it.
+            }
+            Err(_) => {
+                worker.disconnect();
+                break;
+            }
+        }
+    });
+    Ok(inner)
 }
 
 #[derive(serde::Deserialize)]
@@ -273,11 +467,7 @@ impl Endpoint {
     pub fn disconnected(&self) -> bool {
         match self {
             Self::Local(_) => false,
-            Self::Wsl(remote) => match remote.channel.try_lock() {
-                Ok(channel) => channel.is_none(),
-                Err(std::sync::TryLockError::WouldBlock) => false,
-                Err(std::sync::TryLockError::Poisoned(_)) => true,
-            },
+            Self::Wsl(remote) => remote.inner.disconnected.load(Ordering::SeqCst),
         }
     }
 }
@@ -304,7 +494,7 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
         // A localhost forwarder can open and drop the first connection.
         // Only retry a transport disconnect, never an authentication failure.
         let reply = channel
-            .send(&json!(["hello", VERSION]))
+            .send(&json!(["hello", VERSION, PROTOCOL]))
             .and_then(|_| channel.read());
         match reply {
             Err(error)
@@ -320,7 +510,10 @@ fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
             {
                 continue
             }
-            result => ensure!(result? == json!(["connect", VERSION]), "核心版本不一致"),
+            result => ensure!(
+                result? == json!(["connect", VERSION, PROTOCOL]),
+                "核心版本不一致"
+            ),
         }
         return Ok(channel);
     }
@@ -341,15 +534,80 @@ pub fn serve() -> Result<()> {
             return Err(error);
         }
     };
-    channel.send(&json!(["connected", VERSION]))?;
-    channel.stream.set_read_timeout(None)?;
+    channel.send(&json!(["connected", VERSION, PROTOCOL]))?;
+    serve_requests(channel, move |request| dispatch(&core, request))
+}
+
+fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
+    let response = match result {
+        Ok(result) => json!({"id": id, "result": result}),
+        Err(error) => json!({"id": id, "error": format!("{error:#}")}),
+    };
+    if let Ok(mut writer) = writer.lock() {
+        if writer.send(&response).is_err()
+            && serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT)
+        {
+            // Oversize replies fail before any byte is written; answer
+            // with a small error frame instead of leaving the caller to
+            // hang until its budget expires and disconnects everything.
+            let _ = writer.send(&json!({"id": id, "error": "核心消息过大"}));
+        }
+    }
+}
+
+/// Serve one authenticated connection concurrently. Ordinary operations run
+/// on a bounded worker pool with a bounded queue (overflow is an explicit
+/// busy error, never unbounded threads or silent queueing); stop/decide
+/// bypass the pool so a long probe/archive/commit cannot block cancelling
+/// or approving. Replies carry the request id and may overtake each other.
+fn serve_requests<F>(channel: Channel, dispatch: F) -> Result<()>
+where
+    F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
+{
+    let (writer, mut reader) = channel.split()?;
+    reader.stream.set_read_timeout(None)?;
+    let writer = Arc::new(Mutex::new(writer));
+    let dispatch = Arc::new(dispatch);
+    let (queue_tx, queue_rx) = mpsc::sync_channel::<(u64, Value)>(DISPATCH_QUEUE);
+    let queue_rx = Arc::new(Mutex::new(queue_rx));
+    for _ in 0..DISPATCH_WORKERS {
+        let queue_rx = queue_rx.clone();
+        let writer = writer.clone();
+        let dispatch = dispatch.clone();
+        std::thread::spawn(move || loop {
+            let item = queue_rx.lock().ok().and_then(|rx| rx.recv().ok());
+            let Some((id, request)) = item else { break };
+            let result = dispatch(request);
+            send_reply(&writer, id, result);
+        });
+    }
     loop {
-        let request = channel.read()?;
-        let response = match dispatch(&core, request) {
-            Ok(result) => json!({"result":result}),
-            Err(error) => json!({"error":format!("{error:#}")}),
-        };
-        channel.send(&response)?;
+        let request = reader.read()?;
+        let (id, method, args): (u64, String, Value) =
+            serde_json::from_value(request).context("WSL 请求格式无效")?;
+        let request = json!([method, args]);
+        if matches!(method.as_str(), "stop" | "decide" | "decide_builtin_chat") {
+            let writer = writer.clone();
+            let dispatch = dispatch.clone();
+            std::thread::spawn(move || {
+                let result = dispatch(request);
+                send_reply(&writer, id, result);
+            });
+        } else {
+            match queue_tx.try_send((id, request)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full((id, _))) => {
+                    send_reply(
+                        &writer,
+                        id,
+                        Err(anyhow::anyhow!("WSL 核心繁忙，请稍后重试")),
+                    );
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    bail!("WSL 核心调度已停止")
+                }
+            }
+        }
     }
 }
 
@@ -403,18 +661,16 @@ mod tests {
     fn local_only_calls_leave_the_remote_channel_untouched() -> Result<()> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
-        let endpoint = Endpoint::Wsl(Remote {
-            channel: Mutex::new(Some(client)),
-        });
+        let endpoint = Endpoint::Wsl(Remote::new(client)?);
         let mut server = Channel::new(listener.accept()?.0, [7; 32])?;
         let worker = std::thread::spawn(move || -> Result<()> {
-            assert_eq!(server.read()?, json!(["templates", null]));
-            server.send(&json!({"result": []}))?;
-            assert_eq!(
-                server.read()?,
-                json!(["evidence", ["task", "run", 2, "log"]])
-            );
-            server.send(&json!({"result": "ok"}))
+            let request = server.read()?;
+            assert_eq!(request[1], "templates");
+            server.send(&json!({"id": request[0], "result": []}))?;
+            let request = server.read()?;
+            assert_eq!(request[1], "evidence");
+            assert_eq!(request[2], json!(["task", "run", 2, "log"]));
+            server.send(&json!({"id": request[0], "result": "ok"}))
         });
         let error = endpoint.batch_action(BatchAction::Read).err().unwrap();
         assert_eq!(error.to_string(), "批量验收仅支持本地工作树");
@@ -501,11 +757,11 @@ mod tests {
         let address = listener.local_addr()?;
         let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
         let mut probe = Channel::new(TcpStream::connect(address)?, [7; 32])?;
-        assert_eq!(probe.read()?, json!(["hello", VERSION]));
+        assert_eq!(probe.read()?, json!(["hello", VERSION, PROTOCOL]));
         drop(probe);
         let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
-        assert_eq!(client.read()?, json!(["hello", VERSION]));
-        client.send(&json!(["connect", VERSION]))?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
         let mut server = worker.join().unwrap()?;
         server.send(&json!("connected"))?;
         assert_eq!(client.read()?, "connected");
@@ -538,15 +794,17 @@ mod tests {
         std::thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 if let Ok(mut server) = Channel::new(stream, [7; 32]) {
-                    let _ = server.read();
-                    std::thread::sleep(delay);
-                    let _ = server.send(&json!({"result": "ok"}));
+                    if let Ok(request) = server.read() {
+                        std::thread::sleep(delay);
+                        let _ = server.send(&json!({"id": request[0], "result": "ok"}));
+                        // Keep the connection open like the real core; the
+                        // client reader treats EOF as a disconnect.
+                        let _ = server.read();
+                    }
                 }
             }
         });
-        Ok(Remote {
-            channel: Mutex::new(Some(client)),
-        })
+        Remote::new(client)
     }
 
     #[cfg(not(windows))]
@@ -584,6 +842,115 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn concurrent_calls_do_not_block_each_other() -> Result<()> {
+        // The first request's reply is delayed; a second call issued while
+        // it is in flight must still be sent and answered first.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                if let Ok(mut server) = Channel::new(stream, [7; 32]) {
+                    if let Ok(slow) = server.read() {
+                        let _ = seen_tx.send(());
+                        if let Ok(fast) = server.read() {
+                            let _ = server.send(&json!({"id": fast[0], "result": "fast"}));
+                            std::thread::sleep(Duration::from_millis(300));
+                            let _ = server.send(&json!({"id": slow[0], "result": "slow"}));
+                        }
+                    }
+                }
+            }
+        });
+        let remote = Arc::new(Remote::new(client)?);
+        let slow_remote = remote.clone();
+        let slow = std::thread::spawn(move || {
+            slow_remote.call_with_timeout::<String>(
+                "probe_engine",
+                Value::Null,
+                Duration::from_secs(5),
+            )
+        });
+        seen_rx.recv_timeout(Duration::from_secs(5))?;
+        let fast: String = remote.call_with_timeout("stop", Value::Null, Duration::from_secs(5))?;
+        assert_eq!(fast, "fast");
+        assert_eq!(slow.join().unwrap()?, "slow");
+        Ok(())
+    }
+
+    #[test]
+    fn stop_bypasses_a_saturated_dispatch_pool() -> Result<()> {
+        // Fill every ordinary worker and the whole queue with blocked
+        // operations: the next ordinary call gets an explicit busy error,
+        // while stop is still dispatched immediately.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let server_stream = listener.accept()?.0;
+        let server = std::thread::spawn(move || {
+            let channel = Channel::new(server_stream, [7; 32])?;
+            serve_requests(channel, move |request| {
+                if request[0] == "stop" {
+                    return Ok(json!("stopped"));
+                }
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(json!("slow"))
+            })
+        });
+        for id in 0..DISPATCH_WORKERS {
+            client.send(&json!([id, "probe_engine", null]))?;
+        }
+        for _ in 0..DISPATCH_WORKERS {
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+        }
+        for id in DISPATCH_WORKERS..DISPATCH_WORKERS + DISPATCH_QUEUE {
+            client.send(&json!([id, "archive", null]))?;
+        }
+        client.send(&json!([1000, "archive", null]))?;
+        let busy = client.read()?;
+        assert_eq!(busy["id"], 1000);
+        assert!(busy["error"].as_str().unwrap().contains("繁忙"), "{busy}");
+        client.send(&json!([1001, "stop", null]))?;
+        let stopped = client.read()?;
+        assert_eq!(stopped["id"], 1001);
+        assert_eq!(stopped["result"], "stopped");
+        for _ in 0..DISPATCH_WORKERS + DISPATCH_QUEUE {
+            release_tx.send(())?;
+        }
+        let mut ids = Vec::new();
+        for _ in 0..DISPATCH_WORKERS + DISPATCH_QUEUE {
+            let reply = client.read()?;
+            assert_eq!(reply["result"], "slow");
+            ids.push(reply["id"].as_u64().unwrap());
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (0..(DISPATCH_WORKERS + DISPATCH_QUEUE) as u64).collect::<Vec<_>>()
+        );
+        drop(client);
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn oversize_reply_gets_an_error_frame_instead_of_silence() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, _reader) = server.split()?;
+        send_reply(&Mutex::new(writer), 9, Ok(json!("x".repeat(LIMIT + 1))));
+        let reply = client.read()?;
+        assert_eq!(reply["id"], 9);
+        assert!(reply["error"].as_str().unwrap().contains("过大"), "{reply}");
+        Ok(())
+    }
+
     #[test]
     fn wrong_key_and_replay_are_rejected() -> Result<()> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -592,10 +959,10 @@ mod tests {
         sender.send(&json!("hello"))?;
         assert!(receiver.read().is_err());
         receiver.key = sender.key;
-        sender.counter = 0;
+        sender.send_counter = 0;
         sender.send(&json!("hello"))?;
         assert_eq!(receiver.read()?, "hello");
-        sender.counter = 0;
+        sender.send_counter = 0;
         sender.send(&json!("hello"))?;
         assert!(receiver.read().is_err());
         Ok(())

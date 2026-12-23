@@ -172,7 +172,10 @@ fn handshake(child: &mut Child) -> Result<Channel> {
                 let mut channel = Channel::new(stream, key)?;
                 match channel.read() {
                     Ok(hello) => {
-                        ensure!(hello == json!(["hello", VERSION]), "WSL 核心版本不一致");
+                        ensure!(
+                            hello == json!(["hello", VERSION, PROTOCOL]),
+                            "WSL 核心版本不一致"
+                        );
                         break channel;
                     }
                     Err(error) if start.elapsed() >= HANDSHAKE || child.try_wait()?.is_some() => {
@@ -185,21 +188,21 @@ fn handshake(child: &mut Child) -> Result<Channel> {
             Err(error) => return Err(error).context("请检查 WSL localhost 转发"),
         }
     };
-    channel.send(&json!(["connect", VERSION]))?;
+    channel.send(&json!(["connect", VERSION, PROTOCOL]))?;
     let response = channel.read()?;
     ensure!(
-        response == json!(["connected", VERSION]),
+        response == json!(["connected", VERSION, PROTOCOL]),
         "WSL 连接失败：{response}"
     );
-    // Ordinary-call budget; Remote::call raises it per operation (probes
-    // legitimately run longer than this) before each request.
-    channel.stream.set_read_timeout(Some(CALL_TIMEOUT))?;
+    // Per-call budgets are enforced by Remote while waiting for the reply
+    // matched by request id; the socket itself stays open for other calls.
+    channel.stream.set_read_timeout(None)?;
     Ok(channel)
 }
 
 pub fn connect(distro: &str) -> Result<Endpoint> {
     doctor(distro)?;
-    let child = launch(distro, "serve")?
+    let mut child = launch(distro, "serve")?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(if cfg!(test) {
@@ -208,21 +211,17 @@ pub fn connect(distro: &str) -> Result<Endpoint> {
             Stdio::null()
         })
         .spawn()?;
-    let mut remote = Remote {
-        channel: Mutex::new(None),
-        child,
+    // A failed handshake must not leak the serve child: Remote's Drop
+    // only reaps it once construction succeeds.
+    let channel = match handshake(&mut child) {
+        Ok(channel) => channel,
+        Err(error) => {
+            let _ = crate::workspace::terminate(&mut child);
+            let _ = child.wait();
+            return Err(error);
+        }
     };
-    let channel = handshake(&mut remote.child)?;
-    remote.channel = Mutex::new(Some(channel));
-    Ok(Endpoint::Wsl(remote))
-}
-
-impl Drop for Remote {
-    fn drop(&mut self) {
-        self.channel = Mutex::new(None);
-        let _ = crate::workspace::terminate(&mut self.child);
-        let _ = self.child.wait();
-    }
+    Ok(Endpoint::Wsl(Remote::new(channel, child)?))
 }
 
 #[cfg(test)]
