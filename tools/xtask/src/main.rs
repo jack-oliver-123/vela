@@ -50,6 +50,7 @@ fn run() -> Result<()> {
         "check-release-workflow" => check_release_workflow()?,
         "check-versions" => check_versions()?,
         "check-openspec" => check_openspec()?,
+        "check-ipc-contract" => check_ipc_contract()?,
         "smoke-native-preview" => {
             let folder = args
                 .next()
@@ -70,6 +71,7 @@ fn print_help() {
     println!("  check-release-workflow");
     println!("  check-versions");
     println!("  check-openspec");
+    println!("  check-ipc-contract");
     println!("  smoke-native-preview <folder>");
     println!("  build-portable [--label <label>] [--win-only]");
 }
@@ -168,6 +170,562 @@ fn check_versions() -> Result<()> {
     )?;
     println!("versions consistent: {version}");
     Ok(())
+}
+
+/// IPC command names and argument keys are plain strings on the
+/// frontend and plain identifiers on the desktop side, so renaming
+/// either side alone used to pass typecheck, vitest, cargo and the
+/// ade-browser mock (which answers by the old name) and only fail at
+/// runtime with "command not found" (issue #148). This check compares
+/// the three declarations that must agree:
+///
+/// - the operation catalog (`crates/vela-core/src/operations.rs`),
+///   which generates most desktop commands, plus the explicit
+///   `#[tauri::command]` functions registered in
+///   `apps/desktop/src/commands.rs`;
+/// - every literal `invoke('vela_...', { ... })` in `apps/web/src`,
+///   including argument keys against the Rust parameter names under
+///   Tauri's camelCase convention (`run_id` is sent as `runId`);
+///   `Option<...>` parameters may be omitted, required ones may not,
+///   and unknown keys are rejected;
+/// - the command names the ade-browser fixture mocks, which must all
+///   still exist on the desktop side.
+///
+/// Handler commands the frontend no longer calls directly (the
+/// snapshot command superseded their wrappers in issue #93) are
+/// listed in `IPC_RETAINED_COMMANDS`. The list is a ratchet: a newly
+/// uncalled command fails until it is listed with the others, and a
+/// listed command that gains a caller or is removed fails until the
+/// entry is deleted.
+const IPC_RETAINED_COMMANDS: &[&str] = &[
+    "vela_environment",
+    "vela_mcp_servers",
+    "vela_mcp_templates",
+    "vela_repositories",
+    "vela_tasks",
+];
+
+/// (camelCase argument name, may be omitted because it is `Option`).
+type IpcParams = Vec<(String, bool)>;
+
+fn check_ipc_contract() -> Result<()> {
+    let root = workspace_root()?;
+    let read = |relative: &str| -> Result<String> {
+        let path = root.join(relative);
+        fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+    };
+    let mut frontend = Vec::new();
+    collect_frontend_sources(&root, &root.join("apps/web/src"), &mut frontend)?;
+    frontend.sort();
+    let commands = check_ipc_contract_texts(
+        &read("crates/vela-core/src/operations.rs")?,
+        &read("apps/desktop/src/commands.rs")?,
+        &read("apps/desktop/src/github_checks.rs")?,
+        &frontend,
+        &read("apps/web/tests/ade-browser.cjs")?,
+        IPC_RETAINED_COMMANDS,
+    )?;
+    println!("ipc contract check passed ({commands} desktop commands)");
+    Ok(())
+}
+
+fn collect_frontend_sources(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<_>>()?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_frontend_sources(root, &path, out)?;
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Test files may quote command names in fixtures and error
+        // strings; only shipped sources issue real invokes.
+        if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.contains(".test.") {
+            let label = relative_slash(root, &path);
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            out.push((label, text));
+        }
+    }
+    Ok(())
+}
+
+fn check_ipc_contract_texts(
+    catalog: &str,
+    commands_rs: &str,
+    github_rs: &str,
+    frontend: &[(String, String)],
+    mock: &str,
+    retained: &[&str],
+) -> Result<usize> {
+    let mut handler = parse_catalog_commands(catalog)?;
+    let explicit = parse_explicit_commands(commands_rs, github_rs)?;
+    for (name, params) in &explicit {
+        if handler.insert(name.clone(), params.clone()).is_some() {
+            bail!("ipc contract: {name} is declared both in the catalog and explicitly");
+        }
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let registered = parse_registered_explicit(commands_rs);
+    for name in explicit.keys() {
+        if !registered.contains(name) {
+            errors.push(format!(
+                "{name} is a #[tauri::command] but is not in the generate_handler list"
+            ));
+        }
+    }
+    for name in &registered {
+        if !explicit.contains_key(name) {
+            errors.push(format!(
+                "{name} is in the generate_handler list but has no #[tauri::command] function"
+            ));
+        }
+    }
+
+    let mut invoked: BTreeSet<String> = BTreeSet::new();
+    for (source, text) in frontend {
+        for (name, keys) in parse_frontend_invokes(source, text)? {
+            invoked.insert(name.clone());
+            let Some(params) = handler.get(&name) else {
+                errors.push(format!(
+                    "{source}: invoke('{name}') has no matching desktop command"
+                ));
+                continue;
+            };
+            let sent: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+            if sent.len() != keys.len() {
+                errors.push(format!("{source}: invoke('{name}') sends a duplicate argument"));
+            }
+            for key in &keys {
+                if !params.iter().any(|(param, _)| param == key) {
+                    errors.push(format!(
+                        "{source}: invoke('{name}') sends unknown argument '{key}'"
+                    ));
+                }
+            }
+            for (param, optional) in params {
+                if !optional && !sent.contains(param.as_str()) {
+                    errors.push(format!(
+                        "{source}: invoke('{name}') omits required argument '{param}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let uncalled: BTreeSet<&str> = handler
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !invoked.contains(*name))
+        .collect();
+    let retained: BTreeSet<&str> = retained.iter().copied().collect();
+    for name in uncalled.difference(&retained) {
+        errors.push(format!(
+            "{name} is registered but never invoked from apps/web/src; \
+             call it, remove it, or list it in IPC_RETAINED_COMMANDS"
+        ));
+    }
+    for name in retained.difference(&uncalled) {
+        errors.push(format!(
+            "IPC_RETAINED_COMMANDS lists {name}, but it is invoked or no longer \
+             registered; remove the stale entry"
+        ));
+    }
+
+    for name in parse_mock_command_names(mock) {
+        if !handler.contains_key(&name) {
+            errors.push(format!(
+                "apps/web/tests/ade-browser.cjs mocks {name}, which is not a desktop command"
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(handler.len())
+    } else {
+        bail!("ipc contract drift:\n  {}", errors.join("\n  "))
+    }
+}
+
+/// Inner text of the bracket pair opening at `start`, plus the index
+/// just past the closing bracket. Quoted strings are skipped so
+/// brackets inside them do not count.
+fn balanced_inner(text: &str, start: usize, open: u8, close: u8) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == b'\\' {
+                    index += 1;
+                } else if byte == active {
+                    quote = None;
+                }
+            }
+            None => {
+                if byte == b'\'' || byte == b'"' || byte == b'`' {
+                    quote = Some(byte);
+                } else if byte == open {
+                    depth += 1;
+                } else if byte == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&text[start + 1..index], index + 1));
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Split on commas that are not nested in brackets or strings.
+fn split_top_level(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == b'\\' {
+                    index += 1;
+                } else if byte == active {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'\'' | b'"' | b'`' => quote = Some(byte),
+                // `=>` in catalog entries and arrow values is not a
+                // generic bracket.
+                b'=' if bytes.get(index + 1) == Some(&b'>') => index += 1,
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                b')' | b']' | b'}' | b'>' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push(text[start..index].to_string());
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    parts.push(text[start..].to_string());
+    parts
+}
+
+fn camel_case(snake: &str) -> String {
+    let mut camel = String::new();
+    let mut upper = false;
+    for ch in snake.chars() {
+        if ch == '_' {
+            upper = true;
+        } else if upper {
+            camel.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            camel.push(ch);
+        }
+    }
+    camel
+}
+
+/// Rust parameter list to frontend argument names. In catalog entries
+/// each argument is `name: EndpointType => OwnedType`, and the owned
+/// type is what crosses IPC; in explicit commands it is `name: Type`.
+fn parse_ipc_params(text: &str, catalog_style: bool) -> IpcParams {
+    let mut params = Vec::new();
+    for segment in split_top_level(text) {
+        let segment = segment.trim();
+        let Some((name, rest)) = segment.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().strip_prefix("mut ").unwrap_or(name.trim());
+        if name.is_empty() || name == "app" {
+            continue;
+        }
+        let transported = if catalog_style {
+            rest.split("=>").nth(1).unwrap_or(rest)
+        } else {
+            rest
+        };
+        let optional = transported.trim_start().starts_with("Option<");
+        params.push((camel_case(name), optional));
+    }
+    params
+}
+
+fn parse_catalog_commands(text: &str) -> Result<HashMap<String, IpcParams>> {
+    let mut commands = HashMap::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("[vela_") {
+        rest = &rest[at + 1..];
+        let Some(end) = rest.find(']') else { break };
+        let name = &rest[..end];
+        if !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            continue;
+        }
+        let after = rest[end + 1..].trim_start();
+        // Method name, then its parameter list.
+        let method_len = after
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(after.len());
+        let params_at = after[method_len..].trim_start();
+        let Some((params, _)) = balanced_inner(params_at, 0, b'(', b')') else {
+            bail!("ipc contract: cannot parse catalog entry for {name}");
+        };
+        if commands
+            .insert(name.to_string(), parse_ipc_params(params, true))
+            .is_some()
+        {
+            bail!("ipc contract: {name} is declared twice in the operation catalog");
+        }
+        rest = &rest[end + 1..];
+    }
+    Ok(commands)
+}
+
+fn parse_explicit_commands(
+    commands_rs: &str,
+    github_rs: &str,
+) -> Result<HashMap<String, IpcParams>> {
+    let mut commands = HashMap::new();
+    for text in [commands_rs, github_rs] {
+        let mut rest = text;
+        while let Some(at) = rest.find("#[tauri::command]") {
+            rest = &rest[at + "#[tauri::command]".len()..];
+            let Some(fn_at) = rest.find("fn ") else { break };
+            let after = rest[fn_at + 3..].trim_start();
+            // The macro templates in commands.rs declare
+            // `fn $name(...)` / `fn $command(...)`; the real
+            // generated commands come from the catalog.
+            if after.starts_with('$') {
+                continue;
+            }
+            let name_len = after
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(after.len());
+            let name = &after[..name_len];
+            if !name.starts_with("vela_") {
+                bail!(
+                    "ipc contract: #[tauri::command] {name} does not follow the \
+                     vela_ naming the checker understands"
+                );
+            }
+            let params_at = after[name_len..].trim_start();
+            let Some((params, _)) = balanced_inner(params_at, 0, b'(', b')') else {
+                bail!("ipc contract: cannot parse parameters of {name}");
+            };
+            if commands
+                .insert(name.to_string(), parse_ipc_params(params, false))
+                .is_some()
+            {
+                bail!("ipc contract: {name} is declared twice as a desktop command");
+            }
+            rest = after;
+        }
+    }
+    Ok(commands)
+}
+
+fn parse_registered_explicit(commands_rs: &str) -> BTreeSet<String> {
+    let mut registered = BTreeSet::new();
+    let Some(at) = commands_rs.find("generate_handler![") else {
+        return registered;
+    };
+    let open = at + "generate_handler!".len();
+    let Some((inner, _)) = balanced_inner(commands_rs, open, b'[', b']') else {
+        return registered;
+    };
+    for line in inner.lines() {
+        let entry = line.trim().trim_end_matches(',');
+        let entry = entry.strip_prefix("github_checks::").unwrap_or(entry);
+        if entry.starts_with("vela_")
+            && entry
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            registered.insert(entry.to_string());
+        }
+    }
+    registered
+}
+
+fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<String>)>> {
+    let bytes = text.as_bytes();
+    let mut invokes = Vec::new();
+    let mut index = 0usize;
+    while let Some(found) = text[index..].find("invoke") {
+        let at = index + found;
+        index = at + "invoke".len();
+        let before_ok = at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.');
+        if !before_ok {
+            continue;
+        }
+        let mut cursor = index;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'<') {
+            let Some((_, after)) = balanced_inner(text, cursor, b'<', b'>') else {
+                bail!("{source}: cannot parse invoke type arguments");
+            };
+            cursor = after;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            continue;
+        }
+        let Some((args, after)) = balanced_inner(text, cursor, b'(', b')') else {
+            bail!("{source}: cannot parse invoke arguments");
+        };
+        index = after;
+        let args = args.trim_start();
+        let quote = args.as_bytes().first().copied();
+        if quote != Some(b'\'') && quote != Some(b'"') {
+            bail!(
+                "{source}: invoke with a non-literal command name cannot be \
+                 contract-checked; use a string literal"
+            );
+        }
+        let quote = quote.unwrap() as char;
+        let Some(name_end) = args[1..].find(quote) else {
+            bail!("{source}: unterminated invoke command name");
+        };
+        let name = &args[1..1 + name_end];
+        let rest = args[1 + name_end + 1..].trim_start();
+        let keys = if rest.is_empty() {
+            Vec::new()
+        } else if let Some(object) = rest.strip_prefix(',') {
+            let object = object.trim_start();
+            if object.is_empty() {
+                Vec::new()
+            } else if object.starts_with('{') {
+                let Some((inner, _)) = balanced_inner(object, 0, b'{', b'}') else {
+                    bail!("{source}: cannot parse invoke('{name}') arguments");
+                };
+                parse_object_keys(source, name, inner)?
+            } else {
+                bail!(
+                    "{source}: invoke('{name}') passes a non-literal argument \
+                     object that cannot be contract-checked"
+                );
+            }
+        } else {
+            bail!("{source}: cannot parse invoke('{name}') call");
+        };
+        invokes.push((name.to_string(), keys));
+    }
+    Ok(invokes)
+}
+
+fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for segment in split_top_level(inner) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if let Some(spread) = segment.strip_prefix("...") {
+            // Conditional spreads such as
+            // `...(baseRef === undefined ? {} : { baseRef })` carry
+            // their keys in the nested object literal.
+            let Some(open) = spread.find('{') else {
+                bail!(
+                    "{source}: invoke('{command}') spreads a non-literal \
+                     object that cannot be contract-checked"
+                );
+            };
+            let Some((nested, _)) = balanced_inner(spread, open, b'{', b'}') else {
+                bail!("{source}: cannot parse invoke('{command}') spread");
+            };
+            keys.extend(parse_object_keys(source, command, nested)?);
+            continue;
+        }
+        let first = segment.as_bytes()[0];
+        if first == b'\'' || first == b'"' {
+            let quote = first as char;
+            let Some(end) = segment[1..].find(quote) else {
+                bail!("{source}: unterminated key in invoke('{command}')");
+            };
+            keys.push(segment[1..1 + end].to_string());
+            continue;
+        }
+        let ident_len = segment
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+            .unwrap_or(segment.len());
+        let rest = segment[ident_len..].trim_start();
+        if ident_len == 0 || !(rest.is_empty() || rest.starts_with(':')) {
+            bail!(
+                "{source}: cannot parse argument '{segment}' in invoke('{command}')"
+            );
+        }
+        keys.push(segment[..ident_len].to_string());
+    }
+    Ok(keys)
+}
+
+fn parse_mock_command_names(mock: &str) -> BTreeSet<String> {
+    // Only positions that dispatch or assert on a command name count.
+    // A bare 'vela_...' literal can also be a tool label in fixture
+    // events (summaryLabel: 'vela_create'), which is not a command.
+    let mut names = BTreeSet::new();
+    for pattern in [
+        r"case\s+'(vela_[a-z_]+)'",
+        r"(?:cmd|command)\s*===\s*'(vela_[a-z_]+)'",
+        r"const\s+\w*[Cc]ommand\s*=\s*'(vela_[a-z_]+)'",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        for captures in regex.captures_iter(mock) {
+            names.insert(captures[1].to_string());
+        }
+    }
+    if let Some(at) = mock.find("personalReads = [") {
+        let open = at + "personalReads = ".len();
+        if let Some((inner, _)) = balanced_inner(mock, open, b'[', b']') {
+            let regex = Regex::new(r"'(vela_[a-z_]+)'").unwrap();
+            for captures in regex.captures_iter(inner) {
+                names.insert(captures[1].to_string());
+            }
+        }
+    }
+    // Handler-object keys: `vela_memory: (args) => { ... }`.
+    for line in mock.lines() {
+        let line = line.trim_start();
+        if let Some((name, _)) = line.split_once(':') {
+            if name.starts_with("vela_")
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
 }
 
 /// OpenSpec is declared the single source of truth for requirements
@@ -945,6 +1503,15 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     if !ci_text.lines().any(|line| line.contains("check-openspec")) {
         bail!(
             "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
+        );
+    }
+    // IPC command names are strings on the frontend; without this
+    // gate a rename on one side passes every other check and only
+    // fails at runtime (issue #148).
+    if !ci_text.lines().any(|line| line.contains("check-ipc-contract")) {
+        bail!(
+            "ci.yml must run xtask check-ipc-contract so IPC command \
+             names and arguments cannot drift unchecked"
         );
     }
 
@@ -2113,9 +2680,122 @@ mod tests {
         assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
     }
 
+    #[test]
+    fn release_workflow_check_rejects_ci_without_ipc_contract_gate() {
+        let bad_ci = CI_WORKFLOW_OK.replace("check-ipc-contract", "check-versions");
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
+    const IPC_CATALOG_OK: &str = "remote { tasks {\n\
+        [vela_alpha] alpha(task: &str => String; borrow, run_id: &str => String; borrow, note: Option<&str> => Option<String>; as_deref) -> ();\n\
+        [vela_retained] retained() -> ();\n\
+        [] internal(task: &str => String; borrow) -> ();\n\
+        } }";
+    const IPC_COMMANDS_OK: &str = "#[tauri::command]\n\
+        async fn vela_beta(app: AppHandle, count: u64) -> Result<(), String> { Ok(()) }\n\
+        fn handler() { tauri::generate_handler![\n        vela_beta,\n        $($domain::$cmd,)*\n        ] }";
+    const IPC_FRONTEND_OK: &str = "invoke<void>('vela_alpha', { task, runId });\n\
+        invoke('vela_beta', { count });";
+
+    fn ipc_contract(
+        catalog: &str,
+        commands: &str,
+        frontend: &str,
+        mock: &str,
+        retained: &[&str],
+    ) -> Result<usize> {
+        check_ipc_contract_texts(
+            catalog,
+            commands,
+            "",
+            &[("apps/web/src/lib/api.ts".to_string(), frontend.to_string())],
+            mock,
+            retained,
+        )
+    }
+
+    #[test]
+    fn ipc_contract_accepts_matching_names_and_camel_case_args() {
+        // run_id is sent as runId; the Option argument may be omitted.
+        assert_eq!(
+            ipc_contract(
+                IPC_CATALOG_OK,
+                IPC_COMMANDS_OK,
+                IPC_FRONTEND_OK,
+                "case 'vela_alpha': return null;",
+                &["vela_retained"],
+            )
+            .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn ipc_contract_rejects_renamed_command_or_argument() {
+        for frontend in [
+            IPC_FRONTEND_OK.replace("vela_alpha", "vela_alpah"),
+            IPC_FRONTEND_OK.replace("runId", "run"),
+            IPC_FRONTEND_OK.replace("{ task, runId }", "{ task }"),
+            IPC_FRONTEND_OK.replace("{ count }", "{ count, extra }"),
+        ] {
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "frontend must be rejected: {frontend}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_contract_rejects_unregistered_explicit_command() {
+        let commands = IPC_COMMANDS_OK.replace("vela_beta,\n", "");
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            &commands,
+            IPC_FRONTEND_OK,
+            "",
+            &["vela_retained"],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ipc_contract_retained_list_is_a_ratchet() {
+        // Uncalled and unlisted.
+        assert!(ipc_contract(IPC_CATALOG_OK, IPC_COMMANDS_OK, IPC_FRONTEND_OK, "", &[]).is_err());
+        // Listed but now called: the stale entry must be removed.
+        let frontend = format!("{IPC_FRONTEND_OK}\ninvoke('vela_retained');");
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ipc_contract_rejects_mock_of_removed_command() {
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            IPC_FRONTEND_OK,
+            "case 'vela_gone': return null;",
+            &["vela_retained"],
+        )
+        .is_err());
+    }
+
     const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
 
-    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n";
+    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n      - run: cargo run --locked -p xtask -- check-ipc-contract\n";
 
     #[test]
     fn release_workflow_check_accepts_publish_only_write() {
