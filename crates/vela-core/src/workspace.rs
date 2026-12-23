@@ -1219,7 +1219,13 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         set_protected_index_entries(&run, &head_protected)?;
         let tree = run(&["write-tree"])?;
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
-        run(&["update-ref", reference, &commit])?;
+        // Old-value guard (issue #137): an all-zero old value requires the
+        // ref to not exist yet, so creating a checkpoint can never
+        // silently overwrite an earlier snapshot — e.g. an unregistered
+        // orphan left by a failed DB insert.
+        let absent = "0".repeat(40);
+        run(&["update-ref", reference, &commit, &absent])
+            .with_context(|| format!("创建检查点引用 {reference} 失败（已存在时拒绝覆盖）"))?;
     }
     Ok(())
 }
@@ -1804,6 +1810,26 @@ mod review_diff_tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("credentials.json"))?,
             "untracked-secret"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_refuses_to_overwrite_existing_reference() -> Result<()> {
+        // issue #137: a retry after a failed DB registration must not
+        // silently overwrite the unregistered snapshot at the same ref.
+        let (dir, _base) = repo()?;
+        let reference = "refs/vela/checkpoints/test/1";
+        fs::write(dir.path().join("main.txt"), "first\n")?;
+        checkpoint(dir.path(), reference, false)?;
+        let first = git(dir.path(), &["rev-parse", reference])?;
+        fs::write(dir.path().join("main.txt"), "second\n")?;
+        assert!(checkpoint(dir.path(), reference, false).is_err());
+        assert_eq!(git(dir.path(), &["rev-parse", reference])?, first);
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:main.txt")])?,
+            "first"
         );
         Ok(())
     }

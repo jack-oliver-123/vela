@@ -2839,6 +2839,19 @@ impl Core {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "运行中的工作区不可变更");
+        // 与 sleep/archive 一致拒绝终端打开时操作（issue #137）：
+        // terminal_write 不持 workspace_lock，终端可在快照 add/write-tree
+        // 与回滚 read-tree -m -u 期间并发写，造成快照撕裂或覆盖未入
+        // 快照的改动。终端注册同样需要 workspace_lock，持锁期间不会有
+        // 新终端插入。
+        ensure!(
+            !self
+                .terminals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+                .contains_key(key),
+            "请先关闭终端"
+        );
         ensure!(task.slot.is_some(), "请先唤醒任务");
         self.check_checkpoint_worktree(&task)?;
         self.trusted(&task.repo)?;
@@ -2862,20 +2875,31 @@ impl Core {
             [key],
             |row| row.get(0),
         )?;
-        let reference = format!("refs/vela/checkpoints/{key}/{turn}");
-        workspace::checkpoint(&task.path, &reference, false)?;
-        let mut db = self.db()?;
-        let tx = db.transaction()?;
+        // 引用带唯一 id（issue #137）：只用 turn 时，DB 登记失败后重试
+        // 会复用同一 turn/ref，静默覆盖未登记的安全快照。唯一引用让
+        // 孤儿快照原样保留，重试另建新引用；workspace::checkpoint 的
+        // update-ref 旧值守卫再兜底拒绝覆盖任何已有引用。
         let checkpoint = id();
-        append(
-            &tx,
-            key,
-            "checkpoint.created",
-            json!({"checkpointId":checkpoint,"gitRef":reference,"turnIndex":turn}),
-        )?;
-        tx.execute("INSERT INTO checkpoints(id,task_id,turn_index,git_ref,event_seq,created_at) VALUES(?,?,?,?,?,?)",params![checkpoint,key,turn,reference,tx.last_insert_rowid(),now()])?;
-        tx.commit()?;
-        drop(db);
+        let reference = format!("refs/vela/checkpoints/{key}/{turn}-{checkpoint}");
+        workspace::checkpoint(&task.path, &reference, false)?;
+        let registered = (|| -> Result<()> {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            append(
+                &tx,
+                key,
+                "checkpoint.created",
+                json!({"checkpointId":checkpoint,"gitRef":reference,"turnIndex":turn}),
+            )?;
+            tx.execute("INSERT INTO checkpoints(id,task_id,turn_index,git_ref,event_seq,created_at) VALUES(?,?,?,?,?,?)",params![checkpoint,key,turn,reference,tx.last_insert_rowid(),now()])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        registered.with_context(|| {
+            format!(
+                "检查点快照已保留在 {reference}，但登记失败；重试会创建新快照，不会覆盖它"
+            )
+        })?;
         self.changed();
         if let Some(last) = restore_from {
             self.check_checkpoint_worktree(&task)?;
@@ -4193,7 +4217,10 @@ verify:
             assert_eq!(task.ports.len(), 2);
             assert!(task.ports.values().all(|port| ports.insert(*port)));
             let reference = core.checkpoint(&key, false).unwrap();
-            assert_eq!(reference, format!("refs/vela/checkpoints/{key}/1"));
+            assert!(
+                reference.starts_with(&format!("refs/vela/checkpoints/{key}/1-")),
+                "{reference}"
+            );
             core.prompt(&key, &format!("写文件 {key}")).unwrap();
             let request = wait_event(&core, &key, "permission.request");
             core.queue(&key, &format!("追问 {key}")).unwrap();
@@ -4300,6 +4327,11 @@ verify:
         }
         assert!(core.sleep(&first).is_err(), "终端打开时不得休眠");
         assert!(core.archive(&first).is_err(), "终端打开时不得归档");
+        // issue #137：终端可并发写工作区，创建与回滚检查点都必须拒绝。
+        for restore in [false, true] {
+            let error = core.checkpoint(&first, restore).unwrap_err().to_string();
+            assert!(error.contains("关闭终端"), "{error}");
+        }
         assert!(core.terminal_close(&first, "测试关闭").unwrap());
         assert!(!core.terminal_close(&first, "重复关闭").unwrap());
         assert!(!process_alive(first_pid));

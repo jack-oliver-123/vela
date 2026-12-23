@@ -31,3 +31,17 @@
 
 - **WHEN** 创建 Checkpoint 后修改 `.env` 并回滚
 - **THEN** 普通文件恢复到 Checkpoint 状态，`.env` 保持回滚前的当前内容
+
+### Requirement: Checkpoint 与终端互斥且引用不覆盖
+
+系统 SHALL 在任务终端打开时拒绝创建或回滚 Checkpoint（终端可并发写工作区）；Checkpoint 的 Git 引用 MUST 唯一，创建 MUST NOT 覆盖任何已有引用，包括上次登记失败留下的未登记快照。
+
+#### Scenario: 终端打开时拒绝 Checkpoint
+
+- **WHEN** 任务终端打开且用户创建或回滚 Checkpoint
+- **THEN** 系统拒绝并提示先关闭终端
+
+#### Scenario: 登记失败后重试不覆盖孤儿快照
+
+- **WHEN** 上次 Checkpoint 快照已创建但登记失败，用户重试创建
+- **THEN** 重试使用新的唯一引用，未登记快照的引用保持不变
