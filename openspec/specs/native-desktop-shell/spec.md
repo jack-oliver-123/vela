@@ -197,6 +197,11 @@ Tauri 桌面 SHALL 提供单实例、托盘图标、关闭隐藏到托盘、托�
 - **WHEN** 前端发送的参数键拼写与 Rust 参数的 camelCase 形式不一致、省略必填参数或发送未知键
 - **THEN** CI 的 IPC 契约检查失败并指出命令与参数
 
+#### Scenario: 条件 spread 的每个分支都校验
+
+- **WHEN** 前端用条件 spread 发送可选参数（如 `...(baseRef === undefined ? {} : { baseRef })`），且任一分支的对象字面量含拼写错误或未知键，或某分支不是对象字面量
+- **THEN** CI 的 IPC 契约检查失败并指出命令与参数，不因空分支在前而跳过后面的分支
+
 #### Scenario: fixture mock 已删除命令
 
 - **WHEN** 无头验收 fixture 仍 mock 一个已删除或已改名的桌面命令

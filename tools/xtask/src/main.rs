@@ -657,19 +657,7 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
             continue;
         }
         if let Some(spread) = segment.strip_prefix("...") {
-            // Conditional spreads such as
-            // `...(baseRef === undefined ? {} : { baseRef })` carry
-            // their keys in the nested object literal.
-            let Some(open) = spread.find('{') else {
-                bail!(
-                    "{source}: invoke('{command}') spreads a non-literal \
-                     object that cannot be contract-checked"
-                );
-            };
-            let Some((nested, _)) = balanced_inner(spread, open, b'{', b'}') else {
-                bail!("{source}: cannot parse invoke('{command}') spread");
-            };
-            keys.extend(parse_object_keys(source, command, nested)?);
+            keys.extend(parse_spread_keys(source, command, spread)?);
             continue;
         }
         let first = segment.as_bytes()[0];
@@ -691,6 +679,130 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
         keys.push(segment[..ident_len].to_string());
     }
     Ok(keys)
+}
+
+/// Keys a spread can contribute. Conditional spreads such as
+/// `...(baseRef === undefined ? {} : { baseRef })` carry their keys
+/// in the branch object literals, and every branch must be checked:
+/// reading only the first literal lets a misspelled key in a later
+/// branch pass. A branch that is not an object literal (or a nested
+/// conditional of literals) cannot be checked and is rejected, as
+/// is `cond || { ... }`, where the truthy side would be spread.
+fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<Vec<String>> {
+    let mut expr = expr.trim();
+    while expr.starts_with('(') {
+        let Some((inner, after)) = balanced_inner(expr, 0, b'(', b')') else {
+            bail!("{source}: cannot parse invoke('{command}') spread");
+        };
+        if after != expr.len() {
+            break;
+        }
+        expr = inner.trim();
+    }
+    if let Some((then_branch, else_branch)) = split_top_level_ternary(expr) {
+        let mut keys = parse_spread_keys(source, command, then_branch)?;
+        for key in parse_spread_keys(source, command, else_branch)? {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        return Ok(keys);
+    }
+    for operator in ["||", "??"] {
+        if let Some(at) = find_top_level_operator(expr, operator) {
+            let mut keys = parse_spread_keys(source, command, &expr[..at])?;
+            for key in parse_spread_keys(source, command, &expr[at + 2..])? {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            return Ok(keys);
+        }
+    }
+    if let Some(at) = find_top_level_operator(expr, "&&") {
+        // `cond && { ... }` spreads the literal or a falsy value,
+        // which contributes no keys.
+        return parse_spread_keys(source, command, &expr[at + 2..]);
+    }
+    if expr.starts_with('{') {
+        let Some((inner, after)) = balanced_inner(expr, 0, b'{', b'}') else {
+            bail!("{source}: cannot parse invoke('{command}') spread");
+        };
+        if after == expr.len() {
+            return parse_object_keys(source, command, inner);
+        }
+    }
+    bail!(
+        "{source}: invoke('{command}') spreads a non-literal \
+         object that cannot be contract-checked"
+    )
+}
+
+/// Byte offsets in `text` that sit outside brackets and strings.
+fn top_level_offsets(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut offsets = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == b'\\' {
+                    index += 1;
+                } else if byte == active {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'\'' | b'"' | b'`' => quote = Some(byte),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ if depth == 0 => offsets.push(index),
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    offsets
+}
+
+fn find_top_level_operator(text: &str, operator: &str) -> Option<usize> {
+    top_level_offsets(text)
+        .into_iter()
+        .find(|&at| text[at..].starts_with(operator))
+}
+
+/// Split `cond ? then : else` at the top level, returning the two
+/// branches. `?.` and `??` are not ternary markers, and a nested
+/// ternary in the then branch keeps its own colon.
+fn split_top_level_ternary(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let offsets = top_level_offsets(text);
+    let question = offsets.iter().copied().find(|&at| {
+        bytes[at] == b'?'
+            && !matches!(bytes.get(at + 1), Some(b'.' | b'?'))
+            && (at == 0 || bytes[at - 1] != b'?')
+    })?;
+    let mut nested = 1usize;
+    for at in offsets.into_iter().filter(|&at| at > question) {
+        match bytes[at] {
+            b'?' if !matches!(bytes.get(at + 1), Some(b'.' | b'?'))
+                && bytes[at - 1] != b'?' =>
+            {
+                nested += 1;
+            }
+            b':' => {
+                nested -= 1;
+                if nested == 0 {
+                    return Some((&text[question + 1..at], &text[at + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_mock_command_names(mock: &str) -> BTreeSet<String> {
@@ -2746,6 +2858,58 @@ mod tests {
             IPC_FRONTEND_OK.replace("{ task, runId }", "{ task }"),
             IPC_FRONTEND_OK.replace("{ count }", "{ count, extra }"),
         ] {
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "frontend must be rejected: {frontend}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_contract_checks_every_conditional_spread_branch() {
+        // The shipped shape: the optional key lives in the second
+        // ternary branch, behind an empty first branch.
+        for spread in [
+            "...(note === undefined ? {} : { note })",
+            "...(note === undefined ? { note: null } : { note })",
+            "...(note !== undefined && { note })",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace(
+                "{ task, runId }",
+                &format!("{{ task, runId, {spread} }}"),
+            );
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "frontend must be accepted: {frontend}"
+            );
+        }
+        for spread in [
+            // Misspelled key in either ternary branch.
+            "...(note === undefined ? {} : { notee })",
+            "...(note === undefined ? { notee } : {})",
+            // A non-literal branch cannot be checked.
+            "...(note === undefined ? {} : extra)",
+            "...extra",
+            "...(extra || { note })",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace(
+                "{ task, runId }",
+                &format!("{{ task, runId, {spread} }}"),
+            );
             assert!(
                 ipc_contract(
                     IPC_CATALOG_OK,
