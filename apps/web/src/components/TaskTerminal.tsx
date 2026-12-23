@@ -10,9 +10,9 @@ import {
   type TerminalSpan,
 } from '../lib/terminalFrame';
 import { terminalKey, terminalTextRejection } from '../lib/terminalInput';
+import { TerminalResizeTracker } from '../lib/terminalResize';
 import {
   FALLBACK_TERMINAL_SIZE,
-  sameTerminalSize,
   terminalSizeForBox,
   type TerminalSize,
 } from '../lib/terminalSize';
@@ -32,9 +32,14 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   const input = useRef<HTMLTextAreaElement>(null);
   const header = useRef<HTMLDivElement>(null);
   const output = useRef<HTMLPreElement>(null);
-  // Last geometry ConPTY was told about (opening size or last resize), so
-  // container changes only send a resize when rows/cols actually change.
-  const sentSize = useRef<TerminalSize | undefined>(undefined);
+  // Geometry ConPTY has actually applied (opening size or last successful
+  // resize) plus the latest queued attempt, so container changes only send
+  // a resize when rows/cols change and a failed resize stays retryable.
+  const [sizeTracker] = useState(() => new TerminalResizeTracker());
+  // Bumped when a close attempt fails: the observer effect restarts and
+  // recaptures the generation that closing incremented, instead of every
+  // later resize being skipped as stale while the terminal stays open.
+  const [resizeEpoch, setResizeEpoch] = useState(0);
   const resizeLane = useRef<Promise<void>>(Promise.resolve());
   const composing = useRef(false);
   const writeLane = useRef<Promise<void>>(Promise.resolve());
@@ -146,13 +151,19 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     let timer: number | undefined;
     const sync = () => {
       const size = measureSize(element);
-      if (!size || sameTerminalSize(sentSize.current, size)) return;
-      sentSize.current = size;
+      if (!size) return;
+      const attempt = sizeTracker.tryBegin(size);
+      if (!attempt) return;
       resizeLane.current = resizeLane.current.then(async () => {
-        if (expected !== generation.current) return;
+        if (expected !== generation.current) {
+          sizeTracker.fail(attempt);
+          return;
+        }
         try {
           await api.terminalResize(taskId, size.rows, size.cols);
+          sizeTracker.succeed(attempt);
         } catch (error) {
+          sizeTracker.fail(attempt);
           if (expected === generation.current) setActionError(String(error));
         }
       });
@@ -171,7 +182,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       observer.disconnect();
       window.clearTimeout(timer);
     };
-  }, [open, taskId]);
+  }, [open, taskId, resizeEpoch, sizeTracker]);
 
   const send = (data: string) => {
     if (!data || !open || operation.current) return;
@@ -213,8 +224,18 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
         generation.current += 1;
         await writeLane.current;
         await resizeLane.current;
-        await api.terminalClose(taskId, '用户关闭');
-        sentSize.current = undefined;
+        try {
+          await api.terminalClose(taskId, '用户关闭');
+        } catch (error) {
+          // Terminal is still open, but closing already bumped the
+          // generation the resize observer captured. Void any resize
+          // skipped during the attempt and restart the observer so it
+          // recaptures the current generation and resyncs the size.
+          sizeTracker.invalidatePending();
+          setResizeEpoch((epoch) => epoch + 1);
+          throw error;
+        }
+        sizeTracker.reset();
         setOpen(false);
       } else {
         // The output pane is not mounted yet, so estimate columns from the
@@ -230,7 +251,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
           : undefined;
         const size = estimated ?? FALLBACK_TERMINAL_SIZE;
         await api.terminalOpen(taskId, size.rows, size.cols);
-        sentSize.current = size;
+        sizeTracker.markApplied(size);
         focusAfterOpen.current = true;
         setOpen(true);
       }
