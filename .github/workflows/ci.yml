@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Check relative Markdown links
         run: cargo run --locked -p xtask -- check-docs-links
@@ -42,6 +44,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p vela-core
       - name: Prepare isolated Ubuntu filesystem for WSL2
@@ -221,7 +225,9 @@ jobs:
           PLAYWRIGHT_MCP_BROWSER: chromium
         run: |
           $tools = Join-Path $env:RUNNER_TEMP 'browser-mcp'
-          npm install --prefix $tools --no-audit --no-fund @playwright/mcp@0.0.82
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          Copy-Item tools/browser-mcp/package.json, tools/browser-mcp/package-lock.json -Destination $tools
+          npm ci --prefix $tools --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:VELA_PLAYWRIGHT_CLI = Join-Path $tools 'node_modules/@playwright/mcp/cli.js'
           node "$tools/node_modules/playwright/cli.js" install chromium
@@ -235,6 +241,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked -p vela-native
       - run: cargo test --locked -p vela-core --lib --no-run

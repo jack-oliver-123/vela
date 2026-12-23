@@ -947,6 +947,36 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
             "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
         );
     }
+    // CI jobs run dependency and build code too, so the same credential
+    // boundary applies there: no checkout may persist the token into
+    // `.git/config`, and npm installs must not run package lifecycle
+    // scripts (issue #151). The browser MCP smoke installs from the
+    // pinned tools/browser-mcp lockfile via `npm ci`, so transitive
+    // dependencies cannot float either.
+    let ci_lines: Vec<&str> = ci_text.lines().collect();
+    for (index, line) in ci_lines.iter().enumerate() {
+        if line.contains("actions/checkout@") {
+            let persisted_off = ci_lines[index + 1..]
+                .iter()
+                .take(3)
+                .any(|next| next.trim() == "persist-credentials: false");
+            if !persisted_off {
+                bail!(
+                    "ci.yml checkout at line {} must set persist-credentials: false",
+                    index + 1
+                );
+            }
+        }
+        if (line.contains("npm install") || line.contains("npm ci"))
+            && !line.contains("--ignore-scripts")
+        {
+            bail!(
+                "ci.yml line {} must pass --ignore-scripts to npm install/ci \
+                 so package lifecycle scripts cannot run in CI",
+                index + 1
+            );
+        }
+    }
 
     // Publishing must be rerunnable: if the release already exists
     // (e.g. an earlier upload died midway), only the missing assets
@@ -2111,6 +2141,36 @@ mod tests {
     fn release_workflow_check_rejects_ci_without_openspec_gate() {
         let bad_ci = CI_WORKFLOW_OK.replace("check-openspec", "check-versions");
         assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_accepts_hardened_ci() {
+        // Issue #151: every CI checkout drops persisted credentials and
+        // every npm install/ci disables lifecycle scripts.
+        let ci = format!(
+            "{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: npm ci --ignore-scripts\n      - run: npm install --ignore-scripts playwright@1.59.1\n"
+        );
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &ci).is_ok());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_ci_persisted_checkout_credentials() {
+        let bad_ci = format!("{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n");
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_ci_npm_without_ignore_scripts() {
+        for command in [
+            "npm install --prefix $tools @playwright/mcp@0.0.82",
+            "npm ci --prefix $tools",
+        ] {
+            let bad_ci = format!("{CI_WORKFLOW_OK}      - run: {command}\n");
+            assert!(
+                check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err(),
+                "{command}"
+            );
+        }
     }
 
     const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
