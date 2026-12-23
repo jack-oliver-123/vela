@@ -4559,6 +4559,60 @@ verify:
     }
 
     #[test]
+    fn acp_unsupported_execute_permission_is_rejected_and_turn_continues() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let fixture = workspace::desktop().unwrap();
+        let engine = core
+            .add_engine(
+                "fixture-execute",
+                &fixture,
+                &["--acp-fixture".into(), "--execute-permission-first".into()],
+            )
+            .unwrap();
+        // The probe also meets the execute request first: it must be
+        // rejected without failing the write-approval self-check.
+        let profile = core.probe_engine(&engine).unwrap();
+        assert_eq!(profile.status, "verified", "{}", profile.reason);
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let key = core
+            .create_with_engine(&repo_id, "ACP execute", true, Some(&engine))
+            .unwrap();
+        let task = core.task(&key).unwrap();
+        core.prompt(&key, "Write vela-acp-probe.txt").unwrap();
+        // Only the edit request reaches the user; the execute request
+        // was auto-rejected and the turn carried on to ask about it.
+        let request = wait_event(&core, &key, "permission.request");
+        assert_eq!(request.data["target"], "acp:edit:vela-acp-probe.txt");
+        let events = core.events(&key, 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "permission.request")
+                .count(),
+            1
+        );
+        assert!(
+            events.iter().any(|event| event.kind == "message.delta"
+                && event.data["role"] == "system"
+                && event.data["chunk"]
+                    .as_str()
+                    .is_some_and(|chunk| chunk.contains("execute"))),
+            "auto-rejection should be visible"
+        );
+        assert!(!task.path.join("vela-acp-execute-allowed.txt").exists());
+        core.decide(request.data["reqId"].as_str().unwrap(), "deny")
+            .unwrap();
+        wait(&core, &key);
+        assert!(!task.path.join("vela-acp-probe.txt").exists());
+        assert!(!task.path.join("vela-acp-execute-allowed.txt").exists());
+        core.archive(&key).unwrap();
+    }
+
+    #[test]
     fn managed_commit_confirms_exact_tree_and_leaves_main_unchanged() {
         let home = tempfile::tempdir().unwrap();
         let repo = repo();

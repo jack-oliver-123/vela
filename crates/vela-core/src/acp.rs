@@ -248,7 +248,20 @@ fn drain(mut pipe: impl Read) {
     while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
 }
 
-fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<String> {
+/// How a `session/request_permission` is handled. Only protocol
+/// violations that make a reply meaningless (wrong session, unusable
+/// request id) are errors that end the turn. A well-formed request
+/// Vela cannot approve -- an unsupported kind such as `execute`, a
+/// batch, or no single safe file target -- is answered with a
+/// rejection so the adapter can adapt and the turn continues,
+/// instead of dying with the adapter still waiting for a reply.
+#[derive(Debug, PartialEq)]
+enum PermissionRequest {
+    Target(String),
+    Unsupported(String),
+}
+
+fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<PermissionRequest> {
     ensure!(
         value["params"]["sessionId"] == session,
         "ACP 审批会话不匹配"
@@ -257,19 +270,27 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<String>
         value["id"].is_number() || value["id"].is_string(),
         "ACP 审批编号无效"
     );
+    let unsupported = |reason: String| Ok(PermissionRequest::Unsupported(reason));
     let call = &value["params"]["toolCall"];
-    let kind = call["kind"].as_str().context("ACP 未声明操作类型")?;
-    ensure!(
-        matches!(kind, "edit" | "read"),
-        "未授权的 ACP 操作类型：{kind}"
-    );
+    let Some(kind) = call["kind"].as_str() else {
+        return unsupported("ACP 未声明操作类型".into());
+    };
+    if !matches!(kind, "edit" | "read") {
+        // The kind is adapter-controlled text that lands in a system
+        // message; cap it and strip control characters.
+        let kind: String = kind
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(64)
+            .collect();
+        return unsupported(format!("未授权的 ACP 操作类型：{kind}"));
+    }
     let location = call["locations"]
         .as_array()
         .filter(|items| !items.is_empty());
-    ensure!(
-        location.is_none_or(|items| items.len() == 1),
-        "不支持批量 ACP 审批"
-    );
+    if location.is_some_and(|items| items.len() != 1) {
+        return unsupported("不支持批量 ACP 审批".into());
+    }
     let mut target = None;
     for raw in [
         &call["rawInput"]["file_path"],
@@ -281,25 +302,42 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<String>
     {
         let path = Path::new(raw);
         let relative = if path.is_absolute() {
-            path.strip_prefix(cwd).context("ACP 路径越界")?
+            match path.strip_prefix(cwd) {
+                Ok(relative) => relative,
+                Err(_) => return unsupported("ACP 路径越界".into()),
+            }
         } else {
             path
         };
-        let relative = relative
-            .to_str()
-            .context("ACP 路径无效")?
-            .replace('\\', "/");
-        workspace::safe_path(cwd, &relative)?;
-        ensure!(
-            target.as_ref().is_none_or(|previous| previous == &relative),
-            "ACP 审批目标不一致"
-        );
+        let Some(relative) = relative.to_str().map(|text| text.replace('\\', "/")) else {
+            return unsupported("ACP 路径无效".into());
+        };
+        if workspace::safe_path(cwd, &relative).is_err() {
+            return unsupported("ACP 审批目标不安全".into());
+        }
+        if target.as_ref().is_some_and(|previous| previous != &relative) {
+            return unsupported("ACP 审批目标不一致".into());
+        }
         target = Some(relative);
     }
-    Ok(format!(
-        "acp:{kind}:{}",
-        target.context("ACP 缺少明确文件目标")?
-    ))
+    match target {
+        Some(target) => Ok(PermissionRequest::Target(format!("acp:{kind}:{target}"))),
+        None => unsupported("ACP 缺少明确文件目标".into()),
+    }
+}
+
+/// The ACP outcome for a decision kind: the matching option when the
+/// adapter offered one, otherwise `cancelled` (the protocol's way to
+/// say no option was selected), never an invented option id.
+fn permission_outcome(value: &Value, kind: &str) -> Value {
+    let option = value["params"]["options"]
+        .as_array()
+        .and_then(|options| options.iter().find(|option| option["kind"] == kind))
+        .and_then(|option| option["optionId"].as_str());
+    option.map_or_else(
+        || json!({"outcome":"cancelled"}),
+        |option| json!({"outcome":"selected","optionId":option}),
+    )
 }
 
 fn authentication(process: &mut Process) -> Result<String> {
@@ -388,23 +426,33 @@ pub fn probe(
                 .context("ACP 提示词响应缺少 result")?;
         }
         if value["method"] == "session/request_permission" {
-            let target = permission_target(&value, &session, cwd)?;
+            // Unsupported kinds (e.g. an execute request before the
+            // write) are rejected and the probe keeps waiting for the
+            // write approval it is verifying; only that approval
+            // counts, and its rejection must be a real reject option.
+            let target = match permission_target(&value, &session, cwd)? {
+                PermissionRequest::Target(target) => Some(target),
+                PermissionRequest::Unsupported(_) => None,
+            };
             ensure!(
                 !cwd.join("vela-acp-probe.txt").try_exists()?,
                 "ACP 审批前已写入文件"
             );
-            permission |= target == "acp:edit:vela-acp-probe.txt";
-            let options = value["params"]["options"]
-                .as_array()
-                .context("ACP 审批缺少选项")?;
-            let option = options
-                .iter()
-                .find(|option| option["kind"] == "reject_once")
-                .and_then(|option| option["optionId"].as_str())
-                .context("ACP 未提供拒绝选项")?;
+            if let Some(target) = &target {
+                permission |= target == "acp:edit:vela-acp-probe.txt";
+                ensure!(
+                    value["params"]["options"]
+                        .as_array()
+                        .is_some_and(|options| options
+                            .iter()
+                            .any(|option| option["kind"] == "reject_once")),
+                    "ACP 未提供拒绝选项"
+                );
+            }
+            let outcome = permission_outcome(&value, "reject_once");
             process.send(json!({
                 "jsonrpc":"2.0","id":value["id"],
-                "result":{"outcome":{"outcome":"selected","optionId":option}}
+                "result":{"outcome":outcome}
             }))?;
         }
     };
@@ -436,6 +484,9 @@ pub fn run_fixture() -> Result<()> {
     let fail_initialize_after_first =
         std::env::args().any(|arg| arg == "--fail-initialize-after-first");
     let supports_system = !std::env::args().any(|arg| arg == "--no-system");
+    // Ask for an unsupported `execute` permission before the edit
+    // one, like a real adapter requesting a shell command first.
+    let execute_first = std::env::args().any(|arg| arg == "--execute-permission-first");
     let stdin = std::io::stdin();
     let mut replies = stdin.lock().lines();
     let mut session = String::new();
@@ -535,6 +586,32 @@ pub fn run_fixture() -> Result<()> {
                         "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"准备写入。"}}
                     }})
                 );
+                if execute_first {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":"execute-first","method":"session/request_permission","params":{
+                            "sessionId":session,
+                            "toolCall":{"toolCallId":"execute","title":"run a command","kind":"execute","status":"pending","rawInput":{"command":"echo hi"}},
+                            "options":[
+                                {"optionId":"reject","name":"拒绝","kind":"reject_once"},
+                                {"optionId":"allow","name":"允许","kind":"allow_once"}
+                            ]
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    let answer: Value = loop {
+                        let Some(line) = replies.next() else {
+                            return Ok(());
+                        };
+                        let value: Value = serde_json::from_str(&line?)?;
+                        if value["id"] == "execute-first" {
+                            break value;
+                        }
+                    };
+                    if answer["result"]["outcome"]["optionId"] == "allow" {
+                        std::fs::write("vela-acp-execute-allowed.txt", "allowed")?;
+                    }
+                }
                 println!(
                     "{}",
                     json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
@@ -927,6 +1004,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
     // the kernel caliber). A result whose start was never observed keeps
     // `durationMs: 0`, which percentile sampling excludes.
     let mut tool_started: BTreeMap<String, Instant> = BTreeMap::new();
+    // Reasons already surfaced for auto-rejected unsupported
+    // permission requests, so a looping adapter cannot spam the
+    // transcript; every request is still answered.
+    let mut auto_reject_notified: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
@@ -1033,8 +1115,22 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 _ => {}
             }
         } else if value["method"] == "session/request_permission" {
+            let target = match permission_target(&value, &session_id, &spec.cwd)? {
+                PermissionRequest::Target(target) => target,
+                PermissionRequest::Unsupported(reason) => {
+                    if auto_reject_notified.insert(reason.clone()) {
+                        core.event(task, "message.delta", json!({
+                            "role":"system",
+                            "chunk":format!("已自动拒绝不支持的 ACP 权限请求（{reason}），该轮继续。"),
+                            "turnId":turn
+                        }))?;
+                    }
+                    let outcome = permission_outcome(&value, "reject_once");
+                    process.send(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}))?;
+                    continue;
+                }
+            };
             let request = format!("acp-{}", crate::id());
-            let target = permission_target(&value, &session_id, &spec.cwd)?;
             let approval_started = Instant::now();
             let mut answer = core.request_approval(task, Some(turn), &request, &target)?;
             let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
@@ -1062,14 +1158,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 "allow_once" | "allow_session" => "allow_once",
                 _ => "reject_once",
             };
-            let option = value["params"]["options"]
-                .as_array()
-                .and_then(|options| options.iter().find(|option| option["kind"] == kind))
-                .and_then(|option| option["optionId"].as_str());
-            let outcome = option.map_or_else(
-                || json!({"outcome":"cancelled"}),
-                |option| json!({"outcome":"selected","optionId":option}),
-            );
+            let outcome = permission_outcome(&value, kind);
             process.send(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}))?;
         }
     }
@@ -1138,6 +1227,99 @@ mod tests {
             extended.saturating_duration_since(started + Duration::from_secs(290)),
             Duration::from_secs(300)
         );
+    }
+
+    fn permission_value(kind: &str, mut tool_call: Value) -> Value {
+        if !kind.is_empty() {
+            tool_call["kind"] = json!(kind);
+        }
+        json!({
+            "jsonrpc":"2.0","id":7,"method":"session/request_permission",
+            "params":{"sessionId":"s1","toolCall":tool_call,
+            "options":[
+                {"optionId":"no","name":"拒绝","kind":"reject_once"},
+                {"optionId":"yes","name":"允许","kind":"allow_once"}
+            ]}
+        })
+    }
+
+    #[test]
+    fn unsupported_permission_kinds_are_rejected_not_fatal() {
+        let cwd = Path::new("/work");
+        for kind in ["execute", "search", "delete", "move", "fetch", "think"] {
+            let value = permission_value(
+                kind,
+                json!({"toolCallId":"t","title":"x","rawInput":{"command":"ls"}}),
+            );
+            assert_eq!(
+                permission_target(&value, "s1", cwd).unwrap(),
+                PermissionRequest::Unsupported(format!("未授权的 ACP 操作类型：{kind}")),
+                "{kind}"
+            );
+            assert_eq!(
+                permission_outcome(&value, "reject_once"),
+                json!({"outcome":"selected","optionId":"no"})
+            );
+        }
+        // Missing kind, batch locations and no file target are also
+        // answered with a rejection instead of ending the turn.
+        let no_kind = permission_value("", json!({"toolCallId":"t","title":"x"}));
+        assert!(matches!(
+            permission_target(&no_kind, "s1", cwd).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        let batch = permission_value(
+            "edit",
+            json!({"toolCallId":"t","title":"x","locations":[{"path":"a.txt"},{"path":"b.txt"}]}),
+        );
+        assert!(matches!(
+            permission_target(&batch, "s1", cwd).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        let no_target = permission_value("edit", json!({"toolCallId":"t","title":"x"}));
+        assert!(matches!(
+            permission_target(&no_target, "s1", cwd).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        let escaping = permission_value(
+            "edit",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"/etc/passwd"}}),
+        );
+        assert!(matches!(
+            permission_target(&escaping, "s1", cwd).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        // No reject option offered: fall back to cancelled, never an
+        // invented option id.
+        let mut no_reject = permission_value(
+            "execute",
+            json!({"toolCallId":"t","title":"x","rawInput":{"command":"ls"}}),
+        );
+        no_reject["params"]["options"] =
+            json!([{"optionId":"yes","name":"允许","kind":"allow_once"}]);
+        assert_eq!(
+            permission_outcome(&no_reject, "reject_once"),
+            json!({"outcome":"cancelled"})
+        );
+    }
+
+    #[test]
+    fn supported_permission_and_protocol_errors_stay_distinct() {
+        let cwd = Path::new("/work");
+        let edit = permission_value(
+            "edit",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt"}}),
+        );
+        assert_eq!(
+            permission_target(&edit, "s1", cwd).unwrap(),
+            PermissionRequest::Target("acp:edit:src/a.txt".into())
+        );
+        // Wrong session or unusable id cannot be answered
+        // meaningfully and remain protocol errors.
+        assert!(permission_target(&edit, "other", cwd).is_err());
+        let mut no_id = edit.clone();
+        no_id["id"] = Value::Null;
+        assert!(permission_target(&no_id, "s1", cwd).is_err());
     }
 
     #[test]

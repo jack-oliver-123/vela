@@ -45,6 +45,20 @@
 - **WHEN** Agent 请求写入且用户选择拒绝
 - **THEN** 目标文件保持原样，Agent 收到拒绝结果
 
+### Requirement: 不支持的 ACP 权限类型自动拒绝并继续
+
+ACP 适配器请求 Vela 无法审批的权限（`execute`/`search`/`delete`/`move`/`fetch`/`think` 等非 `edit`/`read` 类型、未声明类型、批量目标、缺少单一明确文件目标、路径越界或不安全）时，系统 SHALL 回复拒绝 outcome（适配器未提供 `reject_once` 选项时回复 `cancelled`）并继续该轮，MUST NOT 因该请求中断整轮或让适配器悬等审批响应；自动拒绝 SHALL 以系统消息告知用户且同一原因不重复刷屏。仅会话不匹配、审批编号不可用等无法有意义回复的协议错误才可终止该轮。写入审批探针遇到不支持类型时同样回复拒绝并继续等待写入审批。
+
+#### Scenario: 执行命令类权限被拒后继续
+
+- **WHEN** Agent 先请求 `execute` 权限、随后请求写入审批
+- **THEN** `execute` 请求收到拒绝且不进入待审列表，用户看到自动拒绝提示，写入审批照常到达，该轮不中断
+
+#### Scenario: 无拒绝选项时回复 cancelled
+
+- **WHEN** 不支持类型的权限请求未提供 `reject_once` 选项
+- **THEN** 系统回复 `cancelled` outcome 并继续该轮，不虚构选项编号
+
 ### Requirement: ACP 审批等待不计入提示词期限且可取消
 
 ACP 提示词的运行期限 SHALL 只计适配器运行时间：等待人工审批期间期限 MUST 暂停（按等待时长顺延），迟批但未超审批上限时 MUST NOT 因期限耗尽杀掉适配器。单次审批等待 SHALL 以 300 秒为上限，超时 MUST 按拒绝裁决并只记录一次决定、移除待审项，迟到答复 MUST NOT 复活该审批。等待审批或适配器消息期间用户停止/取消时，等待 MUST 被唤醒并结束该轮，MUST NOT 泄漏线程或占用任务槽位，也 MUST NOT 向已取消的适配器回传审批结果。
