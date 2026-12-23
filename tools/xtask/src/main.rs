@@ -615,7 +615,9 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
     if !preflight
         .iter()
         .any(|line| line.contains("GITHUB_REF_TYPE") && line.contains("\"tag\""))
-        || !preflight.iter().any(|line| line.contains("GITHUB_REF_NAME"))
+        || !preflight
+            .iter()
+            .any(|line| line.contains("GITHUB_REF_NAME"))
         || !preflight
             .iter()
             .any(|line| line.trim_start().starts_with("v*)") || line.contains("in v*)"))
@@ -653,8 +655,12 @@ fn check_release_workflow_text(text: &str) -> Result<()> {
         );
     }
     if !publish.iter().any(|line| line.contains("gh release view"))
-        || !publish.iter().any(|line| line.contains("gh release upload"))
-        || !publish.iter().any(|line| line.contains("gh release create"))
+        || !publish
+            .iter()
+            .any(|line| line.contains("gh release upload"))
+        || !publish
+            .iter()
+            .any(|line| line.contains("gh release create"))
     {
         bail!(
             "release.yml publish must be idempotent: gh release view \
