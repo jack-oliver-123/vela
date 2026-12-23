@@ -642,19 +642,16 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
         );
     }
 
-
     // The release gates must not be weaker than the merge gates: the
     // tagged commit has to be on main (branch protection does not
     // constrain tags), and packaging only starts after the full CI
     // workflow is green on that exact commit. Reusing ci.yml keeps
     // docs-links/ade-headless/frontend tests in the release path
     // without duplicating their definitions.
-    if !preflight
-        .iter()
-        .any(|line| line.trim() == "fetch-depth: 0")
-        || !preflight.iter().any(|line| {
-            line.contains("merge-base --is-ancestor") && line.contains("origin/main")
-        })
+    if !preflight.iter().any(|line| line.trim() == "fetch-depth: 0")
+        || !preflight
+            .iter()
+            .any(|line| line.contains("merge-base --is-ancestor") && line.contains("origin/main"))
     {
         bail!(
             "release.yml preflight must check out full history              (fetch-depth: 0) and verify the tag commit is on main              (git merge-base --is-ancestor ... origin/main)"
@@ -666,12 +663,10 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     if !ci_gates
         .iter()
         .any(|line| line.trim() == "uses: ./.github/workflows/ci.yml")
-        || !ci_gates.iter().any(|line| {
-            line.trim_start().starts_with("needs:") && line.contains("preflight")
-        })
         || !ci_gates
             .iter()
-            .any(|line| line.trim() == "contents: read")
+            .any(|line| line.trim_start().starts_with("needs:") && line.contains("preflight"))
+        || !ci_gates.iter().any(|line| line.trim() == "contents: read")
     {
         bail!(
             "release.yml ci-gates job must need preflight, reuse              ./.github/workflows/ci.yml and hold only contents: read"
@@ -680,9 +675,10 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     let Some((_, linux_core)) = jobs.iter().find(|(name, _)| *name == "linux-core") else {
         bail!("release.yml has no linux-core job");
     };
-    if !linux_core.iter().any(|line| {
-        line.trim_start().starts_with("needs:") && line.contains("ci-gates")
-    }) {
+    if !linux_core
+        .iter()
+        .any(|line| line.trim_start().starts_with("needs:") && line.contains("ci-gates"))
+    {
         bail!(
             "release.yml linux-core must need ci-gates so packaging              starts only after the full CI gates pass on the tag"
         );
@@ -691,10 +687,7 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
     // group must not key on github.workflow: when called from Release
     // that is the caller's name, so the group would collide with the
     // release caller group and cancel the run itself.
-    if !ci_text
-        .lines()
-        .any(|line| line.trim() == "workflow_call:")
-    {
+    if !ci_text.lines().any(|line| line.trim() == "workflow_call:") {
         bail!("ci.yml must declare workflow_call so Release can reuse it as ci-gates");
     }
     if ci_text
@@ -1934,7 +1927,6 @@ mod tests {
         assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
     }
 
-
     #[test]
     fn release_workflow_check_rejects_tag_not_checked_against_main() {
         // The pre-#133 shape: any commit could be tagged and released.
@@ -1950,11 +1942,7 @@ mod tests {
     fn release_workflow_check_rejects_missing_ci_gates() {
         // The pre-#133 shape: release skipped docs-links/ade-headless
         // and the frontend tests that CI requires.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "    uses: ./.github/workflows/ci.yml\n",
-            "",
-            1,
-        );
+        let bad = RELEASE_WORKFLOW_OK.replacen("    uses: ./.github/workflows/ci.yml\n", "", 1);
         assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
         let bad = RELEASE_WORKFLOW_OK.replacen(
             "    needs: [preflight, ci-gates]\n",
