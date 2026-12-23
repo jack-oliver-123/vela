@@ -461,8 +461,7 @@ impl Server {
                             }
                         }
                         Err(error) => {
-                            let failures =
-                                note_failure(&listener_health, format!("{error:#}"));
+                            let failures = note_failure(&listener_health, format!("{error:#}"));
                             if failures == 1 {
                                 eprintln!("MCP 管道监听失败，退避重建中：{error:#}");
                             }
@@ -478,8 +477,7 @@ impl Server {
                         match instance(&name, &sddl, false) {
                             Ok(next) => listener = Some(next),
                             Err(error) => {
-                                let failures =
-                                    note_failure(&listener_health, format!("{error:#}"));
+                                let failures = note_failure(&listener_health, format!("{error:#}"));
                                 if failures == 1 {
                                     eprintln!("MCP 管道监听失败，退避重建中：{error:#}");
                                 }
