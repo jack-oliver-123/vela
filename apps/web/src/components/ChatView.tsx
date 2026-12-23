@@ -30,38 +30,46 @@ interface ChatViewProps {
   task: Task;
   transcript: TranscriptState;
   busy: boolean;
-  /** 当前审批 request 的决定已发出，审批卡锁定防重复决定（issue #90）。 */
-  approvalLocked: boolean;
-  /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
-  approvalPreview?: { request: string; preview: string } | null;
   reviewOpen: boolean;
-  text: string;
-  draftAvailable: boolean;
-  undoHandoffAvailable: boolean;
-  undoReviewAvailable: boolean;
-  draftRevision: number;
-  approvalReply: boolean;
-  onChangeText: (text: string, approvalReply: boolean) => number;
-  onApprovalText: (turn: string, request: string, text: string) => void;
-  onUndoHandoff: () => void;
-  onUndoReview: () => void;
-  handoffAvailable: boolean;
-  handoffTargets: Task[];
-  readHandoffTarget: (id: string) => { revision: number; hasText: boolean } | null;
-  onApplyHandoff: (placement: HandoffPlacement) => boolean;
-  onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
   onStop: () => void;
-  lifecycleAvailable: boolean;
-  lifecycleError?: string;
-  onRefreshLifecycle?: () => void;
-  onSleep: () => void;
-  onWake: () => void;
   onArchive: () => void;
-  onDecide: (request: string, choice: string) => void;
   onToggleReview: () => void;
-  onSkillFeedback: (activation: number, useful: boolean) => Promise<boolean>;
-  onReadMemory: (turnId: string, project: boolean) => Promise<string>;
-  onResolveMemory: (turnId: string, save: MemorySave | null) => Promise<void>;
+  draft: {
+    text: string;
+    draftAvailable: boolean;
+    undoHandoffAvailable: boolean;
+    undoReviewAvailable: boolean;
+    draftRevision: number;
+    approvalReply: boolean;
+    onChangeText: (text: string, approvalReply: boolean) => number;
+    onUndoHandoff: () => void;
+    onUndoReview: () => void;
+    handoffAvailable: boolean;
+    handoffTargets: Task[];
+    readHandoffTarget: (id: string) => { revision: number; hasText: boolean } | null;
+    onApplyHandoff: (placement: HandoffPlacement) => boolean;
+    onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
+  };
+  approval: {
+    /** 当前审批 request 的决定已发出，审批卡锁定防重复决定（issue #90）。 */
+    approvalLocked: boolean;
+    /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
+    approvalPreview?: { request: string; preview: string } | null;
+    onApprovalText: (turn: string, request: string, text: string) => void;
+    onDecide: (request: string, choice: string) => void;
+  };
+  lifecycle: {
+    lifecycleAvailable: boolean;
+    lifecycleError?: string;
+    onRefreshLifecycle?: () => void;
+    onSleep: () => void;
+    onWake: () => void;
+  };
+  rows: {
+    onSkillFeedback: (activation: number, useful: boolean) => Promise<boolean>;
+    onReadMemory: (turnId: string, project: boolean) => Promise<string>;
+    onResolveMemory: (turnId: string, save: MemorySave | null) => Promise<void>;
+  };
 }
 
 function VerifyRow({ row }: { row: Extract<TranscriptRow, { kind: 'verify' }> }) {
@@ -241,39 +249,41 @@ function RowView({ row }: { row: TranscriptRow }) {
 }
 
 export function ChatView({
-  task,
-  transcript,
-  busy,
-  approvalLocked,
-  approvalPreview,
-  reviewOpen,
-  text,
-  draftAvailable,
-  undoHandoffAvailable,
-  undoReviewAvailable,
-  draftRevision,
-  approvalReply,
-  onApprovalText,
-  onChangeText,
-  onUndoHandoff,
-  onUndoReview,
-  handoffAvailable,
-  handoffTargets,
-  readHandoffTarget,
-  onApplyHandoff,
-  onSend,
-  onStop,
-  lifecycleAvailable,
-  lifecycleError,
-  onRefreshLifecycle,
-  onSleep,
-  onWake,
-  onArchive,
-  onDecide,
-  onToggleReview,
-  onSkillFeedback,
-  onReadMemory,
-  onResolveMemory,
+  task, transcript, busy, reviewOpen, onStop, onArchive, onToggleReview,
+  draft: {
+    text,
+    draftAvailable,
+    undoHandoffAvailable,
+    undoReviewAvailable,
+    draftRevision,
+    approvalReply,
+    onChangeText,
+    onUndoHandoff,
+    onUndoReview,
+    handoffAvailable,
+    handoffTargets,
+    readHandoffTarget,
+    onApplyHandoff,
+    onSend,
+  },
+  approval: {
+    approvalLocked,
+    approvalPreview,
+    onApprovalText,
+    onDecide,
+  },
+  lifecycle: {
+    lifecycleAvailable,
+    lifecycleError,
+    onRefreshLifecycle,
+    onSleep,
+    onWake,
+  },
+  rows: {
+    onSkillFeedback,
+    onReadMemory,
+    onResolveMemory,
+  },
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);

@@ -1,0 +1,155 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../lib/api';
+import { applyEvents, applyMemoryCandidate, emptyTranscript } from '../lib/transcript';
+import type { MemorySave, TranscriptRow, TranscriptState } from '../lib/types';
+import type { Workspace } from './useSnapshot';
+
+const emptyTaskTranscript = emptyTranscript();
+
+export function useTaskProjection({
+  selectedTaskId, draftScope, refreshTick, setError, refreshAll,
+}: Pick<Workspace, 'selectedTaskId' | 'draftScope' | 'refreshTick' | 'setError' | 'refreshAll'>) {
+  const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
+    taskKey: string;
+    state: TranscriptState;
+  } | null>(null);
+  const transcriptRef = useRef(transcriptSnapshot);
+  const transcriptTaskKeyRef = useRef<string | null>(null);
+  const transcriptTaskKey = draftScope && selectedTaskId ? JSON.stringify([draftScope, selectedTaskId]) : null;
+
+  transcriptRef.current = transcriptSnapshot;
+  transcriptTaskKeyRef.current = transcriptTaskKey;
+  useEffect(() => {
+    const taskId = selectedTaskId;
+    const taskKey = transcriptTaskKey;
+    if (!taskId || !taskKey) {
+      setTranscriptSnapshot(null);
+      return;
+    }
+    const previous = transcriptRef.current;
+    const cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
+    let cancelled = false;
+    api
+      .events(taskId, cursor)
+      .then((events) => {
+        if (cancelled) return;
+        setTranscriptSnapshot((current) => ({
+          taskKey,
+          state: applyEvents(current?.taskKey === taskKey ? current.state : emptyTranscript(), taskId, events),
+        }));
+      })
+      .catch((cause) => {
+        if (!cancelled) setError(String(cause));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, transcriptTaskKey, refreshTick]);
+
+  const transcript = transcriptSnapshot?.taskKey === transcriptTaskKey
+    ? transcriptSnapshot.state
+    : emptyTaskTranscript;
+  const memoryCandidateKey = transcript.task === selectedTaskId
+    ? transcript.rows
+        .filter((row): row is Extract<TranscriptRow, { kind: 'memory' }> => row.kind === 'memory')
+        .map((row) => row.turnId)
+        .join('\n')
+    : '';
+  // Candidate bodies live only in Core; re-read them for the current env and task.
+  useEffect(() => {
+    const taskId = selectedTaskId;
+    const taskKey = transcriptTaskKey;
+    if (!taskId || !taskKey || !memoryCandidateKey) return;
+    const snapshot = transcriptRef.current;
+    if (!snapshot || snapshot.taskKey !== taskKey || snapshot.state.task !== taskId) return;
+    const turns = snapshot.state.rows
+      .filter((row): row is Extract<TranscriptRow, { kind: 'memory' }> => row.kind === 'memory')
+      .map((row) => row.turnId);
+    let cancelled = false;
+    for (const turnId of turns) {
+      api
+        .memoryCandidate(taskId, turnId)
+        .then((text) => {
+          if (cancelled) return;
+          setTranscriptSnapshot((current) => {
+            if (!current || current.taskKey !== taskKey || current.state.task !== taskId) return current;
+            const nextState = applyMemoryCandidate(current.state, taskId, turnId, text);
+            return nextState === current.state ? current : { taskKey, state: nextState };
+          });
+        })
+        .catch((cause) => {
+          if (!cancelled && transcriptTaskKeyRef.current === taskKey) setError(String(cause));
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, transcriptTaskKey, refreshTick, memoryCandidateKey]);
+
+  // 审批内容预览只驻内存：卡片出现后单独取，取不到（旧 WSL 核心等）
+  // 就只显示事件里的哈希/大小元数据（issue #95）。
+  const [approvalPreview, setApprovalPreview] = useState<{ request: string; preview: string } | null>(null);
+  const pendingApprovalRequest = transcript.approval?.request;
+  useEffect(() => {
+    if (!selectedTaskId || !pendingApprovalRequest) {
+      setApprovalPreview(null);
+      return;
+    }
+    let cancelled = false;
+    api.pendingApproval(selectedTaskId)
+      .then((pending) => {
+        if (cancelled) return;
+        setApprovalPreview(
+          pending?.request === pendingApprovalRequest && pending.detail?.preview !== undefined
+            ? { request: pending.request, preview: pending.detail.preview }
+            : null,
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setApprovalPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTaskId, pendingApprovalRequest, refreshTick]);
+
+  function currentState() {
+    const snapshot = transcriptRef.current;
+    if (!transcriptTaskKey || transcriptTaskKeyRef.current !== transcriptTaskKey ||
+        snapshot?.taskKey !== transcriptTaskKey || snapshot.state.task !== selectedTaskId) return null;
+    return snapshot.state;
+  }
+
+  function hasApproval(turn: string, request: string) {
+    const card = currentState()?.approval;
+    return !!card && card.task === selectedTaskId && card.turnId === turn && card.request === request && !!card.callId;
+  }
+
+  function memoryTask(turnId: string) {
+    if (!selectedTaskId || !transcriptTaskKey) throw '任务已切换';
+    if (!currentState()?.rows.some((row) => row.kind === 'memory' && row.turnId === turnId)) {
+      throw '记忆建议已失效';
+    }
+    return selectedTaskId;
+  }
+
+  const rows = {
+    async onSkillFeedback(activation: number, useful: boolean) {
+      if (!selectedTaskId || !currentState()?.rows.some(
+        (row) => row.kind === 'skill' && row.activation === activation,
+      )) return false;
+      await api.skillFeedback(selectedTaskId, activation, useful);
+      if (transcriptTaskKeyRef.current === transcriptTaskKey) await refreshAll(false);
+      return true;
+    },
+    async onReadMemory(turnId: string, project: boolean) {
+      return api.memory(memoryTask(turnId), project);
+    },
+    async onResolveMemory(turnId: string, save: MemorySave | null) {
+      await api.resolveMemoryCandidate(memoryTask(turnId), turnId, save);
+      if (transcriptTaskKeyRef.current === transcriptTaskKey) await refreshAll(false);
+    },
+  };
+
+  return { transcript, loadedKey: transcriptSnapshot?.taskKey ?? null, approvalPreview, hasApproval, rows };
+}
