@@ -144,8 +144,9 @@ fn restore(app: &AppHandle) {
 }
 
 fn setup_tray(app: &tauri::App) -> Result<()> {
-    let show = MenuItem::with_id(app, "show", "打开 Vela", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出 Vela", true, None::<&str>)?;
+    let app_name = vela_core::app_name();
+    let show = MenuItem::with_id(app, "show", format!("打开 {app_name}"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", format!("退出 {app_name}"), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     let icon = app
         .default_window_icon()
@@ -153,7 +154,7 @@ fn setup_tray(app: &tauri::App) -> Result<()> {
         .context("缺少 Vela 图标")?;
     TrayIconBuilder::new()
         .icon(icon)
-        .tooltip("Vela")
+        .tooltip(app_name)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -179,6 +180,7 @@ fn setup_tray(app: &tauri::App) -> Result<()> {
 
 fn setup_window(app: &tauri::App) -> Result<()> {
     let window = app.get_webview_window("main").context("缺少主窗口")?;
+    window.set_title(vela_core::app_name())?;
     let hide = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -291,6 +293,10 @@ fn setup_watcher(handle: AppHandle) {
 }
 
 fn cli() -> Option<i32> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{} {}", vela_core::app_name(), vela_core::VERSION);
+        return Some(0);
+    }
     if std::env::args().nth(1).as_deref() == Some("--model-fixture") {
         return Some(if vela_core::kernel::run_model_fixture().is_err() {
             1

@@ -54,13 +54,22 @@ fn launch(distro: &str, action: &str) -> Result<Command> {
         ensure!(home.starts_with('/'), "需要 WSL 数据目录绝对路径");
         command.arg(format!("VELA_HOME={home}"));
     }
-    let binary = env::var("VELA_WSL_CORE").unwrap_or_else(|_| "./.local/bin/vela-wsl".into());
+    let default_binary = default_wsl_binary();
+    let binary = env::var("VELA_WSL_CORE").unwrap_or_else(|_| default_binary.into());
     ensure!(
-        binary.starts_with('/') || binary == "./.local/bin/vela-wsl",
+        binary.starts_with('/') || binary == default_binary,
         "需要 WSL 核心绝对路径"
     );
     command.args([&binary, action]);
     Ok(command)
+}
+
+fn default_wsl_binary() -> &'static str {
+    if crate::IS_PREVIEW {
+        "./.local/bin/vela-wsl-preview"
+    } else {
+        "./.local/bin/vela-wsl"
+    }
 }
 
 fn doctor_failure(stdout: &[u8], stderr: &[u8]) -> String {
@@ -71,7 +80,8 @@ fn doctor_failure(stdout: &[u8], stderr: &[u8]) -> String {
     }
     let detail = format!("{stderr}\n{stdout}");
     format!(
-        "无法运行核心，请检查 ~/.local/bin/vela-wsl、Git 和目录权限。{}",
+        "无法运行核心，请检查 {}、Git 和目录权限。{}",
+        default_wsl_binary(),
         detail.trim()
     )
 }
@@ -81,14 +91,12 @@ pub struct MissingCore;
 
 impl std::fmt::Display for MissingCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("未找到 ~/.local/bin/vela-wsl，可从当前 Vela 安装包安装")
+        write!(f, "未找到 {}，可从当前安装包安装", default_wsl_binary())
     }
 }
 
 fn missing_core(code: Option<i32>, stderr: &[u8], custom: bool) -> bool {
-    !custom
-        && code == Some(127)
-        && String::from_utf8_lossy(stderr).contains("./.local/bin/vela-wsl")
+    !custom && code == Some(127) && String::from_utf8_lossy(stderr).contains(default_wsl_binary())
 }
 
 const INSTALL: &str = include_str!("install-wsl-core.sh");
@@ -143,10 +151,14 @@ pub fn install_core(distro: &str) -> Result<()> {
         "请使用包含 Linux 核心 vela-wsl 的完整发布包"
     );
     let mut command = wsl(distro)?;
+    let install_name = default_wsl_binary()
+        .rsplit('/')
+        .next()
+        .unwrap_or("vela-wsl");
     command
         .arg("--cd")
         .arg(source.parent().context("找不到安装目录")?)
-        .args(["--exec", "/bin/sh", "-c", INSTALL]);
+        .args(["--exec", "/bin/sh", "-c", INSTALL, "sh", install_name]);
     let output = run_wsl(&mut command, distro, "安装 WSL 核心", INSTALL_TIMEOUT)?;
     ensure!(
         output.status.success(),

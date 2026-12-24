@@ -1,6 +1,0 @@
-- [x] 核对 [Windows 前置验收](https://github.com/jack-oliver-123/vela/actions/runs/50562882575)。
-- [x] 绑定本地受管任务、可信配置、真实验收、SQLite 日志与逐项审批。
-- [x] 接入收件箱的批量验收、依赖选择和显式重试。
-- [x] Linux 临时 Git 工作树测试通过。覆盖失败隔离、过期重试、重开不重放和钩子审批。
-- [x] 生产前端 Chromium 夹具验证任务选择、依赖、明确启动与重试参数。
-- [ ] Windows release 验收完整调度分支。

@@ -1,64 +1,73 @@
 # Vela
 
-面向全栈个人开发者的 Local-first 智能体开发环境（ADE），Windows 11 桌面端（Tauri 2 + React 界面 + Rust 核心）。
+面向个人全栈开发者的 Local-first 智能体开发环境（ADE），Windows 11 桌面端。
 
-## 核心文档
+技术栈：Tauri 2（`apps/desktop`）+ React / TypeScript / Tailwind / shadcn 风格组件 / Motion（`apps/web`）+ Rust 核心（`crates/vela-core`）+ Windows Job Object 与终端 helper（`crates/vela-native`）。桌面运行只依赖 Windows 系统 WebView2，不需要 Node.js 运行时；Node/pnpm 仅用于构建前端。
 
-- 版本路线与拆版范围：`ROADMAP.md`
-- 工程宪法（供 AI Coding Agent 与协作者）：`AGENTS.md`
-- 纸感极简视觉规范：`DESIGN.md`
-- 活跃避坑错题本：`LESSONS.md`
-- 原生架构与依赖拓扑：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+## 本地开发
 
-## 桌面端
-
-Vela 由 `apps/desktop`（Tauri 2 外壳）、`apps/web`（React + TypeScript + Tailwind CSS + shadcn/ui + Motion）、`crates/vela-core`（SQLite、Git Worktree、事件流、审批、内置内核与 ACP/MCP）和 `crates/vela-native`（Windows Job Object、凭据管理器与终端 helper）组成。桌面运行使用 Windows 系统 WebView2，**不需要 Node.js 运行时**；Node/pnpm 仅用于构建前端。
-
-源码构建需要 Rust MSVC（统一使用 nightly）、Node.js + pnpm、Visual Studio C++ Build Tools 与 Windows SDK：
+需要 Rust MSVC（CI 固定 `nightly-2026-12-23`，Ubuntu 检查用 `1.100.1`）、Node.js（见 `.nvmrc`）和 pnpm（版本与 `apps/web/package.json` 的 `packageManager` 一致）。
 
 ```powershell
-pnpm --dir apps/web install
+pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web build
-cargo +nightly build --release --locked -p vela-desktop -p vela-native
-cargo +nightly build --release --locked -p vela-core --bin vela-mcp
-.\target\release\vela-desktop.exe
+cargo build --locked -p vela-native -p vela-desktop
 ```
 
-数据写入 `%USERPROFILE%\.vela\native.db` 与 `.vela\wt`，可用 `VELA_HOME` 隔离。
-
-## 验证与发布
+## 本地检查与测试
 
 ```powershell
-cargo +nightly fmt --all -- --check
-cargo +nightly clippy --locked --workspace --all-targets -- -D warnings
 pnpm --dir apps/web typecheck
 pnpm --dir apps/web test
 pnpm --dir apps/web build
-cargo +nightly build --release --locked -p vela-native
-cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
-cargo run --locked -p xtask -- check-docs-links
+
+cargo fmt --all -- --check
+cargo clippy --release --locked --workspace --all-targets -- -D warnings
+cargo build --release --locked -p vela-native
+cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model
+cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1
+
+cargo run --locked -p xtask -- check-versions
+cargo run --locked -p xtask -- check-ipc-contract
+cargo run --locked -p xtask -- check-workflow-pins
+cargo run --locked -p xtask -- check-release-workflow
 ```
 
-生成 Windows 便携包：
+## 版本号与双轨发版
+
+版本号使用标准三段式 SemVer，不再使用 `0.1.10xx` 四位数和 ROADMAP 预占版本号；仓库只从 `main` 发版，不维护长期 `dev` / `release` 分支。
+
+| 渠道 | 版本 / Tag 格式 | GitHub Release | 程序名 | 默认数据目录 | identifier |
+| --- | --- | --- | --- | --- | --- |
+| 稳定版 Stable | `0.2.0` / `v0.2.0` | 正式版（`Latest`） | `Vela.exe` | `%USERPROFILE%\.vela` | `dev.vela.desktop` |
+| 尝鲜版 Preview | `0.2.0-beta.1` / `v0.2.0-beta.1` | Pre-release（不抢 `Latest`） | `Vela-Preview.exe` | `%USERPROFILE%\.vela-preview` | `dev.vela.desktop.preview` |
+
+两个渠道的单实例锁、数据库、`native.db`、命名管道 nonce、WebView2 本地数据目录、受管 worktree 目录以及可选 WSL 核心（`vela-wsl` / `vela-wsl-preview`，Linux 数据目录 `~/.vela` / `~/.vela-preview`）相互隔离，可以同时运行。外部客户端启动哪个包里的 `vela-mcp.exe`，默认就读写哪个渠道的数据目录（编译期渠道标记已内嵌在二进制中）；如需自定义路径，再用 `VELA_HOME` 显式覆盖。
+
+### 一键发版（推荐）
+
+在 GitHub Actions 页面选择 **Release** → **Run workflow**，`ref` 选 `main`（工作流会校验该 commit 已在 `origin/main` 上）：
+
+1. `channel` 选 `beta`（尝鲜版）或 `stable`（稳定版）。
+2. `base_version` 可选填 `x.y.z`；留空时取根 `Cargo.toml` 的 `[workspace.package] version`（当前基准 `0.2.0`）。
+   - `beta` 自动递增该基准号的 `-beta.N`（如 `0.2.0-beta.1`、`0.2.0-beta.2`），也可在 `Cargo.toml` 里先把基准号升到 `0.3.0` 后再发 beta。
+   - `stable` 发 `v<base_version>`；如果同名 tag 已存在会直接失败，要求先升基准号，绝不覆盖已有正式版。
+3. 工作流自动跑完整 CI（复用 `.github/workflows/ci.yml`）、构建 `vela-test-model`、跑 release 测试、在 CI 编译时注入版本号和渠道配置（不改写 git 提交历史，也不污染 `Cargo.lock`）、在 Linux 侧校验 `vela-wsl --version`、在 Windows 侧打包 zip 并实际解压校验 sha256、`LICENSE` 与隔离 profile 烟测。
+4. 只有全部通过后才由 `publish` job 在已验证 commit 上创建 tag 并发布 GitHub Release（自动生成 Release Notes，可用 `--notes` 中的渠道说明识别）。发版说明不需要预先在仓库里写 `docs/release/*.md`。
+
+### 本地打包试跑
 
 ```powershell
-cargo +nightly run --locked -p xtask -- build-portable --label 0.1.1010-native-preview.1
-.\release\vela-0.1.1010-native-preview.1-win-x64\Vela.exe
+# 默认打 <Cargo基准版本>-beta.1，可用 --label 指定任意合法的 x.y.z 或 x.y.z-beta.N
+cargo run --locked -p xtask -- build-portable --label 0.2.0-beta.1
+# 输出：
+# release\vela-0.2.0-beta.1-win-x64\Vela-Preview.exe
+# release\vela-0.2.0-beta.1-win-x64.zip（内含 LICENSE、SHA256SUMS.txt 与 README.txt）
 ```
 
-`build-portable` 会先运行 `pnpm --dir apps/web build` 重新构建前端（需已安装 pnpm 与前端依赖），构建失败即中止，不会静默嵌入陈旧的 `apps/web/dist`。完整双端包需要先在 WSL2 构建 Linux 核心 `vela-wsl` 并放到 `target/wsl/vela-wsl`；只构建 Windows 包可追加 `--win-only`。发布流程见 [Release workflow](.github/workflows/release.yml)。
+`build-portable` 会先重新构建前端，构建完成后自动对产物目录和解压后的 zip 做校验。不带 `--win-only` 时还需要先在 WSL2 里构建对应版本的 Linux 核心并放到 `target/wsl/vela-wsl`（它内部嵌入了同一编译期版本号，必须与 `--label` 完全一致）；只打 Windows 部分可加 `--win-only`。
 
-## 外部 Agent
+## 提交纪律
 
-内置 `vela-builtin` 使用本地工具和归一化事件流；外部 ACP/MCP Agent 属于可选扩展，可能自行依赖 Node、Python 或其他运行时，但 Vela 自身不打包这些运行时。外部适配器必须通过探针与审批覆盖检查后才能创建任务。
-
-### 便携包发布指针
-
-需要同时读取目录、ZIP 与校验文件时，先读一次
-`release/vela-<label>-win-x64.current.json`，再在其 `directory` 指向的
-release 子目录读取三个同代产物。发布仅替换这一份指针，旧代不自动删除；
-现有平铺路径保留给旧脚本，不能当成跨三路径原子快照。指针切换不等同断电持久性保证。
-
-## 协议
-
-本项目采用 [Apache License 2.0](LICENSE) 开源协议，允许商用、修改与再分发。分发时需保留许可证与修改声明，并遵守其中的专利与商标条款。
+- 想法直接开 GitHub Issues 跟踪，想到什么做什么，不预排版本号；改动走短分支 + PR 合入 `main`，CI 的 `checks` 和 `repo-checks` 为必需门禁。
+- 最小改动、复用优先；未经用户信任的外部仓库默认冻结 `.vela.yaml` / `.vela/hooks/` 可执行段与第三方 `SKILL.md`。

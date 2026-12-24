@@ -162,6 +162,7 @@ export interface EnvironmentInfo {
   disconnected: boolean;
   mcpError: string | null;
   version: string;
+  channel?: 'stable' | 'preview';
 }
 
 /** 单次刷新快照：环境与全部列表同属一个环境代次，不会跨环境拼接。 */

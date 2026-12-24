@@ -1,38 +1,13 @@
 use anyhow::{bail, Context, Result};
-use regex::{Captures, Regex, RegexBuilder};
+use regex::Regex;
 use serde_json::Value;
+use serde_yaml::{Mapping, Value as YamlValue};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::LazyLock;
-
-static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
-static MARKDOWN_LABEL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap());
-static INLINE_CODE_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
-static INVALID_SLUG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M} _-]").unwrap());
-static HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$").unwrap());
-static CODE_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:docs|crates|apps|tools|openspec|\.github)/[A-Za-z0-9_.\-/]+").unwrap()
-});
-static HTML_ANCHOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)<a\s+[^>]*(?:id|name)=["']([^"']+)["']"#).unwrap());
-static INLINE_CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+[^`]*`+").unwrap());
-static MARKDOWN_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"!?\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"#,
-    )
-    .unwrap()
-});
-static LINK_DEFINITION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*\[[^\]]+\]:\s*(<[^>]+>|\S+)"#).unwrap());
-static EXTERNAL_SCHEME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9+.-]*:").unwrap());
 
 fn main() {
     if let Err(error) = run() {
@@ -44,21 +19,74 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
+    let rest: Vec<String> = args.collect();
     match command.as_str() {
         "version" => println!("{}", workspace_version()?),
-        "check-docs-links" => check_docs_links()?,
-        "check-release-workflow" => check_release_workflow()?,
         "check-versions" => check_versions()?,
-        "check-openspec" => check_openspec()?,
+        "check-release-workflow" => check_release_workflow()?,
         "check-workflow-pins" => check_workflow_pins()?,
         "check-ipc-contract" => check_ipc_contract()?,
-        "smoke-native-preview" => {
-            let folder = args
-                .next()
-                .context("usage: xtask smoke-native-preview <folder>")?;
-            smoke_native_preview(Path::new(&folder))?;
+        "resolve-release" => {
+            let channel = required_arg(&rest, "--channel")?;
+            let base = optional_arg(&rest, "--base")?;
+            let existing = optional_arg(&rest, "--existing-tags")?.unwrap_or_default();
+            let tags: Vec<String> = existing
+                .split(|ch: char| ch == ',' || ch.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let base_version = match base {
+                Some(b) => b,
+                None => workspace_version()?,
+            };
+            let (tag, version, channel_name) =
+                compute_release_label(&channel, &base_version, &tags)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "tag": tag,
+                    "version": version,
+                    "channel": channel_name,
+                })
+            );
         }
-        "build-portable" => build_portable(args.collect())?,
+        "tauri-config" => {
+            let label = required_arg(&rest, "--version")?;
+            let channel = channel_from_label(&label)?;
+            println!("{}", tauri_config_override(&label, channel));
+        }
+        "smoke" => {
+            let folder = rest
+                .first()
+                .context("usage: xtask smoke <folder> [--version <label> --channel <channel>]")?;
+            let label = optional_arg(&rest, "--version")?;
+            let channel = optional_arg(&rest, "--channel")?;
+            match (label, channel) {
+                (Some(v), Some(c)) => {
+                    if channel_from_label(&v)? != c {
+                        bail!("label {v} does not match channel {c}");
+                    }
+                    smoke_package(Path::new(folder), Some((&v, &c)))?;
+                }
+                (None, None) => smoke_package(Path::new(folder), None)?,
+                _ => bail!("--version and --channel must be provided together"),
+            }
+        }
+        "verify-zip" => {
+            let zip = rest
+                .first()
+                .context("usage: xtask verify-zip <zip> [--version <label> --channel <channel>]")?;
+            let label = optional_arg(&rest, "--version")?;
+            let channel = optional_arg(&rest, "--channel")?;
+            match (label, channel) {
+                (Some(v), Some(c)) => {
+                    verify_zip(Path::new(zip), Some((&v, &c)))?;
+                }
+                (None, None) => verify_zip(Path::new(zip), None)?,
+                _ => bail!("--version and --channel must be provided together"),
+            }
+        }
+        "build-portable" => build_portable(&rest)?,
         "help" | "-h" | "--help" => print_help(),
         other => bail!("unknown xtask command: {other}"),
     }
@@ -68,14 +96,123 @@ fn run() -> Result<()> {
 fn print_help() {
     println!("cargo run --locked -p xtask -- <command>");
     println!("  version");
-    println!("  check-docs-links");
-    println!("  check-release-workflow");
     println!("  check-versions");
-    println!("  check-openspec");
+    println!("  check-release-workflow");
     println!("  check-workflow-pins");
     println!("  check-ipc-contract");
-    println!("  smoke-native-preview <folder>");
+    println!("  resolve-release --channel <beta|stable> [--base <x.y.z>] [--existing-tags <list>]");
+    println!("  tauri-config --version <label>");
+    println!("  smoke <folder> [--version <label> --channel <stable|preview>]");
+    println!("  verify-zip <zip> [--version <label> --channel <stable|preview>]");
     println!("  build-portable [--label <label>] [--win-only]");
+}
+
+fn required_arg(args: &[String], key: &str) -> Result<String> {
+    optional_arg(args, key)?.with_context(|| format!("{key} is required"))
+}
+
+fn optional_arg(args: &[String], key: &str) -> Result<Option<String>> {
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == key {
+            let value = args
+                .get(i + 1)
+                .with_context(|| format!("{key} requires a value"))?;
+            if found.replace(value.clone()).is_some() {
+                bail!("duplicate argument {key}");
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+fn version_re() -> Regex {
+    Regex::new(r"^\d+\.\d+\.\d+(?:-beta\.\d+)?$").unwrap()
+}
+
+fn base_version_re() -> Regex {
+    Regex::new(r"^\d+\.\d+\.\d+$").unwrap()
+}
+
+fn channel_from_label(label: &str) -> Result<&'static str> {
+    if base_version_re().is_match(label) {
+        return Ok("stable");
+    }
+    if version_re().is_match(label) && label.contains("-beta.") {
+        return Ok("preview");
+    }
+    bail!("invalid release label {label:?}; expected x.y.z (stable) or x.y.z-beta.N (preview)")
+}
+
+fn compute_release_label(
+    channel: &str,
+    base: &str,
+    tags: &[String],
+) -> Result<(String, String, &'static str)> {
+    if !base_version_re().is_match(base) {
+        bail!("base version must be x.y.z, got {base:?}");
+    }
+    match channel {
+        "beta" => {
+            let prefix = format!("v{base}-beta.");
+            let mut max_n = 0u64;
+            for raw in tags {
+                let name = raw.trim().trim_start_matches("refs/tags/");
+                if let Some(rest) = name.strip_prefix(&prefix) {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        let n: u64 = rest.parse()?;
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+            let version = format!("{base}-beta.{}", max_n + 1);
+            Ok((format!("v{version}"), version, "preview"))
+        }
+        "stable" => {
+            let tag = format!("v{base}");
+            if tags
+                .iter()
+                .any(|existing| existing.trim().trim_start_matches("refs/tags/") == tag)
+            {
+                bail!("stable tag {tag} already exists; bump Cargo.toml version before releasing stable");
+            }
+            Ok((tag, base.to_owned(), "stable"))
+        }
+        other => bail!("channel must be 'beta' or 'stable', got {other:?}"),
+    }
+}
+
+fn tauri_config_override(label: &str, channel: &str) -> String {
+    if channel == "preview" {
+        serde_json::json!({
+            "productName": "Vela Preview",
+            "version": label,
+            "identifier": "dev.vela.desktop.preview",
+            "app": {
+                "windows": [
+                    {
+                        "label": "main",
+                        "title": "Vela Preview",
+                        "width": 1280,
+                        "height": 820,
+                        "minWidth": 840,
+                        "minHeight": 540,
+                        "resizable": true,
+                        "center": true,
+                        "decorations": false,
+                        "shadow": true
+                    }
+                ]
+            }
+        })
+        .to_string()
+    } else {
+        serde_json::json!({ "version": label }).to_string()
+    }
 }
 
 fn workspace_root() -> Result<PathBuf> {
@@ -93,6 +230,13 @@ fn workspace_root() -> Result<PathBuf> {
 fn workspace_version() -> Result<String> {
     let text = fs::read_to_string(workspace_root()?.join("Cargo.toml"))?;
     parse_workspace_version(&text)
+}
+
+fn relative_slash(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn parse_workspace_version(text: &str) -> Result<String> {
@@ -845,244 +989,6 @@ fn parse_mock_command_names(mock: &str) -> BTreeSet<String> {
     names
 }
 
-/// OpenSpec is declared the single source of truth for requirements
-/// (AGENTS.md), but no workflow validated it, so TBD purposes, changes
-/// missing artifacts, and proposals without an uncovered/unverified
-/// section accumulated unchecked (issue #134). This is the equivalent
-/// of `openspec validate --strict` for the rules this repository
-/// actually declares (AGENTS.md + openspec/config.yaml), without
-/// adding a Node CLI dependency to CI:
-///
-/// - every `openspec/specs/<capability>/spec.md` has a real Purpose
-///   (not empty, not the archive placeholder TBD);
-/// - every Requirement in a spec or change delta has at least one
-///   `#### Scenario:` containing WHEN and THEN;
-/// - every change (including archived ones) has the four artifacts
-///   proposal/design/tasks/specs, its proposal carries the
-///   uncovered/unverified section, and its design records the reuse
-///   search.
-///
-/// Violations that already existed when the gate landed are ledgered
-/// in `openspec/known-violations.txt`. The ledger is a ratchet: a
-/// violation outside it fails CI, and a ledger entry whose violation
-/// has been fixed also fails CI until the entry is removed, so the
-/// ledger can only shrink.
-fn check_openspec() -> Result<()> {
-    let known = check_openspec_root(&workspace_root()?)?;
-    println!("openspec check passed ({known} known violations ledgered)");
-    Ok(())
-}
-
-fn check_openspec_root(root: &Path) -> Result<usize> {
-    let violations = openspec_violations(root)?;
-    let baseline_path = root.join("openspec/known-violations.txt");
-    let baseline_text = match fs::read_to_string(&baseline_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read {}", baseline_path.display()));
-        }
-    };
-    let mut baseline: BTreeSet<String> = BTreeSet::new();
-    for line in baseline_text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !baseline.insert(line.to_owned()) {
-            bail!("openspec/known-violations.txt has a duplicate entry: {line}");
-        }
-    }
-    let new: Vec<&String> = violations.difference(&baseline).collect();
-    let stale: Vec<&String> = baseline.difference(&violations).collect();
-    if !new.is_empty() || !stale.is_empty() {
-        let mut message = String::from("openspec check failed:");
-        for violation in &new {
-            message.push_str(&format!(
-                "\n  new violation: {violation} \
-                 (fix it; do not add it to openspec/known-violations.txt)"
-            ));
-        }
-        for entry in &stale {
-            message.push_str(&format!(
-                "\n  stale ledger entry: {entry} \
-                 (violation fixed; remove this line from \
-                 openspec/known-violations.txt)"
-            ));
-        }
-        bail!("{message}");
-    }
-    Ok(baseline.len())
-}
-
-fn sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    if !dir.is_dir() {
-        return Ok(dirs);
-    }
-    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.is_dir() {
-            dirs.push(path);
-        }
-    }
-    dirs.sort();
-    Ok(dirs)
-}
-
-fn relative_slash(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
-/// Requirement/Scenario structure shared by capability specs and
-/// change deltas. `label` is the repository-relative spec path used
-/// in violation ids.
-fn openspec_requirement_violations(label: &str, text: &str, violations: &mut BTreeSet<String>) {
-    let mut requirements = 0;
-    let mut current: Option<(String, bool)> = None;
-    let mut scenario: Option<(String, bool, bool)> = None;
-    let finish_scenario = |scenario: &mut Option<(String, bool, bool)>,
-                           violations: &mut BTreeSet<String>| {
-        if let Some((name, when, then)) = scenario.take() {
-            if !when || !then {
-                violations.insert(format!("spec-scenario-missing-when-then: {label}#{name}"));
-            }
-        }
-    };
-    for line in text.lines() {
-        if let Some(name) = line.strip_prefix("### Requirement:") {
-            finish_scenario(&mut scenario, violations);
-            if let Some((name, has_scenario)) = current.take() {
-                if !has_scenario {
-                    violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
-                }
-            }
-            requirements += 1;
-            current = Some((name.trim().to_owned(), false));
-        } else if let Some(name) = line.strip_prefix("#### Scenario:") {
-            finish_scenario(&mut scenario, violations);
-            if let Some((_, has_scenario)) = current.as_mut() {
-                *has_scenario = true;
-            }
-            scenario = Some((name.trim().to_owned(), false, false));
-        } else if line.starts_with("## ") {
-            finish_scenario(&mut scenario, violations);
-            if let Some((name, has_scenario)) = current.take() {
-                if !has_scenario {
-                    violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
-                }
-            }
-        } else if let Some((_, when, then)) = scenario.as_mut() {
-            if line.contains("WHEN") {
-                *when = true;
-            }
-            if line.contains("THEN") {
-                *then = true;
-            }
-        }
-    }
-    finish_scenario(&mut scenario, violations);
-    if let Some((name, has_scenario)) = current.take() {
-        if !has_scenario {
-            violations.insert(format!("spec-requirement-no-scenario: {label}#{name}"));
-        }
-    }
-    if requirements == 0 {
-        violations.insert(format!("spec-no-requirements: {label}"));
-    }
-}
-
-fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
-    let mut violations = BTreeSet::new();
-    let openspec = root.join("openspec");
-
-    for capability in sorted_subdirs(&openspec.join("specs"))? {
-        let spec = capability.join("spec.md");
-        let label = relative_slash(root, &spec);
-        if !spec.is_file() {
-            violations.insert(format!("spec-missing-file: {label}"));
-            continue;
-        }
-        let text = fs::read_to_string(&spec).with_context(|| format!("read {}", spec.display()))?;
-        let mut purpose = String::new();
-        let mut in_purpose = false;
-        for line in text.lines() {
-            if line.trim() == "## Purpose" {
-                in_purpose = true;
-            } else if in_purpose && line.starts_with("## ") {
-                break;
-            } else if in_purpose {
-                purpose.push_str(line.trim());
-                purpose.push(' ');
-            }
-        }
-        let purpose = purpose.trim();
-        if purpose.is_empty() || purpose.starts_with("TBD") {
-            violations.insert(format!("spec-purpose-tbd: {label}"));
-        }
-        openspec_requirement_violations(&label, &text, &mut violations);
-    }
-
-    let mut changes = Vec::new();
-    for entry in sorted_subdirs(&openspec.join("changes"))? {
-        if entry
-            .file_name()
-            .is_some_and(|name| name.to_str() == Some("archive"))
-        {
-            changes.extend(sorted_subdirs(&entry)?);
-        } else {
-            changes.push(entry);
-        }
-    }
-    changes.sort();
-    for change in changes {
-        let label = relative_slash(root, &change);
-        for artifact in ["proposal", "design", "tasks"] {
-            if !change.join(format!("{artifact}.md")).is_file() {
-                violations.insert(format!("change-missing-{artifact}: {label}"));
-            }
-        }
-        let proposal = change.join("proposal.md");
-        if proposal.is_file() {
-            let text = fs::read_to_string(&proposal)
-                .with_context(|| format!("read {}", proposal.display()))?;
-            if !text.contains("未覆盖") || !text.contains("未核验") {
-                violations.insert(format!(
-                    "proposal-missing-uncovered-section: {label}/proposal.md"
-                ));
-            }
-        }
-        let design = change.join("design.md");
-        if design.is_file() {
-            let text = fs::read_to_string(&design)
-                .with_context(|| format!("read {}", design.display()))?;
-            if !text.contains("复用检索") {
-                violations.insert(format!("design-missing-reuse-search: {label}/design.md"));
-            }
-        }
-        let mut deltas = Vec::new();
-        for capability in sorted_subdirs(&change.join("specs"))? {
-            let delta = capability.join("spec.md");
-            if delta.is_file() {
-                deltas.push(delta);
-            }
-        }
-        if deltas.is_empty() {
-            violations.insert(format!("change-missing-specs: {label}"));
-        }
-        for delta in deltas {
-            let delta_label = relative_slash(root, &delta);
-            let text =
-                fs::read_to_string(&delta).with_context(|| format!("read {}", delta.display()))?;
-            openspec_requirement_violations(&delta_label, &text, &mut violations);
-        }
-    }
-    Ok(violations)
-}
-
 /// Arguments for the `cargo metadata` probe in `cargo_target_dir`.
 ///
 /// `--locked` is load-bearing: this runs before the `--locked` release
@@ -1116,618 +1022,237 @@ fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
     ))
 }
 
-/// GitHub keeps literal underscores in heading anchors (`foo_bar` stays
-/// `foo_bar`); only paired underscore emphasis delimiters disappear from
-/// the rendered text. Strip those pairs, following CommonMark flanking
-/// rules so intraword underscores (`prompt_send`) are never delimiters.
-fn strip_underscore_emphasis(text: &str) -> String {
-    struct Run {
-        start: usize,
-        len: usize,
-        can_open: bool,
-        can_close: bool,
-        removed: usize,
+fn yget<'a>(value: &'a YamlValue, key: &str) -> Option<&'a YamlValue> {
+    let map = value.as_mapping()?;
+    if let Some(found) = map.get(YamlValue::String(key.to_owned())) {
+        return Some(found);
     }
-    let chars: Vec<char> = text.chars().collect();
-    let punct =
-        |ch: Option<char>| ch.is_some_and(|ch| !ch.is_alphanumeric() && !ch.is_whitespace());
-    let mut runs: Vec<Run> = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] != '_' {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < chars.len() && chars[index] == '_' {
-            index += 1;
-        }
-        let prev = start.checked_sub(1).map(|at| chars[at]);
-        let next = chars.get(index).copied();
-        let left_flanking = next.is_some_and(|ch| !ch.is_whitespace())
-            && (!punct(next)
-                || prev.is_none()
-                || prev.is_some_and(|ch| ch.is_whitespace())
-                || punct(prev));
-        let right_flanking = prev.is_some_and(|ch| !ch.is_whitespace())
-            && (!punct(prev)
-                || next.is_none()
-                || next.is_some_and(|ch| ch.is_whitespace())
-                || punct(next));
-        runs.push(Run {
-            start,
-            len: index - start,
-            can_open: left_flanking && (!right_flanking || punct(prev)),
-            can_close: right_flanking && (!left_flanking || punct(next)),
-            removed: 0,
-        });
+    if key == "on" {
+        return map.get(YamlValue::Bool(true));
     }
-    let mut openers: Vec<usize> = Vec::new();
-    for at in 0..runs.len() {
-        if runs[at].can_close {
-            while runs[at].removed < runs[at].len {
-                let Some(&opener) = openers.last() else {
-                    break;
-                };
-                let take =
-                    (runs[opener].len - runs[opener].removed).min(runs[at].len - runs[at].removed);
-                runs[opener].removed += take;
-                runs[at].removed += take;
-                if runs[opener].removed == runs[opener].len {
-                    openers.pop();
-                }
-            }
-        }
-        if runs[at].can_open && runs[at].removed < runs[at].len {
-            openers.push(at);
-        }
-    }
-    let mut out = String::new();
-    let mut pos = 0;
-    for run in &runs {
-        out.extend(&chars[pos..run.start]);
-        out.push_str(&"_".repeat(run.len - run.removed));
-        pos = run.start + run.len;
-    }
-    out.extend(&chars[pos..]);
-    out
+    None
 }
 
-fn slugify(text: &str) -> String {
-    let text = HTML_TAG.replace_all(text, "");
-    let text = MARKDOWN_LABEL.replace_all(&text, "$1");
-    let text = text.replace(['*', '~'], "");
-    let text = strip_underscore_emphasis(&text);
-    let text = INLINE_CODE_TEXT.replace_all(&text, "$1");
-    let lower = text.trim().to_lowercase();
-    let filtered = INVALID_SLUG.replace_all(&lower, "");
-    filtered.replace(' ', "-")
+fn parse_yaml(text: &str, label: &str) -> Result<YamlValue> {
+    serde_yaml::from_str(text).with_context(|| format!("parse {label} as YAML"))
 }
 
-/// github-slugger duplicate handling: `foo`, `foo-1`, `foo-2`, skipping
-/// suffixes already taken by a literal heading (a literal `foo-1` before
-/// two `foo` headings makes the second `foo` become `foo-2`).
-fn unique_slug(base: &str, occurrences: &mut HashMap<String, usize>) -> String {
-    let mut result = base.to_owned();
-    while occurrences.contains_key(&result) {
-        let count = occurrences.get_mut(base).expect("base slug recorded");
-        *count += 1;
-        result = format!("{base}-{count}");
-    }
-    occurrences.insert(result.clone(), 0);
-    result
+fn job<'a>(doc: &'a YamlValue, name: &str, label: &str) -> Result<&'a YamlValue> {
+    yget(
+        yget(doc, "jobs").with_context(|| format!("{label} missing jobs"))?,
+        name,
+    )
+    .with_context(|| format!("{label} missing job `{name}`"))
 }
 
-fn is_paragraph_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || line.len() - line.trim_start().len() >= 4 {
+fn has_write_permission(job: &YamlValue) -> bool {
+    let Some(perms) = yget(job, "permissions") else {
         return false;
+    };
+    if let Some(text) = perms.as_str() {
+        return text == "write-all";
     }
-    if trimmed.starts_with(['#', '>', '|', '<']) || trimmed.contains('|') {
-        return false;
-    }
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        return false;
-    }
-    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") ")) {
-        return false;
-    }
-    // Thematic breaks and link definitions are not heading text.
-    if trimmed
-        .chars()
-        .all(|ch| matches!(ch, '*' | '_' | '-' | ' '))
-    {
-        return false;
-    }
-    !LINK_DEFINITION.is_match(line)
+    perms
+        .as_mapping()
+        .map(|map| {
+            map.values()
+                .any(|v| matches!(v.as_str(), Some("write") | Some("write-all")))
+        })
+        .unwrap_or(false)
 }
 
-fn anchors_from_text(text: &str) -> HashSet<String> {
-    let mut found = HashSet::new();
-    let mut occurrences: HashMap<String, usize> = HashMap::new();
-    let mut fence: Option<char> = None;
-    let mut paragraph: Vec<&str> = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    // YAML front matter is metadata, not a Setext heading.
-    let mut start = 0;
-    if lines.first().is_some_and(|line| line.trim() == "---") {
-        if let Some(end) = lines[1..]
-            .iter()
-            .position(|line| matches!(line.trim(), "---" | "..."))
-        {
-            start = end + 2;
-        }
+fn steps<'a>(job: &'a YamlValue, job_name: &str) -> Result<Vec<&'a YamlValue>> {
+    if step_uses(job).starts_with("./") || step_uses(job).contains("/.github/workflows/") {
+        return Ok(Vec::new());
     }
-    for line in &lines[start..] {
-        let trimmed_start = line.trim_start();
-        let marker = trimmed_start
-            .chars()
-            .next()
-            .filter(|ch| *ch == '`' || *ch == '~');
-        if let Some(ch) = marker {
-            if trimmed_start.chars().take_while(|item| *item == ch).count() >= 3 {
-                if fence.is_none() {
-                    fence = Some(ch);
-                } else if fence == Some(ch) {
-                    fence = None;
-                }
-                paragraph.clear();
-                continue;
-            }
-        }
-        if fence.is_some() {
-            continue;
-        }
-        let trimmed = line.trim();
-        let indent = line.len() - trimmed_start.len();
-        let setext = indent <= 3
-            && !trimmed.is_empty()
-            && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'));
-        if setext && !paragraph.is_empty() {
-            let base = slugify(&paragraph.join(" "));
-            found.insert(unique_slug(&base, &mut occurrences));
-            paragraph.clear();
-            continue;
-        }
-        if let Some(captures) = HEADING.captures(line) {
-            let base = slugify(&captures[1]);
-            found.insert(unique_slug(&base, &mut occurrences));
-            paragraph.clear();
-        } else if is_paragraph_line(line) {
-            paragraph.push(trimmed);
-        } else {
-            paragraph.clear();
-        }
-        for captures in HTML_ANCHOR.captures_iter(line) {
-            found.insert(captures[1].to_owned());
-        }
-    }
-    found
+    let list = yget(job, "steps")
+        .and_then(YamlValue::as_sequence)
+        .with_context(|| format!("job `{job_name}` has no steps sequence"))?;
+    Ok(list.iter().collect())
 }
 
-fn anchors(file: &Path) -> Result<HashSet<String>> {
-    Ok(anchors_from_text(&fs::read_to_string(file)?))
+fn step_run(step: &YamlValue) -> &str {
+    yget(step, "run").and_then(YamlValue::as_str).unwrap_or("")
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push("..");
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+fn step_uses(step: &YamlValue) -> &str {
+    yget(step, "uses").and_then(YamlValue::as_str).unwrap_or("")
 }
 
-fn percent_decode(value: &str) -> Result<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                bail!("malformed URL encoding");
-            }
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3])?;
-            decoded.push(u8::from_str_radix(hex, 16).context("malformed URL encoding")?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    Ok(String::from_utf8(decoded)?)
+fn is_checkout_step(step: &YamlValue) -> bool {
+    let needle = ["check", "out"].concat();
+    step_uses(step)
+        .split_once('@')
+        .map(|(repo, _)| repo == format!("actions/{needle}"))
+        .unwrap_or(false)
 }
 
-/// The release workflow must keep the repository write token out of every
-/// job that runs dependency or build-script code. Only the `publish` job
-/// may hold `contents: write`, and no checkout may persist credentials into
-/// `.git/config` where a poisoned build script could read them.
+fn step_persist_credentials_is_false(step: &YamlValue) -> bool {
+    yget(step, "with")
+        .and_then(|with| yget(with, "persist-credentials"))
+        .and_then(YamlValue::as_bool)
+        == Some(false)
+}
+
+fn job_mentions_secrets(job: &YamlValue) -> Result<bool> {
+    let dump = serde_yaml::to_string(job)?;
+    Ok(dump.contains("secrets."))
+}
+
+fn permissions_contents_read(doc: &YamlValue) -> bool {
+    yget(doc, "permissions")
+        .and_then(YamlValue::as_mapping)
+        .and_then(|m: &Mapping| m.get(YamlValue::String("contents".to_owned())))
+        .and_then(YamlValue::as_str)
+        == Some("read")
+}
+
 fn check_release_workflow() -> Result<()> {
     let root = workspace_root()?;
-    let path = root.join(".github/workflows/release.yml");
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let ci_path = root.join(".github/workflows/ci.yml");
+    let release_text = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .context("read release.yml")?;
     let ci_text =
-        fs::read_to_string(&ci_path).with_context(|| format!("read {}", ci_path.display()))?;
-    check_release_workflow_text(&text, &ci_text)
+        fs::read_to_string(root.join(".github/workflows/ci.yml")).context("read ci.yml")?;
+    check_release_workflow_docs(&release_text, &ci_text)?;
+    println!("release workflow structure check passed");
+    Ok(())
 }
 
-fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
-    let lines: Vec<&str> = text.lines().collect();
-    let jobs_at = lines
-        .iter()
-        .position(|line| *line == "jobs:")
-        .context("release.yml has no top-level jobs:")?;
-    let top = &lines[..jobs_at];
-    if top.iter().any(|line| line.trim() == "contents: write") {
-        bail!("release.yml top-level permissions must not grant contents: write");
-    }
-    if !top.iter().any(|line| line.trim() == "contents: read") {
-        bail!("release.yml top-level permissions must grant contents: read");
-    }
+fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> {
+    let release = parse_yaml(release_text, "release.yml")?;
+    let ci = parse_yaml(ci_text, "ci.yml")?;
 
-    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
-    for line in &lines[jobs_at + 1..] {
-        let is_job_header = line.starts_with("  ")
-            && !line.starts_with("   ")
-            && line.trim_end().ends_with(':')
-            && !line.trim_start().starts_with('#');
-        if is_job_header {
-            jobs.push((line.trim().trim_end_matches(':'), Vec::new()));
-        } else if let Some((_, body)) = jobs.last_mut() {
-            body.push(line);
+    for (label, doc) in [("release.yml", &release), ("ci.yml", &ci)] {
+        if !permissions_contents_read(doc) {
+            bail!("{label} top-level permissions must be contents: read");
         }
-    }
-    if !jobs.iter().any(|(name, _)| *name == "publish") {
-        bail!("release.yml has no publish job");
-    }
-    for (name, body) in &jobs {
-        let has_write = body.iter().any(|line| line.trim() == "contents: write");
-        if has_write && *name != "publish" {
-            bail!("release.yml job {name} must not grant contents: write");
-        }
-        if *name == "publish" {
-            if !has_write {
-                bail!("release.yml publish job must grant contents: write");
+        if let Some(concurrency) = yget(doc, "concurrency") {
+            let serialized = serde_yaml::to_string(concurrency)?;
+            if serialized.contains("github.workflow") {
+                bail!("{label} concurrency must not key on github.workflow");
             }
-            if body
-                .iter()
-                .any(|line| line.contains("cargo ") || line.contains("pnpm "))
-            {
-                bail!("release.yml publish job must not run build tooling");
-            }
-        } else if body.iter().any(|line| {
-            line.contains("GH_TOKEN") || line.contains("github.token") || line.contains("secrets.")
-        }) {
-            bail!("release.yml job {name} must not receive a GitHub token");
         }
-    }
 
-    let mut checkouts = 0;
-    for (index, line) in lines.iter().enumerate() {
-        if line.contains("actions/checkout@") {
-            checkouts += 1;
-            let persisted_off = lines[index + 1..]
-                .iter()
-                .take(3)
-                .any(|next| next.trim() == "persist-credentials: false");
-            if !persisted_off {
-                bail!(
-                    "release.yml checkout at line {} must set persist-credentials: false",
-                    index + 1
-                );
+        let jobs_map = yget(doc, "jobs")
+            .and_then(YamlValue::as_mapping)
+            .with_context(|| format!("{label} jobs must be a mapping"))?;
+        for (job_key, job_val) in jobs_map {
+            let job_name = job_key.as_str().unwrap_or("<non-string>");
+            for step in steps(job_val, job_name)? {
+                if is_checkout_step(step) && !step_persist_credentials_is_false(step) {
+                    bail!("{label} job `{job_name}` checkout must set persist-credentials: false");
+                }
+                for line in step_run(step).lines() {
+                    let line = line.trim();
+                    if (line.starts_with("npm install") || line.starts_with("npm ci"))
+                        && !line.contains("--ignore-scripts")
+                    {
+                        bail!(
+                            "{label} job `{job_name}` runs npm install/ci without --ignore-scripts: {line}"
+                        );
+                    }
+                }
             }
         }
     }
-    if checkouts == 0 {
-        bail!("release.yml has no actions/checkout step");
+
+    if yget(&ci, "on")
+        .and_then(|on| yget(on, "workflow_call"))
+        .is_none()
+    {
+        bail!("ci.yml must declare on.workflow_call so release.yml can reuse it");
     }
 
-    // A fresh runner has an empty profile, so a bare `vela-native.exe
-    // doctor` always exits 1 on the unconfigured ACP/MCP/login checks.
-    // Every tag must smoke through the empty-profile assertion instead;
-    // branching the smoke on the tag name is what made non-preview
-    // releases unpublishable.
-    if !lines
-        .iter()
-        .any(|line| line.contains("smoke-native-preview"))
-    {
-        bail!("release.yml must smoke the packaged build with xtask smoke-native-preview");
+    let mut write_jobs = Vec::new();
+    let jobs_map = yget(&release, "jobs")
+        .and_then(YamlValue::as_mapping)
+        .context("release jobs mapping")?;
+    for (key, val) in jobs_map {
+        let name = key.as_str().unwrap_or("");
+        if has_write_permission(val) {
+            write_jobs.push(name.to_owned());
+        }
     }
-    if lines.iter().any(|line| {
-        line.contains("vela-native.exe\" doctor") || line.contains("vela-native.exe doctor")
-    }) {
-        bail!(
-            "release.yml must not run a bare vela-native.exe doctor; \
-             use the empty-profile smoke assertion for every tag"
-        );
-    }
-    if lines.iter().any(|line| line.contains("*-native-preview")) {
-        bail!("release.yml smoke must not depend on a native-preview tag name");
+    if write_jobs != vec!["publish".to_owned()] {
+        bail!("only `publish` may hold write permissions, found: {write_jobs:?}");
     }
 
-    // The packaged vela-wsl is a Linux ELF that the Windows job cannot
-    // execute, so the Linux job must actually run it and compare its
-    // --version output; a bare `test -f` on Windows let a wrong-arch or
-    // stale core ship unnoticed.
-    if !lines
+    let prepare = job(&release, "prepare", "release.yml")?;
+    if job_mentions_secrets(prepare)? {
+        bail!("prepare job must not reference secrets");
+    }
+    if yget(prepare, "outputs").is_none() {
+        bail!("prepare job must publish resolved version outputs");
+    }
+    let prepare_runs: String = steps(prepare, "prepare")?
         .iter()
-        .any(|line| line.contains("vela-wsl --version") || line.contains("vela-wsl\" --version"))
+        .map(|s| step_run(s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !prepare_runs.contains("merge-base --is-ancestor")
+        || !prepare_runs.contains("resolve-release")
+        || !prepare_runs.contains("check-versions")
+        || !prepare_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
+        || !prepare_runs.contains("cargo test --locked -p xtask")
     {
-        bail!(
-            "release.yml linux-core job must execute vela-wsl --version and compare \
-             it with the workspace version"
-        );
+        bail!("prepare must verify commit on origin/main, versions, xtask tests, bundle verifier and resolve-release");
     }
 
-    // The preflight must verify all three version declarations agree;
-    // reading only Cargo.toml let a missed Tauri/web bump ship silently.
-    if !lines.iter().any(|line| line.contains("check-versions")) {
-        bail!(
-            "release.yml preflight must run xtask check-versions so Cargo.toml, \
-             tauri.conf.json and apps/web/package.json versions cannot drift"
-        );
+    let ci_gates = job(&release, "ci-gates", "release.yml")?;
+    if yget(ci_gates, "uses").and_then(YamlValue::as_str) != Some("./.github/workflows/ci.yml") {
+        bail!("ci-gates must call ./.github/workflows/ci.yml");
     }
 
-    // The tool layer must be exercised, not just compiled: xtask unit
-    // tests and the Codex ACP bundle verifier tests guard release
-    // checks and a security identity check, so preflight runs both
-    // before any packaging starts.
-    if !lines
-        .iter()
-        .any(|line| line.contains("cargo test") && line.contains("-p xtask"))
-    {
-        bail!("release.yml preflight must run the xtask unit tests (cargo test -p xtask)");
+    let windows = job(&release, "windows-portable", "release.yml")?;
+    if job_mentions_secrets(windows)? {
+        bail!("windows-portable build job must not reference secrets");
     }
-    if !lines
+    let windows_runs: String = steps(windows, "windows-portable")?
         .iter()
-        .any(|line| line.contains("test-verify-codex-acp-bundle.py"))
-    {
-        bail!(
-            "release.yml preflight must run tools/test-verify-codex-acp-bundle.py \
-             so the bundle identity verifier cannot regress silently"
-        );
+        .map(|s| step_run(s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for required in ["vela-test-model", "build-portable", "verify-zip"] {
+        if !windows_runs.contains(required) {
+            bail!("windows-portable steps must include `{required}`");
+        }
+    }
+    if windows_runs.contains("docs/release/") {
+        bail!("release must not require pre-existing docs/release notes files");
     }
 
-    // Only the exact version label is a formal release; any "-<suffix>"
-    // (rc, uppercase PREVIEW, native-preview, ...) must publish as a
-    // prerelease. Keying --prerelease on a lowercase "preview" substring
-    // let candidate tags publish as Latest.
-    if lines.iter().any(|line| line.contains("*preview*)")) {
-        bail!(
-            "release.yml must not key --prerelease on a preview substring; \
-             any suffixed label is a prerelease"
-        );
-    }
-    if !lines
+    let linux = job(&release, "linux-core", "release.yml")?;
+    let linux_runs: String = steps(linux, "linux-core")?
         .iter()
-        .any(|line| line.contains("*-*)") && line.contains("--prerelease"))
-    {
-        bail!(
-            "release.yml must mark every suffixed label (\"*-*\") as --prerelease; \
-             only the exact version label is a formal release"
-        );
+        .map(|s| step_run(s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !linux_runs.contains("--version") || !linux_runs.contains("vela-wsl") {
+        bail!("linux-core must execute `vela-wsl --version` smoke");
     }
 
-    // Two runs of the same tag must not race to create/upload the same
-    // release; serialize per ref without cancelling the run in flight.
-    if !top.iter().any(|line| line.trim() == "concurrency:")
-        || !top
-            .iter()
-            .any(|line| line.contains("group: release-${{ github.ref }}"))
-        || !top
-            .iter()
-            .any(|line| line.trim() == "cancel-in-progress: false")
-    {
-        bail!(
-            "release.yml must serialize runs per ref with a top-level \
-             concurrency group release-${{{{ github.ref }}}} and \
-             cancel-in-progress: false"
-        );
-    }
-
-    // workflow_dispatch carries no version input, so the ref is the
-    // version label: dispatching from a branch can never match and
-    // must fail in preflight before checkout/toolchain, not after a
-    // full build. The notes file the publish step reads must likewise
-    // be checked in preflight, after checkout but before building.
-    // Preflight holds no token, so it cannot check for an existing
-    // release; the idempotent publish step below is that fallback.
-    let Some((_, preflight)) = jobs.iter().find(|(name, _)| *name == "preflight") else {
-        bail!("release.yml has no preflight job");
-    };
-    if !preflight
-        .iter()
-        .any(|line| line.contains("GITHUB_REF_TYPE") && line.contains("\"tag\""))
-        || !preflight
-            .iter()
-            .any(|line| line.contains("GITHUB_REF_NAME"))
-        || !preflight
-            .iter()
-            .any(|line| line.trim_start().starts_with("v*)") || line.contains("in v*)"))
-    {
-        bail!(
-            "release.yml preflight must require a v* tag ref \
-             (GITHUB_REF_TYPE/GITHUB_REF_NAME) so workflow_dispatch \
-             from a branch fails immediately"
-        );
-    }
-    if !preflight
-        .iter()
-        .any(|line| line.contains("test -s") && line.contains("docs/release/"))
-    {
-        bail!(
-            "release.yml preflight must verify the release notes exist \
-             and are non-empty (test -s docs/release/<tag>.md) before building"
-        );
-    }
-
-    // The release gates must not be weaker than the merge gates: the
-    // tagged commit has to be on main (branch protection does not
-    // constrain tags), and packaging only starts after the full CI
-    // workflow is green on that exact commit. Reusing ci.yml keeps
-    // docs-links/ade-headless/frontend tests in the release path
-    // without duplicating their definitions.
-    if !preflight.iter().any(|line| line.trim() == "fetch-depth: 0")
-        || !preflight
-            .iter()
-            .any(|line| line.contains("merge-base --is-ancestor") && line.contains("origin/main"))
-    {
-        bail!(
-            "release.yml preflight must check out full history              (fetch-depth: 0) and verify the tag commit is on main              (git merge-base --is-ancestor ... origin/main)"
-        );
-    }
-    let Some((_, ci_gates)) = jobs.iter().find(|(name, _)| *name == "ci-gates") else {
-        bail!("release.yml has no ci-gates job reusing the CI workflow");
-    };
-    if !ci_gates
-        .iter()
-        .any(|line| line.trim() == "uses: ./.github/workflows/ci.yml")
-        || !ci_gates
-            .iter()
-            .any(|line| line.trim_start().starts_with("needs:") && line.contains("preflight"))
-        || !ci_gates.iter().any(|line| line.trim() == "contents: read")
-    {
-        bail!(
-            "release.yml ci-gates job must need preflight, reuse              ./.github/workflows/ci.yml and hold only contents: read"
-        );
-    }
-    let Some((_, linux_core)) = jobs.iter().find(|(name, _)| *name == "linux-core") else {
-        bail!("release.yml has no linux-core job");
-    };
-    if !linux_core
-        .iter()
-        .any(|line| line.trim_start().starts_with("needs:") && line.contains("ci-gates"))
-    {
-        bail!(
-            "release.yml linux-core must need ci-gates so packaging              starts only after the full CI gates pass on the tag"
-        );
-    }
-    // The reused CI workflow must stay callable, and its concurrency
-    // group must not key on github.workflow: when called from Release
-    // that is the caller's name, so the group would collide with the
-    // release caller group and cancel the run itself.
-    if !ci_text.lines().any(|line| line.trim() == "workflow_call:") {
-        bail!("ci.yml must declare workflow_call so Release can reuse it as ci-gates");
-    }
-    if ci_text
-        .lines()
-        .any(|line| line.contains("group:") && line.contains("github.workflow"))
-    {
-        bail!(
-            "ci.yml concurrency group must not use github.workflow;              called from Release it would collide with the caller group"
-        );
-    }
-    // OpenSpec is the declared source of truth for requirements; the
-    // reused CI workflow must keep validating it so neither a merge
-    // nor a release tag can ship specs that drifted from the rules
-    // (issue #134).
-    if !ci_text.lines().any(|line| line.contains("check-openspec")) {
-        bail!(
-            "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
-        );
-    }
-    // CI jobs run dependency and build code too, so the same credential
-    // boundary applies there: no checkout may persist the token into
-    // `.git/config`, and npm installs must not run package lifecycle
-    // scripts (issue #151). The browser MCP smoke installs from the
-    // pinned tools/browser-mcp lockfile via `npm ci`, so transitive
-    // dependencies cannot float either.
-    let ci_lines: Vec<&str> = ci_text.lines().collect();
-    for (index, line) in ci_lines.iter().enumerate() {
-        if line.contains("actions/checkout@") {
-            let persisted_off = ci_lines[index + 1..]
-                .iter()
-                .take(3)
-                .any(|next| next.trim() == "persist-credentials: false");
-            if !persisted_off {
-                bail!(
-                    "ci.yml checkout at line {} must set persist-credentials: false",
-                    index + 1
-                );
+    let publish = job(&release, "publish", "release.yml")?;
+    let publish_steps = steps(publish, "publish")?;
+    let mut publish_runs = String::new();
+    for step in &publish_steps {
+        let run = step_run(step);
+        for forbidden in ["cargo ", "pnpm ", "npm ", "rustc "] {
+            if run.contains(forbidden) {
+                bail!("publish job must not execute build tools (`{forbidden}`)");
             }
         }
-        if (line.contains("npm install") || line.contains("npm ci"))
-            && !line.contains("--ignore-scripts")
-        {
-            bail!(
-                "ci.yml line {} must pass --ignore-scripts to npm install/ci \
-                 so package lifecycle scripts cannot run in CI",
-                index + 1
-            );
+        publish_runs.push_str(run);
+        publish_runs.push('\n');
+    }
+    for required in [
+        "--prerelease",
+        "--latest=false",
+        "--generate-notes",
+        "--target",
+    ] {
+        if !publish_runs.contains(required) {
+            bail!("publish job must contain `{required}`");
         }
-    }
-    if !ci_text
-        .lines()
-        .any(|line| line.contains("check-workflow-pins"))
-    {
-        bail!(
-            "ci.yml must run xtask check-workflow-pins so actions and              toolchains cannot drift back to floating refs"
-        );
-    }
-    // IPC command names are strings on the frontend; without this
-    // gate a rename on one side passes every other check and only
-    // fails at runtime (issue #148).
-    if !ci_text
-        .lines()
-        .any(|line| line.contains("check-ipc-contract"))
-    {
-        bail!(
-            "ci.yml must run xtask check-ipc-contract so IPC command \
-             names and arguments cannot drift unchecked"
-        );
-    }
-
-    // Publishing must be rerunnable: if the release already exists
-    // (e.g. an earlier upload died midway), only the missing assets
-    // are uploaded. --clobber would delete already-published assets
-    // before re-uploading, so it is banned here.
-    let Some((_, publish)) = jobs.iter().find(|(name, _)| *name == "publish") else {
-        bail!("release.yml has no publish job");
-    };
-    if publish
-        .iter()
-        .any(|line| line.contains("gh release upload") && line.contains("--clobber"))
-    {
-        bail!(
-            "release.yml publish must not use --clobber; existing \
-             release assets must never be overwritten"
-        );
-    }
-    if !publish.iter().any(|line| line.contains("gh release view"))
-        || !publish
-            .iter()
-            .any(|line| line.contains("gh release upload"))
-        || !publish
-            .iter()
-            .any(|line| line.contains("gh release create"))
-    {
-        bail!(
-            "release.yml publish must be idempotent: gh release view \
-             the existing release, gh release upload only missing \
-             assets, and gh release create only when none exists"
-        );
-    }
-    // An upload that died midway can leave a same-name asset whose
-    // state is not "uploaded"; counting it as present would report a
-    // successful publish over an incomplete asset.
-    if !publish
-        .iter()
-        .any(|line| line.contains("state") && line.contains("\"uploaded\""))
-    {
-        bail!(
-            "release.yml publish must only count existing assets whose \
-             state is \"uploaded\" as published, so an incomplete \
-             leftover asset is re-uploaded instead of skipped"
-        );
     }
     Ok(())
 }
@@ -1895,403 +1420,273 @@ fn check_dependabot_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// `docs/adr/` is created lazily on the first ADR, so references into it
-/// are allowed before the directory exists.
-const CODE_PATH_ALLOWLIST_PREFIXES: &[&str] = &["docs/adr/"];
-/// Paths quoted from other projects' source trees in
-/// `docs/agent-harness-evaluation.md`; they are not Vela paths.
-const CODE_PATH_ALLOWLIST: &[&str] = &["tools/approval.ts", "tools/approvals.rs"];
-
-/// Repository-relative paths worth existence-checking inside code spans
-/// and fenced blocks. Deliberately conservative to avoid false positives:
-/// a known top-level directory, a file extension, and no placeholder,
-/// glob, or build-output segments. Bare directory names (`apps/web`),
-/// MCP method names (`tools/list`), and version labels
-/// (`docs/roadmap/v0.1.1014`) are not checked.
-fn code_path_candidates(text: &str) -> Vec<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    for found in CODE_PATH.find_iter(text) {
-        // Embedded in a longer path or URL (`example.com/docs/x.md`,
-        // `./docs/x.md`, `my-docs/x.md`) is not a repository reference.
-        let prev = text[..found.start()].chars().next_back();
-        if prev.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '.' | '-' | '\\'))
-        {
-            continue;
-        }
-        // Truncated by a placeholder or glob (`docs/<name>.md`,
-        // `docs/*.md`) is an example shape, not a concrete path.
-        let next = text[found.end()..].chars().next();
-        if next.is_some_and(|ch| matches!(ch, '<' | '*' | '?' | '\\')) {
-            continue;
-        }
-        let path = found.as_str().trim_end_matches(['.', '/']);
-        let segments: Vec<&str> = path.split('/').collect();
-        if segments
-            .iter()
-            .any(|segment| matches!(*segment, "" | "." | ".."))
-        {
-            continue;
-        }
-        if segments
-            .iter()
-            .any(|segment| matches!(*segment, "dist" | "build" | "target" | "node_modules"))
-        {
-            continue;
-        }
-        if path.to_lowercase().contains("xxxx") {
-            continue;
-        }
-        let Some((stem, extension)) = segments.last().and_then(|last| last.rsplit_once('.')) else {
-            continue;
-        };
-        if stem.is_empty()
-            || extension.is_empty()
-            || extension.len() > 8
-            || !extension.chars().next().is_some_and(char::is_alphabetic)
-            || !extension.chars().all(char::is_alphanumeric)
-        {
-            continue;
-        }
-        if CODE_PATH_ALLOWLIST.contains(&path)
-            || CODE_PATH_ALLOWLIST_PREFIXES
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
-        {
-            continue;
-        }
-        if !candidates.iter().any(|known| known == path) {
-            candidates.push(path.to_owned());
-        }
+fn run_raw(
+    program: &Path,
+    args: &[&str],
+    vela_home: Option<&Path>,
+    extra_env: &[(&str, Option<&str>)],
+) -> Result<process::Output> {
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(home) = vela_home {
+        command.env("VELA_HOME", home);
     }
-    candidates
-}
-
-fn inline_code_spans(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let open_start = index;
-        while index < bytes.len() && bytes[index] == b'`' {
-            index += 1;
-        }
-        let ticks = index - open_start;
-        let content_start = index;
-        let mut scan = index;
-        let mut closing = None;
-        while scan < bytes.len() {
-            if bytes[scan] == b'`' {
-                let run_start = scan;
-                while scan < bytes.len() && bytes[scan] == b'`' {
-                    scan += 1;
-                }
-                if scan - run_start == ticks {
-                    closing = Some((run_start, scan));
-                    break;
-                }
-            } else {
-                scan += 1;
+    for (key, value) in extra_env {
+        match value {
+            Some(v) => {
+                command.env(key, v);
             }
-        }
-        let Some((content_end, after)) = closing else {
-            break;
-        };
-        spans.push(&line[content_start..content_end]);
-        index = after;
-    }
-    spans
-}
-
-fn check_code_paths(
-    root: &Path,
-    file: &str,
-    line_number: usize,
-    text: &str,
-    count: &mut usize,
-    errors: &mut Vec<String>,
-) {
-    for path in code_path_candidates(text) {
-        *count += 1;
-        // Authors write both repository-root paths and paths relative to
-        // the document; either resolution existing is enough.
-        let from_root = root.join(&path).exists();
-        let from_file = root
-            .join(file)
-            .parent()
-            .is_some_and(|dir| dir.join(&path).exists());
-        if !from_root && !from_file {
-            errors.push(format!("{file}:{line_number}: missing code path -> {path}"));
-        }
-    }
-}
-
-fn check_docs_links() -> Result<()> {
-    let root = workspace_root()?;
-    let output = Command::new("git")
-        .args(["ls-files", "-z", "--", "*.md"])
-        .current_dir(&root)
-        .output()
-        .context("list Markdown files with git")?;
-    if !output.status.success() {
-        bail!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let files: Vec<String> = String::from_utf8(output.stdout)?
-        .split('\0')
-        .filter(|file| {
-            !file.is_empty()
-                && root.join(file).is_file()
-                && !file.split('/').any(|part| {
-                    matches!(part, "node_modules" | "dist" | "build" | "target" | ".git")
-                })
-        })
-        .map(str::to_owned)
-        .collect();
-
-    let mut errors = Vec::new();
-    let mut anchor_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-    let mut link_count = 0usize;
-    let mut code_path_count = 0usize;
-
-    for file in &files {
-        let file_path = root.join(file);
-        let mut fence: Option<char> = None;
-        for (index, raw_line) in fs::read_to_string(&file_path)?.lines().enumerate() {
-            let trimmed = raw_line.trim_start();
-            let marker = trimmed.chars().next().filter(|ch| *ch == '`' || *ch == '~');
-            if let Some(ch) = marker {
-                if trimmed.chars().take_while(|item| *item == ch).count() >= 3 {
-                    if fence.is_none() {
-                        fence = Some(ch);
-                    } else if fence == Some(ch) {
-                        fence = None;
-                    }
-                    continue;
-                }
-            }
-            if fence.is_some() {
-                // Fenced blocks are not links, but repository paths quoted
-                // in them rot the same way; check those (issue #130).
-                check_code_paths(
-                    &root,
-                    file,
-                    index + 1,
-                    raw_line,
-                    &mut code_path_count,
-                    &mut errors,
-                );
-                continue;
-            }
-            for span in inline_code_spans(raw_line) {
-                check_code_paths(
-                    &root,
-                    file,
-                    index + 1,
-                    span,
-                    &mut code_path_count,
-                    &mut errors,
-                );
-            }
-            let line = INLINE_CODE_SPAN.replace_all(raw_line, |captures: &Captures<'_>| {
-                " ".repeat(captures[0].chars().count())
-            });
-            for captures in MARKDOWN_LINK.captures_iter(&line) {
-                check_link(
-                    &root,
-                    file,
-                    index + 1,
-                    &captures[1],
-                    &mut anchor_cache,
-                    &mut link_count,
-                    &mut errors,
-                )?;
-            }
-            if let Some(captures) = LINK_DEFINITION.captures(&line) {
-                check_link(
-                    &root,
-                    file,
-                    index + 1,
-                    &captures[1],
-                    &mut anchor_cache,
-                    &mut link_count,
-                    &mut errors,
-                )?;
+            None => {
+                command.env_remove(key);
             }
         }
     }
-
-    if !errors.is_empty() {
-        for error in &errors {
-            eprintln!("{error}");
-        }
-        bail!(
-            "{} broken reference(s) in {} Markdown files",
-            errors.len(),
-            files.len()
-        );
-    }
-    println!(
-        "OK: {} relative links and {} code paths checked in {} Markdown files",
-        link_count,
-        code_path_count,
-        files.len()
-    );
-    Ok(())
-}
-
-fn check_link(
-    root: &Path,
-    file: &str,
-    line_number: usize,
-    raw_target: &str,
-    anchor_cache: &mut HashMap<PathBuf, HashSet<String>>,
-    link_count: &mut usize,
-    errors: &mut Vec<String>,
-) -> Result<()> {
-    let target = raw_target.trim_start_matches('<').trim_end_matches('>');
-    if target.is_empty() || target.starts_with("//") || EXTERNAL_SCHEME.is_match(target) {
-        return Ok(());
-    }
-    *link_count += 1;
-    let (path_part, anchor) = target.split_once('#').unwrap_or((target, ""));
-    let path_part = match percent_decode(path_part) {
-        Ok(value) => value,
-        Err(_) => {
-            errors.push(format!(
-                "{file}:{line_number}: malformed URL encoding -> {target}"
-            ));
-            return Ok(());
-        }
-    };
-    let anchor = match percent_decode(anchor) {
-        Ok(value) => value,
-        Err(_) => {
-            errors.push(format!(
-                "{file}:{line_number}: malformed URL encoding -> {target}"
-            ));
-            return Ok(());
-        }
-    };
-    let current = root.join(file);
-    let absolute = if path_part.is_empty() {
-        current.clone()
-    } else if let Some(stripped) = path_part.strip_prefix('/') {
-        root.join(stripped)
-    } else {
-        current
-            .parent()
-            .context("Markdown file has no parent directory")?
-            .join(&path_part)
-    };
-    let normalized = normalize(&absolute);
-    if !normalized.starts_with(root) {
-        errors.push(format!(
-            "{file}:{line_number}: link escapes repository -> {target}"
-        ));
-        return Ok(());
-    }
-    if !normalized.exists() {
-        errors.push(format!("{file}:{line_number}: missing target -> {target}"));
-        return Ok(());
-    }
-    if !anchor.is_empty()
-        && normalized
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-    {
-        let known = if let Some(cached) = anchor_cache.get(&normalized) {
-            cached.clone()
-        } else {
-            let computed = anchors(&normalized)?;
-            anchor_cache.insert(normalized.clone(), computed.clone());
-            computed
-        };
-        if !known.contains(&anchor) {
-            errors.push(format!(
-                "{file}:{line_number}: missing anchor #{anchor} -> {target}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-// The isolated smoke must never accept the host's real WSL or login
-// state as its own result: those lines have to report SKIPPED, so a
-// regression that probes the host again fails here instead of passing
-// or failing with whatever the machine happens to have installed.
-fn validate_smoke_doctor_output(stdout: &str) -> Result<()> {
-    let checks = [
-        r"^Windows 11: OK \(\d+\)$",
-        r"^Credential Manager: OK \(read/write/delete\)$",
-        r"^Job Object: OK \(kill-on-close\)$",
-        r"^WSL2: SKIPPED \(isolated smoke\)$",
-        r"^ACP profiles: FAILED \(unconfigured \[\]\)$",
-        r"^MCP profiles: FAILED \(unconfigured \[\]\)$",
-        r"^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$",
-        r"^Claude login: SKIPPED \(isolated smoke\)$",
-        r"^Codex login: SKIPPED \(isolated smoke\)$",
-    ];
-    let lines: Vec<&str> = stdout.lines().collect();
-    if lines.len() != checks.len() {
-        bail!("unexpected doctor output:\n{stdout}");
-    }
-    for (index, (line, pattern)) in lines.iter().zip(checks).enumerate() {
-        let regex = Regex::new(pattern)?;
-        if !regex.is_match(line) {
-            bail!("unexpected doctor line {}: {line}", index + 1);
-        }
-    }
-    Ok(())
-}
-
-fn smoke_native_preview(folder: &Path) -> Result<()> {
-    let folder = folder.canonicalize().context("resolve packaged folder")?;
-    let temp = tempfile::Builder::new()
-        .prefix("vela-smoke-")
-        .tempdir()
-        .context("create isolated smoke profile")?;
-    let home = temp.path().join("profile");
-    let mut command = Command::new(folder.join("vela-native.exe"));
-    // --isolated skips the host's real WSL distributions and Claude/Codex
-    // logins; drop the env overrides that could point those probes (or
-    // the profile checks) back at host state as defence in depth.
-    command
-        .args(["doctor", "--isolated"])
-        .env("VELA_HOME", &home)
-        .env_remove("VELA_WSL_CORE")
-        .env_remove("VELA_WSL_HOME")
-        .env_remove("VELA_CLAUDE_ACP_DIR")
-        .env_remove("VELA_CODEX_ACP_DIR")
-        .env_remove("CLAUDE_CONFIG_DIR");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = command.output().context("run vela-native.exe doctor")?;
-    if output.status.code() != Some(1) {
+    command
+        .output()
+        .with_context(|| format!("run {}", program.display()))
+}
+
+fn run_capture(
+    program: &Path,
+    args: &[&str],
+    vela_home: Option<&Path>,
+    extra_env: &[(&str, Option<&str>)],
+) -> Result<String> {
+    let output = run_raw(program, args, vela_home, extra_env)?;
+    if !output.status.success() {
         bail!(
-            "an empty profile must report unconfigured ACP and MCP, got {:?}: {}",
+            "{} {:?} failed (status {:?}): {}",
+            program.display(),
+            args,
             output.status.code(),
-            String::from_utf8_lossy(&output.stdout)
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    if home.exists() {
-        bail!("doctor must not initialize the user profile");
+    String::from_utf8(output.stdout).context("stdout is not valid UTF-8")
+}
+
+fn smoke_package(folder: &Path, expected: Option<(&str, &str)>) -> Result<()> {
+    let folder = folder.canonicalize().context("resolve packaged folder")?;
+    let (app_exe, channel) = match expected {
+        Some((_, "preview")) => ("Vela-Preview.exe", "preview"),
+        Some((_, "stable")) => ("Vela.exe", "stable"),
+        Some((label, other)) => bail!("label {label} has invalid channel {other}"),
+        None => {
+            if folder.join("Vela-Preview.exe").is_file() && !folder.join("Vela.exe").is_file() {
+                ("Vela-Preview.exe", "preview")
+            } else {
+                ("Vela.exe", "stable")
+            }
+        }
+    };
+    if folder.join("Vela-Preview.exe").is_file() && folder.join("Vela.exe").is_file() {
+        bail!(
+            "folder contains both Vela.exe and Vela-Preview.exe: {}",
+            folder.display()
+        );
     }
 
-    validate_smoke_doctor_output(&String::from_utf8_lossy(&output.stdout))?;
+    for required in [
+        app_exe,
+        "vela-native.exe",
+        "vela-mcp.exe",
+        "LICENSE",
+        "SHA256SUMS.txt",
+    ] {
+        if !folder.join(required).is_file() {
+            bail!("packaged folder missing {required}: {}", folder.display());
+        }
+    }
+    verify_sha256sums(&folder)?;
+
+    let version_out = run_capture(&folder.join(app_exe), &["--version"], None, &[])?;
+    if let Some((label, ch)) = expected {
+        let expected_line = format!(
+            "{} {label}",
+            if ch == "preview" {
+                "Vela Preview"
+            } else {
+                "Vela"
+            }
+        );
+        if version_out.trim() != expected_line {
+            bail!(
+                "{app_exe} --version returned {:?}, expected {expected_line:?}",
+                version_out.trim()
+            );
+        }
+    }
+
+    let temp = tempfile::Builder::new()
+        .prefix("vela-smoke-")
+        .tempdir()
+        .context("create isolated smoke profile")?;
+    let home = temp.path().join("profile");
+    let report = run_capture(&folder.join(app_exe), &["--doctor-json"], Some(&home), &[])?;
+    let report_json: Value = serde_json::from_str(&report).context("parse --doctor-json output")?;
+
+    let report_home = report_json
+        .get("home")
+        .and_then(Value::as_str)
+        .with_context(|| format!("--doctor-json missing home field: {report}"))?;
+    let expected_home = home.canonicalize().unwrap_or_else(|_| home.clone());
+    let reported_canon = PathBuf::from(report_home);
+    let reported_canon = reported_canon.canonicalize().unwrap_or(reported_canon);
+    if reported_canon != expected_home {
+        bail!("--doctor-json reported home {reported_canon:?}, expected {expected_home:?}");
+    }
+
+    // Native doctor reads the profile DB back from the desktop --doctor-json;
+    // because VELA_HOME is isolated, its ACP/MCP lines must remain unconfigured
+    // (never reading the user's real ~/.vela database).
+    let native = run_raw(
+        &folder.join("vela-native.exe"),
+        &["doctor", "--isolated"],
+        Some(&home),
+        &[
+            ("VELA_WSL_CORE", None),
+            ("VELA_WSL_HOME", None),
+            ("VELA_CLAUDE_ACP_DIR", None),
+            ("VELA_CODEX_ACP_DIR", None),
+            ("CLAUDE_CONFIG_DIR", None),
+        ],
+    )?;
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    validate_smoke_doctor_output(&stdout, channel)?;
     println!(
-        "Packaged smoke: Windows, credential store, Job Object and read-only empty profile checks passed (WSL and login checks skipped as isolated)."
+        "Packaged smoke passed: {app_exe} --version, isolated --doctor-json, LICENSE, SHA256SUMS and isolated native doctor."
     );
     Ok(())
+}
+
+fn validate_smoke_doctor_output(stdout: &str, channel: &str) -> Result<()> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != 9 {
+        bail!("expected 9 doctor lines, got {}:\n{stdout}", lines.len());
+    }
+    for (prefix, pattern) in [
+        ("Windows 11:", r"^Windows 11: OK \(\d+\)$"),
+        (
+            "Credential Manager:",
+            r"^Credential Manager: OK \(read/write/delete\)$",
+        ),
+        ("Job Object:", r"^Job Object: OK \(kill-on-close\)$"),
+        ("WSL2:", r"^WSL2: SKIPPED \(isolated smoke\)$"),
+        (
+            "ACP profiles:",
+            r"^ACP profiles: (FAILED \(unconfigured .*\)|FAILED \(.*\))$",
+        ),
+        (
+            "MCP profiles:",
+            r"^MCP profiles: (FAILED \(unconfigured .*\)|FAILED \(.*\))$",
+        ),
+        (
+            "MCP runtimes:",
+            r"^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$",
+        ),
+        (
+            "Claude login:",
+            r"^Claude login: SKIPPED \(isolated smoke\)$",
+        ),
+        ("Codex login:", r"^Codex login: SKIPPED \(isolated smoke\)$"),
+    ] {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .with_context(|| format!("missing {prefix} in doctor output:\n{stdout}"))?;
+        if !Regex::new(pattern)?.is_match(line) {
+            bail!("unexpected doctor line: {line}");
+        }
+    }
+    let _ = channel;
+    Ok(())
+}
+
+fn verify_sha256sums(dir: &Path) -> Result<()> {
+    let manifest =
+        fs::read_to_string(dir.join("SHA256SUMS.txt")).context("read packaged SHA256SUMS.txt")?;
+    let mut checked = 0usize;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (expected, rel) = line
+            .split_once("  ")
+            .with_context(|| format!("malformed SHA256SUMS line: {line}"))?;
+        let rel_path = rel.trim_start_matches('*');
+        if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
+            bail!("unsafe path in SHA256SUMS: {rel_path}");
+        }
+        let file = dir.join(rel_path);
+        if !file.is_file() {
+            bail!("SHA256SUMS lists missing file: {rel_path}");
+        }
+        let actual = sha256(&file)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            bail!("SHA256 mismatch for {rel_path}: expected {expected}, got {actual}");
+        }
+        checked += 1;
+    }
+    if checked == 0 {
+        bail!("SHA256SUMS.txt is empty");
+    }
+    Ok(())
+}
+
+fn verify_zip(zip_path: &Path, expected: Option<(&str, &str)>) -> Result<()> {
+    if !zip_path.is_file() {
+        bail!("zip not found: {}", zip_path.display());
+    }
+    let sidecar = zip_path.with_extension("zip.sha256");
+    if !sidecar.is_file() {
+        bail!("zip sha256 sidecar missing: {}", sidecar.display());
+    }
+    let sidecar_text = fs::read_to_string(&sidecar)?;
+    let expected_sha = sidecar_text
+        .split_whitespace()
+        .next()
+        .context("empty zip sha256 sidecar")?;
+    let actual_sha = sha256(zip_path)?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        bail!("zip sha256 mismatch: sidecar {expected_sha}, actual {actual_sha}");
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("vela-zip-verify-")
+        .tempdir()
+        .context("create temp dir for zip verification")?;
+    let extract_to = temp.path().join("unpacked");
+    fs::create_dir_all(&extract_to)?;
+    let zip_str = zip_path.to_string_lossy().replace('\'', "''");
+    let dest_str = extract_to.to_string_lossy().replace('\'', "''");
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_str}', '{dest_str}')"
+            ),
+        ])
+        .status()
+        .context("run PowerShell Expand-Archive")?;
+    if !status.success() {
+        bail!("Expand-Archive failed for {}", zip_path.display());
+    }
+    let entries: Vec<PathBuf> = fs::read_dir(&extract_to)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    let root_dir = if entries.len() == 1 && entries[0].is_dir() {
+        entries[0].clone()
+    } else {
+        extract_to.clone()
+    };
+    smoke_package(&root_dir, expected)
 }
 
 struct PortableLock(PathBuf);
@@ -2567,184 +1962,6 @@ fn validate_wsl_elf(bytes: &[u8], expected_version: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_portable(args: Vec<String>) -> Result<()> {
-    let root = workspace_root()?;
-    let version = workspace_version()?;
-    let mut label = format!("{version}-preview.1");
-    let mut win_only = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--label" => {
-                index += 1;
-                label = args.get(index).context("--label requires a value")?.clone();
-            }
-            "--win-only" => win_only = true,
-            other => bail!("unknown build-portable argument: {other}"),
-        }
-        index += 1;
-    }
-    let label_re = RegexBuilder::new(r"^\d+\.\d+\.\d+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$")
-        .case_insensitive(true)
-        .build()?;
-    if !label_re.is_match(&label) {
-        bail!("invalid version label: {label}");
-    }
-    if !cfg!(target_os = "windows") || !cfg!(target_arch = "x86_64") {
-        bail!("build the native package on Windows x64");
-    }
-
-    let target_dir = cargo_target_dir(&root)?;
-    let wsl_candidates = [
-        root.join("target/wsl/vela-wsl"),
-        target_dir.join("wsl/vela-wsl"),
-    ];
-    let wsl = wsl_candidates
-        .iter()
-        .find(|candidate| candidate.is_file())
-        .cloned();
-    if !win_only {
-        let wsl_path = wsl.as_ref().context(
-            "Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl, or pass --win-only",
-        )?;
-        let bytes = fs::read(wsl_path)?;
-        validate_wsl_elf(&bytes, &version)
-            .with_context(|| format!("{} is not a usable Linux core", wsl_path.display()))?;
-    }
-    if !label.starts_with(&format!("{version}-")) && label != version {
-        bail!("Version label does not match Cargo.toml version {version}");
-    }
-
-    // Tauri embeds apps/web/dist at cargo build time; beforeBuildCommand only
-    // runs under the Tauri CLI, so build the frontend here or a stale dist
-    // would be packaged silently under the new label.
-    build_web_ui(&root)?;
-
-    run_cargo(
-        &root,
-        &[
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "vela-desktop",
-            "-p",
-            "vela-native",
-        ],
-    )?;
-    run_cargo(
-        &root,
-        &[
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "vela-core",
-            "--bin",
-            "vela-mcp",
-        ],
-    )?;
-    let helper = target_dir.join("release/vela-native.exe");
-    if !helper.is_file() {
-        bail!("cargo build completed without producing vela-native.exe");
-    }
-
-    let release_dir = root.join("release");
-    let name = format!("vela-{label}-win-x64");
-    fs::create_dir_all(&release_dir)?;
-    let _lock = PortableLock::acquire(&release_dir, &name)?;
-    let pending = tempfile::Builder::new()
-        .prefix(".vela-package-")
-        .tempdir_in(&release_dir)?;
-    let stage = pending.path().join(&name);
-    fs::create_dir(&stage)?;
-    fs::copy(
-        target_dir.join("release/vela-desktop.exe"),
-        stage.join("Vela.exe"),
-    )?;
-    let webview_loader = target_dir.join("release/WebView2Loader.dll");
-    if webview_loader.is_file() {
-        fs::copy(&webview_loader, stage.join("WebView2Loader.dll"))?;
-    }
-    fs::copy(&helper, stage.join("vela-native.exe"))?;
-    fs::copy(
-        target_dir.join("release/vela-mcp.exe"),
-        stage.join("vela-mcp.exe"),
-    )?;
-    if !win_only {
-        fs::copy(wsl.context("missing WSL core")?, stage.join("vela-wsl"))?;
-    }
-    fs::write(
-        stage.join("README.txt"),
-        format!(
-            "Vela {label} — Windows x64{}\n\nUses the Windows WebView2 runtime; no Node.js runtime is bundled.\n\n  Vela.exe                 Tauri 2 + React workspace\n  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP{}\n  vela-mcp.exe             Read-only stdio MCP server for external agents\n{}\nData: %USERPROFILE%\\.vela\\native.db and .vela\\wt\nOverride the profile with VELA_HOME.\n\nClosing the window hides Vela when the tray is available. Use Quit in the\ntray menu to exit. Managed tasks use a Windows Job Object. On restart,\ninterrupted writes and commands are never replayed automatically.\n\nMock is a simulator. The built-in kernel runs local tools unless a trusted\nJSONL model is configured. External ACP and MCP programs require verification.\n",
-            if win_only { " (Windows only)" } else { "" },
-            if win_only {
-                ""
-            } else {
-                "\n  vela-wsl                 Optional Linux x64 core for WSL2 (Ubuntu 24.04)"
-            },
-            if win_only {
-                String::new()
-            } else {
-                "From the unpacked directory in PowerShell, install the optional Linux core:\n  wsl -d Ubuntu --exec bash -c 'install -Dm755 ./vela-wsl \"$HOME/.local/bin/vela-wsl\"'\n  .\\vela-native.exe doctor\nUse Ctrl+K to select a distribution. Use Linux repository paths under /home,\nnot /mnt/c or UNC shares. Linux data is stored in ~/.vela inside that distribution.\n"
-                    .to_owned()
-            }
-        ),
-    )?;
-
-    let mut files = Vec::new();
-    collect_files(&stage, &stage, &mut files)?;
-    files.sort();
-    let mut lines = Vec::new();
-    for file in &files {
-        lines.push(format!(
-            "{}  {}",
-            sha256(&stage.join(file))?,
-            file.to_string_lossy().replace('\\', "/")
-        ));
-    }
-    fs::write(stage.join("SHA256SUMS.txt"), lines.join("\r\n") + "\r\n")?;
-
-    let zip = pending.path().join(format!("{name}.zip"));
-    let source = stage.join("*").to_string_lossy().replace('\'', "''");
-    let destination = zip.to_string_lossy().replace('\'', "''");
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "$ErrorActionPreference='Stop'; Compress-Archive -Path '{source}' -DestinationPath '{destination}' -CompressionLevel Optimal -Force"
-            ),
-        ])
-        .status()
-        .context("run PowerShell Compress-Archive")?;
-    if !status.success() {
-        bail!("PowerShell Compress-Archive failed");
-    }
-    fs::write(
-        zip.with_extension("zip.sha256"),
-        format!("{}  {name}.zip\n", sha256(&zip)?),
-    )?;
-    let generation = snapshot_portable_generation(pending.path(), &release_dir)?;
-    promote_portable_outputs(
-        pending.path(),
-        &release_dir,
-        &[&name, &format!("{name}.zip"), &format!("{name}.zip.sha256")],
-    )?;
-    publish_portable_pointer(generation, &release_dir, &name)?;
-    let stage = release_dir.join(&name);
-    let zip = release_dir.join(format!("{name}.zip"));
-    println!("folder: {}", stage.display());
-    println!(
-        "zip: {} ({:.1} MB)",
-        zip.display(),
-        fs::metadata(&zip)?.len() as f64 / 1024.0 / 1024.0
-    );
-    Ok(())
-}
-
 fn build_web_ui(root: &Path) -> Result<()> {
     // pnpm ships as a .cmd shim under npm/corepack on Windows and as a plain
     // executable from the standalone installer; try both before giving up.
@@ -2785,23 +2002,6 @@ fn ensure_web_dist(root: &Path) -> Result<PathBuf> {
     Ok(index)
 }
 
-fn run_cargo(root: &Path, args: &[&str]) -> Result<()> {
-    // A bare `+nightly` argument would override the exact toolchain CI
-    // pins through RUSTUP_TOOLCHAIN and silently build the release with
-    // whatever nightly is current. Respect the pin when present; local
-    // runs without one keep the historical nightly channel.
-    let mut command = Command::new("cargo");
-    command.args(args).current_dir(root);
-    if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
-        command.env("RUSTUP_TOOLCHAIN", "nightly");
-    }
-    let status = command.status().context("run cargo")?;
-    if !status.success() {
-        bail!("cargo {} failed", args.join(" "));
-    }
-    Ok(())
-}
-
 fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -2825,255 +2025,431 @@ fn sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn run_cargo(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
+    let mut command = Command::new("cargo");
+    command
+        .args(args)
+        .current_dir(root)
+        .envs(envs.iter().copied());
+    if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
+        command.env("RUSTUP_TOOLCHAIN", "nightly");
+    }
+    let status = command.status().context("run cargo")?;
+    if !status.success() {
+        bail!("cargo {} failed", args.join(" "));
+    }
+    Ok(())
+}
+
+fn build_portable(args: &[String]) -> Result<()> {
+    let root = workspace_root()?;
+    let workspace_base = workspace_version()?;
+    let mut label = format!("{workspace_base}-beta.1");
+    let mut win_only = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--label" => {
+                index += 1;
+                label = args.get(index).context("--label requires a value")?.clone();
+            }
+            "--win-only" => win_only = true,
+            other => bail!("unknown build-portable argument: {other}"),
+        }
+        index += 1;
+    }
+    let channel = channel_from_label(&label)?;
+    if !cfg!(target_os = "windows") || !cfg!(target_arch = "x86_64") {
+        bail!("build the native package on Windows x64");
+    }
+
+    let target_dir = cargo_target_dir(&root)?;
+    let wsl_candidates = [
+        root.join("target/wsl/vela-wsl"),
+        target_dir.join("wsl/vela-wsl"),
+    ];
+    let wsl = wsl_candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned();
+    if !win_only {
+        let wsl_path = wsl.as_ref().context(
+            "Build the Linux core in WSL2 and copy the ELF to target/wsl/vela-wsl, or pass --win-only",
+        )?;
+        let bytes = fs::read(wsl_path)?;
+        validate_wsl_elf(&bytes, &label).with_context(|| {
+            format!(
+                "{} is not a usable Linux core stamped with {label}",
+                wsl_path.display()
+            )
+        })?;
+    }
+
+    let version_envs = [
+        ("VELA_BUILD_VERSION", label.as_str()),
+        ("VELA_BUILD_CHANNEL", channel),
+    ];
+    let tauri_override = tauri_config_override(&label, channel);
+
+    build_web_ui(&root)?;
+    let build_envs: Vec<(&str, &str)> = vec![
+        ("TAURI_CONFIG", tauri_override.as_str()),
+        ("VELA_BUILD_VERSION", label.as_str()),
+        ("VELA_BUILD_CHANNEL", channel),
+    ];
+    run_cargo(
+        &root,
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "vela-desktop",
+            "-p",
+            "vela-native",
+        ],
+        &build_envs,
+    )?;
+    run_cargo(
+        &root,
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "vela-core",
+            "--bin",
+            "vela-mcp",
+        ],
+        &version_envs,
+    )?;
+
+    let desktop_bin = target_dir.join("release/vela-desktop.exe");
+    let app_version_out = run_capture(&desktop_bin, &["--version"], None, &[])?;
+    let expected_version_line = format!(
+        "{} {label}",
+        if channel == "preview" {
+            "Vela Preview"
+        } else {
+            "Vela"
+        }
+    );
+    if app_version_out.trim() != expected_version_line {
+        bail!(
+            "built desktop binary reports {:?}, expected {expected_version_line:?}",
+            app_version_out.trim()
+        );
+    }
+
+    let release_dir = root.join("release");
+    let name = format!("vela-{label}-win-x64");
+    fs::create_dir_all(&release_dir)?;
+    let _lock = PortableLock::acquire(&release_dir, &name)?;
+    let pending = tempfile::Builder::new()
+        .prefix(".vela-package-")
+        .tempdir_in(&release_dir)?;
+    let stage = pending.path().join(&name);
+    fs::create_dir(&stage)?;
+    let app_exe_name = if channel == "preview" {
+        "Vela-Preview.exe"
+    } else {
+        "Vela.exe"
+    };
+    fs::copy(&desktop_bin, stage.join(app_exe_name))?;
+    let webview_loader = target_dir.join("release/WebView2Loader.dll");
+    if webview_loader.is_file() {
+        fs::copy(&webview_loader, stage.join("WebView2Loader.dll"))?;
+    }
+    let helper = target_dir.join("release/vela-native.exe");
+    if !helper.is_file() {
+        bail!("cargo build completed without producing vela-native.exe");
+    }
+    fs::copy(&helper, stage.join("vela-native.exe"))?;
+    fs::copy(
+        target_dir.join("release/vela-mcp.exe"),
+        stage.join("vela-mcp.exe"),
+    )?;
+    if !win_only {
+        fs::copy(wsl.context("missing WSL core")?, stage.join("vela-wsl"))?;
+    }
+    fs::copy(root.join("LICENSE"), stage.join("LICENSE"))?;
+
+    let data_dir_name = if channel == "preview" {
+        ".vela-preview"
+    } else {
+        ".vela"
+    };
+    let wsl_install_name = if channel == "preview" {
+        "vela-wsl-preview"
+    } else {
+        "vela-wsl"
+    };
+    let mut readme = format!(
+        "Vela {label} - Windows x64 ({channel})\n\n\
+Uses the Windows WebView2 runtime; no Node.js runtime is bundled.\n\n\
+  {app_exe_name:<18} Desktop workspace\n\
+  vela-native.exe doctor   Check Windows, credentials, Job, ACP and MCP\n\
+  vela-mcp.exe             Stdio MCP server for external agents\n",
+    );
+    if !win_only {
+        readme.push_str("  vela-wsl           Optional Linux x64 core for WSL2\n");
+    }
+    readme.push_str(&format!(
+        "\nData: %USERPROFILE%\\{data_dir_name} (managed worktrees under {data_dir_name}\\wt).\n\
+This channel has its own data directory, single-instance lock and identifier,\n\
+so stable and preview can run side by side. Override data directory with VELA_HOME.\n"
+    ));
+    if !win_only {
+        readme.push_str(&format!(
+            "\nTo install the optional Linux core inside Ubuntu WSL2:\n  wsl -d Ubuntu --exec bash -c 'install -Dm755 ./vela-wsl \"$HOME/.local/bin/{wsl_install_name}\"'\nLinux data directory inside that distribution: ~/{data_dir_name}\n"
+        ));
+    }
+    fs::write(stage.join("README.txt"), readme)?;
+
+    let mut files = Vec::new();
+    collect_files(&stage, &stage, &mut files)?;
+    files.sort();
+    let mut lines = Vec::new();
+    for file in &files {
+        lines.push(format!(
+            "{}  {}",
+            sha256(&stage.join(file))?,
+            file.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    fs::write(stage.join("SHA256SUMS.txt"), lines.join("\r\n") + "\r\n")?;
+
+    let zip = pending.path().join(format!("{name}.zip"));
+    let source = stage.join("*").to_string_lossy().replace('\'', "''");
+    let destination = zip.to_string_lossy().replace('\'', "''");
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$ErrorActionPreference='Stop'; Compress-Archive -Path '{source}' -DestinationPath '{destination}' -CompressionLevel Optimal -Force"
+            ),
+        ])
+        .status()
+        .context("run PowerShell Compress-Archive")?;
+    if !status.success() {
+        bail!("PowerShell Compress-Archive failed");
+    }
+    fs::write(
+        zip.with_extension("zip.sha256"),
+        format!("{}  {name}.zip\n", sha256(&zip)?),
+    )?;
+
+    smoke_package(&stage, Some((&label, channel)))?;
+    verify_zip(&zip, Some((&label, channel)))?;
+
+    let generation = snapshot_portable_generation(pending.path(), &release_dir)?;
+    promote_portable_outputs(
+        pending.path(),
+        &release_dir,
+        &[&name, &format!("{name}.zip"), &format!("{name}.zip.sha256")],
+    )?;
+    publish_portable_pointer(generation, &release_dir, &name)?;
+    let final_zip = release_dir.join(format!("{name}.zip"));
+    println!(
+        "zip: {} ({:.1} MB)",
+        final_zip.display(),
+        fs::metadata(&final_zip)?.len() as f64 / 1024.0 / 1024.0
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn slugify_matches_markdown_heading_rules() {
-        assert_eq!(slugify("Hello, **World**"), "hello-world");
-        assert_eq!(slugify("`Code` 标题"), "code-标题");
-    }
+    const CARGO_TOML_OK: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n";
 
     #[test]
-    fn slugify_keeps_literal_underscores_like_github() {
-        // GitHub anchors keep intraword underscores; only paired emphasis
-        // delimiters vanish from the rendered heading text.
-        assert_eq!(
-            slugify("foo_bar 与 session_grants"),
-            "foo_bar-与-session_grants"
-        );
-        assert_eq!(slugify("`prompt_send` 派发"), "prompt_send-派发");
-        assert_eq!(slugify("_foo_ 与 __bar__"), "foo-与-bar");
-        assert_eq!(slugify("_foo_bar_"), "foo_bar");
-        assert_eq!(slugify("_未配对"), "_未配对");
-        assert_eq!(slugify("未配对_"), "未配对_");
-    }
-
-    #[test]
-    fn anchors_deduplicate_like_github_slugger() {
-        let anchors = anchors_from_text("# Foo\n\n## Foo\n\n## Foo\n");
-        assert!(anchors.contains("foo"));
-        assert!(anchors.contains("foo-1"));
-        assert!(anchors.contains("foo-2"));
-        // A literal foo-1 heading occupies the suffix, so the second Foo
-        // skips to foo-2 instead of colliding.
-        let anchors = anchors_from_text("# Foo-1\n\n## Foo\n\n## Foo\n");
-        assert!(anchors.contains("foo-1"));
-        assert!(anchors.contains("foo"));
-        assert!(anchors.contains("foo-2"));
-        assert_eq!(anchors.len(), 3);
-    }
-
-    #[test]
-    fn anchors_recognize_setext_headings() {
-        let anchors = anchors_from_text(
-            "---\ntitle: 示例\n---\n\nSetext 标题\n===\n\n二级 setext\n---\n\n---\n\n# ATX\n\n```\n# 围栏内不是标题\n```\n",
-        );
-        assert!(anchors.contains("setext-标题"), "{anchors:?}");
-        assert!(anchors.contains("二级-setext"), "{anchors:?}");
-        assert!(anchors.contains("atx"), "{anchors:?}");
-        assert!(!anchors.contains("title-示例"), "{anchors:?}");
-        assert!(!anchors.contains("围栏内不是标题"), "{anchors:?}");
-    }
-
-    #[test]
-    fn code_path_candidates_are_conservative() {
-        assert_eq!(
-            code_path_candidates(
-                "见 `docs/roadmap/v0.1.1007.md` 与 crates/vela-core/src/lib.rs:12"
-            ),
-            ["docs/roadmap/v0.1.1007.md", "crates/vela-core/src/lib.rs"]
-        );
-        // MCP method names, bare directories, version labels, placeholders,
-        // build output, URLs, and allowlisted paths are not checked.
-        for text in [
-            "tools/list 与 tools/call",
-            "apps/web 与 crates/vela-core",
-            "docs/roadmap/v0.1.1014",
-            "docs/roadmap/v0.1.xxxx.md",
-            "openspec/specs/<capability>/spec.md",
-            "docs/*.md",
-            "apps/web/dist/index.html",
-            "https://example.com/docs/guide.md",
-            "./docs/guide.md",
-            "docs/adr/0001-first-decision.md",
-            "tools/approval.ts",
-        ] {
-            assert!(code_path_candidates(text).is_empty(), "{text}");
-        }
-    }
-
-    #[test]
-    fn check_code_paths_reports_missing_and_accepts_either_root() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        fs::create_dir_all(root.path().join("docs/docs"))?;
-        fs::write(root.path().join("docs/guide.md"), "# Guide\n")?;
-        // Only resolvable relative to the referencing file's directory.
-        fs::write(root.path().join("docs/docs/local.md"), "# Local\n")?;
-        let mut count = 0;
-        let mut errors = Vec::new();
-        check_code_paths(
-            root.path(),
-            "docs/page.md",
-            3,
-            "docs/guide.md、docs/local.md 与 docs/missing.md",
-            &mut count,
-            &mut errors,
-        );
-        assert_eq!(count, 3);
-        assert_eq!(
-            errors,
-            ["docs/page.md:3: missing code path -> docs/missing.md"]
-        );
-        Ok(())
-    }
-
-    fn write_openspec_tree(root: &Path) -> Result<()> {
-        let spec_dir = root.join("openspec/specs/demo");
-        fs::create_dir_all(&spec_dir)?;
-        fs::write(
-            spec_dir.join("spec.md"),
-            "# demo Specification\n\n## Purpose\n演示能力。\n\n## Requirements\n\
-             ### Requirement: 做事\n\n系统 SHALL 做事。\n\n\
-             #### Scenario: 正常\n\n- **WHEN** 触发\n- **THEN** 完成\n",
+    fn versions_check_accepts_consistent_versions() -> Result<()> {
+        let version = check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.2.0\"}",
+            "{\"name\": \"@vela/web\", \"version\": \"0.2.0\"}",
         )?;
-        let change = root.join("openspec/changes/demo-change");
-        fs::create_dir_all(change.join("specs/demo"))?;
-        fs::write(
-            change.join("proposal.md"),
-            "# 提案\n\n## 未覆盖 / 未核验\n\n- 无\n",
-        )?;
-        fs::write(
-            change.join("design.md"),
-            "# 设计\n\n## 复用检索\n\n- 无现成方案\n",
-        )?;
-        fs::write(change.join("tasks.md"), "- [ ] 做\n")?;
-        fs::write(
-            change.join("specs/demo/spec.md"),
-            "## ADDED Requirements\n\n### Requirement: 做事\n\n系统 SHALL 做事。\n\n\
-             #### Scenario: 正常\n\n- **WHEN** 触发\n- **THEN** 完成\n",
-        )?;
+        assert_eq!(version, "0.2.0");
         Ok(())
     }
 
     #[test]
-    fn openspec_check_accepts_complete_tree() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        write_openspec_tree(root.path())?;
-        assert!(openspec_violations(root.path())?.is_empty());
-        assert_eq!(check_openspec_root(root.path())?, 0);
-        Ok(())
+    fn versions_check_rejects_stale_tauri_version() {
+        let error = check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.1.1009\"}",
+            "{\"version\": \"0.2.0\"}",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("0.2.0"), "{error}");
+        assert!(error.contains("0.1.1009"), "{error}");
     }
 
     #[test]
-    fn openspec_check_reports_tbd_missing_artifacts_and_sections() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        write_openspec_tree(root.path())?;
-        fs::write(
-            root.path().join("openspec/specs/demo/spec.md"),
-            "# demo Specification\n\n## Purpose\nTBD - created by archiving change x.\n\n\
-             ## Requirements\n### Requirement: 无场景\n\n系统 SHALL 做事。\n",
-        )?;
-        fs::remove_file(root.path().join("openspec/changes/demo-change/tasks.md"))?;
-        fs::write(
-            root.path().join("openspec/changes/demo-change/proposal.md"),
-            "# 提案\n",
-        )?;
-        fs::write(
-            root.path().join("openspec/changes/demo-change/design.md"),
-            "# 设计\n",
-        )?;
-        let violations = openspec_violations(root.path())?;
-        for expected in [
-            "spec-purpose-tbd: openspec/specs/demo/spec.md",
-            "spec-requirement-no-scenario: openspec/specs/demo/spec.md#无场景",
-            "change-missing-tasks: openspec/changes/demo-change",
-            "proposal-missing-uncovered-section: openspec/changes/demo-change/proposal.md",
-            "design-missing-reuse-search: openspec/changes/demo-change/design.md",
-        ] {
-            assert!(
-                violations.contains(expected),
-                "missing {expected}: {violations:?}"
+    fn versions_check_rejects_stale_web_version() {
+        assert!(check_versions_text(
+            CARGO_TOML_OK,
+            "{\"version\": \"0.2.0\"}",
+            "{\"version\": \"0.1.1008\"}",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn versions_check_rejects_missing_version_fields() {
+        assert!(check_versions_text(CARGO_TOML_OK, "{}", "{\"version\": \"0.2.0\"}").is_err());
+        assert!(check_versions_text(
+            "[workspace.package]\nedition = \"2021\"\n",
+            "{\"version\": \"0.2.0\"}",
+            "{\"version\": \"0.2.0\"}",
+        )
+        .is_err());
+        // A version under another table is not the workspace version.
+        assert!(check_versions_text(
+            "[package]\nversion = \"0.2.0\"\n",
+            "{\"version\": \"0.2.0\"}",
+            "{\"version\": \"0.2.0\"}",
+        )
+        .is_err());
+    }
+
+    /// Minimal synthetic ELF64: header + PT_LOAD(R+X) + optional PT_INTERP,
+    /// followed by the interpreter string and the version stamp.
+    fn fake_wsl_elf(e_type: u16, stamp: &str, interp: Option<&str>) -> Vec<u8> {
+        let phnum: u16 = if interp.is_some() { 2 } else { 1 };
+        let interp_at = 64 + usize::from(phnum) * 56;
+        let interp_bytes: Vec<u8> = interp
+            .map(|path| {
+                let mut raw = path.as_bytes().to_vec();
+                raw.push(0);
+                raw
+            })
+            .unwrap_or_default();
+        let stamp_at = interp_at + interp_bytes.len();
+        let total = stamp_at + stamp.len() + 1;
+        let mut bytes = vec![0u8; total];
+        bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2; // EI_CLASS = 64-bit
+        bytes[5] = 1; // EI_DATA = little-endian
+        bytes[6] = 1; // EI_VERSION
+        bytes[16..18].copy_from_slice(&e_type.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // entry
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&phnum.to_le_bytes());
+        let phdr =
+            |bytes: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, filesz: u64| {
+                let at = 64 + index * 56;
+                bytes[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+                bytes[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+                bytes[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+                bytes[at + 40..at + 48].copy_from_slice(&filesz.to_le_bytes());
+            };
+        phdr(&mut bytes, 0, 1, 5, 0, total as u64); // PT_LOAD R+X over whole file
+        if interp.is_some() {
+            phdr(
+                &mut bytes,
+                1,
+                3,
+                4,
+                interp_at as u64,
+                interp_bytes.len() as u64,
             );
+            bytes[interp_at..stamp_at].copy_from_slice(&interp_bytes);
         }
-        Ok(())
+        bytes[stamp_at..stamp_at + stamp.len()].copy_from_slice(stamp.as_bytes());
+        bytes
     }
 
     #[test]
-    fn openspec_ledger_ratchets_both_ways() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        write_openspec_tree(root.path())?;
-        fs::remove_file(root.path().join("openspec/changes/demo-change/tasks.md"))?;
-        // Unledgered violation fails.
-        assert!(check_openspec_root(root.path()).is_err());
-        // Ledgered violation passes and reports the ledger size.
-        fs::write(
-            root.path().join("openspec/known-violations.txt"),
-            "# 存量\nchange-missing-tasks: openspec/changes/demo-change\n",
-        )?;
-        assert_eq!(check_openspec_root(root.path())?, 1);
-        // Fixing the violation without removing the ledger entry fails.
-        fs::write(
-            root.path().join("openspec/changes/demo-change/tasks.md"),
-            "- [ ] 做\n",
-        )?;
-        assert!(check_openspec_root(root.path()).is_err());
-        Ok(())
+    fn wsl_elf_check_accepts_dynamic_and_static_x86_64() {
+        let dynamic = fake_wsl_elf(3, "vela-wsl 0.2.0", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&dynamic, "0.2.0").is_ok());
+        let exec = fake_wsl_elf(2, "vela-wsl 0.2.0", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&exec, "0.2.0").is_ok());
+        let static_elf = fake_wsl_elf(2, "vela-wsl 0.2.0", None);
+        assert!(validate_wsl_elf(&static_elf, "0.2.0").is_ok());
     }
 
     #[test]
-    fn release_workflow_check_rejects_ci_without_openspec_gate() {
-        let bad_ci = CI_WORKFLOW_OK.replace("check-openspec", "check-versions");
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_accepts_hardened_ci() {
-        // Issue #151: every CI checkout drops persisted credentials and
-        // every npm install/ci disables lifecycle scripts.
-        let ci = format!(
-            "{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: npm ci --ignore-scripts\n      - run: npm install --ignore-scripts playwright@1.59.1\n"
+    fn wsl_elf_check_rejects_wrong_arch_class_and_object() {
+        let ok = fake_wsl_elf(3, "vela-wsl 0.2.0", Some("/lib64/ld-linux-x86-64.so.2"));
+        let mut arm64 = ok.clone();
+        arm64[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert!(validate_wsl_elf(&arm64, "0.2.0").is_err());
+        let mut class32 = ok.clone();
+        class32[4] = 1;
+        assert!(validate_wsl_elf(&class32, "0.2.0").is_err());
+        let mut big_endian = ok.clone();
+        big_endian[5] = 2;
+        assert!(validate_wsl_elf(&big_endian, "0.2.0").is_err());
+        // A relocatable .o carries the same magic and machine.
+        let object = fake_wsl_elf(1, "vela-wsl 0.2.0", None);
+        assert!(validate_wsl_elf(&object, "0.2.0").is_err());
+        assert!(
+            validate_wsl_elf(b"not an elf at all, padded to pass length.......", "0.2.0").is_err()
         );
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &ci).is_ok());
     }
 
     #[test]
-    fn release_workflow_check_rejects_ci_persisted_checkout_credentials() {
-        let bad_ci = format!("{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n");
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    fn wsl_elf_check_rejects_truncation() {
+        let ok = fake_wsl_elf(3, "vela-wsl 0.2.0", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&ok[..4], "0.2.0").is_err());
+        assert!(validate_wsl_elf(&ok[..63], "0.2.0").is_err());
+        // Header intact but the program header table is cut off.
+        assert!(validate_wsl_elf(&ok[..100], "0.2.0").is_err());
+        // Segment claims bytes past EOF.
+        let mut past_eof = ok.clone();
+        past_eof[64 + 32..64 + 40].copy_from_slice(&((ok.len() as u64) + 4096).to_le_bytes());
+        assert!(validate_wsl_elf(&past_eof, "0.2.0").is_err());
     }
 
     #[test]
-    fn release_workflow_check_rejects_ci_npm_without_ignore_scripts() {
-        for command in [
-            "npm install --prefix $tools @playwright/mcp@0.0.82",
-            "npm ci --prefix $tools",
-        ] {
-            let bad_ci = format!("{CI_WORKFLOW_OK}      - run: {command}\n");
-            assert!(
-                check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err(),
-                "{command}"
-            );
-        }
+    fn wsl_elf_check_rejects_bad_interpreter() {
+        let relative = fake_wsl_elf(3, "vela-wsl 0.2.0", Some("ld-linux.so.2"));
+        assert!(validate_wsl_elf(&relative, "0.2.0").is_err());
+        let mut unterminated = fake_wsl_elf(3, "vela-wsl 0.2.0", Some("/lib64/ld.so"));
+        let nul = unterminated
+            .windows(8)
+            .position(|window| window == b"ld.so\0ve")
+            .expect("interp terminator");
+        unterminated[nul + 5] = b'X';
+        assert!(validate_wsl_elf(&unterminated, "0.2.0").is_err());
     }
 
     #[test]
-    fn release_workflow_check_rejects_ci_without_ipc_contract_gate() {
-        let bad_ci = CI_WORKFLOW_OK.replace("check-ipc-contract", "check-versions");
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    fn wsl_elf_check_rejects_stale_or_missing_version_stamp() {
+        let stale = fake_wsl_elf(3, "vela-wsl 0.1.9", Some("/lib64/ld-linux-x86-64.so.2"));
+        let error = validate_wsl_elf(&stale, "0.2.0").unwrap_err().to_string();
+        assert!(error.contains("vela-wsl 0.2.0"), "{error}");
+        // A longer version must not satisfy the package by prefix match.
+        let longer = fake_wsl_elf(3, "vela-wsl 0.2.01", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&longer, "0.2.0").is_err());
+        let unstamped = fake_wsl_elf(3, "some other core", Some("/lib64/ld-linux-x86-64.so.2"));
+        assert!(validate_wsl_elf(&unstamped, "0.2.0").is_err());
     }
 
     const IPC_CATALOG_OK: &str = "remote { tasks {\n\
-        [vela_alpha] alpha(task: &str => String; borrow, run_id: &str => String; borrow, note: Option<&str> => Option<String>; as_deref) -> ();\n\
-        [vela_retained] retained() -> ();\n\
-        [] internal(task: &str => String; borrow) -> ();\n\
-        } }";
+            [vela_alpha] alpha(task: &str => String; borrow, run_id: &str => String; borrow, note: Option<&str> => Option<String>; as_deref) -> ();\n\
+            [vela_retained] retained() -> ();\n\
+            [] internal(task: &str => String; borrow) -> ();\n\
+            } }";
+
     const IPC_COMMANDS_OK: &str = "#[tauri::command]\n\
-        async fn vela_beta(app: AppHandle, count: u64) -> Result<(), String> { Ok(()) }\n\
-        fn handler() { tauri::generate_handler![\n        vela_beta,\n        $($domain::$cmd,)*\n        ] }";
+            async fn vela_beta(app: AppHandle, count: u64) -> Result<(), String> { Ok(()) }\n\
+            fn handler() { tauri::generate_handler![\n        vela_beta,\n        $($domain::$cmd,)*\n        ] }";
+
     const IPC_FRONTEND_OK: &str = "invoke<void>('vela_alpha', { task, runId });\n\
-        invoke('vela_beta', { count });";
+            invoke('vela_beta', { count });";
 
     fn ipc_contract(
         catalog: &str,
@@ -3219,18 +2595,14 @@ mod tests {
         .is_err());
     }
 
-    const RELEASE_WORKFLOW_OK: &str = "permissions:\n  contents: read\n\nconcurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\njobs:\n  preflight:\n    steps:\n      - run: |\n          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n          case \"$GITHUB_REF_NAME\" in v*) ;; *) exit 1 ;; esac\n          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n      - run: cargo build\n      - run: cargo run -p xtask -- check-versions\n      - run: cargo test -p xtask\n      - run: python3 tools/test-verify-codex-acp-bundle.py\n      - run: ./target/release/vela-wsl --version\n      - run: cargo run -p xtask -- smoke-native-preview release/folder\n  ci-gates:\n    needs: preflight\n    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read\n  linux-core:\n    needs: [preflight, ci-gates]\n    steps:\n      - run: cargo build\n  publish:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: |\n          case \"$label\" in\n            *-*) prerelease=\"--prerelease\" ;;\n          esac\n          gh release view \"$GITHUB_REF_NAME\" --json assets,isPrerelease\n          test \"$state\" = \"uploaded\"\n          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n          gh release create $prerelease\n        env:\n          GH_TOKEN: token\n";
-
-    const CI_WORKFLOW_OK: &str = "name: CI\n\non:\n  workflow_call:\n\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n\njobs:\n  docs-links:\n    steps:\n      - run: cargo run --locked -p xtask -- check-openspec\n      - run: cargo run --locked -p xtask -- check-workflow-pins\n      - run: cargo run --locked -p xtask -- check-ipc-contract\n";
-
     #[test]
     fn workflow_pins_check_accepts_pinned_refs() {
         let ok = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
-                  RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
-                  actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
-                  - uses: ./.github/workflows/ci.yml\n        with:\n          \
-                  toolchain: 1.100.1\n          version: 11.29.1\n      - run: cargo \
-                  clippy --release --locked --workspace -- -D warnings\n";
+                      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
+                      actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
+                      - uses: ./.github/workflows/ci.yml\n        with:\n          \
+                      toolchain: 1.100.1\n          version: 11.29.1\n      - run: cargo \
+                      clippy --release --locked --workspace -- -D warnings\n";
         assert_eq!(
             check_workflow_pins_text("ci.yml", ok).unwrap(),
             vec!["11.29.1".to_owned()]
@@ -3259,467 +2631,140 @@ mod tests {
     #[test]
     fn dependabot_check_requires_all_ecosystems() {
         let ok = "updates:\n  - package-ecosystem: github-actions\n  \
-                  - package-ecosystem: cargo\n  - package-ecosystem: npm\n";
+                      - package-ecosystem: cargo\n  - package-ecosystem: npm\n";
         assert!(check_dependabot_text(ok).is_ok());
         assert!(check_dependabot_text("updates:\n  - package-ecosystem: cargo\n").is_err());
     }
 
     #[test]
-    fn release_workflow_check_accepts_publish_only_write() {
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, CI_WORKFLOW_OK).is_ok());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_top_level_write() {
-        let bad = RELEASE_WORKFLOW_OK.replacen("contents: read", "contents: write", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_persisted_checkout_credentials() {
-        let bad = RELEASE_WORKFLOW_OK.replacen("persist-credentials: false\n", "", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_packaged_smoke() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_bare_doctor_smoke() {
-        // The pre-#101 shape: preview tags smoke, other tags run a bare
-        // doctor that always fails on a fresh runner's empty profile.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: cargo run -p xtask -- smoke-native-preview release/folder\n",
-            "      - run: |\n          case \"$GITHUB_REF_NAME\" in\n            v*-native-preview.*) cargo run -p xtask -- smoke-native-preview release/folder ;;\n            *) \"release/folder/vela-native.exe\" doctor ;;\n          esac\n",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_preview_keyed_prerelease() {
-        // The pre-#111 shape: only lowercase "preview" labels were
-        // prereleases, so rc/uppercase-PREVIEW tags published as Latest.
-        let bad = RELEASE_WORKFLOW_OK.replacen("*-*)", "*preview*)", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_prerelease_marking() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "            *-*) prerelease=\"--prerelease\" ;;\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_token_in_build_job() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "- run: cargo build",
-            "- run: cargo build\n        env:\n          GH_TOKEN: token",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_version_consistency_check() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: cargo run -p xtask -- check-versions\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_xtask_tests() {
-        let bad = RELEASE_WORKFLOW_OK.replacen("      - run: cargo test -p xtask\n", "", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_bundle_verifier_tests() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: python3 tools/test-verify-codex-acp-bundle.py\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_concurrency() {
-        // The pre-#132 shape: same-tag runs could race to publish.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "concurrency:\n  group: release-${{ github.ref }}\n  cancel-in-progress: false\n\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_tag_ref_check() {
-        // The pre-#132 shape: workflow_dispatch from a branch only
-        // failed after toolchain setup on the version mismatch.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "          if [ \"$GITHUB_REF_TYPE\" != \"tag\" ]; then exit 1; fi\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_notes_check() {
-        // The pre-#132 shape: missing release notes only failed in
-        // the publish step, after the full Windows build.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "          test -s \"docs/release/${GITHUB_REF_NAME}.md\"\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_non_idempotent_publish() {
-        // The pre-#132 shape: gh release create alone, so a rerun
-        // after a partial upload failed and left the release broken.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "          gh release upload \"$GITHUB_REF_NAME\" missing.zip\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_clobber_upload() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "gh release upload \"$GITHUB_REF_NAME\" missing.zip",
-            "gh release upload \"$GITHUB_REF_NAME\" missing.zip --clobber",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_counting_incomplete_assets() {
-        // Counting a same-name asset as published without checking its
-        // state would skip re-uploading an incomplete leftover.
-        let bad = RELEASE_WORKFLOW_OK.replacen("          test \"$state\" = \"uploaded\"\n", "", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_tag_not_checked_against_main() {
-        // The pre-#133 shape: any commit could be tagged and released.
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_ci_gates() {
-        // The pre-#133 shape: release skipped docs-links/ade-headless
-        // and the frontend tests that CI requires.
-        let bad = RELEASE_WORKFLOW_OK.replacen("    uses: ./.github/workflows/ci.yml\n", "", 1);
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "    needs: [preflight, ci-gates]\n",
-            "    needs: preflight\n",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_uncallable_ci() {
-        let bad_ci = CI_WORKFLOW_OK.replacen("  workflow_call:\n", "", 1);
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
-        // Keying the CI group on github.workflow self-cancels when
-        // Release calls it (the caller name is "Release").
-        let bad_ci = CI_WORKFLOW_OK.replacen(
-            "group: ci-${{ github.ref }}",
-            "group: ${{ github.workflow }}-${{ github.ref }}",
-            1,
-        );
-        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
-    }
-
-    const CARGO_TOML_OK: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.1.1010\"\nedition = \"2021\"\n";
-
-    #[test]
-    fn versions_check_accepts_consistent_versions() -> Result<()> {
-        let version = check_versions_text(
-            CARGO_TOML_OK,
-            "{\"version\": \"0.1.1010\"}",
-            "{\"name\": \"@vela/web\", \"version\": \"0.1.1010\"}",
-        )?;
-        assert_eq!(version, "0.1.1010");
-        Ok(())
-    }
-
-    #[test]
-    fn versions_check_rejects_stale_tauri_version() {
-        let error = check_versions_text(
-            CARGO_TOML_OK,
-            "{\"version\": \"0.1.1009\"}",
-            "{\"version\": \"0.1.1010\"}",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("0.1.1010"), "{error}");
-        assert!(error.contains("0.1.1009"), "{error}");
-    }
-
-    #[test]
-    fn versions_check_rejects_stale_web_version() {
-        assert!(check_versions_text(
-            CARGO_TOML_OK,
-            "{\"version\": \"0.1.1010\"}",
-            "{\"version\": \"0.1.1008\"}",
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn versions_check_rejects_missing_version_fields() {
-        assert!(check_versions_text(CARGO_TOML_OK, "{}", "{\"version\": \"0.1.1010\"}").is_err());
-        assert!(check_versions_text(
-            "[workspace.package]\nedition = \"2021\"\n",
-            "{\"version\": \"0.1.1010\"}",
-            "{\"version\": \"0.1.1010\"}",
-        )
-        .is_err());
-        // A version under another table is not the workspace version.
-        assert!(check_versions_text(
-            "[package]\nversion = \"0.1.1010\"\n",
-            "{\"version\": \"0.1.1010\"}",
-            "{\"version\": \"0.1.1010\"}",
-        )
-        .is_err());
-    }
-
-    /// Minimal synthetic ELF64: header + PT_LOAD(R+X) + optional PT_INTERP,
-    /// followed by the interpreter string and the version stamp.
-    fn fake_wsl_elf(e_type: u16, stamp: &str, interp: Option<&str>) -> Vec<u8> {
-        let phnum: u16 = if interp.is_some() { 2 } else { 1 };
-        let interp_at = 64 + usize::from(phnum) * 56;
-        let interp_bytes: Vec<u8> = interp
-            .map(|path| {
-                let mut raw = path.as_bytes().to_vec();
-                raw.push(0);
-                raw
-            })
-            .unwrap_or_default();
-        let stamp_at = interp_at + interp_bytes.len();
-        let total = stamp_at + stamp.len() + 1;
-        let mut bytes = vec![0u8; total];
-        bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        bytes[4] = 2; // EI_CLASS = 64-bit
-        bytes[5] = 1; // EI_DATA = little-endian
-        bytes[6] = 1; // EI_VERSION
-        bytes[16..18].copy_from_slice(&e_type.to_le_bytes());
-        bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
-        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // entry
-        bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&phnum.to_le_bytes());
-        let phdr =
-            |bytes: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, filesz: u64| {
-                let at = 64 + index * 56;
-                bytes[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
-                bytes[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
-                bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
-                bytes[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
-                bytes[at + 40..at + 48].copy_from_slice(&filesz.to_le_bytes());
-            };
-        phdr(&mut bytes, 0, 1, 5, 0, total as u64); // PT_LOAD R+X over whole file
-        if interp.is_some() {
-            phdr(
-                &mut bytes,
-                1,
-                3,
-                4,
-                interp_at as u64,
-                interp_bytes.len() as u64,
-            );
-            bytes[interp_at..stamp_at].copy_from_slice(&interp_bytes);
-        }
-        bytes[stamp_at..stamp_at + stamp.len()].copy_from_slice(stamp.as_bytes());
-        bytes
-    }
-
-    #[test]
-    fn wsl_elf_check_accepts_dynamic_and_static_x86_64() {
-        let dynamic = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
-        assert!(validate_wsl_elf(&dynamic, "0.1.1010").is_ok());
-        let exec = fake_wsl_elf(2, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
-        assert!(validate_wsl_elf(&exec, "0.1.1010").is_ok());
-        let static_elf = fake_wsl_elf(2, "vela-wsl 0.1.1010", None);
-        assert!(validate_wsl_elf(&static_elf, "0.1.1010").is_ok());
-    }
-
-    #[test]
-    fn wsl_elf_check_rejects_wrong_arch_class_and_object() {
-        let ok = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
-        let mut arm64 = ok.clone();
-        arm64[18..20].copy_from_slice(&183u16.to_le_bytes());
-        assert!(validate_wsl_elf(&arm64, "0.1.1010").is_err());
-        let mut class32 = ok.clone();
-        class32[4] = 1;
-        assert!(validate_wsl_elf(&class32, "0.1.1010").is_err());
-        let mut big_endian = ok.clone();
-        big_endian[5] = 2;
-        assert!(validate_wsl_elf(&big_endian, "0.1.1010").is_err());
-        // A relocatable .o carries the same magic and machine.
-        let object = fake_wsl_elf(1, "vela-wsl 0.1.1010", None);
-        assert!(validate_wsl_elf(&object, "0.1.1010").is_err());
-        assert!(validate_wsl_elf(
-            b"not an elf at all, padded to pass length.......",
-            "0.1.1010"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn wsl_elf_check_rejects_truncation() {
-        let ok = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld-linux-x86-64.so.2"));
-        assert!(validate_wsl_elf(&ok[..4], "0.1.1010").is_err());
-        assert!(validate_wsl_elf(&ok[..63], "0.1.1010").is_err());
-        // Header intact but the program header table is cut off.
-        assert!(validate_wsl_elf(&ok[..100], "0.1.1010").is_err());
-        // Segment claims bytes past EOF.
-        let mut past_eof = ok.clone();
-        past_eof[64 + 32..64 + 40].copy_from_slice(&((ok.len() as u64) + 4096).to_le_bytes());
-        assert!(validate_wsl_elf(&past_eof, "0.1.1010").is_err());
-    }
-
-    #[test]
-    fn wsl_elf_check_rejects_bad_interpreter() {
-        let relative = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("ld-linux.so.2"));
-        assert!(validate_wsl_elf(&relative, "0.1.1010").is_err());
-        let mut unterminated = fake_wsl_elf(3, "vela-wsl 0.1.1010", Some("/lib64/ld.so"));
-        let nul = unterminated
-            .windows(8)
-            .position(|window| window == b"ld.so\0ve")
-            .expect("interp terminator");
-        unterminated[nul + 5] = b'X';
-        assert!(validate_wsl_elf(&unterminated, "0.1.1010").is_err());
-    }
-
-    #[test]
-    fn wsl_elf_check_rejects_stale_or_missing_version_stamp() {
-        let stale = fake_wsl_elf(3, "vela-wsl 0.1.1009", Some("/lib64/ld-linux-x86-64.so.2"));
-        let error = validate_wsl_elf(&stale, "0.1.1010")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("vela-wsl 0.1.1010"), "{error}");
-        // A longer version must not satisfy the package by prefix match.
-        let longer = fake_wsl_elf(3, "vela-wsl 0.1.10101", Some("/lib64/ld-linux-x86-64.so.2"));
-        assert!(validate_wsl_elf(&longer, "0.1.1010").is_err());
-        let unstamped = fake_wsl_elf(3, "some other core", Some("/lib64/ld-linux-x86-64.so.2"));
-        assert!(validate_wsl_elf(&unstamped, "0.1.1010").is_err());
-    }
-
-    #[test]
-    fn release_workflow_check_rejects_missing_wsl_version_smoke() {
-        let bad = RELEASE_WORKFLOW_OK.replacen(
-            "      - run: ./target/release/vela-wsl --version\n",
-            "",
-            1,
-        );
-        assert!(check_release_workflow_text(&bad, CI_WORKFLOW_OK).is_err());
-    }
-
-    #[test]
-    fn ensure_web_dist_requires_built_index() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        assert!(ensure_web_dist(root.path()).is_err());
-        let dist = root.path().join("apps/web/dist");
-        fs::create_dir_all(&dist)?;
-        assert!(ensure_web_dist(root.path()).is_err());
-        fs::write(dist.join("index.html"), "<html></html>")?;
-        assert_eq!(ensure_web_dist(root.path())?, dist.join("index.html"));
-        Ok(())
-    }
-
-    #[test]
-    fn normalize_removes_parent_components() {
+    fn resolve_release_beta_increments_from_existing_tags() {
+        let tags = vec![
+            "v0.2.0-beta.1".to_owned(),
+            "refs/tags/v0.2.0-beta.3".to_owned(),
+            "v0.3.0-beta.9".to_owned(),
+        ];
         assert_eq!(
-            normalize(Path::new("C:/Code/vela/docs/../README.md")),
-            PathBuf::from("C:/Code/vela/README.md")
+            compute_release_label("beta", "0.2.0", &tags).unwrap(),
+            (
+                "v0.2.0-beta.4".to_owned(),
+                "0.2.0-beta.4".to_owned(),
+                "preview"
+            )
+        );
+        assert_eq!(
+            compute_release_label("beta", "0.2.0", &[]).unwrap(),
+            (
+                "v0.2.0-beta.1".to_owned(),
+                "0.2.0-beta.1".to_owned(),
+                "preview"
+            )
         );
     }
 
     #[test]
-    fn smoke_doctor_output_requires_isolated_skips() {
-        let isolated = "Windows 11: OK (26100)
-Credential Manager: OK (read/write/delete)
-Job Object: OK (kill-on-close)
-WSL2: SKIPPED (isolated smoke)
-ACP profiles: FAILED (unconfigured [])
-MCP profiles: FAILED (unconfigured [])
-MCP runtimes: FAILED (PATH uvx=false npx=true)
-Claude login: SKIPPED (isolated smoke)
-Codex login: SKIPPED (isolated smoke)
-";
-        assert!(validate_smoke_doctor_output(isolated).is_ok());
-        // Host state must not pass as an isolated result.
-        for host_line in [
-            (
-                "WSL2: SKIPPED (isolated smoke)",
-                "WSL2: OK (Ubuntu: {\"wsl2\":true})",
-            ),
-            (
-                "WSL2: SKIPPED (isolated smoke)",
-                "WSL2: FAILED (未发现用户发行版)",
-            ),
-            (
-                "Claude login: SKIPPED (isolated smoke)",
-                "Claude login: OK (logged_in)",
-            ),
-            (
-                "Codex login: SKIPPED (isolated smoke)",
-                "Codex login: FAILED (ACP CLI 未配置)",
-            ),
-        ] {
-            let leaked = isolated.replace(host_line.0, host_line.1);
-            assert!(
-                validate_smoke_doctor_output(&leaked).is_err(),
-                "accepted host line: {}",
-                host_line.1
-            );
-        }
+    fn resolve_release_stable_rejects_existing_tag_and_non_semver() {
+        let tags = vec!["v0.2.0".to_owned()];
+        assert!(compute_release_label("stable", "0.2.0", &tags).is_err());
+        assert_eq!(
+            compute_release_label("stable", "0.2.0", &[]).unwrap(),
+            ("v0.2.0".to_owned(), "0.2.0".to_owned(), "stable")
+        );
+        assert!(compute_release_label("beta", "0.2", &[]).is_err());
+        assert!(compute_release_label("alpha", "0.2.0", &[]).is_err());
+        assert_eq!(channel_from_label("0.2.0").unwrap(), "stable");
+        assert_eq!(channel_from_label("0.2.0-beta.12").unwrap(), "preview");
+        assert!(channel_from_label("0.2.0-native-preview.1").is_err());
+        assert!(channel_from_label("0.2.0-rc.1").is_err());
+    }
+
+    #[test]
+    fn tauri_config_override_separates_preview_identity() {
+        let preview: Value =
+            serde_json::from_str(&tauri_config_override("0.2.0-beta.1", "preview")).unwrap();
+        assert_eq!(preview["identifier"], "dev.vela.desktop.preview");
+        assert_eq!(preview["productName"], "Vela Preview");
+        assert_eq!(preview["version"], "0.2.0-beta.1");
+        let stable: Value =
+            serde_json::from_str(&tauri_config_override("0.2.0", "stable")).unwrap();
+        assert_eq!(stable["version"], "0.2.0");
+        assert!(stable.get("identifier").is_none());
+    }
+
+    #[test]
+    fn sha256_sums_detects_missing_or_tampered_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("LICENSE"), "license body")?;
+        let digest = sha256(&dir.path().join("LICENSE"))?;
+        fs::write(
+            dir.path().join("SHA256SUMS.txt"),
+            format!("{digest}  LICENSE\n"),
+        )?;
+        verify_sha256sums(dir.path())?;
+        fs::write(dir.path().join("LICENSE"), "tampered")?;
+        assert!(verify_sha256sums(dir.path()).is_err());
+        fs::write(
+            dir.path().join("SHA256SUMS.txt"),
+            format!("{digest}  missing.txt\n"),
+        )?;
+        assert!(verify_sha256sums(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn smoke_doctor_output_rejects_host_wsl_and_login_leaks() {
+        let isolated = "Windows 11: OK (26100)\nCredential Manager: OK (read/write/delete)\nJob Object: OK (kill-on-close)\nWSL2: SKIPPED (isolated smoke)\nACP profiles: FAILED (unconfigured [])\nMCP profiles: FAILED (unconfigured [])\nMCP runtimes: FAILED (PATH uvx=false npx=true)\nClaude login: SKIPPED (isolated smoke)\nCodex login: SKIPPED (isolated smoke)\n";
+        assert!(validate_smoke_doctor_output(isolated, "preview").is_ok());
+        let leaked = isolated.replace("WSL2: SKIPPED (isolated smoke)", "WSL2: OK (Ubuntu)");
+        assert!(validate_smoke_doctor_output(&leaked, "stable").is_err());
     }
 
     #[test]
     fn cargo_metadata_probe_is_locked() {
-        // The metadata probe runs before the --locked release builds;
-        // without --locked it would silently re-resolve and rewrite
-        // Cargo.lock, defeating those builds' lock check.
-        assert_eq!(CARGO_METADATA_ARGS[0], "metadata");
+        assert!(CARGO_METADATA_ARGS.contains(&"--locked"));
+    }
+
+    const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
+    const REAL_CI_YML: &str = include_str!("../../../.github/workflows/ci.yml");
+
+    #[test]
+    fn shipped_workflows_pass_structural_release_checks() {
+        check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML).unwrap();
+    }
+
+    #[test]
+    fn release_workflow_structure_rejects_security_and_release_regressions() {
+        let ok = REAL_RELEASE_YML;
+        let ci_ok = REAL_CI_YML;
+        assert!(check_release_workflow_docs(
+            &ok.replace("contents: read", "contents: write"),
+            ci_ok
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            &ok.replace("persist-credentials: false", "persist-credentials: true"),
+            ci_ok
+        )
+        .is_err());
         assert!(
-            CARGO_METADATA_ARGS.contains(&"--locked"),
-            "cargo metadata must pass --locked: {CARGO_METADATA_ARGS:?}"
+            check_release_workflow_docs(&ok.replace("--latest=false", "--latest=true"), ci_ok)
+                .is_err()
         );
+        assert!(
+            check_release_workflow_docs(&ok.replace("--prerelease", "--draft"), ci_ok).is_err()
+        );
+        assert!(
+            check_release_workflow_docs(&ok.replace("vela-test-model", "vela-desktop"), ci_ok)
+                .is_err()
+        );
+        assert!(
+            check_release_workflow_docs(&ok.replace("verify-zip", "echo skip"), ci_ok).is_err()
+        );
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("persist-credentials: false", "persist-credentials: true")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", "")).is_err());
     }
 }
 

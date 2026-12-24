@@ -759,7 +759,22 @@ pub(crate) fn binary(name: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn desktop() -> Result<PathBuf> {
-    for name in ["vela-desktop.exe", "vela.exe", "Vela.exe"] {
+    let names: &[&str] = if crate::IS_PREVIEW {
+        &[
+            "Vela-Preview.exe",
+            "Vela.exe",
+            "vela.exe",
+            "vela-desktop.exe",
+        ]
+    } else {
+        &[
+            "Vela.exe",
+            "vela.exe",
+            "vela-desktop.exe",
+            "Vela-Preview.exe",
+        ]
+    };
+    for name in names {
         let path = binary(name)?;
         if path.is_file() {
             return Ok(path);
@@ -914,6 +929,9 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
         command
     };
     sanitize_child_env(&mut child);
+    if let Ok(vela_home) = crate::home() {
+        child.env("VELA_HOME", vela_home);
+    }
     child
         .arg(mode)
         .arg(std::process::id().to_string())
