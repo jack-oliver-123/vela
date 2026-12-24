@@ -3778,4 +3778,5 @@ mod portable_promotion_tests {
         drop(lock);
         assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
         Ok(())
-    }}
+    }
+}
