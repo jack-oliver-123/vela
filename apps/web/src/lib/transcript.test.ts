@@ -15,6 +15,24 @@ function event(seq: number, kind: string, data: Record<string, unknown> = {}): E
 }
 
 describe('applyEvents', () => {
+  it('only settlement events advance the urgent diff sequence (issue #146)', () => {
+    const afterTool = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.result', { callId: 'c1', status: 'completed', durationMs: 1 }),
+      event(2, 'verify.result', { runId: 'r', stepIndex: 0, status: 'passed' }),
+    ]);
+    expect(afterTool.diffSeq).toBe(2);
+    expect(afterTool.diffUrgentSeq).toBe(-1);
+    const settled = applyEvents(afterTool, 't1', [
+      event(3, 'task.state_changed', { nextState: 'NEEDS_YOU' }),
+    ]);
+    expect(settled.diffSeq).toBe(3);
+    expect(settled.diffUrgentSeq).toBe(3);
+    const committed = applyEvents(settled, 't1', [
+      event(4, 'git.committed', { branch: 'vela/task-t1', commit: 'abcdef012345' }),
+    ]);
+    expect(committed.diffUrgentSeq).toBe(4);
+  });
+
   it('merges agent deltas and keeps user messages separate', () => {
     const state = applyEvents(emptyTranscript(), 't1', [
       event(1, 'message.delta', { role: 'user', chunk: '你好' }),

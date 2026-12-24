@@ -40,6 +40,7 @@ export function emptyTranscript(): TranscriptState {
     task: null,
     cursor: 0,
     diffSeq: -1,
+    diffUrgentSeq: -1,
     approval: null,
     rows: [],
     pendingInterruptReason: null,
@@ -141,6 +142,12 @@ export function applyEvents(
       )
     ) {
       next.diffSeq = event.seq;
+      // Settlement refreshes immediately; tool/verify results are
+      // coalesced by the review view so a tool chain does not re-pull
+      // the full diff after every result (issue #146).
+      if (['task.state_changed', 'checkpoint.created', 'git.committed'].includes(event.kind)) {
+        next.diffUrgentSeq = event.seq;
+      }
     }
 
     if (event.kind === 'permission.request') {
