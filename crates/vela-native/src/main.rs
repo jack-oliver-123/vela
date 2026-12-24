@@ -371,7 +371,9 @@ fn doctor(isolated: bool) -> i32 {
         ),
         (
             "Credential Manager",
-            credential_probe().map(|_| "read/write/delete".into()).into(),
+            credential_probe()
+                .map(|_| "read/write/delete".into())
+                .into(),
         ),
         ("Job Object", Ok("kill-on-close".into()).into()),
         ("WSL2", host_check(wsl_check)),
@@ -620,7 +622,10 @@ mod tests {
     #[test]
     fn isolated_skips_are_labelled_not_failures() {
         let skipped = DoctorOutcome::Skipped("isolated smoke");
-        assert_eq!(doctor_line("WSL2", &skipped), "WSL2: SKIPPED (isolated smoke)");
+        assert_eq!(
+            doctor_line("WSL2", &skipped),
+            "WSL2: SKIPPED (isolated smoke)"
+        );
         assert!(!matches!(skipped, DoctorOutcome::Failed(_)));
         assert_eq!(
             doctor_line("Claude login", &DoctorOutcome::Passed("logged_in".into())),

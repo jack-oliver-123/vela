@@ -3671,8 +3671,14 @@ Codex login: SKIPPED (isolated smoke)
         assert!(validate_smoke_doctor_output(isolated).is_ok());
         // Host state must not pass as an isolated result.
         for host_line in [
-            ("WSL2: SKIPPED (isolated smoke)", "WSL2: OK (Ubuntu: {\"wsl2\":true})"),
-            ("WSL2: SKIPPED (isolated smoke)", "WSL2: FAILED (未发现用户发行版)"),
+            (
+                "WSL2: SKIPPED (isolated smoke)",
+                "WSL2: OK (Ubuntu: {\"wsl2\":true})",
+            ),
+            (
+                "WSL2: SKIPPED (isolated smoke)",
+                "WSL2: FAILED (未发现用户发行版)",
+            ),
             (
                 "Claude login: SKIPPED (isolated smoke)",
                 "Claude login: OK (logged_in)",
@@ -3772,6 +3778,4 @@ mod portable_promotion_tests {
         drop(lock);
         assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
         Ok(())
-    }
-
-}
+    }}
