@@ -176,3 +176,17 @@ CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`c
 
 - **WHEN** 标签在 main 上，但该 commit 的 docs-links、ade-headless 或前端测试失败
 - **THEN** ci-gates 失败，linux-core/windows-portable/publish 均不运行，不发布未过门禁的代码
+
+### Requirement: 工具链与 Action 钉版且有巡检
+
+CI 与 Release 工作流中的每个第三方 Action SHALL 钉到完整提交 SHA（本地 `./` 工作流引用除外），Rust 工具链 SHALL 钉到精确版本（stable 用 `x.y.z`、nightly 用 `nightly-YYYY-MM-DD`，并经 `RUSTUP_TOOLCHAIN` 传递给嵌套的 cargo 调用，MUST NOT 用裸 `cargo +nightly`/`+stable` 覆盖钉版），Node 与 pnpm SHALL 钉到精确 `x.y.z`（Node 经 `.nvmrc`、pnpm 与 `apps/web/package.json` 的 `packageManager` 一致），runner SHALL NOT 使用 `*-latest` 浮动标签，clippy SHALL 带 `--locked` 与出货依赖集一致。仓库 SHALL 提供 `.github/dependabot.yml` 巡检 `github-actions`、`cargo` 与 `npm`，使钉版以可审查的升级 PR 形式更新而非静默漂移；`xtask check-workflow-pins` SHALL 在 CI 中守护以上钉版，任一浮动引用回归时 CI MUST 失败。
+
+#### Scenario: nightly 变更不无故变红
+
+- **WHEN** 上游发布新的 nightly 或 Action 新版本，而仓库代码未变
+- **THEN** CI 与 Release 仍使用钉版的工具链与 Action，结果不随上游浮动变化；升级只经 Dependabot PR 审查后合入
+
+#### Scenario: 浮动引用回归被拦下
+
+- **WHEN** 有人把 Action 改回 `@v4`、工具链改回 `nightly`、runner 改回 `windows-latest`，或去掉 clippy 的 `--locked`
+- **THEN** CI 的 `check-workflow-pins` 检查失败并指出浮动引用所在文件与行

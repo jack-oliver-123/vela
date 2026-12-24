@@ -42,18 +42,22 @@ try {
     $env:GIT_TEMPLATE_DIR = Join-Path $scratch 'git-template'
     New-Item -ItemType File -Path $env:GIT_CONFIG_GLOBAL | Out-Null
     New-Item -ItemType Directory -Path $env:GIT_TEMPLATE_DIR | Out-Null
+    # CI pins RUSTUP_TOOLCHAIN to an exact nightly; a bare +nightly here
+    # would override that pin with whatever nightly is current. Locally,
+    # fall back to the nightly channel as before.
+    if (-not $env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN = 'nightly' }
     $env:VELA_ORCHESTRATION_ACCEPTANCE = '1'
     $env:VELA_HOME = Join-Path $scratch 'profile'
     $env:CARGO_TARGET_DIR = if ($TargetDir) { [IO.Path]::GetFullPath($TargetDir) } else { Join-Path $scratch 'target' }
 
-    & cargo +nightly build --offline --locked --release -p vela-native
+    & cargo build --offline --locked --release -p vela-native
     if ($LASTEXITCODE -ne 0) { throw "vela-native helper build failed: $LASTEXITCODE" }
     $env:VELA_NATIVE_HELPER = Join-Path $env:CARGO_TARGET_DIR 'release\vela-native.exe'
     if (-not (Test-Path -LiteralPath $env:VELA_NATIVE_HELPER -PathType Leaf)) {
         throw 'The isolated executable vela-native.exe is missing.'
     }
 
-    $output = & cargo +nightly test --offline --locked --release -p vela-core --test windows_orchestration_acceptance five_live_windows_worktrees_release_processes_ports_and_slots -- --ignored --exact --nocapture --test-threads=1
+    $output = & cargo test --offline --locked --release -p vela-core --test windows_orchestration_acceptance five_live_windows_worktrees_release_processes_ports_and_slots -- --ignored --exact --nocapture --test-threads=1
     $testExit = $LASTEXITCODE
     $output | Write-Output
     if ($testExit -ne 0) { throw "Windows orchestration test failed: $testExit" }
