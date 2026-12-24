@@ -177,13 +177,38 @@ fn setup_tray(app: &tauri::App) -> Result<()> {
     Ok(())
 }
 
-fn setup_window(app: &tauri::App) -> Result<()> {
+/// 关窗动作取决于托盘是否可用：有托盘时隐藏到托盘（核心任务继续
+/// 运行，从托盘恢复/退出）；托盘创建失败降级为无托盘运行时，关窗
+/// 必须直接退出——否则窗口被隐藏后没有任何恢复或退出入口（#159）。
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    HideToTray,
+    Exit,
+}
+
+fn close_action(tray_available: bool) -> CloseAction {
+    if tray_available {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::Exit
+    }
+}
+
+fn setup_window(app: &tauri::App, tray_available: bool) -> Result<()> {
     let window = app.get_webview_window("main").context("缺少主窗口")?;
     let hide = window.clone();
+    let handle = app.handle().clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let _ = hide.hide();
+            match close_action(tray_available) {
+                CloseAction::HideToTray => {
+                    api.prevent_close();
+                    let _ = hide.hide();
+                }
+                // 无托盘时不拦截关闭并明确退出，与托盘「退出 Vela」
+                // 同一路径，不留无窗口的后台进程。
+                CloseAction::Exit => handle.exit(0),
+            }
         }
     });
     Ok(())
@@ -395,6 +420,7 @@ fn main() {
         }
     };
     let home_for_error = home.clone();
+    let home_for_tray = home.clone();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore(app);
@@ -404,8 +430,20 @@ fn main() {
             let state =
                 AppState::new(home).map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             app.manage(state);
-            setup_window(app)?;
-            setup_tray(app)?;
+            // 托盘是可选的系统集成：图标缺失或 TrayIconBuilder 失败
+            // 不得让主窗口可用的应用整体启动失败（#159）。失败时降级
+            // 为无托盘运行、向用户提示并写日志，关窗随之改为直接退出。
+            let tray_available = match setup_tray(app) {
+                Ok(()) => true,
+                Err(error) => {
+                    startup_error::report_tray_failure(
+                        &format!("{error:#}"),
+                        home_for_tray.as_path(),
+                    );
+                    false
+                }
+            };
+            setup_window(app, tray_available)?;
             setup_watcher(app.handle().clone());
             Ok(())
         })
@@ -492,6 +530,20 @@ mod watcher_tests {
         assert!(!tracker.record_failure(start + WATCHER_WSL_INTERVAL * 4));
         assert!(tracker.record_success(2, start + WATCHER_WSL_INTERVAL * 5));
         assert!(!tracker.record_success(2, start + WATCHER_WSL_INTERVAL * 6));
+    }
+}
+
+#[cfg(test)]
+mod close_action_tests {
+    use super::{close_action, CloseAction};
+
+    #[test]
+    fn close_hides_only_when_tray_is_available() {
+        // 有托盘：关窗隐藏到托盘，可从托盘恢复/退出。
+        assert_eq!(close_action(true), CloseAction::HideToTray);
+        // 托盘创建失败降级无托盘：关窗直接退出，绝不隐藏成
+        // 既打不开也退不掉的后台进程（#159）。
+        assert_eq!(close_action(false), CloseAction::Exit);
     }
 }
 
