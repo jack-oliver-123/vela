@@ -3,14 +3,13 @@
 /// be packaged under a new label; keep the format in sync with
 /// `validate_wsl_elf` in tools/xtask.
 #[cfg(target_os = "linux")]
-static VERSION_LINE: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("vela-wsl {}", vela_core::VERSION));
+const VERSION_LINE: &str = concat!("vela-wsl ", env!("VELA_BUILD_VERSION"));
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use vela_core::linux;
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("{}", *VERSION_LINE);
+        println!("{VERSION_LINE}");
         return Ok(());
     }
     linux::native_path(&std::env::current_exe()?)?;
