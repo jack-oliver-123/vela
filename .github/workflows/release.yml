@@ -126,7 +126,7 @@ jobs:
           if-no-files-found: error
 
   windows-portable:
-    needs: [linux-core]
+    needs: [prepare, linux-core]
     runs-on: windows-2025
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-12-23
@@ -200,7 +200,7 @@ jobs:
 
   # Only publish holds contents: write and runs no build scripts or dependency code.
   publish:
-    needs: windows-portable
+    needs: [prepare, windows-portable]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

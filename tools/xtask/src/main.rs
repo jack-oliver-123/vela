@@ -1204,6 +1204,13 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     }
 
     let windows = job(&release, "windows-portable", "release.yml")?;
+    if yget(windows, "needs")
+        .and_then(YamlValue::as_sequence)
+        .map(|list| !list.iter().any(|v| v.as_str() == Some("prepare")))
+        .unwrap_or(true)
+    {
+        bail!("windows-portable must directly need prepare to read its outputs");
+    }
     if job_mentions_secrets(windows)? {
         bail!("windows-portable build job must not reference secrets");
     }
