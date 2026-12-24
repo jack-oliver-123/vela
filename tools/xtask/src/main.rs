@@ -1261,6 +1261,16 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
             bail!("publish job must contain `{required}`");
         }
     }
+    let env_has_gh_repo = |node: &YamlValue| {
+        yget(node, "env")
+            .and_then(|env| yget(env, "GH_REPO"))
+            .and_then(YamlValue::as_str)
+            .is_some()
+    };
+    let step_has_gh_repo = publish_steps.iter().any(|s| env_has_gh_repo(s));
+    if !env_has_gh_repo(publish) && !step_has_gh_repo {
+        bail!("publish job must set GH_REPO env so gh works without checkout");
+    }
     Ok(())
 }
 
@@ -2765,6 +2775,9 @@ mod tests {
         );
         assert!(
             check_release_workflow_docs(&ok.replace("verify-zip", "echo skip"), ci_ok).is_err()
+        );
+        assert!(
+            check_release_workflow_docs(&ok.replace("GH_REPO:", "OTHER_REPO:"), ci_ok).is_err()
         );
         assert!(check_release_workflow_docs(
             ok,
