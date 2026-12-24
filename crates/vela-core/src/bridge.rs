@@ -464,6 +464,12 @@ macro_rules! bridge_operations {
 crate::operation_catalog!(bridge_operations);
 
 impl Endpoint {
+    /// Whether calls cross the WSL bridge instead of running in-process.
+    /// Pollers use this to avoid high-frequency remote traffic (issue #157).
+    pub fn is_wsl(&self) -> bool {
+        matches!(self, Self::Wsl(_))
+    }
+
     pub fn disconnected(&self) -> bool {
         match self {
             Self::Local(_) => false,
@@ -555,11 +561,22 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
     }
 }
 
+/// Operations dispatched immediately instead of through the bounded pool:
+/// stop/decide so cancelling or approving never waits behind a long
+/// operation, and revision so the desktop watcher / frontend poll (issue
+/// #157) neither queues behind long operations nor gets a busy error (or
+/// waits out its budget and disconnects the endpoint) when the pool is
+/// saturated. Revision is a single atomic load on the core, so serving it
+/// out of band cannot starve ordinary work.
+fn bypasses_dispatch_pool(method: &str) -> bool {
+    matches!(method, "stop" | "decide" | "decide_builtin_chat" | "revision")
+}
+
 /// Serve one authenticated connection concurrently. Ordinary operations run
 /// on a bounded worker pool with a bounded queue (overflow is an explicit
 /// busy error, never unbounded threads or silent queueing); stop/decide
-/// bypass the pool so a long probe/archive/commit cannot block cancelling
-/// or approving. Replies carry the request id and may overtake each other.
+/// and revision bypass the pool (see `bypasses_dispatch_pool`). Replies
+/// carry the request id and may overtake each other.
 fn serve_requests<F>(channel: Channel, dispatch: F) -> Result<()>
 where
     F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
@@ -586,7 +603,7 @@ where
         let (id, method, args): (u64, String, Value) =
             serde_json::from_value(request).context("WSL 请求格式无效")?;
         let request = json!([method, args]);
-        if matches!(method.as_str(), "stop" | "decide" | "decide_builtin_chat") {
+        if bypasses_dispatch_pool(&method) {
             let writer = writer.clone();
             let dispatch = dispatch.clone();
             std::thread::spawn(move || {
@@ -894,10 +911,21 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_pool_bypass_covers_stop_decide_and_revision() {
+        for method in ["stop", "decide", "decide_builtin_chat", "revision"] {
+            assert!(bypasses_dispatch_pool(method), "{method}");
+        }
+        for method in ["archive", "tasks", "prompt", "probe_engine"] {
+            assert!(!bypasses_dispatch_pool(method), "{method}");
+        }
+    }
+
+    #[test]
     fn stop_bypasses_a_saturated_dispatch_pool() -> Result<()> {
         // Fill every ordinary worker and the whole queue with blocked
         // operations: the next ordinary call gets an explicit busy error,
-        // while stop is still dispatched immediately.
+        // while stop and revision (issue #157) are still dispatched
+        // immediately instead of queueing behind the long operations.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let mut client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
@@ -909,6 +937,9 @@ mod tests {
             serve_requests(channel, move |request| {
                 if request[0] == "stop" {
                     return Ok(json!("stopped"));
+                }
+                if request[0] == "revision" {
+                    return Ok(json!(42));
                 }
                 let _ = entered_tx.send(());
                 let _ = release_rx.lock().unwrap().recv();
@@ -932,6 +963,10 @@ mod tests {
         let stopped = client.read()?;
         assert_eq!(stopped["id"], 1001);
         assert_eq!(stopped["result"], "stopped");
+        client.send(&json!([1002, "revision", null]))?;
+        let revision = client.read()?;
+        assert_eq!(revision["id"], 1002);
+        assert_eq!(revision["result"], 42);
         for _ in 0..DISPATCH_WORKERS + DISPATCH_QUEUE {
             release_tx.send(())?;
         }
