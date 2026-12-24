@@ -160,7 +160,7 @@ jobs:
         run: |
           $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
           $lines = & .\target\release\vela-native.exe doctor --isolated 2>&1
-          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got $LASTEXITCODE: $lines" }
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got ${LASTEXITCODE}: $lines" }
           $text = ($lines | Out-String)
           foreach ($expected in @('WSL2: SKIPPED (isolated smoke)', 'Claude login: SKIPPED (isolated smoke)', 'Codex login: SKIPPED (isolated smoke)')) {
             if (-not $text.Contains($expected)) { throw "Missing '$expected' in doctor output: $text" }
