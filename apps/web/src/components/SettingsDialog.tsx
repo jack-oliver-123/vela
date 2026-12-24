@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
 import { runSettingsAction } from '../lib/settingsAction';
+import { doctorReportView, type DoctorReportView } from '../lib/doctorReport';
 import {
   applyPolicyLoad,
   applyPolicyLoadFailure,
@@ -83,7 +84,7 @@ export function SettingsDialog({
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
 
-  const [doctor, setDoctor] = useState('');
+  const [doctor, setDoctor] = useState<DoctorReportView | null>(null);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState('engines');
   const memoryModel = useMemorySettings(env, selectedTask, open, onChanged);
@@ -115,6 +116,8 @@ export function SettingsDialog({
 
   useEffect(() => {
     policyEnvRef.current = policyEnvironment;
+    // 环境切换后旧环境的体检报告不得留在界面上冒充当前结论（issue #152）。
+    setDoctor(null);
   }, [policyEnvironment]);
 
   useEffect(() => {
@@ -632,17 +635,25 @@ export function SettingsDialog({
                 disabled={busy}
                 onClick={() =>
                   run(async () => {
+                    const environmentAtStart = policyEnvRef.current;
                     const report = await api.doctor();
-                    setDoctor(JSON.stringify(report, null, 2));
+                    // 体检期间切换了环境：迟到报告属于旧环境，直接丢弃。
+                    if (policyEnvRef.current !== environmentAtStart) return;
+                    setDoctor(doctorReportView(report));
                   })
                 }
               >
                 运行环境体检
               </Button>
               {doctor && (
-                <pre className="scrollbar-thin mt-3 max-h-64 overflow-auto rounded bg-subtle p-2 font-mono text-[11px]">
-                  {doctor}
-                </pre>
+                <>
+                  <div className="mt-3 break-all text-muted-foreground">
+                    体检环境：{doctor.label}
+                  </div>
+                  <pre className="scrollbar-thin mt-2 max-h-64 overflow-auto rounded bg-subtle p-2 font-mono text-[11px]">
+                    {doctor.text}
+                  </pre>
+                </>
               )}
             </div>
           </TabsContent>

@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{borrow::Borrow, path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
-use vela_core::{bridge::Endpoint, Core, Engine, McpServer, McpTemplate, Repository, Task};
+use vela_core::{bridge::Endpoint, Engine, McpServer, McpTemplate, Repository, Task};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,11 +143,21 @@ async fn vela_create_task(
 
 #[tauri::command]
 async fn vela_doctor(app: AppHandle) -> std::result::Result<serde_json::Value, String> {
-    let home = app.state::<AppState>().home.clone();
-    tauri::async_runtime::spawn_blocking(move || Core::doctor_report(home))
-        .await
-        .map_err(|error| format!("后台任务失败：{error}"))?
-        .map_err(|error| format!("{error:#}"))
+    // 体检走当前 endpoint（issue #152）：切到 WSL 后查 WSL core 的
+    // home，不再固定查 Windows 本地 home。名字、endpoint 与代次原子
+    // 捕获并标注进报告，体检期间切换也不会把结果冒充新环境。
+    let (name, endpoint, generation) = app.state::<AppState>().environment.capture();
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value> {
+        let mut report = endpoint.doctor()?;
+        if let Some(object) = report.as_object_mut() {
+            object.insert("environment".into(), name.into());
+            object.insert("generation".into(), generation.into());
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]

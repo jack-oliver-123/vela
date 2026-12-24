@@ -37,7 +37,7 @@ Windows 客户端 SHALL 通过带一次性授权的 loopback 或命名管道连�
 
 ### Requirement: Bridge 读超时按操作预算分级
 
-WSL bridge 客户端的读超时 SHALL 按操作分级，且 MUST 覆盖该操作自身的内部期限：ACP 引擎探针（initialize/auth/session-new 各 10 秒 + 写入探针 90 秒）与 MCP 探针（initialize 120 秒 + tools/list 30 秒）的 bridge 预算 MUST 大于其内部期限总和并留有余量，普通操作保持既有预算。合法慢探针 MUST NOT 被 bridge 先判死。
+WSL bridge 客户端的读超时 SHALL 按操作分级，且 MUST 覆盖该操作自身的内部期限：ACP 引擎探针（initialize/auth/session-new 各 10 秒 + 写入探针 90 秒）与 MCP 探针（initialize 120 秒 + tools/list 30 秒）的 bridge 预算 MUST 大于其内部期限总和并留有余量，环境体检（doctor）需哈希当前环境全部已注册 ACP/MCP profile 文件，SHALL 使用探针级预算而非普通操作预算。普通操作保持既有预算。合法慢探针 MUST NOT 被 bridge 先判死。
 
 #### Scenario: 慢探针在预算内完成
 
