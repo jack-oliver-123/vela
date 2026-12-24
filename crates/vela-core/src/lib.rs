@@ -1275,10 +1275,17 @@ impl Core {
         ]
     }
 
+    /// 环境体检走当前 core 实例的 home（issue #152）：本地 core 查
+    /// Windows 本地 home，WSL core 查 WSL home，报告自带 home 标识，
+    /// 不得在桌面层绕过 endpoint 固定查本地。
+    pub fn doctor(&self) -> Result<Value> {
+        Self::doctor_report(self.home.clone())
+    }
+
     pub fn doctor_report(home: PathBuf) -> Result<Value> {
         let empty =
             json!({"status":"unconfigured","verified":0,"failed":0,"unverified":0,"profiles":[]});
-        let mut report = json!({"acp":empty,"mcp":empty});
+        let mut report = json!({"home":home.to_string_lossy(),"acp":empty,"mcp":empty});
         let path = home.join("native.db");
         if !path.try_exists()? {
             return Ok(report);
@@ -4851,7 +4858,12 @@ verify:
                 [&id],
             )
             .unwrap();
-        let report = Core::doctor_report(path).unwrap();
+        let report = Core::doctor_report(path.clone()).unwrap();
+        assert_eq!(
+            report["home"].as_str(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert_eq!(core.doctor().unwrap()["home"], report["home"]);
         assert!(!report.to_string().contains("test-private-value"));
         assert!(report["acp"]["profiles"]
             .as_array()

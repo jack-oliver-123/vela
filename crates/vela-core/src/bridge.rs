@@ -633,6 +633,15 @@ mod tests {
             dispatch(&core, json!(["templates", null]))?,
             json!(endpoint.mcp_templates()?)
         );
+        // Doctor runs on the current endpoint's core (issue #152): the
+        // WSL dispatch path must report the WSL core's home, never the
+        // Windows local home.
+        let report = dispatch(&core, json!(["doctor", null]))?;
+        assert_eq!(report, endpoint.doctor()?);
+        assert_eq!(
+            report["home"].as_str(),
+            Some(home.path().to_string_lossy().as_ref())
+        );
         assert!(endpoint.batch_action(BatchAction::Read)?.is_none());
         for name in [
             "mcp_templates",
@@ -784,6 +793,9 @@ mod tests {
         };
         assert!(call_timeout("probe_engine") > Duration::from_secs(120));
         assert!(call_timeout("probe_mcp") > Duration::from_secs(150));
+        // Doctor hashes every registered profile file in the current
+        // environment, so it gets a probe-class budget too (issue #152).
+        assert!(call_timeout("doctor") > CALL_TIMEOUT);
         assert_eq!(call_timeout("revision"), CALL_TIMEOUT);
         assert_eq!(call_timeout("tasks"), CALL_TIMEOUT);
     }

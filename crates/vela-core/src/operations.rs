@@ -162,6 +162,12 @@ macro_rules! operation_catalog {
                 overview {
                     [vela_today] today() -> String;
                     [vela_revision] revision() -> u64, mode plain;
+                    // Doctor hashes every registered ACP/MCP profile file in
+                    // the current environment; give it a probe-class budget
+                    // instead of the ordinary one (issue #152). No frontend
+                    // slot: the desktop command annotates environment and
+                    // generation from its atomic capture.
+                    [] doctor() -> Value, timeout 180;
                 }
             }
             local {
