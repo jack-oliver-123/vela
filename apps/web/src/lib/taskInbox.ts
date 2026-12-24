@@ -8,7 +8,8 @@ export interface InboxEventState {
   cursor: number;
   state: string;
   reason: string;
-  request: string | null;
+  /** 待审批 reqId 队列（到达顺序）；同任务可多条（issue #156）。 */
+  requests: string[];
 }
 
 const REVIEW_SOFT_LIMIT = 3;
@@ -27,21 +28,21 @@ export function inboxTasks(tasks: readonly Task[]) {
 export function applyInboxEvents(
   taskId: string,
   events: readonly Event[],
-  previous: InboxEventState = { cursor: 0, state: '', reason: '', request: null },
+  previous: InboxEventState = { cursor: 0, state: '', reason: '', requests: [] },
 ): InboxEventState {
-  const next = { ...previous };
+  const next = { ...previous, requests: [...previous.requests] };
   for (const event of events) {
     if (event.task !== taskId || event.seq <= next.cursor) continue;
     next.cursor = event.seq;
     const data = event.data ?? {};
     if (event.kind === 'permission.request' && typeof data.reqId === 'string') {
-      next.request = data.reqId || null;
-    } else if (event.kind === 'permission.decision' && data.reqId === next.request) {
-      next.request = null;
+      if (data.reqId && !next.requests.includes(data.reqId)) next.requests.push(data.reqId);
+    } else if (event.kind === 'permission.decision') {
+      next.requests = next.requests.filter((request) => request !== data.reqId);
     } else if (event.kind === 'task.state_changed') {
       next.state = typeof data.nextState === 'string' ? data.nextState : '';
       next.reason = typeof data.reason === 'string' ? data.reason : '';
-      if (!taskState(next.state).needsYou) next.request = null;
+      if (!taskState(next.state).needsYou) next.requests = [];
     }
   }
   return next;
@@ -53,7 +54,7 @@ export function inboxKind(task: Pick<Task, 'state'>, detail?: InboxEventState): 
   if (!meta.needsYou) return null;
   if (detail && taskState(detail.state).needsYou) {
     if (detail.reason === '验收失败') return 'verifyFailed';
-    if (detail.reason === '等待批准' && detail.request) return 'approval';
+    if (detail.reason === '等待批准' && detail.requests.length > 0) return 'approval';
   }
   return 'attention';
 }

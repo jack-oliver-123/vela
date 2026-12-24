@@ -43,7 +43,28 @@ describe('task inbox', () => {
     expect(inboxDestination.approval).toBe('conversation');
     expect(inboxKind(task)).toBe('attention');
     const resolved = applyInboxEvents('task', [e(3, 'permission.decision', { reqId: 'req' })], approval);
-    expect(resolved).toMatchObject({ cursor: 3, request: null });
+    expect(resolved).toMatchObject({ cursor: 3, requests: [] });
+    expect(inboxKind(task, resolved)).toBe('attention');
+  });
+
+  it('keeps the approval badge until every pending request is decided (issue #156)', () => {
+    const task = t('task', 'NEEDS_YOU');
+    const queued = applyInboxEvents('task', [
+      e(1, 'permission.request', { reqId: 'first' }),
+      e(2, 'permission.request', { reqId: 'second' }),
+      e(3, 'permission.request', { reqId: 'first' }),
+      state(4, 'NEEDS_YOU', '等待批准'),
+    ]);
+    expect(queued.requests).toEqual(['first', 'second']);
+    const afterSecond = applyInboxEvents('task', [
+      e(5, 'permission.decision', { reqId: 'second' }),
+    ], queued);
+    expect(afterSecond.requests).toEqual(['first']);
+    expect(inboxKind(task, afterSecond)).toBe('approval');
+    const resolved = applyInboxEvents('task', [
+      e(6, 'permission.decision', { reqId: 'first' }),
+    ], afterSecond);
+    expect(resolved.requests).toEqual([]);
     expect(inboxKind(task, resolved)).toBe('attention');
   });
 
@@ -69,7 +90,7 @@ describe('task inbox', () => {
       e(3, 'permission.decision', { reqId: 'unrelated' }),
       e(4, 'task.state_changed', { nextState: 'READY_FOR_REVIEW' }, 'other'),
     ], previous);
-    expect(next).toEqual({ cursor: 3, request: 'req', state: 'NEEDS_YOU', reason: '等待批准' });
+    expect(next).toEqual({ cursor: 3, requests: ['req'], state: 'NEEDS_YOU', reason: '等待批准' });
     expect(inboxKind({ state: 'WORKING' }, next)).toBeNull();
   });
 });

@@ -41,7 +41,7 @@ export function emptyTranscript(): TranscriptState {
     cursor: 0,
     diffSeq: -1,
     diffUrgentSeq: -1,
-    approval: null,
+    approvals: [],
     rows: [],
     pendingInterruptReason: null,
     pendingManualCompactTurn: null,
@@ -127,6 +127,7 @@ export function applyEvents(
     ...state,
     task,
     rows: [...state.rows],
+    approvals: [...state.approvals],
     memoryWarnings: [...state.memoryWarnings],
   };
   for (const event of events) {
@@ -156,7 +157,9 @@ export function applyEvents(
       const detail = data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
         ? (data.detail as Record<string, unknown>)
         : null;
-      next.approval = {
+      // 同任务可多条 pending（core pending_requests 返回 Vec）：按 reqId
+      // 入队逐条可见，重复 reqId 原地更新不重复入队、顺序稳定（issue #156）。
+      const approval = {
         task,
         request: str(data, 'reqId'),
         ...(turnId.trim() && { turnId }),
@@ -175,12 +178,17 @@ export function applyEvents(
           },
         }),
       };
-    } else if (
-      event.kind === 'permission.decision' &&
-      next.approval &&
-      str(data, 'reqId') === next.approval.request
-    ) {
-      next.approval = null;
+      const existing = approval.request
+        ? next.approvals.findIndex((item) => item.request === approval.request)
+        : -1;
+      if (existing >= 0) next.approvals[existing] = approval;
+      else next.approvals.push(approval);
+    } else if (event.kind === 'permission.decision') {
+      // decision 只清对应 reqId，其余待审批保留（issue #156）。
+      const index = next.approvals.findIndex(
+        (item) => item.request === str(data, 'reqId'),
+      );
+      if (index >= 0) next.approvals.splice(index, 1);
     }
 
     const instruction = str(data, 'queueId') || str(data, 'steerId');

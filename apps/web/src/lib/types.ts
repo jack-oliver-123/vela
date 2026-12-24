@@ -214,7 +214,8 @@ export interface TranscriptState {
   diffSeq: number;
   /** Settlement events (state change / checkpoint / commit) refresh the diff immediately; tool results only advance diffSeq and are coalesced (issue #146). */
   diffUrgentSeq: number;
-  approval: Approval | null;
+  /** 待审批队列（到达顺序）；同任务可多条 pending，逐条渲染/清除（issue #156）。 */
+  approvals: Approval[];
   rows: TranscriptRow[];
   pendingInterruptReason: string | null;
   pendingManualCompactTurn: string | null;

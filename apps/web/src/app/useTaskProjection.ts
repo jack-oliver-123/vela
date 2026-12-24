@@ -105,9 +105,10 @@ export function useTaskProjection({
   // 审批内容预览只驻内存：卡片出现后单独取，取不到（旧 WSL 核心等）
   // 就只显示事件里的哈希/大小元数据（issue #95）。
   const [approvalPreview, setApprovalPreview] = useState<{ request: string; preview: string } | null>(null);
-  const pendingApprovalRequest = transcript.approval?.request;
+  // 多条待审批时预览只属于 core 当前 pending 的那条，按 request 绑定到对应卡（issue #156）。
+  const pendingApprovalRequests = transcript.approvals.map((approval) => approval.request).join('\n');
   useEffect(() => {
-    if (!selectedTaskId || !pendingApprovalRequest) {
+    if (!selectedTaskId || !pendingApprovalRequests) {
       setApprovalPreview(null);
       return;
     }
@@ -116,7 +117,8 @@ export function useTaskProjection({
       .then((pending) => {
         if (cancelled) return;
         setApprovalPreview(
-          pending?.request === pendingApprovalRequest && pending.detail?.preview !== undefined
+          pending && pendingApprovalRequests.split('\n').includes(pending.request) &&
+            pending.detail?.preview !== undefined
             ? { request: pending.request, preview: pending.detail.preview }
             : null,
         );
@@ -127,7 +129,7 @@ export function useTaskProjection({
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, pendingApprovalRequest, refreshTick]);
+  }, [selectedTaskId, pendingApprovalRequests, refreshTick]);
 
   function currentState() {
     const snapshot = transcriptRef.current;
@@ -137,8 +139,10 @@ export function useTaskProjection({
   }
 
   function hasApproval(turn: string, request: string) {
-    const card = currentState()?.approval;
-    return !!card && card.task === selectedTaskId && card.turnId === turn && card.request === request && !!card.callId;
+    return (currentState()?.approvals ?? []).some(
+      (card) => card.task === selectedTaskId && card.turnId === turn &&
+        card.request === request && !!card.callId,
+    );
   }
 
   function memoryTask(turnId: string) {

@@ -68,17 +68,18 @@ describe('applyEvents', () => {
         allowSessionOption: true,
       }),
     ]);
-    expect(pending.approval).toMatchObject({
+    expect(pending.approvals).toHaveLength(1);
+    expect(pending.approvals[0]).toMatchObject({
       request: 'req-1',
       rule: 'write_file',
       session: true,
     });
-    expect(pending.approval).not.toHaveProperty('turnId');
-    expect(pending.approval).not.toHaveProperty('callId');
+    expect(pending.approvals[0]).not.toHaveProperty('turnId');
+    expect(pending.approvals[0]).not.toHaveProperty('callId');
     const decided = applyEvents(pending, 't1', [
       event(2, 'permission.decision', { reqId: 'req-1', decision: 'allow_once' }),
     ]);
-    expect(decided.approval).toBeNull();
+    expect(decided.approvals).toEqual([]);
   });
 
   it('takes nonblank identifiers only from the current approval request', () => {
@@ -87,13 +88,15 @@ describe('applyEvents', () => {
       event(1, 'permission.request', { reqId: 'kernel-call', ...ids }),
       event(2, 'permission.decision', { reqId: 'other', turnId: 'other', callId: 'other' }),
     ]);
-    expect(pending.approval).toMatchObject(ids);
+    expect(pending.approvals[0]).toMatchObject(ids);
     const next = applyEvents(pending, 't1', [
       event(3, 'permission.request', { reqId: 'legacy', turnId: ' \n', callId: 5 }),
       event(4, 'message.delta', { ...ids, role: 'user', chunk: '允许这一次' }),
     ]);
-    expect(next.approval).not.toHaveProperty('turnId');
-    expect(next.approval).not.toHaveProperty('callId');
+    // 先到的卡不被后到的覆盖，两条都在队列里（issue #156）。
+    expect(next.approvals.map((approval) => approval.request)).toEqual(['kernel-call', 'legacy']);
+    expect(next.approvals[1]).not.toHaveProperty('turnId');
+    expect(next.approvals[1]).not.toHaveProperty('callId');
   });
 
   it('replays only the interrupt explanation and never tool output or the decision as a message', () => {
@@ -108,7 +111,7 @@ describe('applyEvents', () => {
       event(7, 'kernel.interrupt', { kind: 'model_error', reason }),
       event(8, 'message.delta', { role: 'system', chunk: reason }),
     ]);
-    expect(state.approval).toBeNull();
+    expect(state.approvals).toEqual([]);
     expect(state.rows).toEqual([
       { kind: 'tool', call: 'ok', label: 'vela_task', status: 'completed · 0ms' },
       { kind: 'tool', call: 'no', label: 'vela_create', status: 'failed · 0ms' },
@@ -473,8 +476,8 @@ it('keeps approval content metadata from the request event', () => {
       detail: { kind: 'write_file', bytes: 8, sha256: 'abc', sensitive: true, previewTruncated: false },
     }),
   ]);
-  expect(state.approval?.session).toBe(false);
-  expect(state.approval?.detail).toEqual({
+  expect(state.approvals[0]?.session).toBe(false);
+  expect(state.approvals[0]?.detail).toEqual({
     kind: 'write_file', bytes: 8, sha256: 'abc', sensitive: true, previewTruncated: false,
   });
 });
@@ -491,19 +494,53 @@ describe('task and approval isolation', () => {
       event(82, 'permission.request', { reqId: 'late' }),
     ]);
     expect(next.cursor).toBe(1);
-    expect(next.approval).toBeNull();
+    expect(next.approvals).toEqual([]);
     expect(next.rows).toEqual([{ kind: 'agent', text: '新回复' }]);
     expect(applyEvents(pending, 't2', []).cursor).toBe(0);
+  });
+
+  it('queues multiple pending approvals and clears only the decided one (issue #156)', () => {
+    const queued = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'permission.request', { reqId: 'first', target: 'a.txt' }),
+      event(2, 'permission.request', { reqId: 'second', target: 'b.txt' }),
+      event(3, 'permission.request', { reqId: 'third', target: 'c.txt' }),
+    ]);
+    expect(queued.approvals.map((approval) => approval.request)).toEqual([
+      'first', 'second', 'third',
+    ]);
+    // 先决定后到者，先到者仍可见可处理。
+    const afterSecond = applyEvents(queued, 't1', [
+      event(4, 'permission.decision', { reqId: 'second', decision: 'allow_once' }),
+    ]);
+    expect(afterSecond.approvals.map((approval) => approval.request)).toEqual(['first', 'third']);
+    const afterFirst = applyEvents(afterSecond, 't1', [
+      event(5, 'permission.decision', { reqId: 'first', decision: 'deny' }),
+    ]);
+    expect(afterFirst.approvals.map((approval) => approval.request)).toEqual(['third']);
+    // 未知 reqId 的 decision 不清任何一条。
+    expect(applyEvents(afterFirst, 't1', [
+      event(6, 'permission.decision', { reqId: 'unknown', decision: 'deny' }),
+    ]).approvals.map((approval) => approval.request)).toEqual(['third']);
+  });
+
+  it('does not duplicate a repeated reqId and keeps queue order stable (issue #156)', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'permission.request', { reqId: 'first', target: 'a.txt' }),
+      event(2, 'permission.request', { reqId: 'second', target: 'b.txt' }),
+      event(3, 'permission.request', { reqId: 'first', target: 'a2.txt' }),
+    ]);
+    expect(state.approvals.map((approval) => approval.request)).toEqual(['first', 'second']);
+    expect(state.approvals[0].target).toBe('a2.txt');
   });
 
   it('dismisses only the matching request on denial', () => {
     const stale = applyEvents(pending, 't1', [
       event(82, 'permission.decision', { reqId: 'old', decision: 'deny' }),
     ]);
-    expect(stale.approval?.request).toBe('r1');
+    expect(stale.approvals[0]?.request).toBe('r1');
     expect(applyEvents(stale, 't1', [
       event(83, 'permission.decision', { reqId: 'r1', decision: 'deny' }),
-    ]).approval).toBeNull();
+    ]).approvals).toEqual([]);
   });
 });
 
