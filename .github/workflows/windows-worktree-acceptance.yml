@@ -13,15 +13,19 @@ concurrency:
 
 jobs:
   isolated-backend:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-23
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2026-12-23
       - name: Fetch locked Windows build dependencies
-        run: cargo +nightly fetch --locked --target x86_64-pc-windows-msvc
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Verify five real Windows worktrees without a desktop
         shell: pwsh
         run: |
@@ -31,7 +35,7 @@ jobs:
             Tee-Object -FilePath $log
       - name: Preserve backend acceptance evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-worktree-acceptance-log
           path: ${{ runner.temp }}/vela-worktree-acceptance.log

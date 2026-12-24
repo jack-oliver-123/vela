@@ -62,3 +62,17 @@ WSL bridge 的请求 SHALL 携带请求编号、回复 SHALL 按编号匹配等�
 
 - **WHEN** 两个调用并发发出且后发调用先完成
 - **THEN** 每个等待方按请求编号收到自己的回复，先发调用不阻塞后发调用的发送与返回
+
+### Requirement: 连接 WSL 的 doctor/install 有界超时
+
+连接 WSL 的前置步骤（核心安装 install 与核心自检 doctor）SHALL 有硬性期限：doctor 60 秒、install 120 秒（容忍 WSL 首次冷启动，install 另含经 drvfs 拷贝核心二进制的时间）。超过期限仍未结束时，系统 MUST 终止该子进程并返回明确的超时错误（指出发行版、步骤与期限），MUST NOT 无界等待；错误返回后设置页 busy 状态 MUST 恢复、按钮重新可用，不得要求重启应用。doctor/install 的捕获输出 SHALL 有界，超限终止并报错。握手自身的 8 秒预算不替代本期限。
+
+#### Scenario: 发行版卡住时 doctor 超时恢复
+
+- **WHEN** 用户连接一个无响应的 WSL 发行版，doctor 超过 60 秒未返回
+- **THEN** 子进程被终止，界面收到指出发行版与超时的错误，设置页按钮恢复可用，可重试或改选其他发行版
+
+#### Scenario: 冷启动在期限内完成
+
+- **WHEN** WSL 首次冷启动使 doctor/install 耗时数十秒但未超过各自期限
+- **THEN** 安装与检查正常完成并继续连接，不被提前判死

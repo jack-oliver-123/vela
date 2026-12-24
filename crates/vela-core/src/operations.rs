@@ -179,6 +179,7 @@ macro_rules! operation_catalog {
                 terminal("WSL 不支持 Windows ConPTY", windows, "当前平台不支持 Windows 终端") {
                     [vela_terminal_open] terminal_open(task: &str => String; borrow, rows: u16 => u16, cols: u16 => u16) -> u32;
                     [vela_terminal_write] terminal_write(task: &str => String; borrow, data: &[u8] => String; as_bytes) -> ();
+                    [vela_terminal_resize] terminal_resize(task: &str => String; borrow, rows: u16 => u16, cols: u16 => u16) -> ();
                     [vela_terminal_snapshot] terminal_snapshot(task: &str => String; borrow) -> String;
                     [vela_terminal_frame] terminal_frame(task: &str => String; borrow) -> Option<$crate::TerminalFrame>;
                     [vela_terminal_close] terminal_close(task: &str => String; borrow, reason: &str => String; borrow) -> bool;

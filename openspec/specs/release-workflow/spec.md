@@ -54,11 +54,11 @@
 
 ### Requirement: 权限边界由 CI 检查守护
 
-仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`、同 ref 串行的顶层 concurrency、preflight 的 tag ref 与 release notes 前置校验、标签 commit 在 main 上且打包前复用 CI 全量门禁（ci-gates）、publish 幂等补传且不用 `--clobber`；任一条件被破坏时 CI MUST 失败。
+仓库 SHALL 提供 `xtask check-release-workflow` 检查并在 CI 中运行，校验顶层只读、写权限仅在 `publish` job、非 publish job 无 token、所有 checkout 关闭凭据持久化、ci.yml 所有 checkout 关闭凭据持久化且其中每条 `npm install`/`npm ci` 命令带 `--ignore-scripts`、打包烟雾统一走空 profile 断言且不按标签分支、不裸跑 doctor、带后缀标签一律 `--prerelease` 且不按 `preview` 子串判定、linux-core job 实际执行 `vela-wsl --version`、同 ref 串行的顶层 concurrency、preflight 的 tag ref 与 release notes 前置校验、标签 commit 在 main 上且打包前复用 CI 全量门禁（ci-gates）、publish 幂等补传且不用 `--clobber`；任一条件被破坏时 CI MUST 失败。
 
 #### Scenario: 回归被 CI 拦下
 
-- **WHEN** 有人把顶层权限改回 `contents: write`、去掉某处 `persist-credentials: false`，或把烟雾改回按标签分支/裸跑 doctor，或把 prerelease 判定改回只认小写 `preview` 子串
+- **WHEN** 有人把顶层权限改回 `contents: write`、去掉 release.yml 或 ci.yml 某处 `persist-credentials: false`、去掉 ci.yml 某条 npm 命令的 `--ignore-scripts`，或把烟雾改回按标签分支/裸跑 doctor，或把 prerelease 判定改回只认小写 `preview` 子串
 - **THEN** CI 的 release workflow permissions 检查失败
 
 ### Requirement: 三处版本号一致
@@ -176,3 +176,36 @@ CI 与 Release 工作流的 `preflight` job SHALL 运行 xtask 单元测试（`c
 
 - **WHEN** 标签在 main 上，但该 commit 的 docs-links、ade-headless 或前端测试失败
 - **THEN** ci-gates 失败，linux-core/windows-portable/publish 均不运行，不发布未过门禁的代码
+
+### Requirement: CI checkout 不持久化凭据且 npm 安装禁脚本钉版
+
+CI 工作流（`.github/workflows/ci.yml`）同样运行依赖与构建代码，其每个 `actions/checkout` 步骤 SHALL 设置 `persist-credentials: false`，使 token 不落入 `.git/config` 被后续构建脚本读取；其中每条 `npm install` 与 `npm ci` 命令 SHALL 带 `--ignore-scripts`，MUST NOT 运行包的生命周期脚本。浏览器 MCP 烟雾的 `@playwright/mcp` SHALL 以仓库内 `tools/browser-mcp/package.json`（精确版本）与 `tools/browser-mcp/package-lock.json` 钉版并以 `npm ci` 安装，MUST NOT 裸 `npm install @playwright/mcp@<版本>` 让传递依赖随上游浮动。`xtask check-release-workflow` SHALL 守护 ci.yml 的 checkout 凭据与 npm 禁脚本两项，任一被破坏时 CI MUST 失败。
+
+#### Scenario: CI 构建脚本读不到持久化凭据
+
+- **WHEN** CI job 中被投毒的依赖或构建脚本读取 `.git/config`
+- **THEN** 其中不存在持久化的 GitHub token
+
+#### Scenario: 浏览器 MCP 传递依赖钉版
+
+- **WHEN** 手动触发 CI 的浏览器 MCP 烟雾步安装 `@playwright/mcp`
+- **THEN** `npm ci --ignore-scripts` 按 `tools/browser-mcp/package-lock.json` 安装钉版的直接与传递依赖，不运行生命周期脚本，版本不随上游浮动
+
+#### Scenario: 回归被 CI 拦下
+
+- **WHEN** 有人去掉 ci.yml 某处 checkout 的 `persist-credentials: false`，或去掉某条 npm 命令的 `--ignore-scripts`
+- **THEN** CI 的 release workflow permissions 检查失败
+
+### Requirement: 工具链与 Action 钉版且有巡检
+
+CI 与 Release 工作流中的每个第三方 Action SHALL 钉到完整提交 SHA（本地 `./` 工作流引用除外），Rust 工具链 SHALL 钉到精确版本（stable 用 `x.y.z`、nightly 用 `nightly-YYYY-MM-DD`，并经 `RUSTUP_TOOLCHAIN` 传递给嵌套的 cargo 调用，MUST NOT 用裸 `cargo +nightly`/`+stable` 覆盖钉版），Node 与 pnpm SHALL 钉到精确 `x.y.z`（Node 经 `.nvmrc`、pnpm 与 `apps/web/package.json` 的 `packageManager` 一致），runner SHALL NOT 使用 `*-latest` 浮动标签，clippy SHALL 带 `--locked` 与出货依赖集一致。仓库 SHALL 提供 `.github/dependabot.yml` 巡检 `github-actions`、`cargo` 与 `npm`，使钉版以可审查的升级 PR 形式更新而非静默漂移；`xtask check-workflow-pins` SHALL 在 CI 中守护以上钉版，任一浮动引用回归时 CI MUST 失败。
+
+#### Scenario: nightly 变更不无故变红
+
+- **WHEN** 上游发布新的 nightly 或 Action 新版本，而仓库代码未变
+- **THEN** CI 与 Release 仍使用钉版的工具链与 Action，结果不随上游浮动变化；升级只经 Dependabot PR 审查后合入
+
+#### Scenario: 浮动引用回归被拦下
+
+- **WHEN** 有人把 Action 改回 `@v4`、工具链改回 `nightly`、runner 改回 `windows-latest`，或去掉 clippy 的 `--locked`
+- **THEN** CI 的 `check-workflow-pins` 检查失败并指出浮动引用所在文件与行

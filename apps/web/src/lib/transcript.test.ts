@@ -15,6 +15,24 @@ function event(seq: number, kind: string, data: Record<string, unknown> = {}): E
 }
 
 describe('applyEvents', () => {
+  it('only settlement events advance the urgent diff sequence (issue #146)', () => {
+    const afterTool = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.result', { callId: 'c1', status: 'completed', durationMs: 1 }),
+      event(2, 'verify.result', { runId: 'r', stepIndex: 0, status: 'passed' }),
+    ]);
+    expect(afterTool.diffSeq).toBe(2);
+    expect(afterTool.diffUrgentSeq).toBe(-1);
+    const settled = applyEvents(afterTool, 't1', [
+      event(3, 'task.state_changed', { nextState: 'NEEDS_YOU' }),
+    ]);
+    expect(settled.diffSeq).toBe(3);
+    expect(settled.diffUrgentSeq).toBe(3);
+    const committed = applyEvents(settled, 't1', [
+      event(4, 'git.committed', { branch: 'vela/task-t1', commit: 'abcdef012345' }),
+    ]);
+    expect(committed.diffUrgentSeq).toBe(4);
+  });
+
   it('merges agent deltas and keeps user messages separate', () => {
     const state = applyEvents(emptyTranscript(), 't1', [
       event(1, 'message.delta', { role: 'user', chunk: '你好' }),
@@ -127,6 +145,34 @@ describe('applyEvents', () => {
       files: ['report.txt'],
     });
     expect(state.rows).toHaveLength(2);
+  });
+
+  it('never settles a tool row on an empty call id', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.call', { summaryLabel: '无编号一' }),
+      event(2, 'tool.call', { callId: '', summaryLabel: '无编号二' }),
+      event(3, 'tool.result', { status: 'completed', durationMs: 5 }),
+      event(4, 'tool.result', { callId: '', status: 'failed', durationMs: 6 }),
+    ]);
+    expect(state.rows).toEqual([
+      { kind: 'tool', call: '', label: '无编号一', status: '运行中' },
+      { kind: 'tool', call: '', label: '无编号二', status: '运行中' },
+    ]);
+  });
+
+  it('settles reused call ids in arrival order without overwriting finished rows', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.call', { callId: 'dup', summaryLabel: '先' }),
+      event(2, 'tool.call', { callId: 'dup', summaryLabel: '后' }),
+      event(3, 'tool.result', { callId: 'dup', status: 'completed', durationMs: 1 }),
+      event(4, 'tool.result', { callId: 'dup', status: 'failed', durationMs: 2 }),
+      // A third result for the same id has no running row left.
+      event(5, 'tool.result', { callId: 'dup', status: 'completed', durationMs: 3 }),
+    ]);
+    expect(state.rows).toEqual([
+      { kind: 'tool', call: 'dup', label: '先', status: 'completed · 1ms' },
+      { kind: 'tool', call: 'dup', label: '后', status: 'failed · 2ms' },
+    ]);
   });
 
   it('settles a queued prompt only once through real handoff and queued user receipt', () => {

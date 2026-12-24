@@ -40,6 +40,7 @@ export function emptyTranscript(): TranscriptState {
     task: null,
     cursor: 0,
     diffSeq: -1,
+    diffUrgentSeq: -1,
     approval: null,
     rows: [],
     pendingInterruptReason: null,
@@ -141,6 +142,12 @@ export function applyEvents(
       )
     ) {
       next.diffSeq = event.seq;
+      // Settlement refreshes immediately; tool/verify results are
+      // coalesced by the review view so a tool chain does not re-pull
+      // the full diff after every result (issue #146).
+      if (['task.state_changed', 'checkpoint.created', 'git.committed'].includes(event.kind)) {
+        next.diffUrgentSeq = event.seq;
+      }
     }
 
     if (event.kind === 'permission.request') {
@@ -289,9 +296,15 @@ export function applyEvents(
         break;
       case 'tool.result': {
         const call = str(data, 'callId');
-        for (let index = next.rows.length - 1; index >= 0; index -= 1) {
+        // Issue #147: an empty key must never match (historical
+        // id-less ACP calls all share it), and only a still-running
+        // row may settle -- the earliest one, so sequential reuse of
+        // an id settles in arrival order instead of overwriting an
+        // already-finished row.
+        if (!call) break;
+        for (let index = 0; index < next.rows.length; index += 1) {
           const row = next.rows[index];
-          if (row.kind === 'tool' && row.call === call) {
+          if (row.kind === 'tool' && row.call === call && row.status === '运行中') {
             replaceRow(next.rows, index, {
               ...row,
               status: `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`,

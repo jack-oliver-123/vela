@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api } from '../lib/api';
-import { RevisionPollWatch } from '../lib/connectionWatch';
+import { RevisionPoller, RevisionPollWatch } from '../lib/connectionWatch';
 import { retainedTaskSelection, type SnapshotStatus } from '../lib/taskNavigation';
 import { sessionDraftScope } from '../lib/sessionHandoff';
 import type { Snapshot } from '../lib/types';
@@ -85,16 +85,19 @@ export function useSnapshot() {
       });
     let lastRevision: number | null = null;
     const watch = new RevisionPollWatch();
-    const timer = window.setInterval(async () => {
-      try {
-        const revision = await api.revision();
+    // 单飞轮询（issue #149）：上一次 revision 未返回时跳过本轮，
+    // WSL 慢操作/读超时期间不在后端堆积请求、挤占用户命令。
+    const poller = new RevisionPoller(
+      api.revision,
+      (revision) => {
         if (cancelled) return;
         const recovering = watch.recordSuccess();
         if (recovering || lastRevision !== revision) {
           lastRevision = revision;
           refreshAll();
         }
-      } catch (cause) {
+      },
+      (cause) => {
         // 连续失败判定断连后置 unavailable 并提示，不再静默吞掉；
         // 单次抖动不打扰，恢复时由 recordSuccess 触发刷新确认。
         if (cancelled) return;
@@ -103,7 +106,10 @@ export function useSnapshot() {
           setInboxStatus('unavailable');
           setSyncError(message);
         }
-      }
+      },
+    );
+    const timer = window.setInterval(() => {
+      void poller.tick();
     }, 1200);
     return () => {
       cancelled = true;
