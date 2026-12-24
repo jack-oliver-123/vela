@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -189,32 +189,101 @@ fn setup_window(app: &tauri::App) -> Result<()> {
     Ok(())
 }
 
+/// 本地 endpoint 的 revision 是进程内原子读，250ms 轮询没有通道成本，
+/// 保持原有的实时变更通知节奏。
+const WATCHER_LOCAL_INTERVAL: Duration = Duration::from_millis(250);
+/// WSL endpoint 的每次 revision 都是一次 bridge 往返，与用户操作共用
+/// 同一连接（issue #157）：降频到远低于前端 1.2s 单飞轮询的量级，
+/// 前端轮询负责实时刷新与断连判定，watcher 只作低频兜底与恢复通知，
+/// 不再每秒 4 次与 stop/decide 等用户操作抢通道。
+const WATCHER_WSL_INTERVAL: Duration = Duration::from_secs(5);
+
+fn watcher_interval(is_wsl: bool) -> Duration {
+    if is_wsl {
+        WATCHER_WSL_INTERVAL
+    } else {
+        WATCHER_LOCAL_INTERVAL
+    }
+}
+
+/// watcher 的纯状态机：按当前 endpoint 类型决定是否到期轮询，
+/// 环境代次变化（本地↔WSL 切换）时重置，避免拿旧环境的 revision
+/// 与新环境比较、或把旧环境的失败状态带进新环境。
+#[derive(Default)]
+struct WatcherTracker {
+    generation: Option<u64>,
+    last: Option<u64>,
+    failing: bool,
+    last_poll: Option<Instant>,
+}
+
+impl WatcherTracker {
+    /// 当前代次是否到期轮询。代次变化视为新环境：清空上次 revision、
+    /// 失败状态与轮询时刻，立即到期，让新环境尽快发出一次变更通知。
+    fn due(&mut self, generation: u64, is_wsl: bool, now: Instant) -> bool {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.last = None;
+            self.failing = false;
+            self.last_poll = None;
+        }
+        match self.last_poll {
+            None => true,
+            Some(last_poll) => now.saturating_duration_since(last_poll) >= watcher_interval(is_wsl),
+        }
+    }
+
+    /// 记录一次成功读取，返回是否应发出变更通知：首次读到、revision
+    /// 变化、或断连恢复后（即使 revision 未变也要刷新确认，issue #94）。
+    fn record_success(&mut self, revision: u64, now: Instant) -> bool {
+        let emit = self.failing || self.last != Some(revision);
+        if self.failing {
+            eprintln!("vela watcher: revision 读取已恢复");
+        }
+        self.last = Some(revision);
+        self.failing = false;
+        self.last_poll = Some(now);
+        emit
+    }
+
+    /// 记录一次失败，返回是否应记录日志：只在进入失败状态时记一次，
+    /// 不静默吞掉也不刷屏（issue #94）；界面侧轮询负责断连提示。
+    fn record_failure(&mut self, now: Instant) -> bool {
+        let log = !self.failing;
+        self.failing = true;
+        self.last_poll = Some(now);
+        log
+    }
+}
+
 fn setup_watcher(handle: AppHandle) {
     std::thread::spawn(move || {
-        let mut last: Option<u64> = None;
-        let mut failing = false;
+        let mut tracker = WatcherTracker::default();
         loop {
-            std::thread::sleep(Duration::from_millis(250));
-            match handle.state::<AppState>().endpoint().revision() {
+            // 以本地间隔为节拍醒来检查当前环境；WSL 下绝大多数节拍
+            // 只做本地判断、不发 bridge 请求，切换回本地后也能在
+            // 一个节拍内恢复 250ms 轮询。
+            std::thread::sleep(WATCHER_LOCAL_INTERVAL);
+            let (_, endpoint, generation) = handle.state::<AppState>().environment.capture();
+            if !tracker.due(generation, endpoint.is_wsl(), Instant::now()) {
+                continue;
+            }
+            let result = endpoint.revision();
+            // 读取期间发生环境切换时，结果属于旧环境：不更新状态、
+            // 不发通知，下一节拍按新代次重置并立即轮询新环境。
+            if handle.state::<AppState>().environment.capture().2 != generation {
+                continue;
+            }
+            match result {
                 Ok(revision) => {
-                    // 断连恢复后即使 revision 未变也发一次变更，
-                    // 让界面刷新确认数据，而不是继续显示旧快照。
-                    if failing || last != Some(revision) {
-                        if failing {
-                            eprintln!("vela watcher: revision 读取已恢复");
-                        }
-                        last = Some(revision);
+                    if tracker.record_success(revision, Instant::now()) {
                         let _ = handle.emit("vela://changed", revision);
                     }
-                    failing = false;
                 }
                 Err(error) => {
-                    // 只在进入失败状态时记录一次，不静默吞掉也不刷屏；
-                    // 界面侧的 revision 轮询会据此判定断连并提示用户。
-                    if !failing {
+                    if tracker.record_failure(Instant::now()) {
                         eprintln!("vela watcher: revision 读取失败：{error:#}");
                     }
-                    failing = true;
                 }
             }
         }
@@ -347,6 +416,82 @@ fn main() {
             Some(home_for_error.as_path()),
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::{watcher_interval, WatcherTracker, WATCHER_LOCAL_INTERVAL, WATCHER_WSL_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wsl_watcher_interval_is_far_below_the_frontend_poll_rate() {
+        // 本地保持 250ms；WSL 每次轮询都是 bridge 往返，间隔必须
+        // 不小于前端 1.2s 单飞轮询，不能再每秒 4 次抢通道（#157）。
+        assert_eq!(watcher_interval(false), Duration::from_millis(250));
+        assert_eq!(watcher_interval(false), WATCHER_LOCAL_INTERVAL);
+        assert_eq!(watcher_interval(true), WATCHER_WSL_INTERVAL);
+        assert!(watcher_interval(true) >= Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn due_gates_polls_by_the_current_endpoint_interval() {
+        let start = Instant::now();
+        let mut tracker = WatcherTracker::default();
+        // 首次立即到期；记录后本地 250ms 内不到期、到期后才轮询。
+        assert!(tracker.due(0, false, start));
+        assert!(tracker.record_failure(start));
+        assert!(!tracker.due(0, false, start + Duration::from_millis(249)));
+        assert!(tracker.due(0, false, start + Duration::from_millis(250)));
+
+        // WSL 下同一时刻序列被 5s 间隔挡住，不发 bridge 请求。
+        let mut tracker = WatcherTracker::default();
+        assert!(tracker.due(1, true, start));
+        assert!(tracker.record_success(7, start));
+        assert!(!tracker.due(1, true, start + Duration::from_millis(250)));
+        assert!(!tracker.due(1, true, start + Duration::from_millis(1200)));
+        assert!(tracker.due(1, true, start + WATCHER_WSL_INTERVAL));
+    }
+
+    #[test]
+    fn generation_switch_resets_revision_failure_and_schedule() {
+        let start = Instant::now();
+        let mut tracker = WatcherTracker::default();
+        assert!(tracker.due(0, false, start));
+        assert!(tracker.record_success(7, start));
+        assert!(tracker.due(0, false, start + WATCHER_LOCAL_INTERVAL));
+        assert!(tracker.record_failure(start + WATCHER_LOCAL_INTERVAL));
+
+        // 切到 WSL（新代次）：立即到期一次，且旧 revision/失败状态
+        // 不带入新环境——同值 revision 也要发通知，失败重新记日志。
+        let switched = start + WATCHER_LOCAL_INTERVAL + Duration::from_millis(1);
+        assert!(tracker.due(1, true, switched));
+        assert!(tracker.record_success(7, switched));
+        assert!(tracker.due(1, true, switched + WATCHER_WSL_INTERVAL));
+        assert!(tracker.record_failure(switched + WATCHER_WSL_INTERVAL));
+
+        // 切回本地：同样立即到期，恢复 250ms 节奏。
+        let back = switched + WATCHER_WSL_INTERVAL + Duration::from_millis(1);
+        assert!(tracker.due(2, false, back));
+        assert!(tracker.record_success(7, back));
+        assert!(!tracker.due(2, false, back + Duration::from_millis(249)));
+        assert!(tracker.due(2, false, back + WATCHER_LOCAL_INTERVAL));
+    }
+
+    #[test]
+    fn success_emits_on_change_and_recovery_failure_logs_once() {
+        let start = Instant::now();
+        let mut tracker = WatcherTracker::default();
+        assert!(tracker.due(0, true, start));
+        assert!(tracker.record_success(1, start));
+        // revision 未变不重复通知。
+        assert!(!tracker.record_success(1, start + WATCHER_WSL_INTERVAL));
+        assert!(tracker.record_success(2, start + WATCHER_WSL_INTERVAL * 2));
+        // 失败只记一次日志；恢复后即使 revision 未变也发通知（#94）。
+        assert!(tracker.record_failure(start + WATCHER_WSL_INTERVAL * 3));
+        assert!(!tracker.record_failure(start + WATCHER_WSL_INTERVAL * 4));
+        assert!(tracker.record_success(2, start + WATCHER_WSL_INTERVAL * 5));
+        assert!(!tracker.record_success(2, start + WATCHER_WSL_INTERVAL * 6));
     }
 }
 

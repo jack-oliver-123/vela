@@ -109,7 +109,7 @@ Tauri 桌面 SHALL 提供单实例、托盘图标、关闭隐藏到托盘、托�
 
 ### Requirement: revision 轮询断连可见且恢复后清除旧错误
 
-桌面界面 SHALL 监测 revision 轮询结果：连续失败达到阈值时 SHALL 将状态置为不可用并提示连接中断、数据可能过期，MUST NOT 静默保持旧的可用状态与旧数据；单次失败的抖动 MUST NOT 打扰用户。轮询在失败后首次成功时 SHALL 立即刷新快照确认恢复，即使 revision 未变化。快照刷新成功后 SHALL 清除此前由刷新失败产生的错误提示，MUST NOT 误清其他来源的错误。实时变更监听注册失败 SHALL 提示并退回轮询更新，组件卸载时 MUST NOT 泄漏监听。revision 轮询 SHALL 单飞：同一时刻至多一个 revision 请求在途，上一次请求未返回时 SHALL 跳过本轮轮询，MUST NOT 在慢操作或读超时期间持续发出请求在后端堆积、挤占用户命令；请求成功或失败结算后，下一轮轮询 SHALL 恢复发出，断连判定只按实际发出的请求计数。
+桌面界面 SHALL 监测 revision 轮询结果：连续失败达到阈值时 SHALL 将状态置为不可用并提示连接中断、数据可能过期，MUST NOT 静默保持旧的可用状态与旧数据；单次失败的抖动 MUST NOT 打扰用户。轮询在失败后首次成功时 SHALL 立即刷新快照确认恢复，即使 revision 未变化。快照刷新成功后 SHALL 清除此前由刷新失败产生的错误提示，MUST NOT 误清其他来源的错误。实时变更监听注册失败 SHALL 提示并退回轮询更新，组件卸载时 MUST NOT 泄漏监听。revision 轮询 SHALL 单飞：同一时刻至多一个 revision 请求在途，上一次请求未返回时 SHALL 跳过本轮轮询，MUST NOT 在慢操作或读超时期间持续发出请求在后端堆积、挤占用户命令；请求成功或失败结算后，下一轮轮询 SHALL 恢复发出，断连判定只按实际发出的请求计数。桌面 watcher 的 revision 轮询 SHALL 按当前 endpoint 区分频率：本地 endpoint 为进程内读取，SHALL 保持 250ms 间隔发出变更通知；WSL endpoint 的每次轮询都是一次 bridge 往返，间隔 SHALL NOT 小于前端 revision 轮询间隔，MUST NOT 以高频与 stop/decide 等用户操作竞争同一连接，实时刷新与断连判定由前端单飞轮询负责，watcher 在 WSL 下只作低频兜底。watcher 读取失败 SHALL 只在进入失败状态时记录一次日志、恢复后 SHALL 发出一次变更通知；环境切换（本地与 WSL 之间）后 watcher SHALL 按新 endpoint 的频率轮询，MUST NOT 拿旧环境的 revision 或失败状态与新环境比较。WSL 核心侧的 revision 请求 SHALL 绕过普通操作的调度队列直接响应，MUST NOT 因长操作占满调度池而排队、被判繁忙或等到预算耗尽断开连接。
 
 #### Scenario: revision 持续失败
 
@@ -130,6 +130,16 @@ Tauri 桌面 SHALL 提供单实例、托盘图标、关闭隐藏到托盘、托�
 
 - **WHEN** 界面正显示操作失败等非刷新来源的错误，此时快照刷新成功
 - **THEN** 该错误提示保留，不被刷新成功清除
+
+#### Scenario: WSL 长操作期间 watcher 不抢通道
+
+- **WHEN** 当前环境为 WSL 且有长操作占满核心调度池，用户点击停止或审批决定
+- **THEN** watcher 的 revision 轮询间隔不小于前端轮询间隔，不以每秒多次的频率与用户操作竞争连接；revision 请求绕过普通调度队列直接响应，不排队也不被判繁忙
+
+#### Scenario: 本地与 WSL 切换后 watcher 跟随新环境
+
+- **WHEN** 用户在本地与 WSL 之间切换环境
+- **THEN** watcher 按新 endpoint 的频率轮询并发出变更通知，旧环境的 revision 与失败状态不影响新环境的通知与日志
 
 ### Requirement: 选中任务不在列表时不永久载入且错误可见
 
