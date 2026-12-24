@@ -119,7 +119,7 @@ export function useOperationChannel({ refreshAll, setError, setSyncError, select
 export function useTaskOperations(
   { selectedTask, tasks, draftScope, inboxStatus, setError }: Workspace,
   channel: OperationChannel,
-  { hasApproval, approvalPreview, transcript }: ReturnType<typeof useTaskProjection>,
+  { hasApproval, approvalPreview }: ReturnType<typeof useTaskProjection>,
   navigateSession: (id: string | null, knownRepo?: string) => void,
 ) {
   const { busy, lifecycleBusy, lockedApprovals, runApproval, composeKey, run } = channel;
@@ -197,7 +197,7 @@ export function useTaskOperations(
       onSend,
     },
     approval: {
-      approvalLocked: !!transcript.approval && lockedApprovals.has(transcript.approval.request),
+      lockedApprovals,
       approvalPreview, onApprovalText,
       onDecide: (request: string, choice: string) => runApproval(request, () => api.decide(request, choice)),
     },

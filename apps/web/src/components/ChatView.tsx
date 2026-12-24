@@ -51,8 +51,8 @@ interface ChatViewProps {
     onSend: (text: string, mode: 'prompt' | 'steer' | 'queue') => void;
   };
   approval: {
-    /** 当前审批 request 的决定已发出，审批卡锁定防重复决定（issue #90）。 */
-    approvalLocked: boolean;
+    /** 决定已发出的审批 request 集合，对应卡锁定防重复决定（issue #90/#156）。 */
+    lockedApprovals: ReadonlySet<string>;
     /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
     approvalPreview?: { request: string; preview: string } | null;
     onApprovalText: (turn: string, request: string, text: string) => void;
@@ -288,7 +288,7 @@ export function ChatView({
     onApplyHandoff,
     onSend,
   },
-  approval: { approvalLocked, approvalPreview, onApprovalText, onDecide },
+  approval: { lockedApprovals, approvalPreview, onApprovalText, onDecide },
   lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
   rows: { onSkillFeedback, onReadMemory, onResolveMemory },
 }: ChatViewProps) {
@@ -305,26 +305,32 @@ export function ChatView({
   );
   const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
 
-  const pending = transcript.approval;
-  const card =
-    task.engine === 'vela-builtin' &&
-    transcript.task === task.id &&
-    pending?.task === task.id &&
-    pending.turnId &&
-    pending.callId &&
-    pending.request
-      ? pending
-      : null;
-  const choice = card || approvalReply ? approvalTextChoice(text) : null;
+  // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
+  // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
+  const eligible =
+    task.engine === 'vela-builtin' && transcript.task === task.id
+      ? transcript.approvals.filter(
+          (pending) =>
+            pending.task === task.id && pending.turnId && pending.callId && pending.request,
+        )
+      : [];
+  const card = eligible.length === 1 ? eligible[0] : null;
+  const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
   const bound =
     card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
-  const approvalError = !bound
-    ? '审批已失效'
-    : choice === 'allow_session' && !card?.session
-      ? '此操作不允许会话授权'
-      : null;
+  const approvalError =
+    eligible.length > 1
+      ? '多个待审批，请在卡片上逐条处理'
+      : !bound
+        ? '审批已失效'
+        : choice === 'allow_session' && !card?.session
+          ? '此操作不允许会话授权'
+          : null;
 
-  const meta = taskCapabilities(task, transcript.task === task.id && !!transcript.approval);
+  const meta = taskCapabilities(
+    task,
+    transcript.task === task.id && transcript.approvals.length > 0,
+  );
   const running = meta.running;
   const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_prompts && !skillCommand;
@@ -477,20 +483,21 @@ export function ChatView({
             }
             return <RowView key={transcriptRowKey(row)} row={row} />;
           })}
-          {transcript.approval && (
+          {transcript.approvals.map((pending, index) => (
             <ApprovalCard
+              key={pending.request || `approval-${index}`}
               approval={
-                approvalPreview?.request === transcript.approval.request
+                approvalPreview?.request === pending.request
                   ? {
-                      ...transcript.approval,
-                      detail: { ...transcript.approval.detail, preview: approvalPreview.preview },
+                      ...pending,
+                      detail: { ...pending.detail, preview: approvalPreview.preview },
                     }
-                  : transcript.approval
+                  : pending
               }
-              disabled={busy || approvalLocked}
+              disabled={busy || lockedApprovals.has(pending.request)}
               onDecide={onDecide}
             />
-          )}
+          ))}
         </div>
       </div>
 

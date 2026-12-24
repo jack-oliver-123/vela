@@ -112,7 +112,7 @@ export default function App() {
               conversation={(
                 <div
                   className="flex min-h-0 min-w-0 flex-1 flex-col"
-                  data-quick-switch-approval={transcript.approval ? true : undefined}
+                  data-quick-switch-approval={transcript.approvals.length > 0 ? true : undefined}
                 >
                   {initialPromptFailure && (
                     <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
