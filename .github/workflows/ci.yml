@@ -179,10 +179,17 @@ jobs:
         shell: pwsh
         run: |
           $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-desktop-doctor'
-          $versionOut = & .\target\release\vela-desktop.exe --version
-          if ($LASTEXITCODE -ne 0 -or -not $versionOut.StartsWith('Vela ')) { throw "Unexpected --version output: $versionOut" }
-          .\target\release\vela-desktop.exe --doctor-json | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path .\target\release\vela-desktop.exe).Path
+          $verOut = Join-Path $env:RUNNER_TEMP 'vela-ver-out.txt'
+          $p1 = Start-Process -FilePath $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $verOut
+          $versionOut = (Get-Content -Raw -Encoding UTF8 $verOut).Trim()
+          if ($p1.ExitCode -ne 0 -or -not $versionOut.StartsWith('Vela ')) { throw "Unexpected --version output: $versionOut" }
+          $docOut = Join-Path $env:RUNNER_TEMP 'vela-doc-out.txt'
+          $docErr = Join-Path $env:RUNNER_TEMP 'vela-doc-err.txt'
+          $p2 = Start-Process -FilePath $exe -ArgumentList '--doctor-json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $docOut -RedirectStandardError $docErr
+          if ($p2.ExitCode -ne 0) { throw "doctor-json failed: $(Get-Content -Raw $docErr)" }
+          $report = Get-Content -Raw -Encoding UTF8 $docOut | ConvertFrom-Json
+          if (-not $report.home) { throw "doctor-json missing home" }
       - name: Test desktop, core and Job helper against release binaries
         shell: pwsh
         run: |
