@@ -19,13 +19,17 @@ concurrency:
 
 jobs:
   docs-links:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
       - name: Check relative Markdown links
         run: cargo run --locked -p xtask -- check-docs-links
       - name: Check release workflow permissions
@@ -34,6 +38,10 @@ jobs:
         run: cargo run --locked -p xtask -- check-versions
       - name: Check OpenSpec structure
         run: cargo run --locked -p xtask -- check-openspec
+      - name: Check workflow toolchain pins
+        run: cargo run --locked -p xtask -- check-workflow-pins
+      - name: Check IPC command contract
+        run: cargo run --locked -p xtask -- check-ipc-contract
       - name: Test xtask checks
         run: cargo test --locked -p xtask
       - name: Test Codex ACP bundle verifier
@@ -41,12 +49,16 @@ jobs:
 
   native-linux:
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
       - run: cargo test --locked -p vela-core
       - name: Prepare isolated Ubuntu filesystem for WSL2
         if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
@@ -65,7 +77,7 @@ jobs:
           '
           docker cp target/release/vela-wsl vela-smoke:/usr/local/bin/vela-wsl
           docker export --output=ubuntu.tar vela-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
         with:
           name: wsl-smoke
@@ -74,24 +86,28 @@ jobs:
 
   ade-headless:
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
-          version: 11
-      - uses: actions/setup-node@v4
+          version: 11.29.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Build the production frontend
         run: |
           pnpm --dir apps/web install --frozen-lockfile
           pnpm --dir apps/web build
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
       - name: Build the real Rust planner for browser acceptance
         run: cargo build --locked -p vela-core --example task_graph_headless
       - name: Exercise ADE flows in headless Chromium
@@ -107,24 +123,27 @@ jobs:
     uses: ./.github/workflows/windows-worktree-acceptance.yml
 
   native-windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-23
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Set up Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: nightly-2026-12-23
           components: rustfmt, clippy
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
-          version: 11
+          version: 11.29.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Install and build web UI
@@ -134,13 +153,13 @@ jobs:
           pnpm --dir apps/web test
           pnpm --dir apps/web build
       - name: Format
-        run: cargo +nightly fmt --all -- --check
+        run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo +nightly clippy --release --workspace --all-targets -- -D warnings
+        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: Build native release
-        run: cargo +nightly build --release --locked -p vela-desktop -p vela-native && cargo +nightly build --release --locked -p vela-core --bin vela-mcp && cargo +nightly build --release --locked -p vela-core --features test-fixture --bin vela-test-model
+        run: cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model
       - name: Check native preview diagnostics with an empty profile
-        run: cargo +nightly run --locked -p xtask -- smoke-native-preview target/release
+        run: cargo run --locked -p xtask -- smoke-native-preview target/release
       - name: Smoke test the Tauri desktop diagnostics
         shell: pwsh
         run: |
@@ -151,7 +170,7 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'
-          cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
+          cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
             Tee-Object -FilePath $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check-windows-smoke.py $log
@@ -183,13 +202,13 @@ jobs:
           VELA_APPROVAL_EVIDENCE: ${{ runner.temp }}/approval-desktop-evidence
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'approval-desktop.log'
-          cargo +nightly test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture |
+          cargo test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture |
             Tee-Object -FilePath $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Path $log -SimpleMatch 'PASS: Windows desktop approval gates')) { throw 'Missing approval acceptance evidence' }
       - name: Save approval acceptance evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-approval-${{ github.sha }}
           path: |
@@ -203,13 +222,13 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'mission-control.log'
-          cargo +nightly test --release --locked -p vela-core --lib tests::mission_control_isolates_three_worktrees -- --ignored --exact --nocapture |
+          cargo test --release --locked -p vela-core --lib tests::mission_control_isolates_three_worktrees -- --ignored --exact --nocapture |
             Tee-Object -FilePath $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Path $log -SimpleMatch 'PASS: Mission Control verified three worktrees')) { throw 'Missing Mission Control evidence' }
       - name: Save Windows smoke evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-smoke-${{ github.sha }}
           path: |
@@ -232,21 +251,25 @@ jobs:
           $env:VELA_PLAYWRIGHT_CLI = Join-Path $tools 'node_modules/@playwright/mcp/cli.js'
           node "$tools/node_modules/playwright/cli.js" install chromium
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +nightly test --release --locked -p vela-core --lib live_playwright -- --ignored --nocapture
+          cargo test --release --locked -p vela-core --lib live_playwright -- --ignored --nocapture
 
   wsl-smoke:
     if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
     needs: native-linux
-    runs-on: windows-latest
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
       - run: cargo build --locked -p vela-native
       - run: cargo test --locked -p vela-core --lib --no-run
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: wsl-smoke
       - name: Smoke test the WSL2 bridge
@@ -264,7 +287,7 @@ jobs:
   checks:
     if: always()
     needs: [docs-links, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       DOCS_LINKS: ${{ needs.docs-links.result }}

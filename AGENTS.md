@@ -13,7 +13,7 @@
 ## 2. 常用命令（以仓库 `Cargo.toml` 为准）
 
 - 格式检查：`cargo +nightly fmt --all -- --check`
-- 静态检查：`cargo +nightly clippy --workspace --all-targets -- -D warnings`
+- 静态检查：`cargo +nightly clippy --locked --workspace --all-targets -- -D warnings`
 - 前端检查：`pnpm --dir apps/web typecheck && pnpm --dir apps/web test && pnpm --dir apps/web build`
 - 单元测试：`cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1`
 - 桌面构建：`pnpm --dir apps/web build && cargo +nightly build --release --locked -p vela-desktop -p vela-native`
