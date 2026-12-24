@@ -31,3 +31,17 @@ Windows 便携包的构建与发布约束：产物内容必须与当前源码一
 
 - **WHEN** 候选文件是 arm64/32 位 ELF、可重定位 `.o` 或被截断的 ELF
 - **THEN** 打包在复制进便携包之前报错中止
+
+### Requirement: 打包探针不得改写锁文件
+
+`build-portable` 为定位 target 目录执行的 `cargo metadata` SHALL 携带 `--locked`，与随后的 `--locked` release 构建一致；`Cargo.toml` 与 `Cargo.lock` 不一致时 MUST 在探针阶段报错中止，MUST NOT 静默重解析改写 `Cargo.lock` 后让后续 `--locked` 构建以未评审的依赖通过。`--frozen` 额外禁止网络与缓存更新，打包与既有构建均未作此要求，不作为本约束的替代。
+
+#### Scenario: Cargo.toml 与锁文件不一致
+
+- **WHEN** `Cargo.toml` 已改动而 `Cargo.lock` 未同步更新且用户运行 `build-portable`
+- **THEN** `cargo metadata --locked` 报错并中止打包，`Cargo.lock` 不被改写，出货依赖与已评审锁文件保持一致
+
+#### Scenario: 锁文件一致
+
+- **WHEN** `Cargo.toml` 与 `Cargo.lock` 一致且用户运行 `build-portable`
+- **THEN** `cargo metadata --locked` 正常返回 target 目录，打包继续

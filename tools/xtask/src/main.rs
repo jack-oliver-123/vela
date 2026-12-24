@@ -1083,9 +1083,22 @@ fn openspec_violations(root: &Path) -> Result<BTreeSet<String>> {
     Ok(violations)
 }
 
+/// Arguments for the `cargo metadata` probe in `cargo_target_dir`.
+///
+/// `--locked` is load-bearing: this runs before the `--locked` release
+/// builds in `build_portable`, so without it a `Cargo.toml`/`Cargo.lock`
+/// mismatch would be silently re-resolved here, rewriting the lockfile
+/// and letting the later `--locked` builds pass against dependencies
+/// that were never reviewed. `--frozen` would additionally forbid
+/// network/cache updates, which packaging does not need to forbid and
+/// the `--locked` builds do not either, so `--locked` keeps the probe
+/// consistent with the builds that follow it.
+const CARGO_METADATA_ARGS: [&str; 5] =
+    ["metadata", "--format-version", "1", "--no-deps", "--locked"];
+
 fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
     let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .args(CARGO_METADATA_ARGS)
         .current_dir(root)
         .output()
         .context("run cargo metadata")?;
@@ -3695,6 +3708,18 @@ Codex login: SKIPPED (isolated smoke)
                 host_line.1
             );
         }
+    }
+
+    #[test]
+    fn cargo_metadata_probe_is_locked() {
+        // The metadata probe runs before the --locked release builds;
+        // without --locked it would silently re-resolve and rewrite
+        // Cargo.lock, defeating those builds' lock check.
+        assert_eq!(CARGO_METADATA_ARGS[0], "metadata");
+        assert!(
+            CARGO_METADATA_ARGS.contains(&"--locked"),
+            "cargo metadata must pass --locked: {CARGO_METADATA_ARGS:?}"
+        );
     }
 }
 
