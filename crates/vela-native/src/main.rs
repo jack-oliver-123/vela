@@ -317,13 +317,48 @@ fn credential_probe() -> Result<()> {
     Ok(())
 }
 
-fn doctor() -> i32 {
+enum DoctorOutcome {
+    Passed(String),
+    Failed(String),
+    Skipped(&'static str),
+}
+
+impl From<CheckResult> for DoctorOutcome {
+    fn from(result: CheckResult) -> Self {
+        match result {
+            Ok(detail) => Self::Passed(detail),
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+fn doctor_line(name: &str, outcome: &DoctorOutcome) -> String {
+    match outcome {
+        DoctorOutcome::Passed(detail) => format!("{name}: OK ({detail})"),
+        DoctorOutcome::Failed(error) => format!("{name}: FAILED ({error})"),
+        DoctorOutcome::Skipped(reason) => format!("{name}: SKIPPED ({reason})"),
+    }
+}
+
+// `isolated` is the packaged-smoke mode: WSL and the Claude/Codex login
+// probes read the host's real distributions and personal logins (Claude
+// even ignores VELA_HOME), so a hermetic smoke must skip them outright
+// instead of reporting whatever the host happens to have. A plain
+// `doctor` keeps running every real check.
+fn doctor(isolated: bool) -> i32 {
     let build = windows_version::OsVersion::current().build;
     if let Err(error) = join_job() {
         println!("Job Object: FAILED ({error})");
         return 1;
     }
     let (acp, mcp) = profile_checks();
+    let host_check = |run: fn() -> CheckResult| {
+        if isolated {
+            DoctorOutcome::Skipped("isolated smoke")
+        } else {
+            run().into()
+        }
+    };
     let checks = [
         (
             "Windows 11",
@@ -331,29 +366,29 @@ fn doctor() -> i32 {
                 Ok(build.to_string())
             } else {
                 Err("requires build 22000+".into())
-            },
+            }
+            .into(),
         ),
         (
             "Credential Manager",
-            credential_probe().map(|_| "read/write/delete".into()),
+            credential_probe()
+                .map(|_| "read/write/delete".into())
+                .into(),
         ),
-        ("Job Object", Ok("kill-on-close".into())),
-        ("WSL2", wsl_check()),
-        ("ACP profiles", acp),
-        ("MCP profiles", mcp),
-        ("MCP runtimes", mcp_runtimes()),
-        ("Claude login", auth_status(false)),
-        ("Codex login", auth_status(true)),
+        ("Job Object", Ok("kill-on-close".into()).into()),
+        ("WSL2", host_check(wsl_check)),
+        ("ACP profiles", acp.into()),
+        ("MCP profiles", mcp.into()),
+        ("MCP runtimes", mcp_runtimes().into()),
+        ("Claude login", host_check(|| auth_status(false))),
+        ("Codex login", host_check(|| auth_status(true))),
     ];
     let mut code = 0;
-    for (name, result) in checks {
-        match result {
-            Ok(detail) => println!("{name}: OK ({detail})"),
-            Err(error) => {
-                println!("{name}: FAILED ({error})");
-                code = 1;
-            }
+    for (name, outcome) in checks {
+        if matches!(outcome, DoctorOutcome::Failed(_)) {
+            code = 1;
         }
+        println!("{}", doctor_line(name, &outcome));
     }
     code
 }
@@ -567,11 +602,34 @@ fn auth_status(codex: bool) -> CheckResult {
 
 fn main() -> Result<()> {
     let code = match std::env::args().nth(1).as_deref() {
-        Some("doctor") => doctor(),
+        Some("doctor") => match std::env::args().nth(2).as_deref() {
+            None => doctor(false),
+            Some("--isolated") => doctor(true),
+            Some(other) => return Err(format!("unknown doctor option: {other}").into()),
+        },
         Some("run") => run(false)?,
         Some("shell") => run(true)?,
         Some("terminal") => terminal()?,
         _ => return Err("expected doctor, run, shell or terminal".into()),
     };
     process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_skips_are_labelled_not_failures() {
+        let skipped = DoctorOutcome::Skipped("isolated smoke");
+        assert_eq!(
+            doctor_line("WSL2", &skipped),
+            "WSL2: SKIPPED (isolated smoke)"
+        );
+        assert!(!matches!(skipped, DoctorOutcome::Failed(_)));
+        assert_eq!(
+            doctor_line("Claude login", &DoctorOutcome::Passed("logged_in".into())),
+            "Claude login: OK (logged_in)"
+        );
+    }
 }

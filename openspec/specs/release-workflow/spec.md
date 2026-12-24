@@ -31,7 +31,7 @@
 
 ### Requirement: 所有标签统一空 profile 烟雾
 
-发布工作流对打包产物的烟雾 SHALL 对所有标签走同一条空 profile 断言（`xtask smoke-native-preview`：隔离 `VELA_HOME` 下运行 `vela-native.exe doctor`，断言空 profile 的预期失败行与退出码 1，且不初始化用户 profile），MUST NOT 按标签名分支，也 MUST NOT 在全新 runner 上裸跑 `vela-native.exe doctor` 并要求退出码 0——空 profile 下 ACP/MCP/登录检查必然失败，裸跑会使非 native-preview 标签（含正式版）在打包完成后必挂、无法发布。
+发布工作流对打包产物的烟雾 SHALL 对所有标签走同一条空 profile 断言（`xtask smoke-native-preview`：隔离 `VELA_HOME` 下运行 `vela-native.exe doctor --isolated`，断言空 profile 的预期失败行与退出码 1，且不初始化用户 profile；WSL 与 Claude/Codex 登录行 MUST 为 `SKIPPED (isolated smoke)`，MUST NOT 接受宿主机真实 WSL 的 `OK` 或真实登录的 `logged_in` 作为烟雾结果），MUST NOT 按标签名分支，也 MUST NOT 在全新 runner 上裸跑 `vela-native.exe doctor` 并要求退出码 0——空 profile 下 ACP/MCP/登录检查必然失败，裸跑会使非 native-preview 标签（含正式版）在打包完成后必挂、无法发布。
 
 #### Scenario: 正式版标签发布
 
