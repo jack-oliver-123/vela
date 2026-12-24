@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { buildEngineSetup, hasMatchingEngine, type EngineSetup } from '../lib/engineSetup';
 import { runSettingsAction } from '../lib/settingsAction';
-import { doctorReportView, type DoctorReportView } from '../lib/doctorReport';
+import {
+  doctorEnvironmentIdentity,
+  doctorReportView,
+  sameDoctorEnvironment,
+  type DoctorEnvironmentIdentity,
+  type DoctorReportView,
+} from '../lib/doctorReport';
 import {
   applyPolicyLoad,
   applyPolicyLoadFailure,
@@ -84,7 +90,15 @@ export function SettingsDialog({
   const [policyDecision, setPolicyDecision] = useState('Ask');
   const [policyReason, setPolicyReason] = useState('');
 
-  const [doctor, setDoctor] = useState<DoctorReportView | null>(null);
+  // 体检报告连同起始环境身份（名+代次）一起存：展示与清除都按身份
+  // 判断，A→B→A 切回同名环境时旧报告也不会冒充当前结论。
+  const [doctor, setDoctor] = useState<{
+    identity: DoctorEnvironmentIdentity;
+    view: DoctorReportView;
+  } | null>(null);
+  const doctorEnvRef = useRef<DoctorEnvironmentIdentity>(
+    doctorEnvironmentIdentity(env),
+  );
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState('engines');
   const memoryModel = useMemorySettings(env, selectedTask, open, onChanged);
@@ -113,12 +127,31 @@ export function SettingsDialog({
   }, [open]);
 
   const policyEnvironment = env?.environment ?? '';
+  const policyGeneration =
+    typeof env?.generation === 'number' && Number.isFinite(env.generation)
+      ? env.generation
+      : null;
+  const doctorIdentity: DoctorEnvironmentIdentity = {
+    environment: policyEnvironment,
+    generation: policyGeneration,
+  };
+  // 渲染期就按身份过滤：即使快照轮询没采到中间态、effect 还没跑，
+  // 代次对不上的旧报告也不会先闪一帧留在界面上。
+  const visibleDoctor =
+    doctor && sameDoctorEnvironment(doctor.identity, doctorIdentity)
+      ? doctor.view
+      : null;
 
   useEffect(() => {
     policyEnvRef.current = policyEnvironment;
-    // 环境切换后旧环境的体检报告不得留在界面上冒充当前结论（issue #152）。
+    doctorEnvRef.current = {
+      environment: policyEnvironment,
+      generation: policyGeneration,
+    };
+    // 环境切换（含 A→B→A 切回同名、同发行版重连等代次变化）后，
+    // 旧环境的体检报告不得留在界面上冒充当前结论（issue #152）。
     setDoctor(null);
-  }, [policyEnvironment]);
+  }, [policyEnvironment, policyGeneration]);
 
   useEffect(() => {
     if (!open) return;
@@ -635,23 +668,28 @@ export function SettingsDialog({
                 disabled={busy}
                 onClick={() =>
                   run(async () => {
-                    const environmentAtStart = policyEnvRef.current;
+                    const identityAtStart = doctorEnvironmentIdentity(env);
                     const report = await api.doctor();
-                    // 体检期间切换了环境：迟到报告属于旧环境，直接丢弃。
-                    if (policyEnvRef.current !== environmentAtStart) return;
-                    setDoctor(doctorReportView(report));
+                    // 体检期间切换了环境（含 A→B→A 切回同名、代次已
+                    // 变）：迟到报告属于旧代次，直接丢弃。
+                    if (!sameDoctorEnvironment(identityAtStart, doctorEnvRef.current))
+                      return;
+                    setDoctor({
+                      identity: identityAtStart,
+                      view: doctorReportView(report),
+                    });
                   })
                 }
               >
                 运行环境体检
               </Button>
-              {doctor && (
+              {visibleDoctor && (
                 <>
                   <div className="mt-3 break-all text-muted-foreground">
-                    体检环境：{doctor.label}
+                    体检环境：{visibleDoctor.label}
                   </div>
                   <pre className="scrollbar-thin mt-2 max-h-64 overflow-auto rounded bg-subtle p-2 font-mono text-[11px]">
-                    {doctor.text}
+                    {visibleDoctor.text}
                   </pre>
                 </>
               )}
