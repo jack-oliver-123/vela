@@ -147,6 +147,34 @@ describe('applyEvents', () => {
     expect(state.rows).toHaveLength(2);
   });
 
+  it('never settles a tool row on an empty call id', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.call', { summaryLabel: '无编号一' }),
+      event(2, 'tool.call', { callId: '', summaryLabel: '无编号二' }),
+      event(3, 'tool.result', { status: 'completed', durationMs: 5 }),
+      event(4, 'tool.result', { callId: '', status: 'failed', durationMs: 6 }),
+    ]);
+    expect(state.rows).toEqual([
+      { kind: 'tool', call: '', label: '无编号一', status: '运行中' },
+      { kind: 'tool', call: '', label: '无编号二', status: '运行中' },
+    ]);
+  });
+
+  it('settles reused call ids in arrival order without overwriting finished rows', () => {
+    const state = applyEvents(emptyTranscript(), 't1', [
+      event(1, 'tool.call', { callId: 'dup', summaryLabel: '先' }),
+      event(2, 'tool.call', { callId: 'dup', summaryLabel: '后' }),
+      event(3, 'tool.result', { callId: 'dup', status: 'completed', durationMs: 1 }),
+      event(4, 'tool.result', { callId: 'dup', status: 'failed', durationMs: 2 }),
+      // A third result for the same id has no running row left.
+      event(5, 'tool.result', { callId: 'dup', status: 'completed', durationMs: 3 }),
+    ]);
+    expect(state.rows).toEqual([
+      { kind: 'tool', call: 'dup', label: '先', status: 'completed · 1ms' },
+      { kind: 'tool', call: 'dup', label: '后', status: 'failed · 2ms' },
+    ]);
+  });
+
   it('settles a queued prompt only once through real handoff and queued user receipt', () => {
     const instruction = { queueId: 'q1', text: '稍后继续' };
     const queued = applyEvents(emptyTranscript(), 't1', [event(1, 'prompt.queued', instruction)]);
