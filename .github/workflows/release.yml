@@ -119,6 +119,17 @@ jobs:
           expected="vela-wsl ${{ needs.prepare.outputs.version }}"
           output="$(./target/release/vela-wsl --version)"
           test "$output" = "$expected" || { echo "Expected '$expected', got '$output'"; exit 1; }
+      - name: Verify ELF contains exact NUL-bounded version stamp
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("target/release/vela-wsl").read_bytes()
+          stamp = b"vela-wsl ${{ needs.prepare.outputs.version }}\0"
+          if stamp not in data:
+              raise SystemExit("ELF missing NUL-terminated version stamp")
+          print("ELF version stamp verified")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vela-wsl

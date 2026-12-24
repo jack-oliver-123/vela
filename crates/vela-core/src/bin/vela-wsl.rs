@@ -5,6 +5,30 @@
 #[cfg(target_os = "linux")]
 const VERSION_LINE: &str = concat!("vela-wsl ", env!("VELA_BUILD_VERSION"));
 
+// Separate NUL-terminated stamp for binary freshness checks in xtask.
+// `&str` constants in Rust are not NUL-terminated and may sit directly adjacent
+// to other string literals in `.rodata` (e.g. "...beta.1called ..."), which fails
+// the alphanumeric boundary check. A fixed-size `[u8]` array with a trailing `0`
+// guarantees a non-alphanumeric terminator in the linked ELF.
+#[cfg(target_os = "linux")]
+#[used]
+static VERSION_STAMP: [u8; concat!("vela-wsl ", env!("VELA_BUILD_VERSION")).len() + 1] = {
+    const S: &[u8] = b"vela-wsl ";
+    let v = env!("VELA_BUILD_VERSION").as_bytes();
+    let mut out = [0u8; concat!("vela-wsl ", env!("VELA_BUILD_VERSION")).len() + 1];
+    let mut i = 0;
+    while i < S.len() {
+        out[i] = S[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < v.len() {
+        out[S.len() + j] = v[j];
+        j += 1;
+    }
+    out
+};
+
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use vela_core::linux;
