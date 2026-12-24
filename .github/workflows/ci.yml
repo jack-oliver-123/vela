@@ -160,11 +160,19 @@ jobs:
         run: |
           $homeDir = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
           $outFile = Join-Path $env:RUNNER_TEMP 'vela-native-doctor.txt'
-          cmd.exe /c "set VELA_HOME=$homeDir&& target\release\vela-native.exe doctor --isolated > `"$outFile`" 2>&1"
-          $code = $LASTEXITCODE
+          cmd.exe /c "set VELA_HOME=$homeDir&& target\release\vela-native.exe doctor --isolated > `"$outFile`" 2>&1 & exit 0"
           $text = Get-Content -Raw -Encoding UTF8 $outFile
-          if ($code -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got ${code}: $text" }
-          foreach ($expected in @('WSL2: SKIPPED (isolated smoke)', 'Claude login: SKIPPED (isolated smoke)', 'Codex login: SKIPPED (isolated smoke)')) {
+          $expectedLines = @(
+            'Windows 11: OK (',
+            'Credential Manager: OK (read/write/delete)',
+            'Job Object: OK (kill-on-close)',
+            'WSL2: SKIPPED (isolated smoke)',
+            'ACP profiles: FAILED (unconfigured',
+            'MCP profiles: FAILED (unconfigured',
+            'Claude login: SKIPPED (isolated smoke)',
+            'Codex login: SKIPPED (isolated smoke)'
+          )
+          foreach ($expected in $expectedLines) {
             if (-not $text.Contains($expected)) { throw "Missing '$expected' in doctor output: $text" }
           }
       - name: Smoke test the Tauri desktop diagnostics
