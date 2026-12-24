@@ -229,9 +229,7 @@ impl WatcherTracker {
         }
         match self.last_poll {
             None => true,
-            Some(last_poll) => {
-                now.saturating_duration_since(last_poll) >= watcher_interval(is_wsl)
-            }
+            Some(last_poll) => now.saturating_duration_since(last_poll) >= watcher_interval(is_wsl),
         }
     }
 

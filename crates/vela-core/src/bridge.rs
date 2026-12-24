@@ -569,7 +569,10 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
 /// saturated. Revision is a single atomic load on the core, so serving it
 /// out of band cannot starve ordinary work.
 fn bypasses_dispatch_pool(method: &str) -> bool {
-    matches!(method, "stop" | "decide" | "decide_builtin_chat" | "revision")
+    matches!(
+        method,
+        "stop" | "decide" | "decide_builtin_chat" | "revision"
+    )
 }
 
 /// Serve one authenticated connection concurrently. Ordinary operations run
