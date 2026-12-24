@@ -1622,6 +1622,36 @@ fn check_release_workflow_text(text: &str, ci_text: &str) -> Result<()> {
             "ci.yml must run xtask check-openspec so OpenSpec structure              cannot drift unchecked"
         );
     }
+    // CI jobs run dependency and build code too, so the same credential
+    // boundary applies there: no checkout may persist the token into
+    // `.git/config`, and npm installs must not run package lifecycle
+    // scripts (issue #151). The browser MCP smoke installs from the
+    // pinned tools/browser-mcp lockfile via `npm ci`, so transitive
+    // dependencies cannot float either.
+    let ci_lines: Vec<&str> = ci_text.lines().collect();
+    for (index, line) in ci_lines.iter().enumerate() {
+        if line.contains("actions/checkout@") {
+            let persisted_off = ci_lines[index + 1..]
+                .iter()
+                .take(3)
+                .any(|next| next.trim() == "persist-credentials: false");
+            if !persisted_off {
+                bail!(
+                    "ci.yml checkout at line {} must set persist-credentials: false",
+                    index + 1
+                );
+            }
+        }
+        if (line.contains("npm install") || line.contains("npm ci"))
+            && !line.contains("--ignore-scripts")
+        {
+            bail!(
+                "ci.yml line {} must pass --ignore-scripts to npm install/ci \
+                 so package lifecycle scripts cannot run in CI",
+                index + 1
+            );
+        }
+    }
     if !ci_text
         .lines()
         .any(|line| line.contains("check-workflow-pins"))
@@ -2972,6 +3002,36 @@ mod tests {
     fn release_workflow_check_rejects_ci_without_openspec_gate() {
         let bad_ci = CI_WORKFLOW_OK.replace("check-openspec", "check-versions");
         assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_accepts_hardened_ci() {
+        // Issue #151: every CI checkout drops persisted credentials and
+        // every npm install/ci disables lifecycle scripts.
+        let ci = format!(
+            "{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - run: npm ci --ignore-scripts\n      - run: npm install --ignore-scripts playwright@1.59.1\n"
+        );
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &ci).is_ok());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_ci_persisted_checkout_credentials() {
+        let bad_ci = format!("{CI_WORKFLOW_OK}      - uses: actions/checkout@v4\n");
+        assert!(check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err());
+    }
+
+    #[test]
+    fn release_workflow_check_rejects_ci_npm_without_ignore_scripts() {
+        for command in [
+            "npm install --prefix $tools @playwright/mcp@0.0.82",
+            "npm ci --prefix $tools",
+        ] {
+            let bad_ci = format!("{CI_WORKFLOW_OK}      - run: {command}\n");
+            assert!(
+                check_release_workflow_text(RELEASE_WORKFLOW_OK, &bad_ci).is_err(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

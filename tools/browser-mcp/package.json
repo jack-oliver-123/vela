@@ -1,0 +1,9 @@
+{
+  "name": "vela-browser-mcp-tools",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned @playwright/mcp for the CI browser MCP smoke test; installed with npm ci --ignore-scripts.",
+  "dependencies": {
+    "@playwright/mcp": "0.0.82"
+  }
+}
