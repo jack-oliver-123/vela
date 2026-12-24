@@ -158,10 +158,12 @@ jobs:
       - name: Smoke test native diagnostics with an empty profile
         shell: pwsh
         run: |
-          $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
-          $lines = & .\target\release\vela-native.exe doctor --isolated 2>&1
-          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got ${LASTEXITCODE}: $lines" }
-          $text = ($lines | Out-String)
+          $homeDir = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
+          $outFile = Join-Path $env:RUNNER_TEMP 'vela-native-doctor.txt'
+          cmd.exe /c "set VELA_HOME=$homeDir&& target\release\vela-native.exe doctor --isolated > `"$outFile`" 2>&1"
+          $code = $LASTEXITCODE
+          $text = Get-Content -Raw -Encoding UTF8 $outFile
+          if ($code -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got ${code}: $text" }
           foreach ($expected in @('WSL2: SKIPPED (isolated smoke)', 'Claude login: SKIPPED (isolated smoke)', 'Codex login: SKIPPED (isolated smoke)')) {
             if (-not $text.Contains($expected)) { throw "Missing '$expected' in doctor output: $text" }
           }
