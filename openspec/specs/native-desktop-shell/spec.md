@@ -182,3 +182,27 @@ Tauri 桌面 SHALL 提供单实例、托盘图标、关闭隐藏到托盘、托�
 
 - **WHEN** 用户切换记忆开关且后端调用失败
 - **THEN** 开关保持切换前的值并显示错误，切换期间开关禁用、不得并发发出第二次切换
+
+### Requirement: IPC 命令契约由 CI 校验
+
+桌面端 IPC 命令名与参数名是前端字符串与 Rust 标识符两处声明，CI SHALL 校验两者一致（xtask `check-ipc-contract`）：前端每个字面量 `invoke('vela_...', { ... })` 的命令名 MUST 存在于操作目录或显式注册的桌面命令中，参数键 MUST 与 Rust 参数名按 camelCase 对应（必填参数不得省略、未知键不得发送、`Option` 参数可省略）；显式 `#[tauri::command]` MUST 出现在 handler 注册列表中；无头验收 fixture mock 的命令名 MUST 仍是真实桌面命令。前端不再直接调用但保留注册的命令 SHALL 显式登记，登记清单只许缩小：新出现未调用命令或登记项已失效时 CI MUST 失败，迫使同步更新登记。非字面量命令名或参数对象 MUST 被拒绝而不是跳过校验。
+
+#### Scenario: 只改一侧命令名
+
+- **WHEN** 开发者只重命名前端 invoke 的命令名或只重命名桌面端命令
+- **THEN** CI 的 IPC 契约检查失败并指出漂移的命令，不等运行时报 command not found
+
+#### Scenario: 参数键与 Rust 参数不一致
+
+- **WHEN** 前端发送的参数键拼写与 Rust 参数的 camelCase 形式不一致、省略必填参数或发送未知键
+- **THEN** CI 的 IPC 契约检查失败并指出命令与参数
+
+#### Scenario: 条件 spread 的每个分支都校验
+
+- **WHEN** 前端用条件 spread 发送可选参数（如 `...(baseRef === undefined ? {} : { baseRef })`），且任一分支的对象字面量含拼写错误或未知键，或某分支不是对象字面量
+- **THEN** CI 的 IPC 契约检查失败并指出命令与参数，不因空分支在前而跳过后面的分支
+
+#### Scenario: fixture mock 已删除命令
+
+- **WHEN** 无头验收 fixture 仍 mock 一个已删除或已改名的桌面命令
+- **THEN** CI 的 IPC 契约检查失败，而不是让 mock 按旧名假绿

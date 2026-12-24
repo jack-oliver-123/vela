@@ -639,6 +639,7 @@ mod tests {
             "batch_action",
             "verification_batch",
             "terminal_open",
+            "terminal_resize",
         ] {
             assert_eq!(
                 dispatch(&core, json!([name, null]))
