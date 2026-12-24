@@ -566,7 +566,7 @@ async function main() {
     });
     await page.goto(origin);
 
-    // Helpers aligned with the redesigned DESIGN.md shell.
+    // Helpers aligned with the current single-sidebar shell.
     const sidebar = page.locator('aside[aria-label="会话列表"]');
     const ensureSidebarOpen = async () => {
       const expand = page.getByRole('button', { name: '展开侧栏', exact: true });

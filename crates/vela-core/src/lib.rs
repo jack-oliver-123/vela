@@ -58,14 +58,50 @@ pub use evidence::EvidenceEntry;
 pub use jobs::{verify, FollowUpDelivery, Work};
 pub use mcp::run_fixture as run_mcp_fixture;
 pub use terminal::process_alive;
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("VELA_BUILD_VERSION");
+pub const BUILD_CHANNEL: &str = env!("VELA_BUILD_CHANNEL");
+pub const IS_PREVIEW: bool = cfg!(vela_preview);
+
+pub fn app_name() -> &'static str {
+    if IS_PREVIEW {
+        "Vela Preview"
+    } else {
+        "Vela"
+    }
+}
+
+pub fn data_dir_name() -> &'static str {
+    if IS_PREVIEW {
+        ".vela-preview"
+    } else {
+        ".vela"
+    }
+}
 
 pub fn home() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("VELA_HOME").filter(|value| !value.is_empty()) {
         return Ok(std::path::absolute(path)?);
     }
     let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    Ok(PathBuf::from(std::env::var_os(variable).context("缺少用户主目录")?).join(".vela"))
+    Ok(PathBuf::from(std::env::var_os(variable).context("缺少用户主目录")?).join(data_dir_name()))
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn default_channel_paths_match_build_channel() {
+        if IS_PREVIEW {
+            assert_eq!(app_name(), "Vela Preview");
+            assert_eq!(data_dir_name(), ".vela-preview");
+        } else {
+            assert_eq!(app_name(), "Vela");
+            assert_eq!(data_dir_name(), ".vela");
+        }
+        assert!(!VERSION.is_empty());
+        assert!(!VERSION.contains("CARGO_PKG_VERSION"));
+    }
 }
 
 fn now() -> i64 {

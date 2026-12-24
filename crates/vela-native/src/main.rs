@@ -420,7 +420,12 @@ fn profile_checks() -> (CheckResult, CheckResult) {
             Err(check_err("找不到桌面程序")),
         );
     };
-    let Ok(output) = Command::new(exe).arg("--doctor-json").output() else {
+    let mut command = Command::new(exe);
+    command.arg("--doctor-json");
+    if let Ok(vela_home) = std::env::var("VELA_HOME") {
+        command.env("VELA_HOME", vela_home);
+    }
+    let Ok(output) = command.output() else {
         return (
             Err(check_err("无法读取 profile 数据库")),
             Err(check_err("无法读取 profile 数据库")),
@@ -452,7 +457,20 @@ fn desktop_executable() -> Result<std::path::PathBuf> {
     let directory = current
         .parent()
         .ok_or("desktop executable directory unavailable")?;
-    for name in ["Vela.exe", "vela.exe", "vela-desktop.exe"] {
+    let names: &[&str] = if std::env::var_os("VELA_HOME")
+        .map(|value| value.to_string_lossy().contains(".vela-preview"))
+        .unwrap_or(false)
+    {
+        &[
+            "Vela-Preview.exe",
+            "Vela.exe",
+            "vela.exe",
+            "vela-desktop.exe",
+        ]
+    } else {
+        &["Vela.exe", "vela.exe", "vela-desktop.exe"]
+    };
+    for name in names {
         let candidate = directory.join(name);
         if candidate.is_file() {
             return Ok(candidate);

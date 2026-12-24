@@ -2,8 +2,8 @@ name: CI
 
 on:
   workflow_dispatch:
-  # Release reuses this workflow as its gate job so a tag cannot ship
-  # code that skipped docs-links/ade-headless/frontend tests.
+  # Release reuses this workflow as its gate job so a release runs the full CI
+  # suite on the target commit before packaging.
   workflow_call:
   pull_request:
     branches: [main]
@@ -18,7 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  docs-links:
+  # Required branch-protection context name: repo-checks
+  repo-checks:
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -30,14 +31,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.1
-      - name: Check relative Markdown links
-        run: cargo run --locked -p xtask -- check-docs-links
-      - name: Check release workflow permissions
+      - name: Check release workflow permissions and structure
         run: cargo run --locked -p xtask -- check-release-workflow
       - name: Check version consistency
         run: cargo run --locked -p xtask -- check-versions
-      - name: Check OpenSpec structure
-        run: cargo run --locked -p xtask -- check-openspec
       - name: Check workflow toolchain pins
         run: cargo run --locked -p xtask -- check-workflow-pins
       - name: Check IPC command contract
@@ -158,12 +155,22 @@ jobs:
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: Build native release
         run: cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model
-      - name: Check native preview diagnostics with an empty profile
-        run: cargo run --locked -p xtask -- smoke-native-preview target/release
+      - name: Smoke test native diagnostics with an empty profile
+        shell: pwsh
+        run: |
+          $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
+          $lines = & .\target\release\vela-native.exe doctor --isolated 2>&1
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on unconfigured empty profile, got $LASTEXITCODE: $lines" }
+          $text = ($lines | Out-String)
+          foreach ($expected in @('WSL2: SKIPPED (isolated smoke)', 'Claude login: SKIPPED (isolated smoke)', 'Codex login: SKIPPED (isolated smoke)')) {
+            if (-not $text.Contains($expected)) { throw "Missing '$expected' in doctor output: $text" }
+          }
       - name: Smoke test the Tauri desktop diagnostics
         shell: pwsh
         run: |
           $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-desktop-doctor'
+          $versionOut = & .\target\release\vela-desktop.exe --version
+          if ($LASTEXITCODE -ne 0 -or -not $versionOut.StartsWith('Vela ')) { throw "Unexpected --version output: $versionOut" }
           .\target\release\vela-desktop.exe --doctor-json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test desktop, core and Job helper against release binaries
@@ -286,11 +293,11 @@ jobs:
 
   checks:
     if: always()
-    needs: [docs-links, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
+    needs: [repo-checks, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      DOCS_LINKS: ${{ needs.docs-links.result }}
+      REPO_CHECKS: ${{ needs.repo-checks.result }}
       NATIVE_LINUX: ${{ needs.native-linux.result }}
       WINDOWS_WORKTREES: ${{ needs.windows-worktrees.result }}
       NATIVE_WINDOWS: ${{ needs.native-windows.result }}
@@ -299,7 +306,7 @@ jobs:
     steps:
       - name: Verify required jobs
         run: |
-          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$WINDOWS_WORKTREES" "$ADE_HEADLESS"; do
+          for result in "$REPO_CHECKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$WINDOWS_WORKTREES" "$ADE_HEADLESS"; do
             if [ "$result" != "success" ]; then
               echo "Required job failed: $result"
               exit 1

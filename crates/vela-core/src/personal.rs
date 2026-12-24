@@ -424,7 +424,7 @@ impl Core {
         Ok(())
     }
 
-    /// 记忆索引相对 `~/.vela` 的位置，供 `/memory` 报告，不暴露绝对路径。
+    /// 记忆索引相对数据目录的位置，供 `/memory` 报告，不暴露绝对路径。
     pub(super) fn memory_location(&self, task: &str, project: bool) -> Result<String> {
         let repo: String =
             self.db()?
