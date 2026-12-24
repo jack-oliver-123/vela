@@ -421,6 +421,7 @@ async function main() {
         case 'vela_terminal_open': terminalTask = args.task; terminalFrame = 0; return 123;
         case 'vela_terminal_close': terminalTask = null; return true;
         case 'vela_terminal_write': return null;
+        case 'vela_terminal_resize': return null;
         case 'vela_terminal_frame':
           if (useLegacyTerminal) throw 'Command vela_terminal_frame not found';
           if (++terminalFrame >= 2 && terminalFrame <= 4) throw new Error('fixture: temporary terminal snapshot error');
@@ -944,7 +945,18 @@ async function main() {
     console.log('PASS structured terminal color and fallback for an older shell, distinct from real frame errors');
     await page.getByRole('button',{name:'关闭终端',exact:true}).click();
     await page.getByRole('button',{name:'打开终端',exact:true}).waitFor();
-    assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_open'),[['vela_terminal_open',{task:'t3',rows:30,cols:120}]]);
+    {
+      const opens = calls.filter(([cmd])=>cmd==='vela_terminal_open');
+      assert.equal(opens.length,1);
+      assert.equal(opens[0][1].task,'t3');
+      assert(Number.isInteger(opens[0][1].rows) && opens[0][1].rows >= 2 && opens[0][1].rows <= 500);
+      assert(Number.isInteger(opens[0][1].cols) && opens[0][1].cols >= 2 && opens[0][1].cols <= 500);
+      // The pane is far narrower than 120 columns; the measured size must
+      // reach ConPTY through resize instead of staying at the old 30x120.
+      const resizes = calls.filter(([cmd])=>cmd==='vela_terminal_resize');
+      assert(resizes.length >= 1,'terminal size should sync to the container');
+      assert(resizes.every(([,x])=>x.task==='t3' && x.cols >= 2 && x.cols < 120 && x.rows >= 2));
+    }
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_write').map(([,x])=>x.data),
       ['e','c','h','o','\x1b[A','\x03','\r','测试',' single line',' dropped']);
     assert.deepEqual(calls.filter(([cmd])=>cmd==='vela_terminal_close'),[['vela_terminal_close',{task:'t3',reason:'用户关闭'}]]);

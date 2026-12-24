@@ -10,6 +10,12 @@ import {
   type TerminalSpan,
 } from '../lib/terminalFrame';
 import { terminalKey, terminalTextRejection } from '../lib/terminalInput';
+import { TerminalResizeTracker } from '../lib/terminalResize';
+import {
+  FALLBACK_TERMINAL_SIZE,
+  terminalSizeForBox,
+  type TerminalSize,
+} from '../lib/terminalSize';
 import { Button } from './ui/button';
 import { Textarea } from './ui/input';
 
@@ -24,6 +30,17 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
+  const header = useRef<HTMLDivElement>(null);
+  const output = useRef<HTMLPreElement>(null);
+  // Geometry ConPTY has actually applied (opening size or last successful
+  // resize) plus the latest queued attempt, so container changes only send
+  // a resize when rows/cols change and a failed resize stays retryable.
+  const [sizeTracker] = useState(() => new TerminalResizeTracker());
+  // Bumped when a close attempt fails: the observer effect restarts and
+  // recaptures the generation that closing incremented, instead of every
+  // later resize being skipped as stale while the terminal stays open.
+  const [resizeEpoch, setResizeEpoch] = useState(0);
+  const resizeLane = useRef<Promise<void>>(Promise.resolve());
   const composing = useRef(false);
   const writeLane = useRef<Promise<void>>(Promise.resolve());
   const generation = useRef(0);
@@ -100,6 +117,73 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
     };
   }, [open, taskId]);
 
+  // Measure the monospace cell from the output pane's computed font so the
+  // row/col count matches what is actually rendered, padding included.
+  const measureSize = (element: HTMLElement): TerminalSize | undefined => {
+    const style = window.getComputedStyle(element);
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    if (!context) return undefined;
+    context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const charWidth = context.measureText('MMMMMMMMMM').width / 10;
+    const lineHeight = Number.parseFloat(style.lineHeight)
+      || Number.parseFloat(style.fontSize) * 1.625;
+    return terminalSizeForBox({
+      width: element.clientWidth
+        - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight),
+      height: element.clientHeight
+        - Number.parseFloat(style.paddingTop) - Number.parseFloat(style.paddingBottom),
+      charWidth,
+      lineHeight,
+    });
+  };
+
+  // Keep ConPTY geometry in sync with the pane: the review panel is
+  // draggable, so a fixed 30x120 makes vim/htop lay out for the wrong size
+  // and narrow panels scroll horizontally. The first observation after
+  // mounting syncs immediately (correcting the opening estimate); later
+  // changes are debounced so dragging does not flood resize calls.
+  useEffect(() => {
+    if (!open || !output.current || typeof ResizeObserver === 'undefined') return;
+    const element = output.current;
+    const expected = generation.current;
+    let first = true;
+    let timer: number | undefined;
+    const sync = () => {
+      const size = measureSize(element);
+      if (!size) return;
+      const attempt = sizeTracker.tryBegin(size);
+      if (!attempt) return;
+      resizeLane.current = resizeLane.current.then(async () => {
+        if (expected !== generation.current) {
+          sizeTracker.fail(attempt);
+          return;
+        }
+        try {
+          await api.terminalResize(taskId, size.rows, size.cols);
+          sizeTracker.succeed(attempt);
+        } catch (error) {
+          sizeTracker.fail(attempt);
+          if (expected === generation.current) setActionError(String(error));
+        }
+      });
+    };
+    const observer = new ResizeObserver(() => {
+      if (first) {
+        first = false;
+        sync();
+        return;
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(sync, 150);
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(timer);
+    };
+  }, [open, taskId, resizeEpoch, sizeTracker]);
+
   const send = (data: string) => {
     if (!data || !open || operation.current) return;
     const expected = generation.current;
@@ -139,10 +223,35 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       if (open) {
         generation.current += 1;
         await writeLane.current;
-        await api.terminalClose(taskId, '用户关闭');
+        await resizeLane.current;
+        try {
+          await api.terminalClose(taskId, '用户关闭');
+        } catch (error) {
+          // Terminal is still open, but closing already bumped the
+          // generation the resize observer captured. Void any resize
+          // skipped during the attempt and restart the observer so it
+          // recaptures the current generation and resyncs the size.
+          sizeTracker.invalidatePending();
+          setResizeEpoch((epoch) => epoch + 1);
+          throw error;
+        }
+        sizeTracker.reset();
         setOpen(false);
       } else {
-        await api.terminalOpen(taskId, 30, 120);
+        // The output pane is not mounted yet, so estimate columns from the
+        // header width (same panel width) and let the ResizeObserver sync
+        // the exact rows/cols as soon as the pane appears.
+        const estimated = header.current
+          ? terminalSizeForBox({
+            width: header.current.clientWidth - 22,
+            height: FALLBACK_TERMINAL_SIZE.rows * 17.875,
+            charWidth: 6.6,
+            lineHeight: 17.875,
+          })
+          : undefined;
+        const size = estimated ?? FALLBACK_TERMINAL_SIZE;
+        await api.terminalOpen(taskId, size.rows, size.cols);
+        sizeTracker.markApplied(size);
         focusAfterOpen.current = true;
         setOpen(true);
       }
@@ -157,7 +266,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
 
   return (
     <>
-      <div className="flex items-center gap-2">
+      <div ref={header} className="flex items-center gap-2">
         <TerminalSquare size={14} strokeWidth={1.5} className="text-muted-foreground" />
         <span className="text-xs text-muted-foreground">任务终端</span>
         <Button size="sm" variant={open ? 'secondary' : 'default'} className="ml-auto" disabled={busy} onClick={toggle}>
@@ -168,7 +277,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       {open && (
         <>
           {readError && <p role="status" className="text-xs text-danger">无法读取终端输出：{readError}</p>}
-          <pre aria-label="终端输出" data-testid="terminal-snapshot" className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
+          <pre ref={output} aria-label="终端输出" data-testid="terminal-snapshot" className="scrollbar-thin min-h-0 flex-1 overflow-auto whitespace-pre rounded-[var(--radius-md)] border border-border bg-[#1f1e1b] p-2.5 font-mono text-[11px] leading-relaxed text-[#ece9e1]">
             {typeof snapshot === 'string' ? snapshot : snapshot.map((row, rowIndex) => (
               <Fragment key={rowIndex}>
                 {rowIndex > 0 && '\n'}
