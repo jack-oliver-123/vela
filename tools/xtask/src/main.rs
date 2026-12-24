@@ -2209,6 +2209,35 @@ fn check_link(
     Ok(())
 }
 
+// The isolated smoke must never accept the host's real WSL or login
+// state as its own result: those lines have to report SKIPPED, so a
+// regression that probes the host again fails here instead of passing
+// or failing with whatever the machine happens to have installed.
+fn validate_smoke_doctor_output(stdout: &str) -> Result<()> {
+    let checks = [
+        r"^Windows 11: OK \(\d+\)$",
+        r"^Credential Manager: OK \(read/write/delete\)$",
+        r"^Job Object: OK \(kill-on-close\)$",
+        r"^WSL2: SKIPPED \(isolated smoke\)$",
+        r"^ACP profiles: FAILED \(unconfigured \[\]\)$",
+        r"^MCP profiles: FAILED \(unconfigured \[\]\)$",
+        r"^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$",
+        r"^Claude login: SKIPPED \(isolated smoke\)$",
+        r"^Codex login: SKIPPED \(isolated smoke\)$",
+    ];
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != checks.len() {
+        bail!("unexpected doctor output:\n{stdout}");
+    }
+    for (index, (line, pattern)) in lines.iter().zip(checks).enumerate() {
+        let regex = Regex::new(pattern)?;
+        if !regex.is_match(line) {
+            bail!("unexpected doctor line {}: {line}", index + 1);
+        }
+    }
+    Ok(())
+}
+
 fn smoke_native_preview(folder: &Path) -> Result<()> {
     let folder = folder.canonicalize().context("resolve packaged folder")?;
     let temp = tempfile::Builder::new()
@@ -2217,7 +2246,17 @@ fn smoke_native_preview(folder: &Path) -> Result<()> {
         .context("create isolated smoke profile")?;
     let home = temp.path().join("profile");
     let mut command = Command::new(folder.join("vela-native.exe"));
-    command.arg("doctor").env("VELA_HOME", &home);
+    // --isolated skips the host's real WSL distributions and Claude/Codex
+    // logins; drop the env overrides that could point those probes (or
+    // the profile checks) back at host state as defence in depth.
+    command
+        .args(["doctor", "--isolated"])
+        .env("VELA_HOME", &home)
+        .env_remove("VELA_WSL_CORE")
+        .env_remove("VELA_WSL_HOME")
+        .env_remove("VELA_CLAUDE_ACP_DIR")
+        .env_remove("VELA_CODEX_ACP_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2235,37 +2274,9 @@ fn smoke_native_preview(folder: &Path) -> Result<()> {
         bail!("doctor must not initialize the user profile");
     }
 
-    let wsl_configured =
-        std::env::var_os("VELA_WSL_CORE").is_some() || std::env::var_os("VELA_WSL_HOME").is_some();
-    let wsl_pattern = if wsl_configured {
-        r#"^WSL2: OK \(.+"wsl2":true.*\)$"#
-    } else {
-        r#"^WSL2: (OK \(.+"wsl2":true.*\)|FAILED \(.+\))$"#
-    };
-    let checks = [
-        r"^Windows 11: OK \(\d+\)$".to_owned(),
-        r"^Credential Manager: OK \(read/write/delete\)$".to_owned(),
-        r"^Job Object: OK \(kill-on-close\)$".to_owned(),
-        wsl_pattern.to_owned(),
-        r"^ACP profiles: FAILED \(unconfigured \[\]\)$".to_owned(),
-        r"^MCP profiles: FAILED \(unconfigured \[\]\)$".to_owned(),
-        r"^MCP runtimes: (OK \(uvx=true npx=true\)|FAILED \(PATH uvx=(false npx=(true|false)|true npx=false)\))$".to_owned(),
-        r"^Claude login: (OK \(logged_in\)|FAILED \((Claude ACP CLI 未配置|未确认登录，请检查该 ACP 使用的账号)\))$".to_owned(),
-        r"^Codex login: FAILED \((ACP CLI 未配置|Codex ACP 独立目录尚未初始化)\)$".to_owned(),
-    ];
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    if lines.len() != checks.len() {
-        bail!("unexpected doctor output:\n{stdout}");
-    }
-    for (index, (line, pattern)) in lines.iter().zip(checks).enumerate() {
-        let regex = Regex::new(&pattern)?;
-        if !regex.is_match(line) {
-            bail!("unexpected doctor line {}: {line}", index + 1);
-        }
-    }
+    validate_smoke_doctor_output(&String::from_utf8_lossy(&output.stdout))?;
     println!(
-        "Packaged smoke: Windows, credential store, Job Object and read-only empty profile checks passed."
+        "Packaged smoke: Windows, credential store, Job Object and read-only empty profile checks passed (WSL and login checks skipped as isolated)."
     );
     Ok(())
 }
@@ -3644,6 +3655,41 @@ mod tests {
             PathBuf::from("C:/Code/vela/README.md")
         );
     }
+
+    #[test]
+    fn smoke_doctor_output_requires_isolated_skips() {
+        let isolated = "Windows 11: OK (26100)
+Credential Manager: OK (read/write/delete)
+Job Object: OK (kill-on-close)
+WSL2: SKIPPED (isolated smoke)
+ACP profiles: FAILED (unconfigured [])
+MCP profiles: FAILED (unconfigured [])
+MCP runtimes: FAILED (PATH uvx=false npx=true)
+Claude login: SKIPPED (isolated smoke)
+Codex login: SKIPPED (isolated smoke)
+";
+        assert!(validate_smoke_doctor_output(isolated).is_ok());
+        // Host state must not pass as an isolated result.
+        for host_line in [
+            ("WSL2: SKIPPED (isolated smoke)", "WSL2: OK (Ubuntu: {\"wsl2\":true})"),
+            ("WSL2: SKIPPED (isolated smoke)", "WSL2: FAILED (未发现用户发行版)"),
+            (
+                "Claude login: SKIPPED (isolated smoke)",
+                "Claude login: OK (logged_in)",
+            ),
+            (
+                "Codex login: SKIPPED (isolated smoke)",
+                "Codex login: FAILED (ACP CLI 未配置)",
+            ),
+        ] {
+            let leaked = isolated.replace(host_line.0, host_line.1);
+            assert!(
+                validate_smoke_doctor_output(&leaked).is_err(),
+                "accepted host line: {}",
+                host_line.1
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3727,4 +3773,5 @@ mod portable_promotion_tests {
         assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
         Ok(())
     }
+
 }

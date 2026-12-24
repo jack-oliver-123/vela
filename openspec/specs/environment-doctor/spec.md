@@ -26,6 +26,15 @@
 - **WHEN** 机器未安装 WSL2 或目标发行版缺失
 - **THEN** `doctor` 分项报告缺失项并返回非零退出码
 
+### Requirement: doctor 隔离模式
+
+`vela-native.exe doctor --isolated` SHALL 跳过会读取宿主机真实状态的检查——WSL 发行版遍历与 Claude/Codex 登录探测——并将这些行报告为 `SKIPPED (isolated smoke)`，MUST NOT 探测真实发行版或个人登录（包括忽略 `VELA_HOME` 的 `%USERPROFILE%\.vela\acp\claude`），跳过项 MUST NOT 计为失败。无参数的 `doctor` SHALL 保持全部真实检查不变。
+
+#### Scenario: 打包烟雾在有真实 WSL 与登录的机器上运行
+
+- **WHEN** 以 `--isolated` 运行 doctor 且宿主机装有 WSL 发行版、Claude 已登录
+- **THEN** WSL2、Claude login、Codex login 三行均为 `SKIPPED (isolated smoke)`，结果不随宿主机状态变化
+
 ### Requirement: 设置页体检走当前环境
 
 设置页「运行环境体检」SHALL 在当前 endpoint 对应的 core 上执行：本地环境查 Windows 本地 home，WSL 环境经 bridge 在 WSL core 上查 WSL home，MUST NOT 固定查本地 home。报告 SHALL 标注环境（本地或 WSL 发行版名）、被查 home 与环境代次，界面 SHALL 在报告前展示该标识；环境切换后旧报告 MUST NOT 留在界面上冒充当前环境结论，体检期间切换产生的迟到报告 MUST 被丢弃。
