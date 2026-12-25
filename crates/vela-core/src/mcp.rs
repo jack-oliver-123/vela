@@ -53,7 +53,7 @@ pub struct Probe {
 pub(super) struct Process {
     pub(super) child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
-    messages: stdio_rpc::MessageReceiver,
+    messages: Option<stdio_rpc::MessageReceiver>,
     readers: Vec<thread::JoinHandle<()>>,
     _runtime: Option<tempfile::TempDir>,
 }
@@ -133,7 +133,7 @@ impl Process {
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             stdin,
-            messages,
+            messages: Some(messages),
             readers: vec![reader, errors],
             _runtime: runtime,
         })
@@ -149,6 +149,17 @@ impl Process {
         Ok(())
     }
 
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<stdio_rpc::Message, mpsc::RecvTimeoutError> {
+        // The receiver is only taken in Drop, after the last request.
+        self.messages
+            .as_ref()
+            .expect("MCP messages receiver taken before drop")
+            .recv_timeout(timeout)
+    }
+
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let deadline =
@@ -156,7 +167,7 @@ impl Process {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "MCP 响应超时");
-            let value = match self.messages.recv_timeout(left) {
+            let value = match self.recv_timeout(left) {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => bail!("MCP {method} 期间{error}"),
                 Err(mpsc::RecvTimeoutError::Timeout) => bail!("MCP {method} 响应超时"),
@@ -177,13 +188,21 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // Bounded wait, then force-kill: a server ignoring SIGTERM must
+        // not hang teardown (and with it the task's `entry.mcp`
+        // bookkeeping) forever.
         if let Ok(mut child) = self.child.lock() {
-            let _ = crate::workspace::terminate(&mut child);
-            let _ = child.wait();
+            crate::workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
         }
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
+        // Drop the receiver before joining so a reader blocked sending
+        // into the full bounded queue fails its send and exits; then
+        // join with a grace period and detach any reader a descendant
+        // holding the pipe keeps from EOF (issue #166).
+        self.messages.take();
+        stdio_rpc::join_readers_bounded(
+            self.readers.drain(..).collect(),
+            stdio_rpc::READER_JOIN_GRACE,
+        );
     }
 }
 
@@ -347,4 +366,55 @@ pub fn run_fixture() -> Result<()> {
         std::io::stdout().flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_detaches_readers_when_a_descendant_holds_the_pipes() {
+        // The direct child exits at once, but a background descendant
+        // inherits stdout/stderr and holds them open, so the reader
+        // threads never see EOF. Drop must detach them after the grace
+        // period instead of joining forever and wedging the task
+        // (issue #166).
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/c", "start /b ping -n 30 127.0.0.1"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "sleep 30 &"]);
+            command
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
+        let (messages, reader) = stdio_rpc::spawn_reader(stdout, "MCP 服务器");
+        let errors = thread::spawn(move || drain(stderr));
+        let process = Process {
+            child: Arc::new(Mutex::new(child)),
+            stdin,
+            messages: Some(messages),
+            readers: vec![reader, errors],
+            _runtime: None,
+        };
+        let started = Instant::now();
+        drop(process);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "drop hung on descendant-held pipes: {:?}",
+            started.elapsed()
+        );
+    }
 }

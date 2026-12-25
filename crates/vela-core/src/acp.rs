@@ -88,7 +88,7 @@ pub(super) fn codex_env(home: &Path) -> BTreeMap<String, String> {
 struct Process {
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
-    messages: stdio_rpc::MessageReceiver,
+    messages: Option<stdio_rpc::MessageReceiver>,
     readers: Vec<thread::JoinHandle<()>>,
     next: Arc<AtomicU64>,
 }
@@ -129,7 +129,7 @@ impl Process {
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             stdin,
-            messages,
+            messages: Some(messages),
             readers: vec![reader, errors],
             next: Arc::new(AtomicU64::new(1)),
         })
@@ -153,6 +153,17 @@ impl Process {
         Ok(())
     }
 
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<stdio_rpc::Message, mpsc::RecvTimeoutError> {
+        // The receiver is only taken in Drop, after the last request.
+        self.messages
+            .as_ref()
+            .expect("ACP messages receiver taken before drop")
+            .recv_timeout(timeout)
+    }
+
     fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
@@ -165,7 +176,7 @@ impl Process {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "ACP 响应超时");
-            let value = match self.messages.recv_timeout(left) {
+            let value = match self.recv_timeout(left) {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => bail!("{error}"),
                 Err(_) => bail!("ACP 适配器已退出"),
@@ -188,9 +199,15 @@ impl Drop for Process {
         if let Ok(mut child) = self.child.lock() {
             crate::workspace::terminate_and_wait(&mut child, std::time::Duration::from_secs(5));
         }
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
+        // Drop the receiver before joining so a reader blocked sending
+        // into the full bounded queue fails its send and exits; then
+        // join with a grace period and detach any reader a descendant
+        // holding the pipe keeps from EOF (issue #166).
+        self.messages.take();
+        stdio_rpc::join_readers_bounded(
+            self.readers.drain(..).collect(),
+            stdio_rpc::READER_JOIN_GRACE,
+        );
     }
 }
 
@@ -537,7 +554,7 @@ pub fn probe(
     let result = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "ACP 写入探针超时");
-        let value = match process.messages.recv_timeout(left) {
+        let value = match process.recv_timeout(left) {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => bail!("{error}"),
             Err(_) => bail!("ACP 适配器在探针中退出"),
@@ -1142,7 +1159,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         ensure!(!left.is_zero(), "ACP 提示词超时");
         // Poll in slices so a cancel is observed even if killing the
         // adapter does not promptly close its stdout channel.
-        let value = match process.messages.recv_timeout(left.min(CANCEL_POLL)) {
+        let value = match process.recv_timeout(left.min(CANCEL_POLL)) {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => bail!("{error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
