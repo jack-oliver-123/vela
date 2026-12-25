@@ -212,6 +212,8 @@ export type TranscriptRow =
 export interface TranscriptState {
   task: string | null;
   cursor: number;
+  /** False while event pages are still loading or retrying; gates actionable rows (#314). */
+  complete: boolean;
   diffSeq: number;
   /** Settlement events (state change / checkpoint / commit) refresh the diff immediately; tool results only advance diffSeq and are coalesced (issue #146). */
   diffUrgentSeq: number;

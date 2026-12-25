@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { isRecoverableOversizeError, oversizeRecoveryMessage } from '../lib/bridgeRecovery';
 import { applyEvents, applyMemoryCandidate, emptyTranscript } from '../lib/transcript';
 import type { MemorySave, TranscriptRow, TranscriptState } from '../lib/types';
+import { createEventProjectionLoader } from './eventProjection';
 import type { Workspace } from './useSnapshot';
 
 const emptyTaskTranscript = emptyTranscript();
 const EVENT_PAGE_SIZE = 1000;
+const REDUCED_EVENT_PAGE_SIZE = 100;
 
 export function useTaskProjection({
   selectedTaskId, draftScope, refreshTick, setError, refreshAll,
@@ -17,6 +20,10 @@ export function useTaskProjection({
   const transcriptRef = useRef(transcriptSnapshot);
   const transcriptTaskKeyRef = useRef<string | null>(null);
   const transcriptTaskKey = draftScope && selectedTaskId ? JSON.stringify([draftScope, selectedTaskId]) : null;
+  const projectionRef = useRef<ReturnType<typeof createEventProjectionLoader> | null>(null);
+  // Only the retry notice this loader set may be cleared on catch-up; another
+  // operation's error toast must not vanish on the next poll (issue #294).
+  const eventsErrorRef = useRef('');
 
   transcriptRef.current = transcriptSnapshot;
   transcriptTaskKeyRef.current = transcriptTaskKey;
@@ -28,37 +35,65 @@ export function useTaskProjection({
       return;
     }
     const previous = transcriptRef.current;
-    let cursor = previous?.taskKey === taskKey ? previous.state.cursor : 0;
-    let cancelled = false;
+    const sameTask = previous?.taskKey === taskKey;
+    const startCursor = sameTask ? previous.state.cursor : 0;
+    // A task already projected to its tip stays actionable while it only
+    // catches up new events; a cold load starts incomplete until the first
+    // empty probe proves the history was read to the end (issue #314).
+    const wasComplete = sameTask && previous.state.complete;
     // Page through history in bounded replies and apply each page as it
-    // arrives, so opening a long task never moves or renders its whole
-    // history in one step (issue #143). A failure mid-history keeps the
-    // pages already applied; the next refresh resumes from their cursor.
-    const load = async () => {
-      for (;;) {
-        const events = await api.events(taskId, cursor, EVENT_PAGE_SIZE);
-        if (cancelled) return;
-        if (events.length > 0) {
-          setTranscriptSnapshot((current) => ({
-            taskKey,
-            state: applyEvents(
-              current?.taskKey === taskKey ? current.state : emptyTranscript(),
-              taskId,
-              events,
-            ),
-          }));
-          const last = events[events.length - 1].seq;
-          if (last <= cursor) return;
-          cursor = last;
+    // arrives (issue #143). Only an empty probe marks the projection
+    // complete; a failed page is retried with backoff until caught up
+    // without needing another revision tick (issues #314 / #294).
+    let pageSize = EVENT_PAGE_SIZE;
+    const loader = createEventProjectionLoader(
+      async (task, cursor, limit) => {
+        try {
+          return await api.events(task, cursor, limit);
+        } catch (cause) {
+          if (limit > REDUCED_EVENT_PAGE_SIZE && isRecoverableOversizeError(String(cause))) {
+            pageSize = REDUCED_EVENT_PAGE_SIZE;
+            setError(oversizeRecoveryMessage('事件历史'));
+            return await api.events(task, cursor, REDUCED_EVENT_PAGE_SIZE);
+          }
+          throw cause;
         }
-        if (events.length < EVENT_PAGE_SIZE) return;
-      }
-    };
-    load().catch((cause) => {
-      if (!cancelled) setError(String(cause));
-    });
+      },
+      () => pageSize,
+      wasComplete,
+      (cause) => {
+        const message = `事件历史读取失败，正在自动重试：${String(cause)}`;
+        eventsErrorRef.current = message;
+        setError(message);
+      },
+    );
+    projectionRef.current = loader;
+    void loader.load(
+      taskId,
+      (events, complete) => {
+        setTranscriptSnapshot((current) => ({
+          taskKey,
+          state: {
+            ...applyEvents(
+              current?.taskKey === taskKey && current.state.task === taskId
+                ? current.state
+                : { ...emptyTranscript(), task: taskId, cursor: startCursor },
+              taskId,
+              [...events],
+            ),
+            complete,
+          },
+        }));
+        if (complete && eventsErrorRef.current) {
+          eventsErrorRef.current = '';
+          setError('');
+        }
+      },
+      startCursor,
+    );
     return () => {
-      cancelled = true;
+      loader.stop();
+      if (projectionRef.current === loader) projectionRef.current = null;
     };
   }, [selectedTaskId, transcriptTaskKey, refreshTick]);
 
@@ -75,7 +110,7 @@ export function useTaskProjection({
   useEffect(() => {
     const taskId = selectedTaskId;
     const taskKey = transcriptTaskKey;
-    if (!taskId || !taskKey || !memoryCandidateKey) return;
+    if (!taskId || !taskKey || !memoryCandidateKey || !transcript.complete) return;
     const snapshot = transcriptRef.current;
     if (!snapshot || snapshot.taskKey !== taskKey || snapshot.state.task !== taskId) return;
     const turns = snapshot.state.rows
@@ -112,6 +147,7 @@ export function useTaskProjection({
       setApprovalPreview(null);
       return;
     }
+    if (!transcript.complete) return;
     let cancelled = false;
     api.pendingApproval(selectedTaskId)
       .then((pending) => {
@@ -129,7 +165,7 @@ export function useTaskProjection({
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, pendingApprovalRequests, refreshTick]);
+  }, [selectedTaskId, pendingApprovalRequests, refreshTick, transcript.complete]);
 
   function currentState() {
     const snapshot = transcriptRef.current;
