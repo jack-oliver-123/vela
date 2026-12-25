@@ -6274,13 +6274,11 @@ verify:
             .unwrap();
         let error = handle.join().unwrap().unwrap_err().to_string();
         assert!(error.contains("拒绝链接路径"), "{error}");
-        assert!(
-            !core
-                .events(&task, 0)
-                .unwrap()
-                .iter()
-                .any(|event| event.kind == "mcp.tool_result")
-        );
+        assert!(!core
+            .events(&task, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "mcp.tool_result"));
         fs::remove_dir(&linked).unwrap();
         fs::create_dir(&linked).unwrap();
         fs::write(linked.join("inside.txt"), "inside\n").unwrap();
@@ -6323,13 +6321,11 @@ verify:
             .unwrap();
         let error = handle.join().unwrap().unwrap_err().to_string();
         assert!(error.contains("审批后 MCP 服务器已变化"), "{error}");
-        assert!(
-            !core
-                .events(&task, 0)
-                .unwrap()
-                .iter()
-                .any(|event| event.kind == "mcp.tool_result")
-        );
+        assert!(!core
+            .events(&task, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "mcp.tool_result"));
         core.stop(&task).unwrap();
     }
 
