@@ -300,9 +300,9 @@ impl Core {
                 match find_existing_reference(task, host, repo, &base, &reference) {
                     Ok(Some(link)) => Ok(reused(&link)),
                     Ok(None) => Err(match lookup_error {
-                        Some(error) => anyhow!(
-                            "{create_error:#}（创建前查询已有 PR/MR 亦失败：{error:#}）"
-                        ),
+                        Some(error) => {
+                            anyhow!("{create_error:#}（创建前查询已有 PR/MR 亦失败：{error:#}）")
+                        }
                         None => create_error,
                     }),
                     Err(error) => Err(anyhow!(
@@ -389,9 +389,9 @@ fn push(task: &Task, head: &str) -> Result<()> {
 fn extract_reference_link(text: &str, reference: &str) -> Option<String> {
     text.split_whitespace()
         .find(|token| {
-            token.strip_prefix(reference).is_some_and(|id| {
-                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
-            })
+            token
+                .strip_prefix(reference)
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
         })
         .map(str::to_owned)
 }
@@ -410,9 +410,8 @@ fn parse_gh_pr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
         .and_then(serde_json::Value::as_str)
         .context("查询已有 PR 的输出缺少 url")?;
     ensure!(
-        url.strip_prefix(reference).is_some_and(|id| {
-            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
-        }),
+        url.strip_prefix(reference)
+            .is_some_and(|id| { !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) }),
         "查询已有 PR 返回的链接不可信：{url}"
     );
     Ok(Some(url.to_owned()))
