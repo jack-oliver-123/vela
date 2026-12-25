@@ -1317,7 +1317,8 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     // Security-relevant tooling must stay wired into CI: the bundle
     // verifier tests run on Linux, and the live-ACP acceptance script
     // is at least syntax-checked on Windows, so neither can rot until
-    // acceptance day (issue #177).
+    // acceptance day (issue #177). The WebView smoke CDP fallback tests
+    // (issue #183) are guarded the same way.
     let ci_jobs = yget(&ci, "jobs")
         .and_then(YamlValue::as_mapping)
         .context("ci jobs mapping")?;
@@ -1333,10 +1334,12 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         || !ci_runs.contains("tools/test-windows-live-acp.ps1")
         || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
         || !ci_runs.contains("check-verify-config")
+        || !ci_runs.contains("node --test apps/web/tests/windows-webview.test.cjs")
     {
         bail!(
-            "ci.yml must run bundle verifier tests, syntax-check the live-ACP script \
-             and check the local verify config coverage"
+            "ci.yml must run bundle verifier tests, syntax-check the live-ACP script, \
+             check the local verify config coverage and run the WebView smoke \
+             CDP fallback tests"
         );
     }
 
@@ -3109,6 +3112,14 @@ mod tests {
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("check-verify-config", "echo skip")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace(
+                "node --test apps/web/tests/windows-webview.test.cjs",
+                "echo skip"
+            )
         )
         .is_err());
     }
