@@ -1523,6 +1523,20 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         run(&["read-tree", "HEAD"])?;
         run(&["add", "-A"])?;
         run(&["read-tree", "-m", "-u", &effective])?;
+        // Sync the real index to HEAD (issue #162): the restore above
+        // only touches the temp index, so anything staged before the
+        // restore would survive it — the worktree shows the checkpoint
+        // while a terminal `git commit` still commits the pre-restore
+        // staged content, and preview_commit keeps refusing over the
+        // leftover staging. Resetting the real index to HEAD (mixed
+        // reset semantics, worktree untouched) makes the restored
+        // content purely unstaged, matching how the rest of Vela treats
+        // the worktree. Protected files keep their current worktree
+        // content and simply become unstaged changes. Done after the
+        // worktree update so a failed restore never clears staging.
+        git(path, &["read-tree", "HEAD"]).context(
+            "工作树已回退，但同步真实 index 失败：恢复前的暂存内容可能仍在，请在终端执行 git reset 后再提交",
+        )?;
     } else {
         // Never store protected content in a checkpoint (issue #120):
         // exclude protected paths from the add itself so their blobs are
@@ -2369,6 +2383,40 @@ mod review_diff_tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("credentials.json"))?,
             "untracked-secret"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_restore_clears_pre_restore_staging_from_real_index() -> Result<()> {
+        // issue #162: restore used to update only the temp index, so
+        // content staged before the restore survived in the real index
+        // and could still be committed from a terminal afterwards.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // Stage a different version plus a new file, then diverge the
+        // worktree further (status MM / A).
+        fs::write(dir.path().join("main.txt"), "staged\n")?;
+        fs::write(dir.path().join("added.txt"), "staged new\n")?;
+        git(dir.path(), &["add", "-A"])?;
+        fs::write(dir.path().join("main.txt"), "worktree\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        // Worktree is the checkpoint; the staged new file is gone.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert!(!dir.path().join("added.txt").exists());
+        // Real index is back at HEAD: nothing staged, the restored
+        // change shows as purely unstaged.
+        assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"])?, "");
+        assert_eq!(git(dir.path(), &["show", ":main.txt"])?, "base");
+        assert_eq!(
+            git(dir.path(), &["status", "--porcelain"])?,
+            " M main.txt"
         );
         Ok(())
     }
