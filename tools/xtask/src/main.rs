@@ -1163,6 +1163,28 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         bail!("ci.yml must declare on.workflow_call so release.yml can reuse it");
     }
 
+    // Security-relevant tooling must stay wired into CI: the bundle
+    // verifier tests run on Linux, and the live-ACP acceptance script
+    // is at least syntax-checked on Windows, so neither can rot until
+    // acceptance day (issue #177).
+    let ci_jobs = yget(&ci, "jobs")
+        .and_then(YamlValue::as_mapping)
+        .context("ci jobs mapping")?;
+    let mut ci_runs = String::new();
+    for (job_key, job_val) in ci_jobs {
+        let job_name = job_key.as_str().unwrap_or("<non-string>");
+        for step in steps(job_val, job_name)? {
+            ci_runs.push_str(step_run(step));
+            ci_runs.push('\n');
+        }
+    }
+    if !ci_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
+        || !ci_runs.contains("tools/test-windows-live-acp.ps1")
+        || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
+    {
+        bail!("ci.yml must run bundle verifier tests and syntax-check the live-ACP script");
+    }
+
     let mut write_jobs = Vec::new();
     let jobs_map = yget(&release, "jobs")
         .and_then(YamlValue::as_mapping)
@@ -2785,6 +2807,16 @@ mod tests {
         )
         .is_err());
         assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", "")).is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("python3 tools/test-verify-codex-acp-bundle.py", "")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
+        )
+        .is_err());
     }
 }
 
