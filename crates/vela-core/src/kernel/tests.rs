@@ -441,6 +441,65 @@ fn approval_chat_cannot_claim_an_ordinary_request_by_prefix() -> Result<()> {
 }
 
 #[test]
+fn tool_call_rejected_before_dispatch_leaves_no_orphan_call_event() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        // A call already in flight owns the slot; the rejected call must
+        // not announce a tool.call that nothing will ever settle (#161).
+        core.active()?
+            .get_mut(turn.task)
+            .unwrap()
+            .kernel_tool = Some(("in-flight".into(), Instant::now()));
+        let error = turn
+            .tool("glob", &json!({"pattern":"*.md"}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "已有工具调用在执行");
+        let events = core.events(turn.task, 0)?;
+        assert!(!events.iter().any(|event| event.kind == "tool.call"));
+        assert!(!events.iter().any(|event| event.kind == "tool.result"));
+        Ok(())
+    })
+}
+
+#[test]
+fn tool_result_write_failure_keeps_registration_for_interrupt_retry() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        core.db()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_result BEFORE INSERT ON events
+             WHEN NEW.kind = 'tool.result'
+             BEGIN SELECT RAISE(ABORT, 'result failed'); END;",
+        )?;
+        let error = turn
+            .tool("glob", &json!({"pattern":"*.md"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tool.result 写入失败"), "{error}");
+        let events = core.events(turn.task, 0)?;
+        let call_id = one(&events, "tool.call")["callId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!events.iter().any(|event| event.kind == "tool.result"));
+        // The call stays registered, so the cancellation transaction can
+        // still settle it once writes work again (#161).
+        assert_eq!(
+            core.active()?
+                .get(turn.task)
+                .and_then(|entry| entry.kernel_tool.as_ref().map(|(id, _)| id.clone())),
+            Some(call_id)
+        );
+        core.db()?.execute_batch("DROP TRIGGER reject_result")?;
+        core.stop(turn.task)?;
+        let events = core.events(turn.task, 0)?;
+        assert_pairs(&events, turn.turn, &["failed"]);
+        assert_eq!(one(&events, "tool.result")["outputPreview"], "已停止");
+        Ok(())
+    })
+}
+
+#[test]
 fn approval_failed_commit_keeps_the_same_request_and_rolls_back_grant() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;

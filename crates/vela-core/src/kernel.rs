@@ -1295,42 +1295,29 @@ impl Turn<'_> {
             None if name.starts_with("vela_") => args["task"].clone(),
             None => args["path"].clone(),
         };
-        core.event(
-            self.task,
-            "tool.call",
-            json!({"turnId":self.turn,"callId":call,"summaryLabel":name,"name":name,"argsPreview":args_preview}),
-        )?;
         {
+            // Validate, announce, and register under the active lock so a
+            // stop racing the start of the call either runs first (no
+            // tool.call is written) or sees the registered call and settles
+            // it with a tool.result in the cancellation transaction. Writing
+            // tool.call before registering left an orphan call with no
+            // result when the stop landed in between (issue #161).
             let mut active = core.active()?;
             let entry = active
                 .get_mut(self.task)
                 .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
                 .context("工具轮次已结束")?;
             ensure!(entry.kernel_tool.is_none(), "已有工具调用在执行");
+            core.event(
+                self.task,
+                "tool.call",
+                json!({"turnId":self.turn,"callId":call,"summaryLabel":name,"name":name,"argsPreview":args_preview}),
+            )?;
             entry.kernel_tool = Some((call.clone(), started));
         }
         let result = tool
             .with_context(|| format!("未知内置工具：{name}"))
             .and_then(|entry| entry.dispatch(self, args, &call, timeout));
-        // A pending call is settled by the cancellation transaction, including
-        // when the wait itself failed before it could resolve the request.
-        let mut active = core.active()?;
-        let Some(entry) = active
-            .get_mut(self.task)
-            .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
-        else {
-            return result;
-        };
-        if entry
-            .pending
-            .as_ref()
-            .and_then(|p| p.kernel_call.as_deref())
-            == Some(call.as_str())
-        {
-            return result;
-        }
-        entry.kernel_tool = None;
-        drop(active);
         // `argsPreview` on tool.call is a single target scalar (path/task/
         // title), never truncated, so it needs no truncated flag.
         // `truncated` is result-level only (the result the model received
@@ -1370,7 +1357,47 @@ impl Turn<'_> {
                     observability::result_truncated(result.as_ref().ok()),
                 )
             };
-        core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated}))?;
+        // Settle under the active lock, keeping the call registered until
+        // tool.result is written. If the entry is already gone, the
+        // cancellation transaction wrote the result; a still-pending call
+        // is settled by that transaction too, including when the approval
+        // wait itself failed before it could resolve the request. If the
+        // write fails after the tool already ran, keep the registration so
+        // the turn's interrupt transaction retries the result instead of
+        // leaving an orphan tool.call behind a completed side effect
+        // (issue #161).
+        let mut active = core.active()?;
+        let Some(entry) = active
+            .get_mut(self.task)
+            .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
+        else {
+            return result;
+        };
+        if entry
+            .pending
+            .as_ref()
+            .and_then(|p| p.kernel_call.as_deref())
+            == Some(call.as_str())
+            || entry
+                .kernel_tool
+                .as_ref()
+                .is_none_or(|(id, _)| id != &call)
+        {
+            return result;
+        }
+        match core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated})) {
+            Ok(()) => entry.kernel_tool = None,
+            Err(error) => {
+                return Err(match &result {
+                    Ok(_) => error.context(
+                        "工具已执行但 tool.result 写入失败，保留登记等待中断事务补写",
+                    ),
+                    Err(tool_error) => error.context(format!(
+                        "工具执行失败（{tool_error}）且 tool.result 写入失败，保留登记等待中断事务补写"
+                    )),
+                });
+            }
+        }
         result
     }
 
