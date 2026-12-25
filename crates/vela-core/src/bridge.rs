@@ -657,8 +657,7 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
             // the socket down so the reader loop ends and the client
             // reconnects, instead of queueing further replies onto a
             // corrupt stream (issue #182).
-            let oversize =
-                serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
+            let oversize = serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
             if !oversize
                 || writer
                     .send(&json!({"id": id, "error": "核心消息过大"}))
