@@ -59,6 +59,7 @@ impl Batch {
     }
 
     fn snapshot(&self, phase: String) -> VerificationBatch {
+        let interrupted = phase == "interrupted";
         VerificationBatch {
             run_id: self.run.clone(),
             phase,
@@ -71,7 +72,7 @@ impl Batch {
                     let status = self.scheduler.status(&node.id).expect("validated plan");
                     // An interrupted batch has no live executor: a step still
                     // recorded as running has an unknown result, not a live one.
-                    let status = if phase == "interrupted" && status == Status::Running {
+                    let status = if interrupted && status == Status::Running {
                         Status::Unreconciled
                     } else {
                         status
