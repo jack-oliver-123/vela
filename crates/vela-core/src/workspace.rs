@@ -237,6 +237,12 @@ struct Port {
     stride: Option<u16>,
 }
 
+/// `timeoutSec` 的上限（秒）。0 会让步骤必然超时、超大值等于无超时，
+/// 两者都是配置笔误，必须在配置加载期报错而不是运行时才暴露
+/// （issue #167）。默认超时为 120s（verify）/ 300s（integration），
+/// 本仓配置最大 900s，1 小时留有充足余量。
+pub(crate) const MAX_STEP_TIMEOUT_SEC: u64 = 3600;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
@@ -535,6 +541,36 @@ fn validate_config_mapping(name: &str, mapping: &serde_yaml::Mapping) -> Result<
             ),
         }
     }
+    // timeoutSec 逐文件校验：基础配置里的非法值即使被
+    // .vela.local.yaml 覆盖同名 tier，也必须报错（与 version 同口径，
+    // issue #167）。结构畸形（verify 不是映射等）不在此处理，合并后
+    // 反序列化会明确报错；timeoutSec 为 null 按缺失处理。
+    if let Some(tiers) = mapping
+        .get("verify")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (tier, steps) in tiers {
+            let Some(steps) = steps.as_sequence() else {
+                continue;
+            };
+            for step in steps {
+                let Some(timeout) = step.as_mapping().and_then(|step| step.get("timeoutSec"))
+                else {
+                    continue;
+                };
+                if timeout.is_null() {
+                    continue;
+                }
+                ensure!(
+                    timeout
+                        .as_u64()
+                        .is_some_and(|sec| (1..=MAX_STEP_TIMEOUT_SEC).contains(&sec)),
+                    "{name} 的 verify.{} 步骤 timeoutSec 必须是 1–{MAX_STEP_TIMEOUT_SEC} 的整数秒",
+                    tier.as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -581,6 +617,20 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         matches!(config.version, None | Some(1)),
         "配置 version 不受支持（仅支持 version: 1；缺失时按版本 1 处理）"
     );
+    // 合并后再校验一次 timeoutSec（逐文件校验见
+    // validate_config_mapping）：verify 与 integration 共用同一配置，
+    // 0 必超时、超大等于无超时，都在配置期报错（issue #167）。
+    for (tier, steps) in &config.verify {
+        for step in steps {
+            if let Some(sec) = step.timeout_sec {
+                ensure!(
+                    (1..=MAX_STEP_TIMEOUT_SEC).contains(&sec),
+                    "verify.{tier} 步骤「{}」timeoutSec 必须是 1–{MAX_STEP_TIMEOUT_SEC} 的整数秒（当前 {sec}）",
+                    step.name
+                );
+            }
+        }
+    }
     for event in ["PreTaskExec", "PostTaskExec"] {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
@@ -2113,6 +2163,42 @@ mod config_load_tests {
         )?;
         let (config, _) = load(dir.path())?;
         assert_eq!(config.verify["fast"].len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn step_timeout_sec_range_is_validated_at_load() -> Result<()> {
+        // Issue #167: 0 必超时、超大等于无超时，配置期必须报错。
+        for config in [
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 0 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 3601 }\n",
+            "verify:\n  integration:\n    - { name: build, run: 'echo a', timeoutSec: 999999999 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: -5 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: '60' }\n",
+        ] {
+            let error = load_with(config).err().unwrap().to_string();
+            assert!(error.contains("timeoutSec"), "{config} -> {error}");
+        }
+        // 边界与缺失/null 正常放行。
+        for config in [
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 1 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 3600 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: null }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a' }\n",
+        ] {
+            assert!(load_with(config).is_ok(), "{config}");
+        }
+        // 基础配置非法值被 local 覆盖同名 tier 也不能掩盖。
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(".vela.yaml"),
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 0 }\n",
+        )?;
+        fs::write(
+            dir.path().join(".vela.local.yaml"),
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 60 }\n",
+        )?;
+        assert!(load(dir.path()).is_err());
         Ok(())
     }
 
