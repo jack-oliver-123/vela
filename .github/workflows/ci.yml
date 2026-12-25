@@ -45,6 +45,8 @@ jobs:
         run: cargo test --locked -p xtask
       - name: Test Codex ACP bundle verifier
         run: python3 tools/test-verify-codex-acp-bundle.py
+      - name: Test Windows smoke checker
+        run: python3 tools/test-check-windows-smoke.py
 
   native-linux:
     runs-on: ubuntu-24.04
@@ -214,8 +216,10 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'
-          cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
-            Tee-Object -FilePath $log
+          # The runner merges cargo stderr (per-binary `Running ...`
+          # headers) into the log so check-windows-smoke.py can
+          # attribute passes to the vela-core lib tests.
+          python tools/run-windows-release-tests.py $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check-windows-smoke.py $log
       - name: Exercise settings and diagnostics in the release WebView2
