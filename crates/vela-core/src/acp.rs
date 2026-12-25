@@ -205,7 +205,7 @@ impl Drop for Process {
         // holding the pipe keeps from EOF (issue #166).
         self.messages.take();
         stdio_rpc::join_readers_bounded(
-            self.readers.drain(..).collect(),
+            std::mem::take(&mut self.readers),
             stdio_rpc::READER_JOIN_GRACE,
         );
     }
