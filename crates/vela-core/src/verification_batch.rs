@@ -314,16 +314,23 @@ impl Drop for Executing<'_> {
 
 impl Core {
     pub fn verification_batch(&self) -> Result<Option<VerificationBatch>> {
-        Ok(Batch::load(self)?.map(|(batch, phase)| {
+        Ok(Batch::load(self)?.map(|(mut batch, phase)| {
             // The executor normally settles an abnormal exit as interrupted
             // before returning. If even that write failed, the record still
-            // says running although nothing is executing: present it as
-            // interrupted (unknown steps unreconciled) instead of busy, so
-            // the page can offer a new batch without a restart. A record
-            // left by a previous process is settled at startup in lib.rs.
+            // says running although nothing is executing: present it exactly
+            // as restart recovery would (interrupted, unknown steps
+            // unreconciled, dependents blocked) instead of busy, so the page
+            // can offer a new batch without a restart. A record left by a
+            // previous process is settled at startup in lib.rs.
             let phase = if phase == "running"
                 && !self.verification_batch_executing.load(Ordering::SeqCst)
             {
+                if batch.scheduler.has_running_lease() {
+                    // Best effort presentation only; nothing is persisted
+                    // here, and snapshot still maps running to unreconciled
+                    // if the journal cannot take the restart marker.
+                    let _ = batch.apply(Change::Restarted);
+                }
                 "interrupted".to_owned()
             } else {
                 phase
@@ -555,13 +562,13 @@ mod tests {
         assert_eq!(live.steps[0].1, Status::Running);
         core.verification_batch_executing.store(false, Ordering::SeqCst);
         drop(core);
-        // Restart recovery settles the same record without re-running a step:
-        // only the restart marker is added to the journal.
+        // Restart recovery settles the same record without re-running a step,
+        // presenting the same revision the stale read already showed.
         let core = Core::open(home.path().into())?;
         let recovered = core.verification_batch()?.unwrap();
         assert_eq!(recovered.phase, "interrupted");
         assert_eq!(recovered.steps, read.steps);
-        assert_eq!(recovered.revision, read.revision + 1);
+        assert_eq!(recovered.revision, read.revision);
         Ok(())
     }
 }
