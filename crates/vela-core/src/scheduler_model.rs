@@ -319,7 +319,7 @@ impl Scheduler {
         Ok(Apply::Applied)
     }
 
-    fn has_running_lease(&self) -> bool {
+    pub(crate) fn has_running_lease(&self) -> bool {
         self.nodes
             .iter()
             .any(|node| matches!(node.phase, Phase::Running(_)))

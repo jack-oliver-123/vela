@@ -1,4 +1,8 @@
 import { taskCapabilities } from '../lib/taskState';
+import {
+  markVerificationBatchInterrupted,
+  type VerificationBatchState,
+} from '../lib/verificationBatch';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Repository, Task } from '../lib/types';
@@ -9,12 +13,7 @@ const labels = {
   running: '验收中', unreconciled: '待核对', failed: '未通过', succeeded: '通过',
 };
 
-type Batch = {
-  runId: string;
-  phase: 'running' | 'settled' | 'interrupted';
-  revision: number;
-  steps: [string, keyof typeof labels][];
-};
+type Batch = VerificationBatchState;
 
 const request = (action: object) => invoke<Batch | null>('vela_verification_batch', { action });
 
@@ -40,7 +39,15 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
     let stale = false;
     request({ kind: 'read' }).then(value => {
       if (!stale) setBatch(value);
-    }).catch(cause => { if (!stale) setError(String(cause)); });
+    }).catch(cause => {
+      if (stale) return;
+      setError(String(cause));
+      // No executor call is in flight from this page, so a record still
+      // saying running is stale, not busy: show it as interrupted.
+      if (!pending) {
+        setBatch(value => value && markVerificationBatchInterrupted(value));
+      }
+    });
     return () => { stale = true; };
   }, [revision, pending]);
 
@@ -55,6 +62,10 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
       setAfter({});
     } catch (cause) {
       setError(String(cause));
+      // The call has ended, so this batch is no longer running even if
+      // settling or re-reading its state failed. The read effect replaces
+      // this with the stored state when it can.
+      setBatch(value => value && markVerificationBatchInterrupted(value));
     } finally {
       submitting.current = false;
       setPending(false);
@@ -86,6 +97,7 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
             </div>
           ))}
           {batch.phase === 'running' && <p className="text-xs text-muted-foreground">打开会话可处理审批或停止该任务。</p>}
+          {batch.phase === 'interrupted' && <p className="text-xs text-muted-foreground">待核对的步骤不会自动重跑，可以在下方重新发起验收。</p>}
           {batch.phase === 'settled' && batch.steps.some(([, state]) => state === 'failed') &&
             <p className="text-xs text-muted-foreground">重试通过后会继续验收依赖它的任务。</p>}
         </section>

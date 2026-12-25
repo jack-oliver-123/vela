@@ -10,11 +10,14 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
 };
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationBatch {
     pub run_id: String,
@@ -65,10 +68,15 @@ impl Batch {
                 .plan()
                 .iter()
                 .map(|node| {
-                    (
-                        node.id.clone(),
-                        self.scheduler.status(&node.id).expect("validated plan"),
-                    )
+                    let status = self.scheduler.status(&node.id).expect("validated plan");
+                    // An interrupted batch has no live executor: a step still
+                    // recorded as running has an unknown result, not a live one.
+                    let status = if phase == "interrupted" && status == Status::Running {
+                        Status::Unreconciled
+                    } else {
+                        status
+                    };
+                    (node.id.clone(), status)
                 })
                 .collect(),
         }
@@ -127,70 +135,200 @@ impl Batch {
                 core.check_worktree(&task)?;
             }
         }
-        thread::scope(|scope| -> Result<()> {
+        let (repo, hash) = (self.repo.clone(), self.hash.clone());
+        let worker = |lease: &Lease| {
+            jobs::verify_attempt(
+                core.clone(),
+                lease.node.clone(),
+                "fast".into(),
+                lease.token.clone(),
+                Some((&repo, &hash)),
+            )
+        };
+        let mut save = |batch: &Batch, phase: &str, event: Option<(&Lease, &str, String)>| {
+            batch.save(core, phase, event)
+        };
+        self.drive(&worker, &mut save)
+    }
+
+    // Drive reserved steps to completion. Any abnormal exit after a running
+    // batch was persisted must settle that record as interrupted before
+    // returning: confirmed results stay as they are, steps whose result is
+    // unknown become unreconciled, and nothing new is reserved or re-run.
+    fn drive<W, S>(&mut self, worker: &W, save: &mut S) -> Result<VerificationBatch>
+    where
+        W: Fn(&Lease) -> Result<bool> + Sync,
+        S: FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()>,
+    {
+        let mut persisted_running = false;
+        let mut failure: Option<anyhow::Error> = None;
+        thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
             let mut running = 0;
             loop {
-                let ready: Vec<String> = self
-                    .scheduler
-                    .ready_to_reserve()
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
-                for node in ready {
-                    let lease = Lease {
-                        attempt: self.scheduler.next_attempt(&node)?,
-                        node,
-                        token: id(),
-                    };
-                    self.apply(Change::Reserve {
-                        lease: lease.clone(),
-                    })?;
-                    self.save(core, "running", Some((&lease, "reserved", String::new())))?;
-                    let reply = send.clone();
-                    let (repo, hash) = (self.repo.clone(), self.hash.clone());
-                    scope.spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            jobs::verify_attempt(
-                                core.clone(),
-                                lease.node.clone(),
-                                "fast".into(),
-                                lease.token.clone(),
-                                Some((&repo, &hash)),
-                            )
-                        }));
-                        let _ = reply.send((lease, result));
-                    });
-                    running += 1;
+                if failure.is_none() {
+                    let ready: Vec<String> = self
+                        .scheduler
+                        .ready_to_reserve()
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    for node in ready {
+                        let lease = match self.scheduler.next_attempt(&node) {
+                            Ok(attempt) => Lease {
+                                attempt,
+                                node,
+                                token: id(),
+                            },
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        };
+                        let reserved = self
+                            .apply(Change::Reserve {
+                                lease: lease.clone(),
+                            })
+                            .and_then(|()| {
+                                save(self, "running", Some((&lease, "reserved", String::new())))
+                            });
+                        if let Err(error) = reserved {
+                            // The worker never started. If an earlier step
+                            // already persisted this batch as running, the
+                            // interrupted settle below still covers it.
+                            failure = Some(error);
+                            break;
+                        }
+                        persisted_running = true;
+                        let reply = send.clone();
+                        scope.spawn(move || {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || worker(&lease),
+                            ));
+                            let _ = reply.send((lease, result));
+                        });
+                        running += 1;
+                    }
                 }
                 if running == 0 {
                     break;
                 }
-                let (lease, result) = receive.recv()?;
-                running -= 1;
-                let (outcome, status, reason) = match result
-                    .map_err(|_| anyhow::anyhow!("验收线程异常，结果待核对"))?
-                {
-                    Ok(true) => (Outcome::Succeeded, "passed", String::new()),
-                    Ok(false) => (Outcome::Failed, "failed", "验收未通过或已停止".to_owned()),
-                    Err(error) => (Outcome::Failed, "failed", error.to_string()),
+                // Drain every started worker even after a failure, so a
+                // confirmed result is kept instead of being thrown away.
+                let (lease, result) = match receive.recv() {
+                    Ok(received) => received,
+                    Err(error) => {
+                        if failure.is_none() {
+                            failure = Some(error.into());
+                        }
+                        break;
+                    }
                 };
-                self.apply(Change::Finish {
-                    lease: lease.clone(),
-                    outcome,
-                })?;
-                self.save(core, "running", Some((&lease, status, reason)))?;
+                running -= 1;
+                let (outcome, status, reason) = match result {
+                    Ok(Ok(true)) => (Outcome::Succeeded, "passed", String::new()),
+                    Ok(Ok(false)) => (Outcome::Failed, "failed", "验收未通过或已停止".to_owned()),
+                    Ok(Err(error)) => (Outcome::Failed, "failed", error.to_string()),
+                    Err(_) => {
+                        // Unknown result: leave the lease running in the
+                        // journal so the interrupted settle marks it
+                        // unreconciled instead of failed.
+                        if failure.is_none() {
+                            failure = Some(anyhow::anyhow!("验收线程异常，结果待核对"));
+                        }
+                        continue;
+                    }
+                };
+                let finished = self
+                    .apply(Change::Finish {
+                        lease: lease.clone(),
+                        outcome,
+                    })
+                    .and_then(|()| save(self, "running", Some((&lease, status, reason))));
+                if let Err(error) = finished {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
             }
-            Ok(())
-        })?;
-        self.save(core, "settled", None)?;
-        Ok(self.snapshot("settled".into()))
+        });
+        let Some(error) = failure else {
+            return match save(self, "settled", None) {
+                Ok(()) => Ok(self.snapshot("settled".into())),
+                Err(error) => Err(self.interrupt(save, persisted_running, error)),
+            };
+        };
+        Err(self.interrupt(save, persisted_running, error))
+    }
+
+    // Persist the interrupted settle for a batch already recorded as
+    // running, then surface the original failure. If that write also fails,
+    // say so loudly; the read side still presents the stale running record
+    // as interrupted while no executor is alive (see `verification_batch`).
+    fn interrupt<S>(
+        &mut self,
+        save: &mut S,
+        persisted_running: bool,
+        error: anyhow::Error,
+    ) -> anyhow::Error
+    where
+        S: FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()>,
+    {
+        if !persisted_running {
+            return error;
+        }
+        if self.scheduler.has_running_lease() {
+            if let Err(apply_error) = self.apply(Change::Restarted) {
+                return anyhow::anyhow!(
+                    "批量验收已中断，未自动重跑：{error}；标记待核对状态也失败：{apply_error}"
+                );
+            }
+        }
+        match save(self, "interrupted", None) {
+            Ok(()) => anyhow::anyhow!("批量验收已中断，未自动重跑：{error}"),
+            Err(save_error) => anyhow::anyhow!(
+                "批量验收已中断，未自动重跑：{error}；保存中断状态也失败，结果待核对：{save_error}"
+            ),
+        }
+    }
+}
+
+// Marks a live executor for the read side. Cleared on drop, including when
+// the executor unwinds, so a stale persisted `running` record is never
+// mistaken for work still in progress in this process.
+struct Executing<'a>(&'a AtomicBool);
+
+impl<'a> Executing<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for Executing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
 impl Core {
     pub fn verification_batch(&self) -> Result<Option<VerificationBatch>> {
-        Ok(Batch::load(self)?.map(|(batch, phase)| batch.snapshot(phase)))
+        Ok(Batch::load(self)?.map(|(batch, phase)| {
+            // The executor normally settles an abnormal exit as interrupted
+            // before returning. If even that write failed, the record still
+            // says running although nothing is executing: present it as
+            // interrupted (unknown steps unreconciled) instead of busy, so
+            // the page can offer a new batch without a restart. A record
+            // left by a previous process is settled at startup in lib.rs.
+            let phase = if phase == "running"
+                && !self.verification_batch_executing.load(Ordering::SeqCst)
+            {
+                "interrupted".to_owned()
+            } else {
+                phase
+            };
+            batch.snapshot(phase)
+        }))
     }
 
     pub fn run_verification_batch(
@@ -209,6 +347,7 @@ impl Core {
         let scheduler = Scheduler::new(nodes, parallel)?;
         let repo = self.task(&scheduler.plan()[0].id)?.repo;
         let hash = self.repo(&repo)?.trusted.context("仓库未信任")?;
+        let _executing = Executing::new(&self.verification_batch_executing);
         Batch {
             run: id(),
             repo,
@@ -234,6 +373,194 @@ impl Core {
             "批次已变化或中断，不能重试"
         );
         batch.apply(Change::Retry { node })?;
+        let _executing = Executing::new(&self.verification_batch_executing);
         batch.execute(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    // a -> b, plus independent c. With parallel=2, a and c are reserved first.
+    fn batch() -> Batch {
+        let plan: Vec<TaskGraphNode> = serde_json::from_value(json!([
+            {"id":"a","title":"a","role":"","dependsOn":[]},
+            {"id":"b","title":"b","role":"","dependsOn":["a"]},
+            {"id":"c","title":"c","role":"","dependsOn":[]}
+        ]))
+        .unwrap();
+        Batch {
+            run: "run".into(),
+            repo: "repo".into(),
+            hash: "hash".into(),
+            scheduler: Scheduler::new(plan, 2).unwrap(),
+        }
+    }
+
+    type Saves = Rc<RefCell<Vec<(String, Option<(String, String)>, Vec<(String, Status)>)>>>;
+
+    fn recording(saves: &Saves) -> impl FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()> {
+        let saves = saves.clone();
+        move |batch, phase, event| {
+            saves.borrow_mut().push((
+                phase.to_owned(),
+                event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
+                batch.snapshot(phase.to_owned()).steps,
+            ));
+            Ok(())
+        }
+    }
+
+    fn reserved(saves: &Saves) -> Vec<String> {
+        let mut nodes: Vec<String> = saves
+            .borrow()
+            .iter()
+            .filter_map(|(_, event, _)| event.clone())
+            .filter(|(_, status)| status == "reserved")
+            .map(|(node, _)| node)
+            .collect();
+        nodes.sort();
+        nodes
+    }
+
+    fn steps(saves: &Saves) -> Vec<(String, Status)> {
+        saves.borrow().last().unwrap().2.clone()
+    }
+
+    #[test]
+    fn worker_panic_settles_interrupted_and_keeps_confirmed_results() {
+        let saves: Saves = Rc::default();
+        let mut save = recording(&saves);
+        let worker = |lease: &Lease| -> Result<bool> {
+            if lease.node == "a" {
+                panic!("worker boom");
+            }
+            Ok(true)
+        };
+        let error = batch().drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("结果待核对"), "{error}");
+        assert_eq!(saves.borrow().last().unwrap().0, "interrupted");
+        assert_eq!(
+            steps(&saves),
+            [
+                ("a".into(), Status::Unreconciled),
+                ("b".into(), Status::Blocked),
+                ("c".into(), Status::Succeeded),
+            ]
+        );
+        // The dependent step was never reserved after the abnormal exit.
+        assert_eq!(reserved(&saves), ["a", "c"]);
+    }
+
+    #[test]
+    fn one_result_write_failure_settles_interrupted_without_rerunning() {
+        let saves: Saves = Rc::default();
+        let recorded = saves.clone();
+        let mut failed_once = false;
+        let mut save = move |batch: &Batch,
+                             phase: &str,
+                             event: Option<(&Lease, &str, String)>|
+              -> Result<()> {
+            let passed = event.as_ref().is_some_and(|(_, status, _)| *status == "passed");
+            recorded.borrow_mut().push((
+                phase.to_owned(),
+                event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
+                batch.snapshot(phase.to_owned()).steps,
+            ));
+            if !failed_once && passed {
+                failed_once = true;
+                return Err(anyhow::anyhow!("结果写入失败"));
+            }
+            Ok(())
+        };
+        let worker = |_: &Lease| -> Result<bool> { Ok(true) };
+        let error = batch().drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("结果写入失败"), "{error}");
+        assert_eq!(saves.borrow().last().unwrap().0, "interrupted");
+        // Both confirmed results are kept in the interrupted settle; the
+        // dependent step was not started after the write failure.
+        assert_eq!(
+            steps(&saves),
+            [
+                ("a".into(), Status::Succeeded),
+                ("b".into(), Status::Ready),
+                ("c".into(), Status::Succeeded),
+            ]
+        );
+        assert_eq!(reserved(&saves), ["a", "c"]);
+    }
+
+    #[test]
+    fn unwritable_database_still_reports_the_interrupted_settle_failure() {
+        let saves: Saves = Rc::default();
+        let recorded = saves.clone();
+        let mut save = move |batch: &Batch,
+                             phase: &str,
+                             event: Option<(&Lease, &str, String)>|
+              -> Result<()> {
+            let passed = event.as_ref().is_some_and(|(_, status, _)| *status == "passed");
+            recorded.borrow_mut().push((
+                phase.to_owned(),
+                event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
+                batch.snapshot(phase.to_owned()).steps,
+            ));
+            if phase == "interrupted" || passed {
+                return Err(anyhow::anyhow!("数据库不可写"));
+            }
+            Ok(())
+        };
+        let worker = |_: &Lease| -> Result<bool> { Ok(true) };
+        let error = batch().drive(&worker, &mut save).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("保存中断状态也失败"), "{message}");
+        assert!(message.contains("结果待核对"), "{message}");
+        assert_eq!(saves.borrow().last().unwrap().0, "interrupted");
+    }
+
+    #[test]
+    fn stale_running_record_reads_as_interrupted_until_an_executor_is_live() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let core = Core::open(home.path().into())?;
+        let mut stale = batch();
+        stale.apply(Change::Reserve {
+            lease: Lease {
+                node: "a".into(),
+                attempt: 1,
+                token: "lease-a".into(),
+            },
+        })?;
+        core.db()?.execute(
+            "INSERT INTO verification_batch(singleton,run_id,repo_id,config_hash,phase,journal)
+             VALUES(1,'run','repo','hash','running',?1)",
+            params![stale.scheduler.checkpoint()?],
+        )?;
+        // No executor in this process: not busy, unknown step unreconciled.
+        let read = core.verification_batch()?.unwrap();
+        assert_eq!(read.phase, "interrupted");
+        assert_eq!(
+            read.steps,
+            [
+                ("a".into(), Status::Unreconciled),
+                ("b".into(), Status::Blocked),
+                ("c".into(), Status::Ready),
+            ]
+        );
+        // A live executor keeps the running presentation.
+        core.verification_batch_executing.store(true, Ordering::SeqCst);
+        let live = core.verification_batch()?.unwrap();
+        assert_eq!(live.phase, "running");
+        assert_eq!(live.steps[0].1, Status::Running);
+        core.verification_batch_executing.store(false, Ordering::SeqCst);
+        drop(core);
+        // Restart recovery settles the same record without re-running a step:
+        // only the restart marker is added to the journal.
+        let core = Core::open(home.path().into())?;
+        let recovered = core.verification_batch()?.unwrap();
+        assert_eq!(recovered.phase, "interrupted");
+        assert_eq!(recovered.steps, read.steps);
+        assert_eq!(recovered.revision, read.revision + 1);
+        Ok(())
     }
 }
