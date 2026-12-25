@@ -178,9 +178,13 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-release-tests.log'
-          cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
-            Tee-Object -FilePath $log
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Merge stderr into the log: cargo prints the per-binary
+          # `Running ...` headers there, and check-windows-smoke.py
+          # needs them to attribute passes to the vela-core lib tests.
+          cmd.exe /c "cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never > `\"$log`\" 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content -Encoding UTF8 $log | Write-Host
+          if ($code) { exit $code }
           python tools/check-windows-smoke.py $log
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
