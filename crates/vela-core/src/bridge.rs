@@ -626,19 +626,24 @@ pub fn serve() -> Result<()> {
 }
 
 fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
-    let response = match result {
+    let response = match result.as_ref() {
         Ok(result) => json!({"id": id, "result": result}),
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
     };
+    // Oversize replies (#164): fail before writing any byte, then send a
+    // small recoverable error frame so the shared WSL channel stays alive
+    // and the caller can retry with a smaller page instead of re-launching
+    // the core on every attempt.
+    if serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT) {
+        let mut writer = match writer.lock() {
+            Ok(writer) => writer,
+            Err(_) => return,
+        };
+        let _ = writer.send(&json!({"id": id, "error": "核心消息过大：请缩小读取范围后重试"}));
+        return;
+    }
     if let Ok(mut writer) = writer.lock() {
-        if writer.send(&response).is_err()
-            && serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT)
-        {
-            // Oversize replies fail before any byte is written; answer
-            // with a small error frame instead of leaving the caller to
-            // hang until its budget expires and disconnects everything.
-            let _ = writer.send(&json!({"id": id, "error": "核心消息过大"}));
-        }
+        let _ = writer.send(&response);
     }
 }
 
@@ -1006,6 +1011,41 @@ mod tests {
         assert!(call_timeout("doctor") > CALL_TIMEOUT);
         assert_eq!(call_timeout("revision"), CALL_TIMEOUT);
         assert_eq!(call_timeout("tasks"), CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn oversized_reply_is_recoverable_and_keeps_the_channel_open() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+
+        let (writer, mut reader) = server.split()?;
+        let writer = std::sync::Arc::new(Mutex::new(writer));
+        let oversized = "x".repeat(LIMIT + 1);
+        send_reply(&writer, 1, Ok(json!(oversized)));
+        let response = client.read()?;
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["error"], "核心消息过大：请缩小读取范围后重试");
+
+        send_reply(&writer, 2, Ok(json!({"ok": true})));
+        let response = client.read()?;
+        assert_eq!(response["id"], 2);
+        assert_eq!(response["result"], json!({"ok": true}));
+
+        // Round-trip a normal request through serve_reply's client side too.
+        client.send(&json!([3, "revision", []]))?;
+        let request = reader.read()?;
+        assert_eq!(request, json!([3, "revision", []]));
+        send_reply(&writer, 3, Ok(json!(0)));
+        assert_eq!(client.read()?, json!({"id": 3, "result": 0}));
+        Ok(())
     }
 
     #[cfg(not(windows))]

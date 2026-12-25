@@ -114,6 +114,11 @@ export default function App() {
                   className="flex min-h-0 min-w-0 flex-1 flex-col"
                   data-quick-switch-approval={transcript.approvals.length > 0 ? true : undefined}
                 >
+                  {!transcript.complete && (
+                    <div role="status" className="shrink-0 border-b border-border px-4 py-1.5 text-center text-xs text-muted-foreground">
+                      历史同步中…
+                    </div>
+                  )}
                   {initialPromptFailure && (
                     <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                       <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>

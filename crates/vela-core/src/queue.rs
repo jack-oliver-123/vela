@@ -8,6 +8,8 @@ struct Prompt {
     id: String,
     text: String,
     dispatching: bool,
+    /** Transmission to the adapter succeeded; only the event write failed (#207). */
+    transmitted: bool,
 }
 
 #[derive(Default)]
@@ -21,6 +23,7 @@ impl FollowUps {
             id,
             text: text.into(),
             dispatching: false,
+            transmitted: false,
         });
         Ok(())
     }
@@ -49,14 +52,14 @@ impl FollowUps {
         // settle before that reports delivery-unknown instead of a sent
         // user message the engine may never have received.
         if work.follow_up(&id, &text)? == FollowUpDelivery::Confirmed {
-            core.event(
-                task,
-                "message.delta",
-                json!({
-                    "role":"user", "chunk":text, "turnId":id, "queueId":id, "queued":true
-                }),
-            )?;
-            self.0.pop_front();
+            let transmitted = record_prompt_delivery(core, task, &id, &text).is_ok();
+            if transmitted {
+                self.0.pop_front();
+            } else {
+                // The adapter already received the prompt; keep the queue
+                // entry as transmitted so settlement never calls it unknown.
+                prompt.transmitted = true;
+            }
         }
         Ok(Some(id))
     }
@@ -73,16 +76,25 @@ impl FollowUps {
         else {
             return Ok(());
         };
-        core.event(task, "message.delta", json!({
-            "role":"user", "chunk":prompt.text, "turnId":prompt.id, "queueId":prompt.id, "queued":true
-        }))?;
-        self.0.pop_front();
+        let (id, text) = (prompt.id.clone(), prompt.text.clone());
+        if record_prompt_delivery(core, task, &id, &text).is_ok() {
+            self.0.pop_front();
+        } else if let Some(front) = self.0.front_mut() {
+            front.transmitted = true;
+        }
         Ok(())
     }
 
     pub(super) fn settle(&self, db: &Connection, task: &str, reason: &str) -> Result<()> {
         for prompt in &self.0 {
-            let kind = if prompt.dispatching {
+            // `dispatching` means the handoff never confirmed transmission,
+            // so the engine may never have received it (delivery-unknown).
+            // `transmitted` means the adapter definitely received it and only
+            // the confirmation event write failed (issue #207): that is a
+            // different fact and must not be reported as unknown.
+            let kind = if prompt.transmitted {
+                "prompt.delivery_unconfirmed"
+            } else if prompt.dispatching {
                 "prompt.delivery_unknown"
             } else {
                 "prompt.cancelled"
@@ -98,18 +110,59 @@ impl FollowUps {
     }
 }
 
+/// A prompt confirmed as transmitted but whose `message.delta` write failed
+/// must remain reconciled on restart instead of being re-sent or reported as
+/// sent (issue #207).
+pub(super) fn reconcile_unconfirmed(db: &Connection, task: &str) -> Result<()> {
+    let pending = db
+        .prepare(
+            "SELECT json_extract(payload_json,'$.queueId') AS queue_id,
+                COALESCE(MAX(json_extract(payload_json,'$.text')), '')
+         FROM events WHERE task_id=?1 AND kind IN
+            ('prompt.queued','prompt.dispatching','prompt.delivery_unconfirmed','message.delta')
+            AND json_extract(payload_json,'$.queueId') IS NOT NULL
+         GROUP BY queue_id HAVING MAX(kind='prompt.queued')=1
+            AND MAX(kind='prompt.delivery_unconfirmed')=1
+            AND MAX(kind='prompt.delivery_unknown')=0
+            AND MAX(kind='message.delta')=0
+         ORDER BY MIN(seq)",
+        )?
+        .query_map([task], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (queue_id, text) in pending {
+        append(
+            db,
+            task,
+            "message.delta",
+            json!({"role":"user", "chunk":text, "turnId":queue_id, "queueId":queue_id, "queued":true, "reconciled":true}),
+        )?;
+    }
+    Ok(())
+}
+
+fn record_prompt_delivery(core: &Core, task: &str, id: &str, text: &str) -> Result<()> {
+    core.event(
+        task,
+        "message.delta",
+        json!({"role":"user", "chunk":text, "turnId":id, "queueId":id, "queued":true}),
+    )
+}
+
 pub(super) fn recover(db: &Connection, task: &str) -> Result<()> {
     let pending = db.prepare(
         "SELECT json_extract(payload_json,'$.queueId') AS queue_id,
                 COALESCE(MAX(json_extract(payload_json,'$.text')), ''), MAX(kind='prompt.dispatching')
          FROM events WHERE task_id=?1 AND kind IN
-            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown')
+            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed')
             AND json_extract(payload_json,'$.queueId') IS NOT NULL
          GROUP BY queue_id HAVING MAX(kind='prompt.queued')=1
-            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown'))=0
+            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed'))=0
          ORDER BY MIN(seq)"
     )?.query_map([task], |row| Ok(Prompt {
         id: row.get(0)?, text: row.get(1)?, dispatching: row.get(2)?,
+        transmitted: false,
     }))?.collect::<rusqlite::Result<VecDeque<_>>>()?;
     FollowUps(pending).settle(db, task, "进程中断")
 }
@@ -203,6 +256,76 @@ mod recovery_tests {
             beta[0].data,
             json!({"queueId":"handoff","text":"Beta 未派出","reason":"进程中断"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn transmitted_prompt_with_failed_event_write_is_reconciled_not_reported_unknown() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue-confirm-failure.sqlite");
+        let open = || -> Result<Connection> {
+            let db = Connection::open(&path)?;
+            db.execute_batch(include_str!("../sql/001_init.sql"))?;
+            Ok(db)
+        };
+        let cursor = {
+            let mut db = open()?;
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('repo','fixture','fixture','windows',0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,state,created_at,updated_at)
+                 VALUES('task','repo','vela','local','readOnly','fixture','确认失败','WORKING',0,0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','fixture',0)",
+                [],
+            )?;
+            append(
+                &tx,
+                "task",
+                "prompt.queued",
+                json!({"queueId":"q1","text":"已送达"}),
+            )?;
+            append(
+                &tx,
+                "task",
+                "prompt.dispatching",
+                json!({"queueId":"q1","text":"已送达"}),
+            )?;
+            let cursor: i64 = tx.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
+            tx.commit()?;
+            cursor
+        };
+        {
+            let mut db = open()?;
+            let tx = db.transaction()?;
+            FollowUps(VecDeque::from([Prompt {
+                id: "q1".into(),
+                text: "已送达".into(),
+                dispatching: true,
+                transmitted: true,
+            }]))
+            .settle(&tx, "task", "进程中断")?;
+            reconcile_unconfirmed(&tx, "task")?;
+            tx.commit()?;
+        }
+        {
+            let db = open()?;
+            reconcile_unconfirmed(&db, "task")?;
+            let events = Core::query_events(&db, "task", cursor, -1)?;
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].kind, "prompt.delivery_unconfirmed");
+            assert_eq!(events[1].kind, "message.delta");
+            assert_eq!(events[1].data["chunk"], "已送达");
+            assert_eq!(events[1].data["reconciled"], true);
+            reconcile_unconfirmed(&db, "task")?;
+            assert_eq!(Core::query_events(&db, "task", cursor, -1)?.len(), 2);
+        }
         Ok(())
     }
 }

@@ -1120,8 +1120,11 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
         "params":{"sessionId":session_id,"prompt":[{"type":"text","text":text}]}
     }))?;
     // The prompt has reached the adapter; only now may a queued follow-up
-    // be recorded as a sent user message.
-    core.confirm_prompt_delivery(task, turn)?;
+    // be recorded as a sent user message. A failure to write that event
+    // must not interrupt an already-transmitted turn (issue #207).
+    if let Err(error) = core.confirm_prompt_delivery(task, turn) {
+        eprintln!("ACP 已送达追问的确认事件写入失败：{error:#}");
+    }
     let mut deadline = Instant::now() + Duration::from_secs(300);
     // Internal ids + start instants per external tool call, so
     // `tool.result` settles the row its `tool.call` opened and carries

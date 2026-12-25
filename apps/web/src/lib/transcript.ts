@@ -39,6 +39,7 @@ export function emptyTranscript(): TranscriptState {
   return {
     task: null,
     cursor: 0,
+    complete: false,
     diffSeq: -1,
     diffUrgentSeq: -1,
     approvals: [],
@@ -126,6 +127,7 @@ export function applyEvents(
   const next: TranscriptState = {
     ...state,
     task,
+    complete: state.complete,
     rows: [...state.rows],
     approvals: [...state.approvals],
     memoryWarnings: [...state.memoryWarnings],
@@ -237,6 +239,12 @@ export function applyEvents(
         next.rows.push({
           kind: 'system',
           text: `无法确认追问是否送达，未自动重发：${str(data, 'text')} · ${str(data, 'reason')}`,
+        });
+        break;
+      case 'prompt.delivery_unconfirmed':
+        next.rows.push({
+          kind: 'system',
+          text: `追问已送往引擎，确认记录待对账：${str(data, 'text')}`,
         });
         break;
       case 'prompt.cancelled': {

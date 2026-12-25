@@ -53,6 +53,8 @@ interface ChatViewProps {
   approval: {
     /** 决定已发出的审批 request 集合，对应卡锁定防重复决定（issue #90/#156）。 */
     lockedApprovals: ReadonlySet<string>;
+    /** 事件历史尚未追平前禁止操作审批与待操作行，避免已裁决卡闪现可点（issue #314）。 */
+    projectionComplete: boolean;
     /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
     approvalPreview?: { request: string; preview: string } | null;
     onApprovalText: (turn: string, request: string, text: string) => void;
@@ -288,7 +290,13 @@ export function ChatView({
     onApplyHandoff,
     onSend,
   },
-  approval: { lockedApprovals, approvalPreview, onApprovalText, onDecide },
+  approval: {
+    lockedApprovals,
+    projectionComplete,
+    approvalPreview,
+    onApprovalText,
+    onDecide,
+  },
   lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
   rows: { onSkillFeedback, onReadMemory, onResolveMemory },
 }: ChatViewProps) {
@@ -467,7 +475,7 @@ export function ChatView({
                 <SkillRow
                   key={transcriptRowKey(row)}
                   row={row}
-                  onFeedback={onSkillFeedback}
+                  onFeedback={projectionComplete ? onSkillFeedback : async () => false}
                 />
               );
             }
@@ -476,8 +484,8 @@ export function ChatView({
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
-                  onRead={onReadMemory}
-                  onResolve={onResolveMemory}
+                  onRead={projectionComplete ? onReadMemory : async () => ''}
+                  onResolve={projectionComplete ? onResolveMemory : async () => {}}
                 />
               ) : null;
             }
@@ -494,7 +502,7 @@ export function ChatView({
                     }
                   : pending
               }
-              disabled={busy || lockedApprovals.has(pending.request)}
+              disabled={busy || !projectionComplete || lockedApprovals.has(pending.request)}
               onDecide={onDecide}
             />
           ))}
