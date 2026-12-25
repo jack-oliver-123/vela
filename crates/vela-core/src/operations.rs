@@ -50,6 +50,26 @@ macro_rules! operation_catalog {
                     // Internal deadlines plus 60s for startup and profile checks.
                     [vela_probe_engine] probe_engine(id: &str => String; borrow) -> $crate::Engine, timeout 180;
                 }
+                providers {
+                    [] providers() -> Vec<$crate::provider::Provider>;
+                    [] save_provider(input: $crate::provider::ProviderInput => $crate::provider::ProviderInput) -> $crate::provider::Provider;
+                    [] delete_provider(id: &str => String; borrow) -> ();
+                    [] set_provider_api_key(id: &str => String; borrow, api_key: &str => String; borrow) -> ();
+                    [] create_preset_provider(preset_id: &str => String; borrow, api_key: Option<String> => Option<String>) -> $crate::provider::Provider;
+                    [] test_provider(id: &str => String; borrow) -> $crate::provider::ProviderTestResult, timeout 180;
+                    [] default_model() -> Option<$crate::provider::ModelSelection>;
+                    [] set_default_model(selection: $crate::provider::ModelSelection => $crate::provider::ModelSelection) -> ();
+                    [] task_model(task: &str => String; borrow) -> Option<$crate::provider::ModelSelection>;
+                    [] set_task_model(task: &str => String; borrow, selection: $crate::provider::ModelSelection => $crate::provider::ModelSelection) -> ();
+                    [] task_reasoning_effort(task: &str => String; borrow) -> Option<String>;
+                    [] set_task_reasoning_effort(task: &str => String; borrow, effort: Option<&str> => Option<String>; as_deref) -> ();
+                    [] provider_api_key(id: &str => String; borrow) -> Option<String>;
+                    [] sync_providers_from_host(
+                        providers: Vec<$crate::provider::Provider> => Vec<$crate::provider::Provider>,
+                        secrets: Vec<$crate::provider::ProviderSecret> => Vec<$crate::provider::ProviderSecret>,
+                        default_model: Option<$crate::provider::ModelSelection> => Option<$crate::provider::ModelSelection>
+                    ) -> ();
+                }
                 mcp {
                     [vela_mcp_servers] mcp_servers() -> Vec<$crate::McpServer>;
                     [vela_mcp_templates] mcp_templates() -> Vec<$crate::McpTemplate>, mode plain, wire "templates";

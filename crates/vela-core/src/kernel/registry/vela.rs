@@ -6,13 +6,13 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 fn task_id_schema() -> Value {
-    json!({"type":"string","minLength":1,"description":"Vela 任务 ID"})
+    json!({"type":"string","minLength":1,"description":"Vela task ID"})
 }
 
 pub(super) const TOOLS: &[ToolEntry] = &[
     ToolEntry::new(
         "vela_tasks",
-        "只读列出 Vela 的受管任务摘要。需要工作树绝对路径时指定 includePaths。",
+        "Read-only list of managed Vela task summaries. Set includePaths to get absolute worktree paths.",
         |_| {
             json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false})
         },
@@ -48,7 +48,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "vela_task",
-        "只读查询指定 Vela 任务的状态、引擎与工作树详情。",
+        "Read-only status, engine, and worktree details for a Vela task.",
         |_| {
             json!({"type":"object","properties":{"task":task_id_schema()},"required":["task"],"additionalProperties":false})
         },
@@ -58,7 +58,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "vela_events",
-        "只读查询指定 Vela 任务在 cursor 之后的事件，使用 nextCursor 续读。",
+        "Read-only events for a Vela task after cursor; use nextCursor to continue.",
         |_| {
             json!({"type":"object","properties":{"task":task_id_schema(),"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false})
         },
@@ -86,7 +86,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "vela_diff",
-        "只读查询 Vela 任务的 Git 差异，超过 256 KiB 时标记 truncated。",
+        "Read-only Git diff of a Vela task, marked truncated above 256 KiB.",
         |_| {
             json!({"type":"object","properties":{"task":task_id_schema()},"required":["task"],"additionalProperties":false})
         },
@@ -102,7 +102,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "vela_approvals",
-        "只读列出 Vela 待审请求，可按任务筛选。",
+        "Read-only list of pending Vela approval requests, optionally filtered by task.",
         |_| {
             json!({"type":"object","properties":{"task":task_id_schema()},"additionalProperties":false})
         },
@@ -122,7 +122,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "vela_create",
-        "写入 Vela，创建受管任务和独立工作树，不派发指令。默认使用当前仓库和内置引擎，可指定仓库 ID 和已验证的引擎 ID。",
+        "Create a managed Vela task with its own worktree; does not dispatch a prompt. Defaults to the current repository and Vela; optionally specify a repository ID and a verified engine ID.",
         |_| {
             json!({"type":"object","properties":{"repo":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"engine":{"type":"string","minLength":1,"default":ENGINE_ID}},"required":["title"],"additionalProperties":false})
         },

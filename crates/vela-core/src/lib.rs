@@ -16,6 +16,7 @@ pub mod mcp_server;
 mod operations;
 mod personal;
 pub use personal::{MemorySave, MemoryStatus};
+pub mod provider;
 mod skills;
 pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
 mod queue;
@@ -44,7 +45,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -110,6 +111,78 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+static PROVIDER_SECRETS: OnceLock<Mutex<BTreeMap<String, Option<String>>>> = OnceLock::new();
+
+fn provider_secrets() -> &'static Mutex<BTreeMap<String, Option<String>>> {
+    PROVIDER_SECRETS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn cached_provider_secret(provider_id: &str) -> Option<Option<String>> {
+    provider_secrets()
+        .lock()
+        .ok()
+        .and_then(|secrets| secrets.get(provider_id).cloned())
+}
+
+pub(crate) fn sync_providers_from_host(
+    core: &Core,
+    providers: Vec<provider::Provider>,
+    secrets: Vec<provider::ProviderSecret>,
+    default_model: Option<provider::ModelSelection>,
+) -> Result<()> {
+    {
+        let mut db = core.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM providers", [])?;
+        for item in &providers {
+            tx.execute(
+                "INSERT INTO providers(id,name,base_url,wire_api,preset,api_key_configured,auth_header,extra_headers_json,extra_query_json,extra_body_json,send_reasoning,models_json,status,reason,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                rusqlite::params![
+                    item.id,
+                    item.name,
+                    item.base_url,
+                    item.wire_api,
+                    item.preset,
+                    item.api_key_configured as i64,
+                    item.auth_header,
+                    serde_json::to_string(&item.extra_headers)?,
+                    serde_json::to_string(&item.extra_query)?,
+                    serde_json::to_string(&item.extra_body)?,
+                    item.send_reasoning as i64,
+                    serde_json::to_string(&item.models)?,
+                    item.status,
+                    item.reason,
+                    now()
+                ],
+            )?;
+        }
+        if let Some(selection) = &default_model {
+            tx.execute(
+                "INSERT INTO app_settings(key,value) VALUES('default_model',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(selection)?],
+            )?;
+        } else {
+            tx.execute("DELETE FROM app_settings WHERE key='default_model'", [])?;
+        }
+        tx.commit()?;
+    }
+    let mut cache = provider_secrets()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("提供商密钥缓存锁异常"))?;
+    cache.clear();
+    for secret in secrets {
+        if let Some(key) = secret.api_key.filter(|key| !key.is_empty()) {
+            cache.insert(secret.provider_id, Some(key));
+        } else {
+            cache.insert(secret.provider_id, None);
+        }
+    }
+    core.changed();
+    Ok(())
+}
 fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -148,6 +221,8 @@ pub struct Task {
     pub ports: Ports,
     pub managed: bool,
     pub engine: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
     pub updated: i64,
     pub accepting_prompts: bool,
     pub terminal_open: bool,
@@ -429,6 +504,7 @@ impl Core {
         lock.try_lock().context("Vela 已在运行，请从托盘恢复")?;
         let db = Connection::open(home.join("native.db"))?;
         db.execute_batch(include_str!("../sql/001_init.sql"))?;
+        db.execute_batch(include_str!("../sql/002_providers.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='env_json')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'", [])?;
         }
@@ -437,6 +513,13 @@ impl Core {
         }
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operator_policies') WHERE name='pattern_syntax')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE operator_policies ADD COLUMN pattern_syntax INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='provider_id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT", [])?;
         }
         migrate_legacy_policy_patterns(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
@@ -913,7 +996,7 @@ impl Core {
     pub fn engines(&self) -> Result<Vec<Engine>> {
         let mut engines = vec![Engine {
             id: "mock-acp".into(),
-            name: "Vela 模拟引擎".into(),
+            name: "Vela Mock".into(),
             command: None,
             args: vec![],
             status: "verified".into(),
@@ -927,7 +1010,7 @@ impl Core {
             0,
             Engine {
                 id: kernel::ENGINE_ID.into(),
-                name: "Vela 自研内核".into(),
+                name: "Vela".into(),
                 command: None,
                 args: vec![],
                 env: BTreeMap::new(),
@@ -935,7 +1018,7 @@ impl Core {
                 protocol: None,
                 version: Some(VERSION.into()),
                 digest: "builtin".into(),
-                reason: "内置内核：稳定前缀、工具目录与任务工作区工具。".into(),
+                reason: "内置 Agent：稳定前缀、工具目录与任务工作区工具。".into(),
             },
         );
         let db = self.db()?;
@@ -2300,12 +2383,18 @@ impl Core {
         Ok(())
     }
 
-    fn work_for(&self, engine_id: &str, text: &str, cwd: &Path) -> Result<Box<dyn Work>> {
+    fn work_for(
+        self: &Arc<Self>,
+        engine_id: &str,
+        text: &str,
+        cwd: &Path,
+    ) -> Result<Box<dyn Work>> {
         if engine_id == "mock-acp" {
             return Ok(Box::new(agent::Mock::spawn(text.to_owned(), cwd)?));
         }
         if engine_id == kernel::ENGINE_ID {
             return Ok(Box::new(kernel::KernelWork::new(
+                self,
                 text.to_owned(),
                 cwd.to_owned(),
             )?));
@@ -2363,6 +2452,14 @@ impl Core {
         let entry = active.get_mut(task).context("任务已停止")?;
         ensure!(entry.turn == turn, "回复轮次已失效");
         match message["type"].as_str() {
+            Some("reasoning") => {
+                let text = message["text"].as_str().context("缺少思考内容")?;
+                self.event(
+                    task,
+                    "message.delta",
+                    json!({"role":"thinking","chunk":text,"turnId":turn}),
+                )?;
+            }
             Some("chunk") => {
                 let text = message["text"].as_str().context("缺少消息内容")?;
                 if let Some(coalescer) = entry.coalescer.as_mut() {
@@ -2539,7 +2636,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,repo_id,title,state,worktree_path,branch_name,base_ref,slot,ports_json,owns_worktree,engine_id,updated_at FROM tasks WHERE worktree_path IS NOT NULL ORDER BY updated_at DESC")?;
+        let mut stmt = db.prepare("SELECT t.id,t.repo_id,t.title,t.state,t.worktree_path,t.branch_name,t.base_ref,t.slot,t.ports_json,t.owns_worktree,t.engine_id,t.updated_at,s.provider_id,s.model_id FROM tasks t LEFT JOIN sessions s ON s.task_id=t.id AND s.id=('session-'||t.id) WHERE t.worktree_path IS NOT NULL ORDER BY t.updated_at DESC")?;
         let rows = stmt.query_map([], |row| {
             let key: String = row.get(0)?;
             let terminal_open = terminals.contains_key(&key);
@@ -2560,6 +2657,8 @@ impl Core {
                     ports: Ports::new(),
                     managed: row.get(9)?,
                     engine: row.get(10)?,
+                    provider_id: row.get(12)?,
+                    model_id: row.get(13)?,
                     updated: row.get(11)?,
                     accepting_prompts,
                     terminal_open,
@@ -2743,7 +2842,37 @@ impl Core {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             tx.execute("INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,branch_name,base_ref,worktree_path,owns_worktree,slot,ports_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'workspaceWrite',?5,?6,?7,?8,?9,?10,?11,?12,'WORKING',?13,?13)",params![key,repo,mode,exec,engine,title,branch,base,path.to_string_lossy(),managed,slot,serde_json::to_string(&ports)?,now()])?;
-            tx.execute("INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,?2,?3)",params![key,engine,now()])?;
+            let raw_default: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='default_model'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let selection = match raw_default
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<crate::provider::ModelSelection>(raw).ok())
+            {
+                Some(selection) => {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM providers WHERE id=?1)",
+                        [selection.provider_id.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    exists.then_some(selection)
+                }
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO sessions(id,task_id,engine_id,provider_id,model_id,created_at) VALUES('session-'||?1,?1,?2,?3,?4,?5)",
+                params![
+                    key,
+                    engine,
+                    selection.as_ref().map(|s| s.provider_id.as_str()),
+                    selection.as_ref().map(|s| s.model_id.as_str()),
+                    now()
+                ],
+            )?;
             if !skipped.is_empty() {
                 append(
                     &tx,

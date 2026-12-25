@@ -4,6 +4,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{borrow::Borrow, path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
+use vela_core::provider::{
+    ModelSelection, Provider, ProviderInput, ProviderSecret, ProviderTestResult,
+};
 use vela_core::{bridge::Endpoint, Engine, McpServer, McpTemplate, Repository, Task};
 
 #[derive(Serialize)]
@@ -220,6 +223,7 @@ macro_rules! desktop_operations {
         $([$command:ident] $local:ident $params:tt -> $result:ty;)*
     })* }) => {
         $(mod $domain {
+            #[allow(unused_imports)]
             use super::*;
             $(command!([$($cmd)?] $method $args -> $output);)*
         })*
@@ -249,6 +253,19 @@ macro_rules! desktop_operations {
                 vela_environment,
                 vela_snapshot,
                 vela_create_task,
+                vela_sync_providers,
+                vela_providers,
+                vela_save_provider,
+                vela_delete_provider,
+                vela_set_provider_api_key,
+                vela_create_preset_provider,
+                vela_test_provider,
+                vela_default_model,
+                vela_set_default_model,
+                vela_task_model,
+                vela_set_task_model,
+                vela_task_reasoning_effort,
+                vela_set_task_reasoning_effort,
                 github_checks::vela_github_pr_checks,
                 vela_doctor,
                 vela_connect_wsl,
@@ -261,3 +278,218 @@ macro_rules! desktop_operations {
 }
 
 vela_core::operation_catalog!(desktop_operations);
+
+/// Provider 配置与密钥只归宿主 Core：切到 WSL 后仍由 Windows 侧的 SQLite
+/// 与系统凭据库持有，再单向推送快照给 WSL 内核。
+async fn run_local<T, F>(app: &AppHandle, f: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<vela_core::Core>) -> Result<T> + Send + 'static,
+{
+    let core = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || f(core))
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn push_providers_to(endpoint: &Endpoint, local: &vela_core::Core) -> Result<()> {
+    if !endpoint.is_wsl() {
+        return Ok(());
+    }
+    let providers = local.providers()?;
+    let mut secrets = Vec::with_capacity(providers.len());
+    for provider in &providers {
+        secrets.push(ProviderSecret {
+            provider_id: provider.id.clone(),
+            api_key: local.provider_api_key(&provider.id)?,
+        });
+    }
+    endpoint.sync_providers_from_host(providers, secrets, local.default_model()?)
+}
+
+#[tauri::command]
+async fn vela_providers(app: AppHandle) -> std::result::Result<Vec<Provider>, String> {
+    run_local(&app, |core| core.providers()).await
+}
+
+#[tauri::command]
+async fn vela_save_provider(
+    app: AppHandle,
+    input: ProviderInput,
+) -> std::result::Result<Provider, String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Provider> {
+        let provider = local.save_provider(input)?;
+        push_providers_to(&endpoint, &local)?;
+        Ok(provider)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_delete_provider(app: AppHandle, id: String) -> std::result::Result<(), String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        local.delete_provider(&id)?;
+        push_providers_to(&endpoint, &local)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_set_provider_api_key(
+    app: AppHandle,
+    id: String,
+    api_key: String,
+) -> std::result::Result<(), String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        local.set_provider_api_key(&id, &api_key)?;
+        push_providers_to(&endpoint, &local)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_create_preset_provider(
+    app: AppHandle,
+    preset_id: String,
+    api_key: Option<String>,
+) -> std::result::Result<Provider, String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Provider> {
+        let provider = local.create_preset_provider(&preset_id, api_key)?;
+        push_providers_to(&endpoint, &local)?;
+        Ok(provider)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_test_provider(
+    app: AppHandle,
+    id: String,
+) -> std::result::Result<ProviderTestResult, String> {
+    run_local(&app, move |core| core.test_provider(&id)).await
+}
+
+#[tauri::command]
+async fn vela_default_model(app: AppHandle) -> std::result::Result<Option<ModelSelection>, String> {
+    run_local(&app, |core| core.default_model()).await
+}
+
+#[tauri::command]
+async fn vela_set_default_model(
+    app: AppHandle,
+    selection: ModelSelection,
+) -> std::result::Result<(), String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        local.set_default_model(selection)?;
+        push_providers_to(&endpoint, &local)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_task_model(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<Option<ModelSelection>, String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<ModelSelection>> {
+        if endpoint.is_wsl() {
+            return match endpoint.task_model(&task)? {
+                Some(selection) => Ok(Some(selection)),
+                None => local.default_model(),
+            };
+        }
+        endpoint.task_model(&task)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_set_task_model(
+    app: AppHandle,
+    task: String,
+    selection: ModelSelection,
+) -> std::result::Result<(), String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        push_providers_to(&endpoint, &local)?;
+        endpoint.set_task_model(&task, selection)
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn vela_task_reasoning_effort(
+    app: AppHandle,
+    task: String,
+) -> std::result::Result<Option<String>, String> {
+    run(&app, move |endpoint| endpoint.task_reasoning_effort(&task)).await
+}
+
+#[tauri::command]
+async fn vela_set_task_reasoning_effort(
+    app: AppHandle,
+    task: String,
+    effort: Option<String>,
+) -> std::result::Result<(), String> {
+    run(&app, move |endpoint| {
+        endpoint.set_task_reasoning_effort(&task, effort.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vela_sync_providers(
+    app: AppHandle,
+    providers: Vec<vela_core::provider::Provider>,
+    secrets: Vec<vela_core::provider::ProviderSecret>,
+    default_model: Option<vela_core::provider::ModelSelection>,
+) -> std::result::Result<(), String> {
+    let local_core = app.state::<AppState>().local.clone();
+    run(&app, move |endpoint| {
+        if !endpoint.is_wsl() {
+            return Ok(());
+        }
+        let mut resolved = Vec::with_capacity(secrets.len());
+        for secret in secrets {
+            let api_key = if secret.api_key.is_none() {
+                local_core.provider_api_key(&secret.provider_id)?
+            } else {
+                secret.api_key
+            };
+            resolved.push(vela_core::provider::ProviderSecret {
+                provider_id: secret.provider_id,
+                api_key,
+            });
+        }
+        endpoint.sync_providers_from_host(providers, resolved, default_model)
+    })
+    .await
+}

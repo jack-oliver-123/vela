@@ -71,7 +71,7 @@ function formatKernelInterrupt(data: Record<string, unknown>) {
       : kind === 'user_cancel'
         ? '已取消'
         : kind === 'model_error'
-          ? '模型中断'
+          ? 'Vela'
           : kind === 'crash_reopen'
             ? '重启恢复'
             : '任务中断';
@@ -284,6 +284,16 @@ export function applyEvents(
             });
           } else {
             next.rows.push({ kind: 'agent', text });
+          }
+        } else if (role === 'thinking') {
+          const last = next.rows[next.rows.length - 1];
+          if (last?.kind === 'thinking') {
+            replaceRow(next.rows, next.rows.length - 1, {
+              kind: 'thinking',
+              text: last.text + text,
+            });
+          } else {
+            next.rows.push({ kind: 'thinking', text });
           }
         } else if (role === 'user') {
           next.pendingManualCompactTurn = null;

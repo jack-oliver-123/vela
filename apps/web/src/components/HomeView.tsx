@@ -14,6 +14,7 @@ import { api } from '../lib/api';
 import { canOfferSessionLaunch, homepageShowsAddRepoCard } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
+import { ModelPicker } from './ModelPicker';
 import { VelaHeroLogo } from './VelaLogo';
 import { WorktreePopover } from './home/WorktreePopover';
 import { TaskPlanDialog } from './TaskPlanDialog';
@@ -34,6 +35,7 @@ interface HomeViewProps {
   onReloadPreview: () => void;
   busy: boolean;
   error: string;
+  onError: (message: string) => void;
   onSelectRepo: (id: string) => void;
   onSelectEngine: (id: string) => void;
   onRegister: (path: string) => Promise<boolean>;
@@ -54,6 +56,7 @@ export function HomeView({
   onReloadPreview,
   busy,
   error,
+  onError,
   onSelectRepo,
   onSelectEngine,
   onRegister,
@@ -455,7 +458,7 @@ export function HomeView({
                         className="hover-surface-strong inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-[12px] whitespace-nowrap disabled:opacity-40"
                       >
                         <span className="font-medium text-foreground">
-                          {selectedEngine?.id ?? selectedEngineId}
+                          {selectedEngine?.name ?? selectedEngineId}
                         </span>
                         <span className="text-faint">
                           {selectedEngine?.status === 'verified' ? 'Auto' : '待验证'}
@@ -470,7 +473,7 @@ export function HomeView({
                         label="选择引擎"
                         className="min-w-[210px]"
                       >
-                        {engines.map((engine) => {
+                        {engines.filter((engine) => engine.id !== 'mock-acp').map((engine) => {
                           const active = engine.id === selectedEngineId;
                           return (
                             <button
@@ -494,6 +497,14 @@ export function HomeView({
                         })}
                       </PopoverPanel>
                     </div>
+
+                    {!busy && (
+                      <ModelPicker
+                        disabled={busy}
+                        onChanged={() => undefined}
+                        onError={onError}
+                      />
+                    )}
 
                     <button
                       type="button"

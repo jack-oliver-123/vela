@@ -173,7 +173,10 @@ fn v1011_memory_context_ranking_sources_and_disabled() -> Result<()> {
     fx.write("memory/INDEX.md", personal_text)?;
 
     let output = fx.core.memory_context(&fx.task, "t1", "编译 cargo")?;
-    assert!(output.starts_with("\n\n记忆（仅参考）："), "{output}");
+    assert!(
+        output.starts_with("\n\nMemory (reference only):"),
+        "{output}"
+    );
     assert!(output.contains(&format!("\n{project_location}:2 编译用 cargo")));
     assert!(output.contains(&format!("\n{project_location}:4 编译优化 cargo")));
     assert!(output.contains(&format!("\n{project_location}:5 编译测试")));
