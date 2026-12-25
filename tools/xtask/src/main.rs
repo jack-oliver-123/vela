@@ -3124,10 +3124,7 @@ mod tests {
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
-            &ci_ok.replace(
-                "tools/test-webview-accessibility.ps1",
-                "tools/removed.ps1"
-            )
+            &ci_ok.replace("tools/test-webview-accessibility.ps1", "tools/removed.ps1")
         )
         .is_err());
         assert!(check_release_workflow_docs(
