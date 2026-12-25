@@ -9,4 +9,4 @@ publish.workspace = true
 base64 = "0.22"
 serde_json = "1"
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Security_Credentials", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
-windows-version = "0.1"
+windows-version = "0.101"
