@@ -1103,7 +1103,9 @@ impl Turn<'_> {
         core.event(task, "kernel.context", json!({"turnId":turn,"messages":messages.len(),"history":history_len,"mode":if local.is_some() {"command"} else if model.is_some() {"model"} else {"local"},"tools":tools.iter().map(|tool|&tool.name).collect::<Vec<_>>() }))?;
         // The request (including this turn's text) is assembled and about
         // to execute; only now may a queued follow-up be recorded as sent.
-        core.confirm_prompt_delivery(task, turn)?;
+        if let Err(error) = core.confirm_prompt_delivery(task, turn) {
+            eprintln!("内核已送达追问的确认事件写入失败：{error:#}");
+        }
         let answer = if local == Some("mcp") {
             self.local_mcp(text, &repo.id)?
         } else if let Some(command) = local {

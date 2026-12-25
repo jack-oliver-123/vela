@@ -494,6 +494,7 @@ impl Core {
                 )?;
             }
             queue::recover(&tx, &task)?;
+            queue::reconcile_unconfirmed(&tx, &task)?;
             if settled_needs_you {
                 continue;
             }
