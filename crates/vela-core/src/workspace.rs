@@ -237,6 +237,12 @@ struct Port {
     stride: Option<u16>,
 }
 
+/// `timeoutSec` 的上限（秒）。0 会让步骤必然超时、超大值等于无超时，
+/// 两者都是配置笔误，必须在配置加载期报错而不是运行时才暴露
+/// （issue #167）。默认超时为 120s（verify）/ 300s（integration），
+/// 本仓配置最大 900s，1 小时留有充足余量。
+pub(crate) const MAX_STEP_TIMEOUT_SEC: u64 = 3600;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
@@ -535,6 +541,36 @@ fn validate_config_mapping(name: &str, mapping: &serde_yaml::Mapping) -> Result<
             ),
         }
     }
+    // timeoutSec 逐文件校验：基础配置里的非法值即使被
+    // .vela.local.yaml 覆盖同名 tier，也必须报错（与 version 同口径，
+    // issue #167）。结构畸形（verify 不是映射等）不在此处理，合并后
+    // 反序列化会明确报错；timeoutSec 为 null 按缺失处理。
+    if let Some(tiers) = mapping
+        .get("verify")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (tier, steps) in tiers {
+            let Some(steps) = steps.as_sequence() else {
+                continue;
+            };
+            for step in steps {
+                let Some(timeout) = step.as_mapping().and_then(|step| step.get("timeoutSec"))
+                else {
+                    continue;
+                };
+                if timeout.is_null() {
+                    continue;
+                }
+                ensure!(
+                    timeout
+                        .as_u64()
+                        .is_some_and(|sec| (1..=MAX_STEP_TIMEOUT_SEC).contains(&sec)),
+                    "{name} 的 verify.{} 步骤 timeoutSec 必须是 1–{MAX_STEP_TIMEOUT_SEC} 的整数秒",
+                    tier.as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -581,6 +617,20 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         matches!(config.version, None | Some(1)),
         "配置 version 不受支持（仅支持 version: 1；缺失时按版本 1 处理）"
     );
+    // 合并后再校验一次 timeoutSec（逐文件校验见
+    // validate_config_mapping）：verify 与 integration 共用同一配置，
+    // 0 必超时、超大等于无超时，都在配置期报错（issue #167）。
+    for (tier, steps) in &config.verify {
+        for step in steps {
+            if let Some(sec) = step.timeout_sec {
+                ensure!(
+                    (1..=MAX_STEP_TIMEOUT_SEC).contains(&sec),
+                    "verify.{tier} 步骤「{}」timeoutSec 必须是 1–{MAX_STEP_TIMEOUT_SEC} 的整数秒（当前 {sec}）",
+                    step.name
+                );
+            }
+        }
+    }
     for event in ["PreTaskExec", "PostTaskExec"] {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
@@ -676,6 +726,17 @@ pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
 
 pub type Ports = BTreeMap<String, u16>;
 
+/// `Config::prepare` 跳过的一项声明（issue #168）：`kind` 是配置
+/// 字段名（`copyFiles` / `sharedDirectories`），`path` 是声明的相对
+/// 路径，`reason` 是 `source_missing` / `target_exists` /
+/// `source_not_directory` 之一。
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrepareSkip {
+    pub kind: &'static str,
+    pub path: String,
+    pub reason: &'static str,
+}
+
 impl Config {
     pub fn allocate(&self, slot: u16, mut reserved: Vec<u16>) -> Result<Ports> {
         let mut ports = Ports::new();
@@ -718,11 +779,30 @@ impl Config {
         values
     }
 
-    pub fn prepare(&self, root: &Path, path: &Path) -> Result<()> {
+    /// 把声明的 `copyFiles` / `sharedDirectories` 带进新 Worktree，
+    /// 返回被跳过的项（issue #168）。源不存在、目标已存在、共享源
+    /// 不是目录都不再静默跳过：调用方把清单写进任务事件，用户能
+    /// 看到声明的 .env/证书/共享目录为什么没到位。目标已存在仍
+    /// 保留现有内容不覆盖，只报告。清单只带声明的相对路径与原因，
+    /// 不带文件内容。
+    pub fn prepare(&self, root: &Path, path: &Path) -> Result<Vec<PrepareSkip>> {
+        let mut skipped = Vec::new();
         for name in &self.worktree.copy_files {
             let from = safe_path(root, name)?;
             let to = safe_path(path, name)?;
-            if from.try_exists()? && !to.try_exists()? {
+            if !from.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "copyFiles",
+                    path: name.clone(),
+                    reason: "source_missing",
+                });
+            } else if to.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "copyFiles",
+                    path: name.clone(),
+                    reason: "target_exists",
+                });
+            } else {
                 ensure!(from.is_file(), "仅支持复制普通文件");
                 fs::create_dir_all(to.parent().context("无效目标目录")?)?;
                 fs::copy(from, to)?;
@@ -731,7 +811,25 @@ impl Config {
         for name in &self.worktree.shared_directories {
             let from = safe_path(root, name)?;
             let to = safe_path(path, name)?;
-            if from.is_dir() && !to.try_exists()? {
+            if !from.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "source_missing",
+                });
+            } else if !from.is_dir() {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "source_not_directory",
+                });
+            } else if to.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "target_exists",
+                });
+            } else {
                 fs::create_dir_all(to.parent().context("无效共享目录")?)?;
                 #[cfg(windows)]
                 junction::create(from, to)?;
@@ -739,7 +837,7 @@ impl Config {
                 std::os::unix::fs::symlink(from, to)?;
             }
         }
-        Ok(())
+        Ok(skipped)
     }
 }
 
@@ -1523,6 +1621,20 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         run(&["read-tree", "HEAD"])?;
         run(&["add", "-A"])?;
         run(&["read-tree", "-m", "-u", &effective])?;
+        // Sync the real index to HEAD (issue #162): the restore above
+        // only touches the temp index, so anything staged before the
+        // restore would survive it — the worktree shows the checkpoint
+        // while a terminal `git commit` still commits the pre-restore
+        // staged content, and preview_commit keeps refusing over the
+        // leftover staging. Resetting the real index to HEAD (mixed
+        // reset semantics, worktree untouched) makes the restored
+        // content purely unstaged, matching how the rest of Vela treats
+        // the worktree. Protected files keep their current worktree
+        // content and simply become unstaged changes. Done after the
+        // worktree update so a failed restore never clears staging.
+        git(path, &["read-tree", "HEAD"]).context(
+            "工作树已回退，但同步真实 index 失败：恢复前的暂存内容可能仍在，请在终端执行 git reset 后再提交",
+        )?;
     } else {
         // Never store protected content in a checkpoint (issue #120):
         // exclude protected paths from the add itself so their blobs are
@@ -2034,6 +2146,73 @@ mod config_load_tests {
     }
 
     #[test]
+    fn prepare_reports_every_skip_instead_of_silently_dropping() -> Result<()> {
+        // Issue #168: 源不存在、目标已存在、共享源非目录都必须
+        // 出现在返回的跳过清单里；成功项照常复制/链接，目标已
+        // 存在保留现有内容不覆盖。
+        let root = tempfile::tempdir()?;
+        let worktree = tempfile::tempdir()?;
+        fs::write(
+            root.path().join(".vela.yaml"),
+            "worktree:\n  copyFiles: [.env.local, local-settings.json, present.txt]\n  sharedDirectories: [missing_dir, not_a_dir, existing_dir, real_shared]\n",
+        )?;
+        fs::write(root.path().join("local-settings.json"), "fresh")?;
+        fs::write(root.path().join("present.txt"), "copied")?;
+        fs::write(root.path().join("not_a_dir"), "plain file")?;
+        fs::create_dir(root.path().join("existing_dir"))?;
+        fs::create_dir(root.path().join("real_shared"))?;
+        fs::write(root.path().join("real_shared/inner.txt"), "shared")?;
+        fs::write(worktree.path().join("local-settings.json"), "stale")?;
+        fs::create_dir(worktree.path().join("existing_dir"))?;
+
+        let (config, _) = load(root.path())?;
+        let skipped = config.prepare(root.path(), worktree.path())?;
+        assert_eq!(
+            skipped,
+            [
+                PrepareSkip {
+                    kind: "copyFiles",
+                    path: ".env.local".into(),
+                    reason: "source_missing",
+                },
+                PrepareSkip {
+                    kind: "copyFiles",
+                    path: "local-settings.json".into(),
+                    reason: "target_exists",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "missing_dir".into(),
+                    reason: "source_missing",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "not_a_dir".into(),
+                    reason: "source_not_directory",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "existing_dir".into(),
+                    reason: "target_exists",
+                },
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("present.txt"))?,
+            "copied"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("local-settings.json"))?,
+            "stale"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("real_shared/inner.txt"))?,
+            "shared"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn config_size_limit_and_unknown_fields_and_version_are_enforced() {
         // 超过 256 KiB 在读取阶段拒绝；上限内的大注释仍可解析。
         let oversized = format!("#{}\nversion: 1\n", "x".repeat(MAX_CONFIG_BYTES as usize));
@@ -2099,6 +2278,42 @@ mod config_load_tests {
         )?;
         let (config, _) = load(dir.path())?;
         assert_eq!(config.verify["fast"].len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn step_timeout_sec_range_is_validated_at_load() -> Result<()> {
+        // Issue #167: 0 必超时、超大等于无超时，配置期必须报错。
+        for config in [
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 0 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 3601 }\n",
+            "verify:\n  integration:\n    - { name: build, run: 'echo a', timeoutSec: 999999999 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: -5 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: '60' }\n",
+        ] {
+            let error = load_with(config).err().unwrap().to_string();
+            assert!(error.contains("timeoutSec"), "{config} -> {error}");
+        }
+        // 边界与缺失/null 正常放行。
+        for config in [
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 1 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 3600 }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: null }\n",
+            "verify:\n  fast:\n    - { name: a, run: 'echo a' }\n",
+        ] {
+            assert!(load_with(config).is_ok(), "{config}");
+        }
+        // 基础配置非法值被 local 覆盖同名 tier 也不能掩盖。
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(".vela.yaml"),
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 0 }\n",
+        )?;
+        fs::write(
+            dir.path().join(".vela.local.yaml"),
+            "verify:\n  fast:\n    - { name: a, run: 'echo a', timeoutSec: 60 }\n",
+        )?;
+        assert!(load(dir.path()).is_err());
         Ok(())
     }
 
@@ -2370,6 +2585,37 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join("credentials.json"))?,
             "untracked-secret"
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_restore_clears_pre_restore_staging_from_real_index() -> Result<()> {
+        // issue #162: restore used to update only the temp index, so
+        // content staged before the restore survived in the real index
+        // and could still be committed from a terminal afterwards.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // Stage a different version plus a new file, then diverge the
+        // worktree further (status MM / A).
+        fs::write(dir.path().join("main.txt"), "staged\n")?;
+        fs::write(dir.path().join("added.txt"), "staged new\n")?;
+        git(dir.path(), &["add", "-A"])?;
+        fs::write(dir.path().join("main.txt"), "worktree\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        // Worktree is the checkpoint; the staged new file is gone.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert!(!dir.path().join("added.txt").exists());
+        // Real index is back at HEAD: nothing staged, the restored
+        // change shows as purely unstaged.
+        assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"])?, "");
+        assert_eq!(git(dir.path(), &["show", ":main.txt"])?, "base");
+        assert_eq!(git(dir.path(), &["status", "--porcelain"])?, " M main.txt");
         Ok(())
     }
 
