@@ -203,9 +203,10 @@ impl Batch {
                         persisted_running = true;
                         let reply = send.clone();
                         scope.spawn(move || {
-                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || worker(&lease),
-                            ));
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    worker(&lease)
+                                }));
                             let _ = reply.send((lease, result));
                         });
                         running += 1;
@@ -409,7 +410,9 @@ mod tests {
 
     type Saves = Rc<RefCell<Vec<(String, Option<(String, String)>, Vec<(String, Status)>)>>>;
 
-    fn recording(saves: &Saves) -> impl FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()> {
+    fn recording(
+        saves: &Saves,
+    ) -> impl FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()> {
         let saves = saves.clone();
         move |batch, phase, event| {
             saves.borrow_mut().push((
@@ -471,7 +474,9 @@ mod tests {
                              phase: &str,
                              event: Option<(&Lease, &str, String)>|
               -> Result<()> {
-            let passed = event.as_ref().is_some_and(|(_, status, _)| *status == "passed");
+            let passed = event
+                .as_ref()
+                .is_some_and(|(_, status, _)| *status == "passed");
             recorded.borrow_mut().push((
                 phase.to_owned(),
                 event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
@@ -508,7 +513,9 @@ mod tests {
                              phase: &str,
                              event: Option<(&Lease, &str, String)>|
               -> Result<()> {
-            let passed = event.as_ref().is_some_and(|(_, status, _)| *status == "passed");
+            let passed = event
+                .as_ref()
+                .is_some_and(|(_, status, _)| *status == "passed");
             recorded.borrow_mut().push((
                 phase.to_owned(),
                 event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
@@ -556,11 +563,13 @@ mod tests {
             ]
         );
         // A live executor keeps the running presentation.
-        core.verification_batch_executing.store(true, Ordering::SeqCst);
+        core.verification_batch_executing
+            .store(true, Ordering::SeqCst);
         let live = core.verification_batch()?.unwrap();
         assert_eq!(live.phase, "running");
         assert_eq!(live.steps[0].1, Status::Running);
-        core.verification_batch_executing.store(false, Ordering::SeqCst);
+        core.verification_batch_executing
+            .store(false, Ordering::SeqCst);
         drop(core);
         // Restart recovery settles the same record without re-running a step,
         // presenting the same revision the stale read already showed.
