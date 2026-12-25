@@ -90,7 +90,7 @@ fn events_are_paged_and_isolated() -> Result<()> {
     let first = events_query(&db, &json!({"task":id}))?;
     assert_eq!(first["events"].as_array().unwrap().len(), 200);
     let cursor = first["nextCursor"].as_i64().unwrap();
-    let next = events_query(&db, &json!({"task":id,"cursor":cursor,"limit":5000}))?;
+    let next = events_query(&db, &json!({"task":id,"cursor":cursor,"limit":500}))?;
     assert_eq!(next["events"].as_array().unwrap().len(), 500);
     let tail = events_query(&db, &json!({"task":id,"cursor":next["nextCursor"]}))?;
     assert_eq!(tail["events"].as_array().unwrap().len(), 2);
@@ -402,4 +402,62 @@ fn prompt_send_intent_audit_gates_dispatch_and_key_dedupes_retry() -> Result<()>
     assert!(serde_json::to_string(&conflict)?.contains("拒绝复用"));
     assert_eq!(user_messages(&core), 1);
     Ok(())
+}
+
+#[test]
+fn schema_violations_are_rejected_before_execution() {
+    let (home, _repo, _core, id) = fixture();
+    let cases: Vec<(&str, Value, bool)> = vec![
+        // 必填缺失 / 空字符串（minLength）/ 类型错误
+        ("task_get", json!({}), false),
+        ("task_get", json!({"task":""}), false),
+        ("task_get", json!({"task":42}), false),
+        ("tasks_list", json!({"includePaths":"yes"}), false),
+        // 数值范围：超限报错，不再静默 clamp；0 与负数同样拒绝
+        ("events_query", json!({"task":id,"limit":501}), false),
+        ("events_query", json!({"task":id,"limit":0}), false),
+        ("events_query", json!({"task":id,"cursor":-1}), false),
+        ("events_query", json!({"task":id,"limit":1.5}), false),
+        ("verify_evidence", json!({"task":id,"run":"r1","step":-1}), false),
+        // prompt_send 空 text / 超长幂等键不得穿透到派发
+        ("prompt_send", json!({"task":id,"text":""}), true),
+        ("prompt_send", json!({"task":id}), true),
+        (
+            "prompt_send",
+            json!({"task":id,"text":"指令","idempotencyKey":"k".repeat(129)}),
+            true,
+        ),
+        // 参数本身不是对象
+        ("tasks_list", json!([]), false),
+    ];
+    for (name, args, allow_write) in &cases {
+        let error = invoke(home.path(), None, name, args.clone(), *allow_write)
+            .expect_err("违反 schema 的调用必须被拒绝");
+        assert!(
+            error.message.contains("工具参数无效"),
+            "{name} {args}: {}",
+            error.message
+        );
+    }
+    // 边界值仍可正常执行。
+    let ok = invoke(
+        home.path(),
+        None,
+        "events_query",
+        json!({"task":id,"cursor":0,"limit":500}),
+        false,
+    )
+    .unwrap();
+    assert_ne!(ok.is_error, Some(true));
+    // 拒绝调用留审计，但 prompt_send 不得留下 intent（即未进入派发路径）。
+    let db = open_read_only(home.path()).unwrap();
+    let (total, intents): (i64, i64) = db
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(policy_decision='intent'),0) FROM audit_logs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(total as usize, cases.len() + 1);
+    assert_eq!(intents, 0);
 }
