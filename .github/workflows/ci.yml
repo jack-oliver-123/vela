@@ -39,6 +39,8 @@ jobs:
         run: cargo run --locked -p xtask -- check-workflow-pins
       - name: Check IPC command contract
         run: cargo run --locked -p xtask -- check-ipc-contract
+      - name: Check local verify config coverage
+        run: cargo run --locked -p xtask -- check-verify-config
       - name: Test xtask checks
         run: cargo test --locked -p xtask
       - name: Test Codex ACP bundle verifier

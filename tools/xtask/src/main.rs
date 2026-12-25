@@ -41,6 +41,10 @@ fn run() -> Result<()> {
             parse_args(&command, &rest, &[], &[], 0)?;
             check_ipc_contract()?
         }
+        "check-verify-config" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_verify_config()?
+        }
         "resolve-release" => {
             let parsed = parse_args(
                 &command,
@@ -130,6 +134,7 @@ fn print_help() {
     println!("  check-release-workflow");
     println!("  check-workflow-pins");
     println!("  check-ipc-contract");
+    println!("  check-verify-config");
     println!("  resolve-release --channel <beta|stable> [--base <x.y.z>] [--existing-tags <list>]");
     println!("  tauri-config --version <label>");
     println!("  smoke <folder> [--version <label> --channel <stable|preview>]");
@@ -1178,6 +1183,81 @@ fn permissions_contents_read(doc: &YamlValue) -> bool {
         == Some("read")
 }
 
+/// The local verify gate in `.vela.yaml` must cover the same surfaces
+/// as AGENTS.md and CI: a frontend-only, workflow-only or docs-only
+/// change must not pass local acceptance on a cargo step alone, or on
+/// no step at all (issue #179). Deleting a step or narrowing its
+/// `when` patterns fails here, and CI runs this check in repo-checks.
+fn check_verify_config() -> Result<()> {
+    let root = workspace_root()?;
+    let text = fs::read_to_string(root.join(".vela.yaml")).context("read .vela.yaml")?;
+    check_verify_config_text(&text)?;
+    println!("verify config coverage check passed");
+    Ok(())
+}
+
+fn check_verify_config_text(text: &str) -> Result<()> {
+    let doc = parse_yaml(text, ".vela.yaml")?;
+    let verify = yget(&doc, "verify").context(".vela.yaml missing verify")?;
+    for tier in ["fast", "full"] {
+        let list = yget(verify, tier)
+            .and_then(YamlValue::as_sequence)
+            .with_context(|| format!(".vela.yaml verify.{tier} must be a step sequence"))?;
+        let steps: Vec<(Vec<String>, String)> = list
+            .iter()
+            .map(|step| {
+                let when = yget(step, "when")
+                    .and_then(YamlValue::as_sequence)
+                    .map(|patterns| {
+                        patterns
+                            .iter()
+                            .filter_map(|pattern| pattern.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (when, step_run(step).to_owned())
+            })
+            .collect();
+        let covered = |pattern: &str, needles: &[&str]| {
+            steps.iter().any(|(when, run)| {
+                when.iter().any(|entry| entry == pattern)
+                    && needles.iter().all(|needle| run.contains(needle))
+            })
+        };
+        let repo_checks = [
+            "check-workflow-pins",
+            "check-release-workflow",
+            "check-verify-config",
+        ];
+        if !covered("apps/web/**", &["pnpm --dir apps/web typecheck"]) {
+            bail!("verify.{tier} must typecheck the frontend on apps/web/** changes");
+        }
+        if tier == "full"
+            && !covered(
+                "apps/web/**",
+                &["pnpm --dir apps/web test", "pnpm --dir apps/web build"],
+            )
+        {
+            bail!("verify.full must test and build the frontend on apps/web/** changes");
+        }
+        if !covered(".github/**", &repo_checks) {
+            bail!("verify.{tier} must run the repository checks on .github/** changes");
+        }
+        if !covered("*.md", &repo_checks) {
+            bail!("verify.{tier} must run the repository checks on *.md changes");
+        }
+        let rust_needle = if tier == "fast" {
+            "cargo +nightly check"
+        } else {
+            "cargo +nightly test"
+        };
+        if !covered("crates/**", &[rust_needle]) {
+            bail!("verify.{tier} must run `{rust_needle}` on crates/** changes");
+        }
+    }
+    Ok(())
+}
+
 fn check_release_workflow() -> Result<()> {
     let root = workspace_root()?;
     let release_text = fs::read_to_string(root.join(".github/workflows/release.yml"))
@@ -1252,8 +1332,12 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     if !ci_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
         || !ci_runs.contains("tools/test-windows-live-acp.ps1")
         || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
+        || !ci_runs.contains("check-verify-config")
     {
-        bail!("ci.yml must run bundle verifier tests and syntax-check the live-ACP script");
+        bail!(
+            "ci.yml must run bundle verifier tests, syntax-check the live-ACP script \
+             and check the local verify config coverage"
+        );
     }
 
     let mut write_jobs = Vec::new();
@@ -2949,6 +3033,26 @@ mod tests {
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
     const REAL_CI_YML: &str = include_str!("../../../.github/workflows/ci.yml");
+    const REAL_VELA_YAML: &str = include_str!("../../../.vela.yaml");
+
+    #[test]
+    fn shipped_verify_config_covers_frontend_workflows_and_docs() {
+        check_verify_config_text(REAL_VELA_YAML).unwrap();
+        for mutated in [
+            REAL_VELA_YAML.replace("pnpm --dir apps/web typecheck", "echo skip"),
+            REAL_VELA_YAML.replace("pnpm --dir apps/web build", "echo skip"),
+            REAL_VELA_YAML.replace("\"apps/web/**\"", "\"apps/web/src/**\""),
+            REAL_VELA_YAML.replace("\".github/**\"", "\".github/workflows/**\""),
+            REAL_VELA_YAML.replace("\"*.md\"", "\"*.txt\""),
+            REAL_VELA_YAML.replace("check-workflow-pins", "echo skip"),
+        ] {
+            assert!(
+                check_verify_config_text(&mutated).is_err(),
+                "must reject verify config mutation"
+            );
+        }
+        assert!(parse_args("check-verify-config", &owned(&["extra"]), &[], &[], 0).is_err());
+    }
 
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
@@ -3000,6 +3104,11 @@ mod tests {
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("check-verify-config", "echo skip")
         )
         .is_err());
     }
