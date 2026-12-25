@@ -17,6 +17,18 @@ use std::{
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
+/// Handshake frames are tiny (`["connect", VERSION, PROTOCOL]`). Cap the
+/// pre-authentication allocation far below LIMIT so a local process that
+/// wins the first connection cannot make the core allocate (or wait for)
+/// a 32 MiB frame before proving it holds the key (issue #163).
+const HANDSHAKE_LIMIT: usize = 4 * 1024;
+/// Per-connection handshake budget inside the overall HANDSHAKE window: a
+/// peer that connects and then stays silent is dropped after this long so
+/// the legitimate client queued behind it still gets accepted in time.
+const HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(2);
+/// Bound failed handshake attempts inside the window so a flood of garbage
+/// connections cannot spin the accept loop for the whole window.
+const HANDSHAKE_ATTEMPTS: usize = 128;
 /// Read budget for ordinary bridge calls.
 const CALL_TIMEOUT: Duration = Duration::from_secs(65);
 /// Wire protocol revision. Requests carry an id and replies may arrive out
@@ -52,10 +64,19 @@ fn send_frame(
 }
 
 fn read_frame(stream: &mut TcpStream, key: &[u8; 32], counter: &mut u64) -> Result<Value> {
+    read_frame_limited(stream, key, counter, LIMIT)
+}
+
+fn read_frame_limited(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    counter: &mut u64,
+    max_len: usize,
+) -> Result<Value> {
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
-    ensure!(len <= LIMIT, "核心消息过大");
+    ensure!(len <= max_len, "核心消息过大");
     let mut tag = [0; 32];
     stream.read_exact(&mut tag)?;
     let mut data = vec![0; len];
@@ -97,6 +118,16 @@ impl Channel {
 
     fn read(&mut self) -> Result<Value> {
         read_frame(&mut self.stream, &self.key, &mut self.recv_counter)
+    }
+
+    /// Read one handshake frame with the small pre-authentication cap.
+    fn read_handshake(&mut self) -> Result<Value> {
+        read_frame_limited(
+            &mut self.stream,
+            &self.key,
+            &mut self.recv_counter,
+            HANDSHAKE_LIMIT,
+        )
     }
 
     fn split(self) -> Result<(ChannelWriter, ChannelReader)> {
@@ -479,49 +510,64 @@ impl Endpoint {
 }
 
 fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
+    accept_client_within(listener, key, HANDSHAKE, HANDSHAKE_ATTEMPT)
+}
+
+/// Accept the one authenticated client inside the handshake window. The
+/// port is random but enumerable on loopback, so any local process can win
+/// the first connection: a failed handshake (disconnect, garbage frame,
+/// bad HMAC, wrong version, or a peer that stays silent past its
+/// per-attempt budget) drops only that connection and keeps accepting
+/// until the window or the attempt cap runs out, instead of killing the
+/// core before the legitimate client connects (issue #163). Authentication
+/// is unchanged: only a peer holding the key can produce the expected
+/// reply, and pre-auth frames are capped at HANDSHAKE_LIMIT.
+fn accept_client_within(
+    listener: TcpListener,
+    key: [u8; 32],
+    window: Duration,
+    attempt: Duration,
+) -> Result<Channel> {
     let start = std::time::Instant::now();
+    let mut failures = 0usize;
     loop {
-        ensure!(start.elapsed() < HANDSHAKE, "WSL 连接超时");
+        let remaining = window.saturating_sub(start.elapsed());
+        ensure!(!remaining.is_zero(), "WSL 连接超时");
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
         // Winsock inherits the listener's nonblocking mode. Framed reads
         // must wait for the peer, subject to the handshake timeout.
-        stream.set_nonblocking(false)?;
-        let mut channel = Channel::new(stream, key)?;
-        let remaining = HANDSHAKE.saturating_sub(start.elapsed());
-        ensure!(!remaining.is_zero(), "WSL 连接超时");
-        channel.stream.set_read_timeout(Some(remaining))?;
-        // A localhost forwarder can open and drop the first connection.
-        // Only retry a transport disconnect, never an authentication failure.
-        let reply = channel
-            .send(&json!(["hello", VERSION, PROTOCOL]))
-            .and_then(|_| channel.read());
-        match reply {
-            Err(error)
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    )
-                }) =>
-            {
-                continue
-            }
-            result => ensure!(
-                result? == json!(["connect", VERSION, PROTOCOL]),
+        let budget = remaining.min(attempt);
+        let handshake = (|| -> Result<Channel> {
+            stream.set_nonblocking(false)?;
+            let mut channel = Channel::new(stream, key)?;
+            channel.stream.set_read_timeout(Some(budget))?;
+            channel.stream.set_write_timeout(Some(budget))?;
+            channel.send(&json!(["hello", VERSION, PROTOCOL]))?;
+            let reply = channel.read_handshake()?;
+            ensure!(
+                reply == json!(["connect", VERSION, PROTOCOL]),
                 "核心版本不一致"
-            ),
+            );
+            // Restore the session timeouts the per-attempt budget replaced;
+            // serve_requests clears the read timeout for the request loop.
+            channel.stream.set_read_timeout(Some(HANDSHAKE))?;
+            channel.stream.set_write_timeout(Some(HANDSHAKE))?;
+            Ok(channel)
+        })();
+        match handshake {
+            Ok(channel) => return Ok(channel),
+            Err(_) => {
+                failures += 1;
+                ensure!(failures < HANDSHAKE_ATTEMPTS, "WSL 握手失败次数过多");
+            }
         }
-        return Ok(channel);
     }
 }
 
@@ -789,6 +835,70 @@ mod tests {
         let mut probe = Channel::new(TcpStream::connect(address)?, [7; 32])?;
         assert_eq!(probe.read()?, json!(["hello", VERSION, PROTOCOL]));
         drop(probe);
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_handshakes_do_not_consume_the_bridge_listener() -> Result<()> {
+        // Issue #163: any local process can win the first connection to
+        // the enumerable loopback port. Garbage frames, a bad HMAC, an
+        // oversize pre-auth frame header and a wrong-version reply must
+        // drop only that connection; the legitimate client queued behind
+        // them still connects inside the window.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut attackers = Vec::new();
+        // Garbage frame: plausible header, zero tag, wrong HMAC.
+        let mut garbage = TcpStream::connect(address)?;
+        garbage.write_all(&2u32.to_be_bytes())?;
+        garbage.write_all(&[0; 32])?;
+        garbage.write_all(b"hi")?;
+        attackers.push(garbage);
+        // Oversize pre-auth header with no body: rejected from the header
+        // alone, without allocating or waiting for the declared frame.
+        let mut oversize = TcpStream::connect(address)?;
+        oversize.write_all(&((HANDSHAKE_LIMIT + 1) as u32).to_be_bytes())?;
+        attackers.push(oversize);
+        // Authenticated but wrong version/protocol.
+        let mut wrong_version = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(wrong_version.read()?, json!(["hello", VERSION, PROTOCOL]));
+        wrong_version.send(&json!(["connect", "0.0.0", 999]))?;
+        // Legitimate client behind the failed attempts.
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        drop(attackers);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_first_connection_is_dropped_for_the_legitimate_client() -> Result<()> {
+        // A peer that connects and never answers must not hold the whole
+        // handshake window: it is dropped after the per-attempt budget and
+        // the legitimate client queued behind it is accepted.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            accept_client_within(
+                listener,
+                [7; 32],
+                Duration::from_secs(5),
+                Duration::from_millis(100),
+            )
+        });
+        let _silent = TcpStream::connect(address)?;
         let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
         assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
         client.send(&json!(["connect", VERSION, PROTOCOL]))?;
