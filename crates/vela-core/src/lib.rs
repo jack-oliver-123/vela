@@ -2699,7 +2699,14 @@ impl Core {
             );
             fs::create_dir_all(target.parent().unwrap())?;
             let branch = format!("vela/task-{key}");
-            git(
+            // 分支名带随机 key，预先存在说明撞名或上次残留：不接管
+            // 也不删除不属于本次创建的分支，直接报错让用户重试
+            // （issue #169 的清理只删本次新建的分支）。
+            ensure!(
+                !workspace::local_branch_refs(&root)?.contains(&format!("refs/heads/{branch}")),
+                "任务分支已存在：{branch}，请重试"
+            );
+            if let Err(error) = git(
                 &root,
                 &[
                     "worktree",
@@ -2709,7 +2716,10 @@ impl Core {
                     &target.to_string_lossy(),
                     &base,
                 ],
-            )?;
+            ) {
+                // add 部分失败也可能已建分支/登记工作树，同样清理。
+                return Err(Self::with_create_cleanup(error, &root, &target, &branch));
+            }
             (target, branch, "agents", "worktree")
         } else {
             let branch = git(&root, &["branch", "--show-current"])?;
@@ -2748,14 +2758,87 @@ impl Core {
         })();
         if let Err(error) = result {
             if managed {
-                git(&root, &["worktree", "remove", &path.to_string_lossy()]).with_context(
-                    || format!("创建失败：{error}；请检查残留工作树 {}", path.display()),
-                )?;
+                return Err(Self::with_create_cleanup(error, &root, &path, &branch));
             }
             return Err(error);
         }
         self.changed();
         Ok(key)
+    }
+
+    /// 创建失败后清理本次新建的工作树与分支，保留原始错误
+    /// （issue #169）。清理本身失败时把残留位置与原因附在原始
+    /// 错误之后，不再像旧代码那样用清理错误掩盖原始错误。
+    fn with_create_cleanup(
+        error: anyhow::Error,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+    ) -> anyhow::Error {
+        let failures = Self::cleanup_failed_create(root, path, branch);
+        if failures.is_empty() {
+            return error;
+        }
+        let message = format!(
+            "创建失败：{error:#}；残留清理未完成（工作树 {}、分支 {branch}）：{}",
+            path.display(),
+            failures.join("；")
+        );
+        error.context(message)
+    }
+
+    fn cleanup_failed_create(root: &Path, path: &Path, branch: &str) -> Vec<String> {
+        let mut failures = Vec::new();
+        // prepare 可能已复制未跟踪文件（如 .env.local），普通
+        // `worktree remove` 必被拒绝，必须 --force；目录已被手动
+        // 删除时 --force 同样能清掉登记。
+        if let Err(error) = git(
+            root,
+            &["worktree", "remove", "--force", &path.to_string_lossy()],
+        ) {
+            // add 部分失败可能留下未登记的残缺目录：目标路径创建前
+            // 已确认不存在，只删这个目录本身（链接只删链接），再
+            // 重试 --force 清登记；重试失败由下面的分支删除结果
+            // 兜底报告（登记仍在则分支删不掉）。
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    let removed = if workspace::linked(&meta) {
+                        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+                    } else {
+                        fs::remove_dir_all(path)
+                    };
+                    match removed {
+                        Ok(()) => {
+                            let _ = git(
+                                root,
+                                &["worktree", "remove", "--force", &path.to_string_lossy()],
+                            );
+                        }
+                        Err(remove_error) => failures.push(format!(
+                            "强制移除工作树失败：{error:#}；删除残留目录也失败：{remove_error}"
+                        )),
+                    }
+                }
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    failures.push(format!("强制移除工作树失败：{error:#}"));
+                }
+                Err(metadata_error) => failures.push(format!(
+                    "强制移除工作树失败：{error:#}；无法确认残留目录状态：{metadata_error}"
+                )),
+            }
+        }
+        // 分支是本次创建新建的（创建前已确认不存在），失败即删除，
+        // 不留孤儿分支；add 在建分支前失败则无分支可删，跳过。
+        match workspace::local_branch_refs(root) {
+            Ok(refs) if refs.contains(&format!("refs/heads/{branch}")) => {
+                if let Err(error) = git(root, &["branch", "-D", branch]) {
+                    failures.push(format!("删除新建分支失败：{error:#}"));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => failures.push(format!("确认新建分支状态失败：{error:#}")),
+        }
+        failures
     }
 
     fn allocate(&self, config: &Config) -> Result<(u16, Ports)> {
@@ -3765,6 +3848,94 @@ mod tests {
         fs::remove_dir_all(task.path.join("build")).unwrap();
         core.archive(&managed).unwrap();
         assert!(!task.path.exists());
+    }
+
+    #[test]
+    fn failed_create_cleans_worktree_and_branch_after_prepare_copies_files() {
+        // Issue #169: prepare 先复制未跟踪的 .env.local 再因源是
+        // 目录失败，旧代码普通 `worktree remove` 必被拒绝、掩盖
+        // 原始错误且分支从不删除。失败后不得留工作树与孤儿分支。
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            "worktree:\n  copyFiles: [.env.local, adir]\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join(".env.local"), "secret\n").unwrap();
+        fs::create_dir(repo.path().join("adir")).unwrap();
+        fs::write(repo.path().join("adir/inner.txt"), "inner\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let error = core.create(&repo_id, "创建失败", true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("仅支持复制普通文件"),
+            "{error:#}"
+        );
+        assert!(core.tasks().unwrap().is_empty());
+        let leftovers = fs::read_dir(home.path().join("wt"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "失败创建不得残留工作树目录");
+        let branches = Command::new("git")
+            .current_dir(repo.path())
+            .args(["branch", "--list", "vela/task-*"])
+            .output()
+            .unwrap();
+        assert!(branches.status.success());
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "失败创建不得残留孤儿分支：{}",
+            String::from_utf8_lossy(&branches.stdout)
+        );
+    }
+
+    #[test]
+    fn failed_create_cleans_worktree_and_branch_after_database_failure() {
+        // Issue #169: prepare 已复制 .env.local 后 DB 写入失败，
+        // 同样强制清理工作树并删除新建分支，原始错误保留。
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            "worktree:\n  copyFiles: [.env.local]\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join(".env.local"), "secret\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        core.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_create BEFORE INSERT ON tasks
+             BEGIN SELECT RAISE(ABORT, 'create interrupted'); END;",
+            )
+            .unwrap();
+        let error = core.create(&repo_id, "创建失败", true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("create interrupted"),
+            "{error:#}"
+        );
+        assert!(core.tasks().unwrap().is_empty());
+        let leftovers = fs::read_dir(home.path().join("wt"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "失败创建不得残留工作树目录");
+        let branches = Command::new("git")
+            .current_dir(repo.path())
+            .args(["branch", "--list", "vela/task-*"])
+            .output()
+            .unwrap();
+        assert!(branches.status.success());
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "失败创建不得残留孤儿分支：{}",
+            String::from_utf8_lossy(&branches.stdout)
+        );
     }
 
     #[test]
