@@ -589,7 +589,9 @@ fn collect_auth_output(
                     // Bounded reap: TerminateProcess normally settles this
                     // at once, but never wait without a deadline.
                     let reap_deadline = Instant::now() + std::time::Duration::from_secs(2);
-                    while child.try_wait().map_err(AuthCollectError::Io)?.is_none() && Instant::now() < reap_deadline {
+                    while child.try_wait().map_err(AuthCollectError::Io)?.is_none()
+                        && Instant::now() < reap_deadline
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                     return Err(AuthCollectError::Timeout);
@@ -623,11 +625,7 @@ fn collect_auth_output(
 }
 
 fn auth_status(codex: bool) -> CheckResult {
-    use std::{
-        path::PathBuf,
-        process::Stdio,
-        time::Duration,
-    };
+    use std::{path::PathBuf, process::Stdio, time::Duration};
     let user = PathBuf::from(std::env::var_os("USERPROFILE").ok_or("缺少 USERPROFILE")?);
     let home = std::env::var_os("VELA_HOME")
         .filter(|value| !value.is_empty())
@@ -718,15 +716,12 @@ fn auth_status(codex: bool) -> CheckResult {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let output = match collect_auth_output(
-        &mut child,
-        Duration::from_secs(8),
-        Duration::from_secs(2),
-    ) {
-        Ok(output) => output,
-        Err(AuthCollectError::Timeout) => return Err(check_err("登录态检查超时")),
-        Err(AuthCollectError::Io(error)) => return Err(Box::new(error)),
-    };
+    let output =
+        match collect_auth_output(&mut child, Duration::from_secs(8), Duration::from_secs(2)) {
+            Ok(output) => output,
+            Err(AuthCollectError::Timeout) => return Err(check_err("登录态检查超时")),
+            Err(AuthCollectError::Io(error)) => return Err(Box::new(error)),
+        };
     let logged_in = output.status.success()
         && if codex {
             [&output.stdout, &output.stderr].iter().any(|bytes| {
@@ -741,7 +736,9 @@ fn auth_status(codex: bool) -> CheckResult {
     if logged_in {
         Ok("logged_in".into())
     } else if output.truncated {
-        Err(check_err("未确认登录，请检查该 ACP 使用的账号（登录态输出超限已截断）"))
+        Err(check_err(
+            "未确认登录，请检查该 ACP 使用的账号（登录态输出超限已截断）",
+        ))
     } else {
         Err(check_err("未确认登录，请检查该 ACP 使用的账号"))
     }
