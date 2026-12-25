@@ -121,7 +121,9 @@ impl Core {
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
         self.provider(id)?;
-        keyring::delete_api_key(id)?;
+        // 凭据清理尽力而为：无系统凭据库（如无 Secret Service 的 Linux）时，
+        // 数据库记录仍是真相源，删除提供商不应被凭据库可用性阻断。
+        let _ = keyring::delete_api_key(id);
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM providers WHERE id=?", [id])?;
@@ -150,10 +152,15 @@ impl Core {
 
     pub fn set_provider_api_key(&self, id: &str, api_key: &str) -> Result<()> {
         self.provider(id)?;
-        keyring::set_api_key(id, api_key.trim())?;
+        let key = api_key.trim();
+        if key.is_empty() {
+            let _ = keyring::delete_api_key(id);
+        } else {
+            keyring::set_api_key(id, key)?;
+        }
         self.db()?.execute(
             "UPDATE providers SET api_key_configured=?1, updated_at=?2 WHERE id=?3",
-            params![!api_key.trim().is_empty(), crate::now(), id],
+            params![!key.is_empty(), crate::now(), id],
         )?;
         self.changed();
         Ok(())
@@ -384,6 +391,9 @@ impl Core {
     pub fn provider_api_key(&self, provider_id: &str) -> Result<Option<String>> {
         if let Some(cached) = crate::cached_provider_secret(provider_id) {
             return Ok(cached);
+        }
+        if !self.provider(provider_id)?.api_key_configured {
+            return Ok(None);
         }
         keyring::get_api_key(provider_id)
     }
