@@ -21,15 +21,37 @@ fn run() -> Result<()> {
     let command = args.next().unwrap_or_else(|| "help".into());
     let rest: Vec<String> = args.collect();
     match command.as_str() {
-        "version" => println!("{}", workspace_version()?),
-        "check-versions" => check_versions()?,
-        "check-release-workflow" => check_release_workflow()?,
-        "check-workflow-pins" => check_workflow_pins()?,
-        "check-ipc-contract" => check_ipc_contract()?,
+        "version" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            println!("{}", workspace_version()?)
+        }
+        "check-versions" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_versions()?
+        }
+        "check-release-workflow" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_release_workflow()?
+        }
+        "check-workflow-pins" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_workflow_pins()?
+        }
+        "check-ipc-contract" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_ipc_contract()?
+        }
         "resolve-release" => {
-            let channel = required_arg(&rest, "--channel")?;
-            let base = optional_arg(&rest, "--base")?;
-            let existing = optional_arg(&rest, "--existing-tags")?.unwrap_or_default();
+            let parsed = parse_args(
+                &command,
+                &rest,
+                &["--channel", "--base", "--existing-tags"],
+                &[],
+                0,
+            )?;
+            let channel = parsed.required("--channel")?;
+            let base = parsed.optional("--base");
+            let existing = parsed.optional("--existing-tags").unwrap_or_default();
             let tags: Vec<String> = existing
                 .split(|ch: char| ch == ',' || ch.is_whitespace())
                 .filter(|s| !s.is_empty())
@@ -51,16 +73,19 @@ fn run() -> Result<()> {
             );
         }
         "tauri-config" => {
-            let label = required_arg(&rest, "--version")?;
+            let parsed = parse_args(&command, &rest, &["--version"], &[], 0)?;
+            let label = parsed.required("--version")?;
             let channel = channel_from_label(&label)?;
             println!("{}", tauri_config_override(&label, channel));
         }
         "smoke" => {
-            let folder = rest
+            let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
+            let folder = parsed
+                .positionals
                 .first()
                 .context("usage: xtask smoke <folder> [--version <label> --channel <channel>]")?;
-            let label = optional_arg(&rest, "--version")?;
-            let channel = optional_arg(&rest, "--channel")?;
+            let label = parsed.optional("--version");
+            let channel = parsed.optional("--channel");
             match (label, channel) {
                 (Some(v), Some(c)) => {
                     if channel_from_label(&v)? != c {
@@ -73,11 +98,13 @@ fn run() -> Result<()> {
             }
         }
         "verify-zip" => {
-            let zip = rest
+            let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
+            let zip = parsed
+                .positionals
                 .first()
                 .context("usage: xtask verify-zip <zip> [--version <label> --channel <channel>]")?;
-            let label = optional_arg(&rest, "--version")?;
-            let channel = optional_arg(&rest, "--channel")?;
+            let label = parsed.optional("--version");
+            let channel = parsed.optional("--channel");
             match (label, channel) {
                 (Some(v), Some(c)) => {
                     verify_zip(Path::new(zip), Some((&v, &c)))?;
@@ -87,7 +114,10 @@ fn run() -> Result<()> {
             }
         }
         "build-portable" => build_portable(&rest)?,
-        "help" | "-h" | "--help" => print_help(),
+        "help" | "-h" | "--help" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            print_help()
+        }
         other => bail!("unknown xtask command: {other}"),
     }
     Ok(())
@@ -107,27 +137,68 @@ fn print_help() {
     println!("  build-portable [--label <label>] [--win-only]");
 }
 
-fn required_arg(args: &[String], key: &str) -> Result<String> {
-    optional_arg(args, key)?.with_context(|| format!("{key} is required"))
+/// Strictly parsed xtask arguments. Unknown options, extra
+/// positionals, and repeated options/flags are errors rather than
+/// silently ignored: a mistyped invocation (extra folder, repeated
+/// `--label`) must not run against the wrong target and report
+/// success.
+struct ParsedArgs {
+    positionals: Vec<String>,
+    options: HashMap<String, String>,
+    flags: BTreeSet<String>,
 }
 
-fn optional_arg(args: &[String], key: &str) -> Result<Option<String>> {
-    let mut found: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == key {
+impl ParsedArgs {
+    fn required(&self, key: &str) -> Result<String> {
+        self.optional(key)
+            .with_context(|| format!("{key} is required"))
+    }
+
+    fn optional(&self, key: &str) -> Option<String> {
+        self.options.get(key).cloned()
+    }
+}
+
+fn parse_args(
+    command: &str,
+    args: &[String],
+    value_options: &[&str],
+    flag_options: &[&str],
+    max_positionals: usize,
+) -> Result<ParsedArgs> {
+    let mut parsed = ParsedArgs {
+        positionals: Vec::new(),
+        options: HashMap::new(),
+        flags: BTreeSet::new(),
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if value_options.contains(&arg.as_str()) {
             let value = args
-                .get(i + 1)
-                .with_context(|| format!("{key} requires a value"))?;
-            if found.replace(value.clone()).is_some() {
-                bail!("duplicate argument {key}");
+                .get(index + 1)
+                .filter(|value| !value.starts_with("--"))
+                .with_context(|| format!("{arg} requires a value"))?;
+            if parsed.options.insert(arg.clone(), value.clone()).is_some() {
+                bail!("duplicate argument {arg} for {command}");
             }
-            i += 2;
+            index += 2;
+        } else if flag_options.contains(&arg.as_str()) {
+            if !parsed.flags.insert(arg.clone()) {
+                bail!("duplicate argument {arg} for {command}");
+            }
+            index += 1;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            bail!("unknown argument {arg} for {command}");
         } else {
-            i += 1;
+            if parsed.positionals.len() >= max_positionals {
+                bail!("unexpected argument {arg:?} for {command}");
+            }
+            parsed.positionals.push(arg.clone());
+            index += 1;
         }
     }
-    Ok(found)
+    Ok(parsed)
 }
 
 fn version_re() -> Regex {
@@ -2081,22 +2152,13 @@ fn run_cargo(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
 }
 
 fn build_portable(args: &[String]) -> Result<()> {
+    let parsed = parse_args("build-portable", args, &["--label"], &["--win-only"], 0)?;
     let root = workspace_root()?;
     let workspace_base = workspace_version()?;
-    let mut label = format!("{workspace_base}-beta.1");
-    let mut win_only = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--label" => {
-                index += 1;
-                label = args.get(index).context("--label requires a value")?.clone();
-            }
-            "--win-only" => win_only = true,
-            other => bail!("unknown build-portable argument: {other}"),
-        }
-        index += 1;
-    }
+    let label = parsed
+        .optional("--label")
+        .unwrap_or_else(|| format!("{workspace_base}-beta.1"));
+    let win_only = parsed.flags.contains("--win-only");
     let channel = channel_from_label(&label)?;
     if !cfg!(target_os = "windows") || !cfg!(target_arch = "x86_64") {
         bail!("build the native package on Windows x64");
@@ -2673,6 +2735,129 @@ mod tests {
                       - package-ecosystem: cargo\n  - package-ecosystem: npm\n";
         assert!(check_dependabot_text(ok).is_ok());
         assert!(check_dependabot_text("updates:\n  - package-ecosystem: cargo\n").is_err());
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_rejects_unknown_extra_and_duplicate_arguments() {
+        // No-argument commands reject anything trailing.
+        assert!(parse_args("version", &owned(&["extra"]), &[], &[], 0).is_err());
+        assert!(parse_args("check-versions", &owned(&["--force"]), &[], &[], 0).is_err());
+        // Unknown options and stray positionals on option commands.
+        assert!(parse_args(
+            "resolve-release",
+            &owned(&["--channel", "beta", "--chanel", "stable"]),
+            &["--channel", "--base", "--existing-tags"],
+            &[],
+            0,
+        )
+        .is_err());
+        assert!(parse_args(
+            "tauri-config",
+            &owned(&["0.2.0", "--version", "0.2.0"]),
+            &["--version"],
+            &[],
+            0,
+        )
+        .is_err());
+        // A second positional must not be silently dropped: smoke
+        // would otherwise check the first folder and report success.
+        assert!(parse_args(
+            "smoke",
+            &owned(&["folder-a", "folder-b"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+        assert!(parse_args(
+            "verify-zip",
+            &owned(&["a.zip", "--bogus"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+        // Repeated options/flags error instead of last-one-wins.
+        assert!(parse_args(
+            "build-portable",
+            &owned(&["--label", "0.2.0", "--label", "0.2.1"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .is_err());
+        assert!(parse_args(
+            "build-portable",
+            &owned(&["--win-only", "--win-only"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .is_err());
+        // Missing values, including a following option in place of one.
+        assert!(parse_args(
+            "tauri-config",
+            &owned(&["--version"]),
+            &["--version"],
+            &[],
+            0
+        )
+        .is_err());
+        assert!(parse_args(
+            "smoke",
+            &owned(&["folder", "--version", "--channel", "stable"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_args_accepts_documented_invocations() {
+        let parsed = parse_args(
+            "resolve-release",
+            &owned(&["--channel", "beta", "--existing-tags", ""]),
+            &["--channel", "--base", "--existing-tags"],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(parsed.required("--channel").unwrap(), "beta");
+        assert_eq!(parsed.optional("--existing-tags").as_deref(), Some(""));
+        assert!(parsed.optional("--base").is_none());
+        let parsed = parse_args(
+            "verify-zip",
+            &owned(&[
+                "release/vela-0.2.0-win-x64.zip",
+                "--version",
+                "0.2.0",
+                "--channel",
+                "stable",
+            ]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.positionals,
+            owned(&["release/vela-0.2.0-win-x64.zip"])
+        );
+        let parsed = parse_args(
+            "build-portable",
+            &owned(&["--label", "0.2.0-beta.1", "--win-only"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .unwrap();
+        assert!(parsed.flags.contains("--win-only"));
+        assert!(parse_args("check-versions", &[], &[], &[], 0).is_ok());
     }
 
     #[test]
