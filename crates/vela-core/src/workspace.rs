@@ -2414,10 +2414,7 @@ mod review_diff_tests {
         // change shows as purely unstaged.
         assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"])?, "");
         assert_eq!(git(dir.path(), &["show", ":main.txt"])?, "base");
-        assert_eq!(
-            git(dir.path(), &["status", "--porcelain"])?,
-            " M main.txt"
-        );
+        assert_eq!(git(dir.path(), &["status", "--porcelain"])?, " M main.txt");
         Ok(())
     }
 
