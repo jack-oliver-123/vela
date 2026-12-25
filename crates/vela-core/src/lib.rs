@@ -2703,8 +2703,7 @@ impl Core {
             // 也不删除不属于本次创建的分支，直接报错让用户重试
             // （issue #169 的清理只删本次新建的分支）。
             ensure!(
-                !workspace::local_branch_refs(&root)?
-                    .contains(&format!("refs/heads/{branch}")),
+                !workspace::local_branch_refs(&root)?.contains(&format!("refs/heads/{branch}")),
                 "任务分支已存在：{branch}，请重试"
             );
             if let Err(error) = git(
@@ -2820,9 +2819,7 @@ impl Core {
                         )),
                     }
                 }
-                Err(metadata_error)
-                    if metadata_error.kind() == std::io::ErrorKind::NotFound =>
-                {
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
                     failures.push(format!("强制移除工作树失败：{error:#}"));
                 }
                 Err(metadata_error) => failures.push(format!(
