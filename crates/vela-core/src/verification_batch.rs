@@ -136,8 +136,7 @@ impl Batch {
             })
             .filter(|node| {
                 let mut seen = std::collections::HashSet::new();
-                let mut stack: Vec<&str> =
-                    node.depends_on.iter().map(String::as_str).collect();
+                let mut stack: Vec<&str> = node.depends_on.iter().map(String::as_str).collect();
                 while let Some(ancestor) = stack.pop() {
                     if !seen.insert(ancestor) {
                         continue;
@@ -496,9 +495,7 @@ mod tests {
     }
 
     fn finish(batch: &mut Batch, node: &str, outcome: Outcome) -> Result<()> {
-        batch.apply(Change::Reserve {
-            lease: lease(node),
-        })?;
+        batch.apply(Change::Reserve { lease: lease(node) })?;
         batch.apply(Change::Finish {
             lease: lease(node),
             outcome,
