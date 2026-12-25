@@ -1318,8 +1318,9 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     // verifier tests run on Linux, and the live-ACP acceptance script
     // is at least syntax-checked on Windows, so neither can rot until
     // acceptance day (issue #177). The WebView smoke CDP fallback tests
-    // (issue #183) and the Windows smoke checker tests (issue #184) are
-    // guarded the same way.
+    // (issue #183), the Windows smoke checker tests (issue #184) and the
+    // UIA fallback script syntax check (issue #185) are guarded the
+    // same way.
     let ci_jobs = yget(&ci, "jobs")
         .and_then(YamlValue::as_mapping)
         .context("ci jobs mapping")?;
@@ -1333,6 +1334,7 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     }
     if !ci_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
         || !ci_runs.contains("tools/test-windows-live-acp.ps1")
+        || !ci_runs.contains("tools/test-webview-accessibility.ps1")
         || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
         || !ci_runs.contains("check-verify-config")
         || !ci_runs.contains("node --test apps/web/tests/windows-webview.test.cjs")
@@ -1341,9 +1343,10 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         || !ci_runs.contains("python tools/check-windows-smoke.py")
     {
         bail!(
-            "ci.yml must run bundle verifier tests, syntax-check the live-ACP script, \
-             check the local verify config coverage, run the WebView smoke \
-             CDP fallback tests and run the Windows smoke checker with its tests"
+            "ci.yml must run bundle verifier tests, syntax-check the live-ACP and \
+             UIA fallback scripts, check the local verify config coverage, run \
+             the WebView smoke CDP fallback tests and run the Windows smoke \
+             checker with its tests"
         );
     }
 
@@ -3117,6 +3120,14 @@ mod tests {
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace(
+                "tools/test-webview-accessibility.ps1",
+                "tools/removed.ps1"
+            )
         )
         .is_err());
         assert!(check_release_workflow_docs(
