@@ -230,6 +230,12 @@ type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
 
 struct RemoteInner {
     writer: Mutex<Option<ChannelWriter>>,
+    /// Lock-free clone of the session socket. A writer parked in a
+    /// stalled send holds the writer lock indefinitely now that the
+    /// session has no write timeout (issue #182), so disconnect must be
+    /// able to shut the socket down — unblocking that send — without
+    /// first acquiring the lock it is stuck behind.
+    socket: TcpStream,
     pending: Mutex<HashMap<u64, PendingReply>>,
     next_id: AtomicU64,
     disconnected: AtomicBool,
@@ -243,15 +249,21 @@ impl RemoteInner {
         if self.disconnected.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut writer) = self.writer.lock() {
-            if let Some(writer) = writer.take() {
-                let _ = writer.stream.shutdown(Shutdown::Both);
-            }
-        }
+        // Shut the socket down before touching the writer lock: this is
+        // what unblocks a send stalled on a peer that stopped reading,
+        // and that send is exactly what may be holding the lock.
+        let _ = self.socket.shutdown(Shutdown::Both);
         if let Ok(mut pending) = self.pending.lock() {
             for (_, sender) in pending.drain() {
                 let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
             }
+        }
+        // Best-effort cleanup only. If a stalled writer still holds the
+        // lock, the shutdown above makes its send fail and release it;
+        // the disconnected flag keeps later calls from reusing the
+        // writer that could not be taken here.
+        if let Ok(mut writer) = self.writer.try_lock() {
+            writer.take();
         }
     }
 }
@@ -314,9 +326,16 @@ impl Remote {
                 .writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
-            match writer.as_mut() {
-                Some(writer) => writer.send(&json!([id, method, args])),
-                None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
+            // A disconnect may have shut the socket down while this call
+            // waited for the lock behind a stalled writer, without being
+            // able to take the writer; never send on that socket.
+            if inner.disconnected.load(Ordering::SeqCst) {
+                Err(anyhow::anyhow!("WSL 已断开，请重新连接"))
+            } else {
+                match writer.as_mut() {
+                    Some(writer) => writer.send(&json!([id, method, args])),
+                    None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
+                }
             }
         };
         if let Err(error) = sent {
@@ -373,8 +392,10 @@ fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
     // The cloned halves share one socket, so this clears the handshake
     // timeouts for both directions (issue #182).
     enter_session(&writer.stream)?;
+    let socket = writer.stream.try_clone()?;
     let inner = Arc::new(RemoteInner {
         writer: Mutex::new(Some(writer)),
+        socket,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(0),
         disconnected: AtomicBool::new(false),
@@ -1085,6 +1106,62 @@ mod tests {
         let Endpoint::Wsl(remote) = &endpoint else {
             bail!("应为 WSL endpoint")
         };
+        let error = remote
+            .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("已断开"), "{error:#}");
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn disconnect_unblocks_a_writer_stalled_on_a_peer_that_stopped_reading() -> Result<()> {
+        // The peer accepts but never reads, so a near-limit frame fills
+        // the socket buffers and parks the writer inside send, holding
+        // the writer lock with no session write timeout to rescue it
+        // (issue #182). disconnect must still return promptly and the
+        // stalled send must fail instead of hanging the endpoint.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _peer = listener.accept()?.0;
+        let remote = Arc::new(Remote::new(client)?);
+        let stalled_remote = remote.clone();
+        let stalled = std::thread::spawn(move || {
+            stalled_remote.call_with_timeout::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(60),
+            )
+        });
+        // Wait until the writer lock is actually held by the stalled
+        // send; if the frame fit in the buffers this never happens and
+        // the test fails loudly instead of passing vacuously.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let held_by_writer = remote.inner.writer.try_lock().is_err();
+            if held_by_writer {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never stalled; frame fit in socket buffers"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let disconnect_remote = remote.clone();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            disconnect_remote.inner.disconnect();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("disconnect blocked behind the stalled writer"))?;
+        assert!(remote.inner.disconnected.load(Ordering::SeqCst));
+        let error = stalled.join().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("已断开"), "{error:#}");
+        // Later calls fail fast on the disconnected flag instead of
+        // queueing behind the writer lock or sending on the shut socket.
         let error = remote
             .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
             .unwrap_err();
