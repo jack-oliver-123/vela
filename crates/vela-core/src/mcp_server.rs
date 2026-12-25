@@ -75,11 +75,7 @@ fn validate_args(def: &ToolDef, args: &Value) -> std::result::Result<(), String>
     validate_value("参数", &def.schema, args)
 }
 
-fn validate_value(
-    field: &str,
-    schema: &Value,
-    value: &Value,
-) -> std::result::Result<(), String> {
+fn validate_value(field: &str, schema: &Value, value: &Value) -> std::result::Result<(), String> {
     let schema = schema
         .as_object()
         .ok_or_else(|| format!("{field} 的 schema 无效"))?;

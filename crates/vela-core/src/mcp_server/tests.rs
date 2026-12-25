@@ -418,7 +418,11 @@ fn schema_violations_are_rejected_before_execution() {
         ("events_query", json!({"task":id,"limit":0}), false),
         ("events_query", json!({"task":id,"cursor":-1}), false),
         ("events_query", json!({"task":id,"limit":1.5}), false),
-        ("verify_evidence", json!({"task":id,"run":"r1","step":-1}), false),
+        (
+            "verify_evidence",
+            json!({"task":id,"run":"r1","step":-1}),
+            false,
+        ),
         // prompt_send 空 text / 超长幂等键不得穿透到派发
         ("prompt_send", json!({"task":id,"text":""}), true),
         ("prompt_send", json!({"task":id}), true),
