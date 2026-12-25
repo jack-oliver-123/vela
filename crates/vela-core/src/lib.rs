@@ -6222,10 +6222,20 @@ verify:
         let core = Core::open(home.path().to_owned()).unwrap();
         let repo_id = core.register(repo.path()).unwrap();
         let fixture = workspace::desktop().unwrap();
+        // fixture 只提供 echo，serena 预设探针要求 search_for_pattern，
+        // 故先以 test 预设探针通过，再把行 preset 改为 serena，
+        // 模拟已注册核验的 Serena 服务器（digest 不覆盖 preset）。
         let server = core
-            .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "serena")
+            .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
             .unwrap();
-        core.probe_mcp(&server).unwrap();
+        assert_eq!(core.probe_mcp(&server).unwrap().status, "verified");
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_profiles SET preset='serena' WHERE id=?",
+                [&server],
+            )
+            .unwrap();
         fs::write(
             repo.path().join(".vela.yaml"),
             format!("mcpServers: [{server}]\n"),
