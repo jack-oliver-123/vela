@@ -1337,6 +1337,7 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         || !ci_runs.contains("check-verify-config")
         || !ci_runs.contains("node --test apps/web/tests/windows-webview.test.cjs")
         || !ci_runs.contains("python3 tools/test-check-windows-smoke.py")
+        || !ci_runs.contains("python tools/run-windows-release-tests.py")
         || !ci_runs.contains("python tools/check-windows-smoke.py")
     {
         bail!(
@@ -1406,6 +1407,7 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         "vela-test-model",
         "build-portable",
         "verify-zip",
+        "python tools/run-windows-release-tests.py",
         "python tools/check-windows-smoke.py",
     ] {
         if !windows_runs.contains(required) {

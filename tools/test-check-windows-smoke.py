@@ -5,6 +5,9 @@ substituted by a same-named pass from another test binary in the log.
 """
 from pathlib import Path
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("check-windows-smoke.py")
@@ -74,6 +77,25 @@ class CheckWindowsSmokeTest(unittest.TestCase):
             check(log((CORE_LIB, passes(REQUIRED[:-1])), (DESKTOP, passes(REQUIRED[-1:]))))
         self.assertIn(REQUIRED[-1], str(ctx.exception))
         self.assertNotIn(REQUIRED[0], str(ctx.exception).split("missing")[-1])
+
+
+class RunWindowsReleaseTestsTest(unittest.TestCase):
+    def test_merges_stderr_into_log_and_preserves_exit_code(self):
+        runner = SCRIPT.with_name("run-windows-release-tests.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "tests.log"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(runner), str(log), "--",
+                    sys.executable, "-c",
+                    "import sys; print('out', flush=True);"
+                    " print('err', file=sys.stderr, flush=True); sys.exit(3)",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 3)
+            self.assertEqual(log.read_text().splitlines(), ["out", "err"])
+            self.assertEqual(proc.stdout.splitlines(), ["out", "err"])
 
 
 if __name__ == "__main__":
