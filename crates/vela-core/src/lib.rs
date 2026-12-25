@@ -1155,8 +1155,10 @@ impl Core {
             id != "mock-acp" && id != kernel::ENGINE_ID,
             "内置引擎不可删除"
         );
-        self.db()?
+        let removed = self
+            .db()?
             .execute("DELETE FROM engine_profiles WHERE id=?", [id])?;
+        ensure!(removed == 1, "引擎不存在：{id}");
         self.changed();
         Ok(())
     }
@@ -1427,8 +1429,10 @@ impl Core {
     }
 
     pub fn remove_mcp(&self, id: &str) -> Result<()> {
-        self.db()?
+        let removed = self
+            .db()?
             .execute("DELETE FROM mcp_profiles WHERE id=?", [id])?;
+        ensure!(removed == 1, "MCP 服务器不存在：{id}");
         self.changed();
         Ok(())
     }
@@ -1828,8 +1832,10 @@ impl Core {
     }
 
     pub fn remove_policy(&self, id: &str) -> Result<()> {
-        self.db()?
+        let removed = self
+            .db()?
             .execute("DELETE FROM operator_policies WHERE id=?", [id])?;
+        ensure!(removed == 1, "策略不存在：{id}");
         self.changed();
         Ok(())
     }
@@ -5891,6 +5897,41 @@ verify:
         assert_eq!(decision.data["reason"], "审批超时");
         assert!(core.decide("acp-timeout", "allow_once").is_err());
         core.stop(&task).unwrap();
+    }
+
+    #[test]
+    fn removing_missing_engine_mcp_or_policy_errors_instead_of_fake_success() {
+        // issue #170：id 过期/打错时 DELETE 影响 0 行，不得报删除成功，
+        // 也不得推进 revision 让界面误以为状态已变化。
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let revision = core.revision();
+        assert!(core.remove_engine("missing-engine").is_err());
+        assert!(core.remove_mcp("missing-mcp").is_err());
+        assert!(core.remove_policy("missing-policy").is_err());
+        assert_eq!(core.revision(), revision);
+
+        {
+            let db = core.db().unwrap();
+            db.execute(
+                "INSERT INTO engine_profiles(id,name,command,args_json,env_json,status,digest,reason,updated_at) VALUES('engine-1','引擎','/bin/true','[]','{}','unverified','','',0)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO mcp_profiles(id,name,command,args_json,preset,status,digest,reason,updated_at) VALUES('mcp-1','MCP','/bin/true','[]','','unverified','','',0)",
+                [],
+            )
+            .unwrap();
+        }
+        let policy = core.set_policy("mcp:*", "Deny", "禁止派发").unwrap();
+        core.remove_engine("engine-1").unwrap();
+        core.remove_mcp("mcp-1").unwrap();
+        core.remove_policy(&policy).unwrap();
+        // 已删除后再删同样必须报错，而不是假成功。
+        assert!(core.remove_engine("engine-1").is_err());
+        assert!(core.remove_mcp("mcp-1").is_err());
+        assert!(core.remove_policy(&policy).is_err());
     }
 
     #[test]
