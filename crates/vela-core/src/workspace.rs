@@ -545,15 +545,16 @@ fn validate_config_mapping(name: &str, mapping: &serde_yaml::Mapping) -> Result<
     // .vela.local.yaml 覆盖同名 tier，也必须报错（与 version 同口径，
     // issue #167）。结构畸形（verify 不是映射等）不在此处理，合并后
     // 反序列化会明确报错；timeoutSec 为 null 按缺失处理。
-    if let Some(tiers) = mapping.get("verify").and_then(serde_yaml::Value::as_mapping) {
+    if let Some(tiers) = mapping
+        .get("verify")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
         for (tier, steps) in tiers {
             let Some(steps) = steps.as_sequence() else {
                 continue;
             };
             for step in steps {
-                let Some(timeout) = step
-                    .as_mapping()
-                    .and_then(|step| step.get("timeoutSec"))
+                let Some(timeout) = step.as_mapping().and_then(|step| step.get("timeoutSec"))
                 else {
                     continue;
                 };
