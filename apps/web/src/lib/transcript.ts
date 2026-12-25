@@ -355,6 +355,38 @@ export function applyEvents(
         }
         break;
       }
+      case 'worktree.prepare_skipped': {
+        // Issue #168: declared copyFiles/sharedDirectories that were
+        // skipped during worktree creation must be visible, with the
+        // declared path and reason only (never file contents).
+        const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+        const lines = skipped.flatMap((item) => {
+          if (!item || typeof item !== 'object') return [];
+          const entry = item as Record<string, unknown>;
+          const path = str(entry, 'path').trim();
+          if (!path) return [];
+          const shared = str(entry, 'kind') === 'sharedDirectories';
+          const verb = shared ? '未共享' : '未复制';
+          const reason =
+            str(entry, 'reason') === 'source_missing'
+              ? shared
+                ? '源目录不存在'
+                : '源文件不存在'
+              : str(entry, 'reason') === 'source_not_directory'
+                ? '源不是目录'
+                : str(entry, 'reason') === 'target_exists'
+                  ? '目标已存在，保留现有内容，未覆盖'
+                  : '已跳过';
+          return [`${path} ${verb}（${reason}）`];
+        });
+        if (lines.length > 0) {
+          next.rows.push({
+            kind: 'system',
+            text: `工作树准备跳过：${lines.join('；')}`,
+          });
+        }
+        break;
+      }
       case 'memory.warning': {
         const location = str(data, 'location').trim();
         const key = `${str(data, 'turnId')}:${location}`;

@@ -726,6 +726,17 @@ pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
 
 pub type Ports = BTreeMap<String, u16>;
 
+/// `Config::prepare` 跳过的一项声明（issue #168）：`kind` 是配置
+/// 字段名（`copyFiles` / `sharedDirectories`），`path` 是声明的相对
+/// 路径，`reason` 是 `source_missing` / `target_exists` /
+/// `source_not_directory` 之一。
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrepareSkip {
+    pub kind: &'static str,
+    pub path: String,
+    pub reason: &'static str,
+}
+
 impl Config {
     pub fn allocate(&self, slot: u16, mut reserved: Vec<u16>) -> Result<Ports> {
         let mut ports = Ports::new();
@@ -768,11 +779,30 @@ impl Config {
         values
     }
 
-    pub fn prepare(&self, root: &Path, path: &Path) -> Result<()> {
+    /// 把声明的 `copyFiles` / `sharedDirectories` 带进新 Worktree，
+    /// 返回被跳过的项（issue #168）。源不存在、目标已存在、共享源
+    /// 不是目录都不再静默跳过：调用方把清单写进任务事件，用户能
+    /// 看到声明的 .env/证书/共享目录为什么没到位。目标已存在仍
+    /// 保留现有内容不覆盖，只报告。清单只带声明的相对路径与原因，
+    /// 不带文件内容。
+    pub fn prepare(&self, root: &Path, path: &Path) -> Result<Vec<PrepareSkip>> {
+        let mut skipped = Vec::new();
         for name in &self.worktree.copy_files {
             let from = safe_path(root, name)?;
             let to = safe_path(path, name)?;
-            if from.try_exists()? && !to.try_exists()? {
+            if !from.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "copyFiles",
+                    path: name.clone(),
+                    reason: "source_missing",
+                });
+            } else if to.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "copyFiles",
+                    path: name.clone(),
+                    reason: "target_exists",
+                });
+            } else {
                 ensure!(from.is_file(), "仅支持复制普通文件");
                 fs::create_dir_all(to.parent().context("无效目标目录")?)?;
                 fs::copy(from, to)?;
@@ -781,7 +811,25 @@ impl Config {
         for name in &self.worktree.shared_directories {
             let from = safe_path(root, name)?;
             let to = safe_path(path, name)?;
-            if from.is_dir() && !to.try_exists()? {
+            if !from.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "source_missing",
+                });
+            } else if !from.is_dir() {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "source_not_directory",
+                });
+            } else if to.try_exists()? {
+                skipped.push(PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: name.clone(),
+                    reason: "target_exists",
+                });
+            } else {
                 fs::create_dir_all(to.parent().context("无效共享目录")?)?;
                 #[cfg(windows)]
                 junction::create(from, to)?;
@@ -789,7 +837,7 @@ impl Config {
                 std::os::unix::fs::symlink(from, to)?;
             }
         }
-        Ok(())
+        Ok(skipped)
     }
 }
 
@@ -2095,6 +2143,73 @@ mod config_load_tests {
         ] {
             assert!(load_with(config).is_ok(), "{config}");
         }
+    }
+
+    #[test]
+    fn prepare_reports_every_skip_instead_of_silently_dropping() -> Result<()> {
+        // Issue #168: 源不存在、目标已存在、共享源非目录都必须
+        // 出现在返回的跳过清单里；成功项照常复制/链接，目标已
+        // 存在保留现有内容不覆盖。
+        let root = tempfile::tempdir()?;
+        let worktree = tempfile::tempdir()?;
+        fs::write(
+            root.path().join(".vela.yaml"),
+            "worktree:\n  copyFiles: [.env.local, local-settings.json, present.txt]\n  sharedDirectories: [missing_dir, not_a_dir, existing_dir, real_shared]\n",
+        )?;
+        fs::write(root.path().join("local-settings.json"), "fresh")?;
+        fs::write(root.path().join("present.txt"), "copied")?;
+        fs::write(root.path().join("not_a_dir"), "plain file")?;
+        fs::create_dir(root.path().join("existing_dir"))?;
+        fs::create_dir(root.path().join("real_shared"))?;
+        fs::write(root.path().join("real_shared/inner.txt"), "shared")?;
+        fs::write(worktree.path().join("local-settings.json"), "stale")?;
+        fs::create_dir(worktree.path().join("existing_dir"))?;
+
+        let (config, _) = load(root.path())?;
+        let skipped = config.prepare(root.path(), worktree.path())?;
+        assert_eq!(
+            skipped,
+            [
+                PrepareSkip {
+                    kind: "copyFiles",
+                    path: ".env.local".into(),
+                    reason: "source_missing",
+                },
+                PrepareSkip {
+                    kind: "copyFiles",
+                    path: "local-settings.json".into(),
+                    reason: "target_exists",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "missing_dir".into(),
+                    reason: "source_missing",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "not_a_dir".into(),
+                    reason: "source_not_directory",
+                },
+                PrepareSkip {
+                    kind: "sharedDirectories",
+                    path: "existing_dir".into(),
+                    reason: "target_exists",
+                },
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("present.txt"))?,
+            "copied"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("local-settings.json"))?,
+            "stale"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.path().join("real_shared/inner.txt"))?,
+            "shared"
+        );
+        Ok(())
     }
 
     #[test]

@@ -2716,13 +2716,33 @@ impl Core {
             (root.clone(), branch, "vela", "local")
         };
         let result = (|| -> Result<()> {
-            if managed {
-                config.prepare(&root, &path)?;
-            }
+            // prepare 跳过的 copyFiles/sharedDirectories 必须可见
+            // （issue #168）：清单随任务创建同事务写成事件，前端
+            // transcript 渲染为系统行，只带路径与原因不带内容。
+            let skipped = if managed {
+                config.prepare(&root, &path)?
+            } else {
+                Vec::new()
+            };
             let mut db = self.db()?;
             let tx = db.transaction()?;
             tx.execute("INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,branch_name,base_ref,worktree_path,owns_worktree,slot,ports_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'workspaceWrite',?5,?6,?7,?8,?9,?10,?11,?12,'WORKING',?13,?13)",params![key,repo,mode,exec,engine,title,branch,base,path.to_string_lossy(),managed,slot,serde_json::to_string(&ports)?,now()])?;
             tx.execute("INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,?2,?3)",params![key,engine,now()])?;
+            if !skipped.is_empty() {
+                append(
+                    &tx,
+                    &key,
+                    "worktree.prepare_skipped",
+                    json!({"skipped": skipped
+                        .iter()
+                        .map(|skip| json!({
+                            "kind": skip.kind,
+                            "path": skip.path,
+                            "reason": skip.reason,
+                        }))
+                        .collect::<Vec<_>>()}),
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })();
