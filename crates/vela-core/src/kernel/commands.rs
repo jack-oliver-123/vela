@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(agents(&[]), json!({"agents": []}));
         let engine = crate::Engine {
             id: "vela-builtin".into(),
-            name: "Vela 自研内核".into(),
+            name: "Vela".into(),
             command: None,
             args: vec![],
             env: BTreeMap::new(),
@@ -263,7 +263,7 @@ mod tests {
         };
         assert_eq!(
             agents(&[engine]),
-            json!({"agents": [{"id": "vela-builtin", "name": "Vela 自研内核", "status": "verified"}]})
+            json!({"agents": [{"id": "vela-builtin", "name": "Vela", "status": "verified"}]})
         );
     }
 

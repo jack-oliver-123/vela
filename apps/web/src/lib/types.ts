@@ -17,6 +17,8 @@ export interface Task {
   ports: Record<string, number>;
   managed: boolean;
   engine: string;
+  provider_id?: string | null;
+  model_id?: string | null;
   updated: number;
   accepting_prompts: boolean;
   terminal_open: boolean;
@@ -32,6 +34,58 @@ export interface Engine {
   version: string | null;
   digest: string;
   reason: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  contextWindow?: number | null;
+  maxOutputTokens?: number | null;
+  priceInput?: number | null;
+  priceOutput?: number | null;
+  priceCacheRead?: number | null;
+}
+
+export interface Provider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  wireApi: string;
+  preset?: string | null;
+  apiKeyConfigured: boolean;
+  authHeader?: string | null;
+  extraHeaders: Record<string, string>;
+  extraQuery: Record<string, string>;
+  extraBody: unknown;
+  sendReasoning: boolean;
+  models: ModelInfo[];
+  status: string;
+  reason: string;
+}
+
+export interface ProviderInput {
+  name: string;
+  baseUrl: string;
+  wireApi: string;
+  preset?: string | null;
+  apiKey?: string | null;
+  authHeader?: string | null;
+  extraHeaders?: Record<string, string>;
+  extraQuery?: Record<string, string>;
+  extraBody?: unknown;
+  sendReasoning?: boolean;
+  models?: ModelInfo[];
+}
+
+export interface ProviderTestResult {
+  status: string;
+  latencyMs: number;
+  models: string[];
+  reason: string;
+}
+
+export interface ModelSelection {
+  providerId: string;
+  modelId: string;
 }
 
 export interface McpServer {
@@ -179,6 +233,7 @@ export type TranscriptRow =
   | { kind: 'user'; text: string }
   | { kind: 'pending'; id: string; label: string }
   | { kind: 'agent'; text: string }
+  | { kind: 'thinking'; text: string }
   | { kind: 'system'; text: string }
   | { kind: 'tool'; call: string; label: string; status: string }
   | {

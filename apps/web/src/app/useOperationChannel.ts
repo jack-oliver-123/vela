@@ -2,6 +2,7 @@ import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '../lib/api';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh } from '../lib/operationSync';
 import { OperationGate } from '../lib/operationFlight';
+import { syncProvidersForWsl } from '../lib/providerSync';
 import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, SessionDraftStore, type HandoffPlacement } from '../lib/sessionHandoff';
 import type { Workspace } from './useSnapshot';
 import type { useTaskProjection } from './useTaskProjection';
@@ -174,11 +175,16 @@ export function useTaskOperations(
     const current = sessionDrafts.read(composeKey);
     if (current.text.trim() !== text) return;
     void run(
-      () => mode === 'prompt'
-        ? api.prompt(selectedTask.id, text)
-        : mode === 'steer'
-          ? api.steer(selectedTask.id, text)
-          : api.queue(selectedTask.id, text),
+      async () => {
+        await syncProvidersForWsl();
+        if (mode === 'prompt') {
+          await api.prompt(selectedTask.id, text);
+        } else if (mode === 'steer') {
+          await api.steer(selectedTask.id, text);
+        } else {
+          await api.queue(selectedTask.id, text);
+        }
+      },
       () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
     );
   }

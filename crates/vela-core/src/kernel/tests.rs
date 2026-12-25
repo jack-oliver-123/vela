@@ -1275,7 +1275,7 @@ fn dynamic_context_only_enters_model_request_tail() -> Result<()> {
     assert_eq!(user_chunks, ["第一轮原文", "动态检查"]);
     assert!(user_chunks
         .iter()
-        .all(|chunk| !chunk.contains("[动态上下文]")));
+        .all(|chunk| !chunk.contains("[Dynamic context]")));
     assert_eq!(
         serde_json::to_vec(&context_prefix(repo.path(), &tools)?)?,
         prefix
@@ -1348,7 +1348,7 @@ fn auto_compact_summary_carries_decisions_into_next_request() -> Result<()> {
     let core = Core::open(home.path().to_owned())?;
     let repo_id = core.register(repo.path())?;
     let task = fixture_task(&core, &repo_id, "摘要")?;
-    let decision = format!("保留蓝色按钮 {}", "x".repeat(1200));
+    let decision = format!("Keep the blue button {}", "x".repeat(1200));
     core.prompt(&task, &decision)?;
     wait_task(&core, &task);
 
@@ -1371,7 +1371,7 @@ fn auto_compact_summary_carries_decisions_into_next_request() -> Result<()> {
     assert!(compacted.data["summary"]
         .as_str()
         .unwrap()
-        .contains("保留蓝色按钮"));
+        .contains("Keep the blue button"));
     assert_eq!(compacted.data["reason"], "context_watermark");
     let usage: Vec<_> = core
         .events(&task, 0)?
@@ -1712,12 +1712,12 @@ fn v1011_memory_is_scoped_to_the_current_prompt_without_polluting_history() -> R
         .last()
         .unwrap()
         .content
-        .contains("记忆（仅参考）"));
+        .contains("Memory (reference only)"));
     assert!(!requests[3]
         .last()
         .unwrap()
         .content
-        .contains("记忆（仅参考）"));
+        .contains("Memory (reference only)"));
     assert_eq!(
         serde_json::to_vec(&requests[0][..3])?,
         serde_json::to_vec(&requests[1][..3])?
@@ -1766,11 +1766,16 @@ fn v1011_summary_excludes_memory_skills_and_candidate_context() -> Result<()> {
         .find(|messages| {
             messages
                 .last()
-                .is_some_and(|last| last.content.contains("结构化交接摘要"))
+                .is_some_and(|last| last.content.contains("structured handoff"))
         })
         .context("缺少摘要请求")?;
     let payload = serde_json::to_string(summary)?;
-    for marker in ["编译用 cargo", "BODY_ONLY", "[可用技能]", "[记忆建议]"] {
+    for marker in [
+        "编译用 cargo",
+        "BODY_ONLY",
+        "[Available skills]",
+        "[Memory suggestions]",
+    ] {
         assert!(!payload.contains(marker), "摘要泄漏 {marker}");
     }
     assert!(summary
@@ -1807,7 +1812,11 @@ fn v1011_skill_explicit_body_and_implicit_tool_disclosure_are_separate() -> Resu
     core.prompt(&task, "v1011_隐式技能")?;
     wait_task(&core, &task);
     let requests = v1011_requests(&capture)?;
-    assert!(requests[1].last().unwrap().content.contains("[可用技能]"));
+    assert!(requests[1]
+        .last()
+        .unwrap()
+        .content
+        .contains("[Available skills]"));
     assert!(!requests[1].last().unwrap().content.contains("BODY_ONLY"));
     assert!(requests[2].last().unwrap().content.contains("BODY_ONLY"));
     let events = core.events(&task, cursor)?;
@@ -2062,9 +2071,17 @@ fn v1011_disabling_memory_rebuilds_the_next_model_request() -> Result<()> {
     let requests = v1011_requests(&capture)?;
     assert_eq!(requests.len(), 2);
     assert!(requests[0].last().unwrap().content.contains("编译用 cargo"));
-    assert!(requests[0].last().unwrap().content.contains("[记忆建议]"));
+    assert!(requests[0]
+        .last()
+        .unwrap()
+        .content
+        .contains("[Memory suggestions]"));
     assert!(!requests[1].last().unwrap().content.contains("编译用 cargo"));
-    assert!(!requests[1].last().unwrap().content.contains("[记忆建议]"));
+    assert!(!requests[1]
+        .last()
+        .unwrap()
+        .content
+        .contains("[Memory suggestions]"));
     Ok(())
 }
 

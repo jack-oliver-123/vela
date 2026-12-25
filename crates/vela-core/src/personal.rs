@@ -232,7 +232,7 @@ fn window(hit: &Hit<'_>, budget: usize, out: &mut String) {
 }
 
 fn render_hits(location: &str, hits: &[Hit<'_>]) -> Result<String> {
-    let mut out = String::from("\n\n记忆（仅参考）：");
+    let mut out = String::from("\n\nMemory (reference only):");
     // Leave room for the JSON quotes around the serialized suffix.
     let mut remaining = CONTEXT_LIMIT - 2 - encoded_len(&out);
     let mut sizes = [0; 3];

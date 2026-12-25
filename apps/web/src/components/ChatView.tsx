@@ -17,6 +17,7 @@ import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
+import { ModelPicker } from './ModelPicker';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
 import type { HandoffPlacement } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
@@ -227,6 +228,22 @@ const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
         <div className="whitespace-pre-wrap break-words text-[14px] leading-[1.65] text-foreground">
           {row.text}
         </div>
+      );
+    case 'thinking':
+      return (
+        <details className="group text-[12px] text-faint">
+          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 py-0.5 leading-[1.4] transition-colors duration-150 ease-[var(--ease-out)] hover:text-muted-foreground">
+            <ChevronRight
+              size={12}
+              strokeWidth={1.5}
+              className="transition-transform duration-180 ease-[var(--ease-out)] group-open:rotate-90"
+            />
+            <span>思考过程</span>
+          </summary>
+          <div className="mt-1 ml-1.5 border-l border-border pl-3 whitespace-pre-wrap break-words text-[12px] leading-[1.6] text-muted-foreground">
+            {row.text}
+          </div>
+        </details>
       );
     case 'system':
       return (
@@ -605,12 +622,11 @@ export function ChatView({
                     </Button>
                   </>
                 ) : (
-                  <span className="text-[12px] text-faint">
-                    <span className="font-medium text-foreground">
-                      {task.engine === 'vela-builtin' ? 'vela-builtin' : task.engine}
-                    </span>
-                    <span className="ml-1.5">Auto</span>
-                  </span>
+                  <ModelPicker
+                    taskId={task.id}
+                    disabled={busy || running}
+                    onChanged={() => undefined}
+                  />
                 )}
               </div>
 

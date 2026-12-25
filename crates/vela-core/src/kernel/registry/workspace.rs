@@ -29,7 +29,7 @@ const CANCEL_CHECK_INTERVAL: usize = 128;
 pub(super) const TOOLS: &[ToolEntry] = &[
     ToolEntry::new(
         "read_file",
-        "读取任务工作区内的 UTF-8 文本文件。",
+        "Read a UTF-8 text file inside the task worktree.",
         |_| json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         Binding::File(|root, args, _cancelled| {
             let path = args["path"].as_str().context("缺少 path")?;
@@ -46,7 +46,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "glob",
-        "在任务工作区内按文件名模式查找文件。",
+        "Find files by filename pattern inside the task worktree.",
         |_| json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
         Binding::File(|root, args, cancelled| {
             let pattern = args["pattern"].as_str().unwrap_or_default();
@@ -59,7 +59,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "grep",
-        "在任务工作区内按字面量搜索文本。",
+        "Search for literal text inside the task worktree.",
         |_| json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
         Binding::File(|root, args, cancelled| {
             let query = args["query"].as_str().unwrap_or_default();
@@ -69,7 +69,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "write_file",
-        "写入任务工作区内文件，执行前必须审批。",
+        "Write a file inside the task worktree; requires user approval before execution.",
         |_| json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
         Binding::Write(|turn, args, call, timeout| {
             let path = args["path"]

@@ -5,6 +5,7 @@ import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type
 import { inboxTasks, type InboxDestination } from '../lib/taskInbox';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from '../lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from '../lib/quickSwitch';
+import { syncProvidersForWsl } from '../lib/providerSync';
 import type { Workspace } from './useSnapshot';
 import type { OperationChannel } from './useOperationChannel';
 
@@ -144,6 +145,7 @@ export function useSessionNavigation(
     }
     let created = false;
     await run(async () => {
+      await syncProvidersForWsl();
       const outcome = await launchSession(
         () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId, baseRef),
         (id) => api.prompt(id, text),
@@ -166,6 +168,7 @@ export function useSessionNavigation(
   const retryInitialPrompt = (id: string, text: string) =>
     run(async () => {
       try {
+        await syncProvidersForWsl();
         await api.prompt(id, text);
         setInitialPromptFailures(({ [id]: _removed, ...rest }) => rest);
       } catch (cause) {

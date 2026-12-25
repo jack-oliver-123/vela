@@ -1,0 +1,570 @@
+use super::{
+    model::{ModelInfo, ModelSelection, ProviderInput},
+    transport::{self, ProviderRequest, StreamEvent},
+    *,
+};
+use genai::chat::ChatMessage;
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+#[derive(Clone)]
+struct Captured {
+    path: String,
+    headers: Vec<String>,
+    body: Value,
+}
+
+fn serve(
+    mut responder: impl FnMut(&Captured) -> String + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let sink = captures.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut request_line = String::new();
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if request_line.is_empty() {
+                    request_line = line.trim().to_owned();
+                } else if line.trim().is_empty() {
+                    break;
+                } else {
+                    headers.push(line.trim().to_owned());
+                }
+            }
+            let len = headers
+                .iter()
+                .find(|h| h.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|h| h.split_once(':').map(|(_, value)| value))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            if len > 0 {
+                use std::io::Read;
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_owned();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let captured = Captured {
+                path,
+                headers,
+                body,
+            };
+            let response = responder(&captured);
+            sink.lock().unwrap().push(captured);
+            let content_type = if request_line.starts_with("GET ") {
+                "application/json"
+            } else {
+                "text/event-stream"
+            };
+            let payload = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            );
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1/"), captures)
+}
+
+fn sse(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("data: {line}\n\n"))
+        .collect::<String>()
+        + "data: [DONE]\n\n"
+}
+
+/// Anthropic Messages names every frame with an SSE `event:` line; genai
+/// dispatches on that field rather than the JSON `type`.
+fn sse_events(events: &[(&str, &str)]) -> String {
+    events
+        .iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect::<String>()
+}
+
+#[test]
+fn probe_models_discovers_openai_and_anthropic_models() {
+    let (base, captures) = serve(|_| r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#.into());
+    let openai = provider(base.clone(), "openai_chat");
+    assert_eq!(
+        transport::probe_models(&openai, Some("secret-key")).unwrap(),
+        vec!["model-a", "model-b"]
+    );
+    let anthropic = provider(base, "anthropic_messages");
+    assert_eq!(
+        transport::probe_models(&anthropic, Some("anthropic-key")).unwrap(),
+        vec!["model-a", "model-b"]
+    );
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured[0].path, "/v1/models");
+    assert!(captured[0].headers.iter().any(|header| header
+        .to_ascii_lowercase()
+        .contains("authorization: bearer secret-key")));
+    assert_eq!(captured[1].path, "/v1/models");
+    assert!(captured[1].headers.iter().any(|header| header
+        .to_ascii_lowercase()
+        .contains("x-api-key: anthropic-key")));
+}
+
+fn provider(base_url: String, wire: &str) -> Provider {
+    Provider {
+        id: "testprov".into(),
+        name: "Test".into(),
+        base_url,
+        wire_api: wire.into(),
+        preset: None,
+        api_key_configured: true,
+        auth_header: None,
+        extra_headers: Default::default(),
+        extra_query: Default::default(),
+        extra_body: Value::Null,
+        send_reasoning: false,
+        models: vec![ModelInfo {
+            id: "test-model".into(),
+            context_window: Some(32_000),
+            max_output_tokens: Some(1024),
+            price_input: Some(1.0),
+            price_output: Some(2.0),
+            price_cache_read: None,
+        }],
+        status: "verified".into(),
+        reason: String::new(),
+    }
+}
+
+#[test]
+fn openai_chat_streams_reasoning_and_multiple_tool_calls() {
+    let (base, captures) = serve(|_| {
+        sse(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"思考中"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"glob","arguments":"{\"pat"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tern\":\"*\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"grep","arguments":"{\"query\":\"hello\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+        ])
+    });
+    let provider = provider(base, "openai_chat");
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "test-model",
+        api_key: Some("secret-key"),
+        system: "You are Vela",
+        tools_json: r#"[{"name":"glob","description":"Find files","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"}}}},{"name":"grep","description":"Search","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}]"#,
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: Some(1024),
+        no_tools: false,
+    };
+    let mut texts = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut tools = Vec::new();
+    let mut usage = None;
+    transport::stream(
+        &request,
+        |event| {
+            match event {
+                StreamEvent::Chunk(text) => texts.push(text),
+                StreamEvent::Reasoning(text) => reasoning.push(text),
+                StreamEvent::Done {
+                    tools: calls,
+                    input,
+                    cached,
+                    output,
+                    ..
+                } => {
+                    tools = calls;
+                    usage = Some((input, cached, output));
+                }
+            }
+            Ok(())
+        },
+        || false,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(texts.concat(), "你好");
+    assert_eq!(reasoning.concat(), "思考中");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].fn_name, "glob");
+    assert_eq!(tools[0].fn_arguments, json!({"pattern": "*"}));
+    assert_eq!(tools[1].fn_arguments, json!({"query": "hello"}));
+    assert_eq!(usage, Some((20, 5, 8)));
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured[0].path, "/v1/chat/completions");
+    assert!(captured[0].headers.iter().any(|h| h
+        .to_ascii_lowercase()
+        .contains("authorization: bearer secret-key")));
+    assert_eq!(
+        captured[0].body["stream_options"]["include_usage"],
+        json!(true)
+    );
+    assert_eq!(captured[0].body["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(captured[0].body["max_tokens"], json!(1024));
+}
+
+#[test]
+fn custom_headers_and_query_override_default_auth() {
+    let (base, captures) = serve(|_| {
+        sse(&[
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        ])
+    });
+    let mut provider = provider(base, "openai_chat");
+    provider.auth_header = Some("api-key".into());
+    provider
+        .extra_query
+        .insert("api-version".into(), json!("2024-10-21"));
+    provider
+        .extra_headers
+        .insert("X-Org".into(), json!("team-a"));
+    provider.extra_body = json!({"enable_thinking": false});
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "test-model",
+        api_key: Some("azure-secret"),
+        system: "You are Vela",
+        tools_json: "[]",
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: None,
+        no_tools: true,
+    };
+    transport::stream(&request, |_| Ok(()), || false, || Ok(())).unwrap();
+    let captured = captures.lock().unwrap();
+    assert_eq!(
+        captured[0].path,
+        "/v1/chat/completions?api-version=2024-10-21"
+    );
+    assert!(captured[0]
+        .headers
+        .iter()
+        .any(|h| h.to_ascii_lowercase().contains("api-key: azure-secret")));
+    assert!(!captured[0]
+        .headers
+        .iter()
+        .any(|h| h.to_ascii_lowercase().contains("authorization:")));
+    assert!(captured[0]
+        .headers
+        .iter()
+        .any(|h| h.to_ascii_lowercase().contains("x-org: team-a")));
+    assert_eq!(captured[0].body["enable_thinking"], json!(false));
+}
+
+#[test]
+fn provider_crud_default_model_and_history_roundtrip() {
+    let home = std::env::temp_dir().join(format!("vela-provider-crud-{}", &crate::id()[..8]));
+    let _ = std::fs::remove_dir_all(&home);
+    let core = crate::Core::open(home.clone()).unwrap();
+    let created = core
+        .save_provider(ProviderInput {
+            name: "Local".into(),
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key: None,
+            auth_header: None,
+            extra_headers: Default::default(),
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![ModelInfo {
+                id: "local-model".into(),
+                context_window: Some(8192),
+                max_output_tokens: Some(512),
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+            }],
+        })
+        .unwrap();
+    assert_eq!(core.providers().unwrap().len(), 1);
+    assert_eq!(
+        core.default_model().unwrap(),
+        Some(ModelSelection {
+            provider_id: created.id.clone(),
+            model_id: "local-model".into()
+        })
+    );
+    core.delete_provider(&created.id).unwrap();
+    assert!(core.providers().unwrap().is_empty());
+    assert!(core.default_model().unwrap().is_none());
+    drop(core);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn reasoning_echo_rules_follow_wire_protocol() {
+    let base = "http://127.0.0.1:9999/v1/";
+    assert!(requires_reasoning_echo("https://api.deepseek.com/v1/"));
+    assert!(!requires_reasoning_echo("https://api.openai.com/v1/"));
+    assert_eq!(normalize_base_url(base, WireApi::OpenAiChat).unwrap(), base);
+    assert!(validate_extra_json(
+        &Default::default(),
+        &Default::default(),
+        &json!({"enable_thinking": false})
+    )
+    .is_ok());
+}
+
+#[test]
+fn anthropic_messages_streams_text_and_tool_with_x_api_key() {
+    let (base, captures) = serve(|_| {
+        sse_events(&[
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":11,"output_tokens":1}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Claude 回复"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"glob","input":{}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":\"*\"}"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":7}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ])
+    });
+    let provider = provider(base, "anthropic_messages");
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "claude-test",
+        api_key: Some("anthropic-secret"),
+        system: "You are Vela",
+        tools_json: r#"[{"name":"glob","description":"Find files","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"}}}}]"#,
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: Some(1024),
+        no_tools: false,
+    };
+    let mut texts = Vec::new();
+    let mut tools = Vec::new();
+    transport::stream(
+        &request,
+        |event| {
+            match event {
+                StreamEvent::Chunk(text) => texts.push(text),
+                StreamEvent::Done { tools: calls, .. } => tools = calls,
+                StreamEvent::Reasoning(_) => {}
+            }
+            Ok(())
+        },
+        || false,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(texts.concat(), "Claude 回复");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].fn_name, "glob");
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured[0].path, "/v1/messages");
+    assert!(captured[0].headers.iter().any(|h| h
+        .to_ascii_lowercase()
+        .contains("x-api-key: anthropic-secret")));
+    assert!(!captured[0]
+        .headers
+        .iter()
+        .any(|h| h.to_ascii_lowercase().contains("x-api-key: bearer")));
+    assert!(captured[0].headers.iter().any(|h| h
+        .to_ascii_lowercase()
+        .contains("anthropic-version: 2023-06-01")));
+}
+
+#[test]
+fn openai_responses_streams_output_text_and_tool_calls() {
+    let (base, captures) = serve(|_| {
+        sse(&[
+            r#"{"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1,"status":"in_progress","model":"gpt-test","output":[]}}"#,
+            r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Responses 回复"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_resp_1","name":"grep","arguments":"{\"query\":\"needle\"}"}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-test","output":[{"type":"function_call","id":"fc_1","call_id":"call_resp_1","name":"grep","arguments":"{\"query\":\"needle\"}"}],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20,"input_tokens_details":{"cached_tokens":4}}}}"#,
+        ])
+    });
+    let provider = provider(base, "openai_responses");
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "gpt-test",
+        api_key: Some("sk-resp"),
+        system: "You are Vela",
+        tools_json: r#"[{"name":"grep","description":"Search","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}]"#,
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: Some(2048),
+        no_tools: false,
+    };
+    let mut texts = Vec::new();
+    let mut tools = Vec::new();
+    transport::stream(
+        &request,
+        |event| {
+            match event {
+                StreamEvent::Chunk(text) => texts.push(text),
+                StreamEvent::Done { tools: calls, .. } => tools = calls,
+                StreamEvent::Reasoning(_) => {}
+            }
+            Ok(())
+        },
+        || false,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(texts.concat(), "Responses 回复");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].fn_name, "grep");
+    assert_eq!(tools[0].fn_arguments, json!({"query": "needle"}));
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured[0].path, "/v1/responses");
+}
+
+#[test]
+#[cfg(windows)]
+fn agent_turn_converses_through_http_provider_end_to_end() {
+    let (base, captures) = serve(|captured| {
+        if captured.body.to_string().contains("call-echo-1") {
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"最终回复已收到"}}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":5}}"#,
+            ])
+        } else {
+            sse(&[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-echo-1","function":{"name":"glob","arguments":"{\"pattern\":\"*.md\"}"}}]}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":4}}"#,
+            ])
+        }
+    });
+    let repo = crate::tests::repo();
+    std::fs::write(repo.path().join("hello.md"), "hi").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let provider = core
+        .save_provider(ProviderInput {
+            name: "Mock Provider".into(),
+            base_url: base,
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key: Some("e2e-secret-key".into()),
+            auth_header: None,
+            extra_headers: Default::default(),
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![ModelInfo {
+                id: "e2e-model".into(),
+                context_window: Some(32_000),
+                max_output_tokens: Some(1024),
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+            }],
+        })
+        .unwrap();
+    assert_eq!(core.providers().unwrap().len(), 1);
+    let task = core
+        .create_with_engine(
+            &repo_id(&core, &repo),
+            "HTTP 对话",
+            false,
+            Some(crate::kernel::ENGINE_ID),
+        )
+        .unwrap();
+    assert_eq!(
+        core.task_model(&task).unwrap(),
+        Some(ModelSelection {
+            provider_id: provider.id.clone(),
+            model_id: "e2e-model".into()
+        })
+    );
+    core.prompt(&task, "请列出 md 文件").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let current = core.task(&task).unwrap();
+        if current.state == "READY_FOR_REVIEW" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "任务未完成：{}",
+            current.state
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let events = core.events(&task, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "tool.call" && event.data["name"] == "glob"),
+        "{events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "tool.result" && event.data["status"] == "completed"));
+    assert!(events.iter().any(|event| {
+        event.data["role"] == "agent" && event.data["chunk"].as_str() == Some("最终回复已收到")
+    }));
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].headers.iter().any(|h| h
+        .to_ascii_lowercase()
+        .contains("authorization: bearer e2e-secret-key")));
+    assert!(captured[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("请列出 md 文件")));
+    drop(captured);
+    core.delete_provider(&provider.id).unwrap();
+}
+
+#[cfg(windows)]
+fn repo_id(core: &crate::Core, repo: &tempfile::TempDir) -> String {
+    core.register(repo.path()).unwrap()
+}

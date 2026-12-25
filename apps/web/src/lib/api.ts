@@ -10,7 +10,12 @@ import type {
   McpTemplate,
   MemorySave,
   MemoryStatus,
+  ModelInfo,
+  ModelSelection,
   Policy,
+  Provider,
+  ProviderInput,
+  ProviderTestResult,
   Repository,
   SkillInstallPreview,
   SkillPreview,
@@ -18,6 +23,21 @@ import type {
   Snapshot,
   Task,
 } from './types';
+
+export const PROVIDERS_CHANGED_EVENT = 'vela:providers-changed';
+
+function notifyProvidersChanged() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(PROVIDERS_CHANGED_EVENT));
+  }
+}
+
+function providerMutation<T>(action: Promise<T>): Promise<T> {
+  return action.then((result) => {
+    notifyProvidersChanged();
+    return result;
+  });
+}
 
 export const api = {
   // 刷新只走单次快照：环境与全部列表同代，切换瞬间不会拼出跨环境数据。
@@ -92,6 +112,34 @@ export const api = {
     invoke<string>('vela_add_engine', { name, command, args }),
   probeEngine: (id: string) => invoke<Engine>('vela_probe_engine', { id }),
   removeEngine: (id: string) => invoke<void>('vela_remove_engine', { id }),
+  providers: () => invoke<Provider[]>('vela_providers'),
+  saveProvider: (input: ProviderInput) =>
+    providerMutation(invoke<Provider>('vela_save_provider', { input })),
+  deleteProvider: (id: string) =>
+    providerMutation(invoke<void>('vela_delete_provider', { id })),
+  setProviderApiKey: (id: string, apiKey: string) =>
+    providerMutation(invoke<void>('vela_set_provider_api_key', { id, apiKey })),
+  createPresetProvider: (presetId: string, apiKey?: string | null) =>
+    providerMutation(
+      invoke<Provider>('vela_create_preset_provider', { presetId, apiKey: apiKey ?? null }),
+    ),
+  testProvider: (id: string) =>
+    providerMutation(invoke<ProviderTestResult>('vela_test_provider', { id })),
+  defaultModel: () => invoke<ModelSelection | null>('vela_default_model'),
+  setDefaultModel: (selection: ModelSelection) =>
+    providerMutation(invoke<void>('vela_set_default_model', { selection })),
+  taskModel: (task: string) => invoke<ModelSelection | null>('vela_task_model', { task }),
+  setTaskModel: (task: string, selection: ModelSelection) =>
+    providerMutation(invoke<void>('vela_set_task_model', { task, selection })),
+  taskReasoningEffort: (task: string) =>
+    invoke<string | null>('vela_task_reasoning_effort', { task }),
+  setTaskReasoningEffort: (task: string, effort: string | null) =>
+    invoke<void>('vela_set_task_reasoning_effort', { task, effort }),
+  syncProviders: (
+    providers: Provider[],
+    secrets: { providerId: string; apiKey: string | null }[],
+    defaultModel: ModelSelection | null,
+  ) => invoke<void>('vela_sync_providers', { providers, secrets, defaultModel }),
   addMcpTemplate: (preset: string) => invoke<string>('vela_add_mcp_template', { preset }),
   probeMcp: (id: string) => invoke<McpServer>('vela_probe_mcp', { id }),
   removeMcp: (id: string) => invoke<void>('vela_remove_mcp', { id }),
