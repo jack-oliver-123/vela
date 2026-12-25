@@ -2154,15 +2154,15 @@ mod config_load_tests {
         let worktree = tempfile::tempdir()?;
         fs::write(
             root.path().join(".vela.yaml"),
-            "worktree:\n  copyFiles: [.env.local, cert.pem, present.txt]\n  sharedDirectories: [missing_dir, not_a_dir, existing_dir, real_shared]\n",
+            "worktree:\n  copyFiles: [.env.local, local-settings.json, present.txt]\n  sharedDirectories: [missing_dir, not_a_dir, existing_dir, real_shared]\n",
         )?;
-        fs::write(root.path().join("cert.pem"), "fresh")?;
+        fs::write(root.path().join("local-settings.json"), "fresh")?;
         fs::write(root.path().join("present.txt"), "copied")?;
         fs::write(root.path().join("not_a_dir"), "plain file")?;
         fs::create_dir(root.path().join("existing_dir"))?;
         fs::create_dir(root.path().join("real_shared"))?;
         fs::write(root.path().join("real_shared/inner.txt"), "shared")?;
-        fs::write(worktree.path().join("cert.pem"), "stale")?;
+        fs::write(worktree.path().join("local-settings.json"), "stale")?;
         fs::create_dir(worktree.path().join("existing_dir"))?;
 
         let (config, _) = load(root.path())?;
@@ -2177,7 +2177,7 @@ mod config_load_tests {
                 },
                 PrepareSkip {
                     kind: "copyFiles",
-                    path: "cert.pem".into(),
+                    path: "local-settings.json".into(),
                     reason: "target_exists",
                 },
                 PrepareSkip {
@@ -2202,7 +2202,7 @@ mod config_load_tests {
             "copied"
         );
         assert_eq!(
-            fs::read_to_string(worktree.path().join("cert.pem"))?,
+            fs::read_to_string(worktree.path().join("local-settings.json"))?,
             "stale"
         );
         assert_eq!(

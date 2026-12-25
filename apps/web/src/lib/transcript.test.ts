@@ -292,7 +292,7 @@ describe('skills and memory projection', () => {
       event(1, 'worktree.prepare_skipped', {
         skipped: [
           { kind: 'copyFiles', path: '.env.local', reason: 'source_missing' },
-          { kind: 'copyFiles', path: 'cert.pem', reason: 'target_exists' },
+          { kind: 'copyFiles', path: 'local-settings.json', reason: 'target_exists' },
           { kind: 'sharedDirectories', path: 'node_modules', reason: 'source_not_directory' },
           { kind: 'sharedDirectories', path: 'cache', reason: 'source_missing' },
         ],
@@ -301,7 +301,7 @@ describe('skills and memory projection', () => {
     expect(state.rows).toEqual([
       {
         kind: 'system',
-        text: '工作树准备跳过：.env.local 未复制（源文件不存在）；cert.pem 未复制（目标已存在，保留现有内容，未覆盖）；node_modules 未共享（源不是目录）；cache 未共享（源目录不存在）',
+        text: '工作树准备跳过：.env.local 未复制（源文件不存在）；local-settings.json 未复制（目标已存在，保留现有内容，未覆盖）；node_modules 未共享（源不是目录）；cache 未共享（源目录不存在）',
       },
     ]);
   });
