@@ -1159,7 +1159,7 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("disconnect blocked behind the stalled writer"))?;
         assert!(remote.inner.disconnected.load(Ordering::SeqCst));
         let error = stalled.join().unwrap().unwrap_err();
-        assert!(format!("{error:#}").contains("已断开"), "{error:#}");
+        assert!(format!("{error:#}").contains("连接中断"), "{error:#}");
         // Later calls fail fast on the disconnected flag instead of
         // queueing behind the writer lock or sending on the shut socket.
         let error = remote
