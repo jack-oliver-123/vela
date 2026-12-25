@@ -446,10 +446,8 @@ fn tool_call_rejected_before_dispatch_leaves_no_orphan_call_event() -> Result<()
         let core = turn.core;
         // A call already in flight owns the slot; the rejected call must
         // not announce a tool.call that nothing will ever settle (#161).
-        core.active()?
-            .get_mut(turn.task)
-            .unwrap()
-            .kernel_tool = Some(("in-flight".into(), Instant::now()));
+        core.active()?.get_mut(turn.task).unwrap().kernel_tool =
+            Some(("in-flight".into(), Instant::now()));
         let error = turn
             .tool("glob", &json!({"pattern":"*.md"}))
             .unwrap_err()

@@ -1378,10 +1378,7 @@ impl Turn<'_> {
             .as_ref()
             .and_then(|p| p.kernel_call.as_deref())
             == Some(call.as_str())
-            || entry
-                .kernel_tool
-                .as_ref()
-                .is_none_or(|(id, _)| id != &call)
+            || entry.kernel_tool.as_ref().is_none_or(|(id, _)| id != &call)
         {
             return result;
         }
