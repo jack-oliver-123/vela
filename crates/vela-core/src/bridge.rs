@@ -100,7 +100,7 @@ fn read_frame_limited(
     max_len: usize,
     deadline: Option<std::time::Instant>,
 ) -> Result<Value> {
-    let mut read_exact = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<()> {
+    let read_exact = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<()> {
         match deadline {
             Some(deadline) => read_exact_by(stream, buf, deadline),
             None => Ok(stream.read_exact(buf)?),
