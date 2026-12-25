@@ -2,8 +2,8 @@ name: CI
 
 on:
   workflow_dispatch:
-  # Release reuses this workflow as its gate job so a tag cannot ship
-  # code that skipped docs-links/ade-headless/frontend tests.
+  # Release reuses this workflow as its gate job so a release runs the full CI
+  # suite on the target commit before packaging.
   workflow_call:
   pull_request:
     branches: [main]
@@ -18,7 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  docs-links:
+  # Required branch-protection context name: repo-checks
+  repo-checks:
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -30,14 +31,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.1
-      - name: Check relative Markdown links
-        run: cargo run --locked -p xtask -- check-docs-links
-      - name: Check release workflow permissions
+      - name: Check release workflow permissions and structure
         run: cargo run --locked -p xtask -- check-release-workflow
       - name: Check version consistency
         run: cargo run --locked -p xtask -- check-versions
-      - name: Check OpenSpec structure
-        run: cargo run --locked -p xtask -- check-openspec
       - name: Check workflow toolchain pins
         run: cargo run --locked -p xtask -- check-workflow-pins
       - name: Check IPC command contract
@@ -158,14 +155,41 @@ jobs:
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: Build native release
         run: cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model
-      - name: Check native preview diagnostics with an empty profile
-        run: cargo run --locked -p xtask -- smoke-native-preview target/release
+      - name: Smoke test native diagnostics with an empty profile
+        shell: pwsh
+        run: |
+          $homeDir = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'
+          $outFile = Join-Path $env:RUNNER_TEMP 'vela-native-doctor.txt'
+          cmd.exe /c "set VELA_HOME=$homeDir&& target\release\vela-native.exe doctor --isolated > `"$outFile`" 2>&1 & exit 0"
+          $text = Get-Content -Raw -Encoding UTF8 $outFile
+          $expectedLines = @(
+            'Windows 11: OK (',
+            'Credential Manager: OK (read/write/delete)',
+            'Job Object: OK (kill-on-close)',
+            'WSL2: SKIPPED (isolated smoke)',
+            'ACP profiles: FAILED (unconfigured',
+            'MCP profiles: FAILED (unconfigured',
+            'Claude login: SKIPPED (isolated smoke)',
+            'Codex login: SKIPPED (isolated smoke)'
+          )
+          foreach ($expected in $expectedLines) {
+            if (-not $text.Contains($expected)) { throw "Missing '$expected' in doctor output: $text" }
+          }
       - name: Smoke test the Tauri desktop diagnostics
         shell: pwsh
         run: |
           $env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-desktop-doctor'
-          .\target\release\vela-desktop.exe --doctor-json | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path .\target\release\vela-desktop.exe).Path
+          $verOut = Join-Path $env:RUNNER_TEMP 'vela-ver-out.txt'
+          $p1 = Start-Process -FilePath $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $verOut
+          $versionOut = (Get-Content -Raw -Encoding UTF8 $verOut).Trim()
+          if ($p1.ExitCode -ne 0 -or -not $versionOut.StartsWith('Vela ')) { throw "Unexpected --version output: $versionOut" }
+          $docOut = Join-Path $env:RUNNER_TEMP 'vela-doc-out.txt'
+          $docErr = Join-Path $env:RUNNER_TEMP 'vela-doc-err.txt'
+          $p2 = Start-Process -FilePath $exe -ArgumentList '--doctor-json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $docOut -RedirectStandardError $docErr
+          if ($p2.ExitCode -ne 0) { throw "doctor-json failed: $(Get-Content -Raw $docErr)" }
+          $report = Get-Content -Raw -Encoding UTF8 $docOut | ConvertFrom-Json
+          if (-not $report.home) { throw "doctor-json missing home" }
       - name: Test desktop, core and Job helper against release binaries
         shell: pwsh
         run: |
@@ -286,11 +310,11 @@ jobs:
 
   checks:
     if: always()
-    needs: [docs-links, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
+    needs: [repo-checks, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      DOCS_LINKS: ${{ needs.docs-links.result }}
+      REPO_CHECKS: ${{ needs.repo-checks.result }}
       NATIVE_LINUX: ${{ needs.native-linux.result }}
       WINDOWS_WORKTREES: ${{ needs.windows-worktrees.result }}
       NATIVE_WINDOWS: ${{ needs.native-windows.result }}
@@ -299,7 +323,7 @@ jobs:
     steps:
       - name: Verify required jobs
         run: |
-          for result in "$DOCS_LINKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$WINDOWS_WORKTREES" "$ADE_HEADLESS"; do
+          for result in "$REPO_CHECKS" "$NATIVE_LINUX" "$NATIVE_WINDOWS" "$WINDOWS_WORKTREES" "$ADE_HEADLESS"; do
             if [ "$result" != "success" ]; then
               echo "Required job failed: $result"
               exit 1

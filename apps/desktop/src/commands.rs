@@ -18,6 +18,7 @@ struct EnvironmentInfo {
     disconnected: bool,
     mcp_error: Option<String>,
     version: String,
+    channel: String,
 }
 
 /// 单次刷新快照：环境信息与全部列表来自同一次原子捕获的 endpoint，
@@ -87,6 +88,7 @@ fn environment_info(
         disconnected: endpoint.disconnected(),
         mcp_error: state.mcp_error(),
         version: vela_core::VERSION.into(),
+        channel: vela_core::BUILD_CHANNEL.into(),
     }
 }
 

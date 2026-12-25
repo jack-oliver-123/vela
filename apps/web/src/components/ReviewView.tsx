@@ -486,7 +486,7 @@ export function ReviewView({
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
-        {/* 44px ReviewHeader — DESIGN.md §4.3 */}
+        {/* 44px ReviewHeader */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5">
           <TabsList>
             <TabsTrigger value="review">Diff</TabsTrigger>

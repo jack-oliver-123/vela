@@ -657,7 +657,10 @@ export function SettingsDialog({
               </div>
             )}
             <div className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
-              <div>版本：{env?.version ?? '0.1.1010'}</div>
+              <div>
+                版本：{env?.version ?? 'dev'}
+                {env?.channel === 'preview' ? '（尝鲜版）' : ''}
+              </div>
               <div className="mt-1 break-all font-mono text-muted-foreground">
                 数据目录：{env?.home}
               </div>

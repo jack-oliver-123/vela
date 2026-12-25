@@ -321,7 +321,7 @@ function ScopedSidebar({
           )}
         </div>
 
-        {/* Icon-only minimal footer — DESIGN.md §4.1 */}
+        {/* Icon-only minimal footer */}
         <div className="flex shrink-0 items-center justify-between px-3 pt-1">
           <div className="flex items-center gap-0.5">
             <IconTooltip label="今天" side="top">
