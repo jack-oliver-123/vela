@@ -410,6 +410,7 @@ mod tests {
 
     type Saves = Rc<RefCell<Vec<(String, Option<(String, String)>, Vec<(String, Status)>)>>>;
 
+    #[allow(clippy::type_complexity)]
     fn recording(
         saves: &Saves,
     ) -> impl FnMut(&Batch, &str, Option<(&Lease, &str, String)>) -> Result<()> {
