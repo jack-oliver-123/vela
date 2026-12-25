@@ -80,9 +80,10 @@ fn run() -> Result<()> {
         }
         "smoke" => {
             let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
-            let folder = parsed.positionals.first().context(
-                "usage: xtask smoke <folder> [--version <label> --channel <channel>]",
-            )?;
+            let folder = parsed
+                .positionals
+                .first()
+                .context("usage: xtask smoke <folder> [--version <label> --channel <channel>]")?;
             let label = parsed.optional("--version");
             let channel = parsed.optional("--channel");
             match (label, channel) {
@@ -98,9 +99,10 @@ fn run() -> Result<()> {
         }
         "verify-zip" => {
             let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
-            let zip = parsed.positionals.first().context(
-                "usage: xtask verify-zip <zip> [--version <label> --channel <channel>]",
-            )?;
+            let zip = parsed
+                .positionals
+                .first()
+                .context("usage: xtask verify-zip <zip> [--version <label> --channel <channel>]")?;
             let label = parsed.optional("--version");
             let channel = parsed.optional("--channel");
             match (label, channel) {
@@ -177,11 +179,7 @@ fn parse_args(
                 .get(index + 1)
                 .filter(|value| !value.starts_with("--"))
                 .with_context(|| format!("{arg} requires a value"))?;
-            if parsed
-                .options
-                .insert(arg.clone(), value.clone())
-                .is_some()
-            {
+            if parsed.options.insert(arg.clone(), value.clone()).is_some() {
                 bail!("duplicate argument {arg} for {command}");
             }
             index += 2;
@@ -2801,9 +2799,14 @@ mod tests {
         )
         .is_err());
         // Missing values, including a following option in place of one.
-        assert!(
-            parse_args("tauri-config", &owned(&["--version"]), &["--version"], &[], 0).is_err()
-        );
+        assert!(parse_args(
+            "tauri-config",
+            &owned(&["--version"]),
+            &["--version"],
+            &[],
+            0
+        )
+        .is_err());
         assert!(parse_args(
             "smoke",
             &owned(&["folder", "--version", "--channel", "stable"]),
