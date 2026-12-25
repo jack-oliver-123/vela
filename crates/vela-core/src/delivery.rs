@@ -385,7 +385,7 @@ fn push(task: &Task, head: &str) -> Result<()> {
 }
 
 /// Extract a verifiable PR/MR link (`<reference><digits>`) from free-form
-/// CLI output such as `glab mr list` / `glab mr create` stdout.
+/// CLI output such as `gh pr create` / `glab mr create` stdout.
 fn extract_reference_link(text: &str, reference: &str) -> Option<String> {
     text.split_whitespace()
         .find(|token| {
@@ -396,23 +396,56 @@ fn extract_reference_link(text: &str, reference: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Parse `gh pr list --json url` output. An entry whose url does not match
-/// the expected repository reference makes the whole result untrustworthy,
-/// so it is an error and the caller falls back to creating.
+/// Parse `gh pr list --json url,isCrossRepository` output. `--head` only
+/// filters by branch name, so a same-named branch from a fork can match;
+/// cross-repository entries are not the pushed branch and are skipped. An
+/// entry whose url does not match the expected repository reference makes
+/// the whole result untrustworthy, so it is an error and the caller falls
+/// back to creating.
 fn parse_gh_pr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
     let entries: Vec<serde_json::Value> =
         serde_json::from_str(stdout).context("查询已有 PR 的输出无法解析")?;
+    for entry in &entries {
+        let cross = entry
+            .get("isCrossRepository")
+            .and_then(serde_json::Value::as_bool)
+            .context("查询已有 PR 的输出缺少 isCrossRepository")?;
+        if cross {
+            continue;
+        }
+        let url = entry
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .context("查询已有 PR 的输出缺少 url")?;
+        ensure!(
+            url.strip_prefix(reference).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+            "查询已有 PR 返回的链接不可信：{url}"
+        );
+        return Ok(Some(url.to_owned()));
+    }
+    Ok(None)
+}
+
+/// Parse `glab mr list --output json` output. The default text table does
+/// not contain the MR link, so the lookup must use JSON and read `web_url`.
+/// A link outside the expected repository reference is untrustworthy, so it
+/// is an error and the caller falls back to creating.
+fn parse_glab_mr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(stdout).context("查询已有 MR 的输出无法解析")?;
     let Some(first) = entries.first() else {
         return Ok(None);
     };
     let url = first
-        .get("url")
+        .get("web_url")
         .and_then(serde_json::Value::as_str)
-        .context("查询已有 PR 的输出缺少 url")?;
+        .context("查询已有 MR 的输出缺少 web_url")?;
     ensure!(
         url.strip_prefix(reference)
             .is_some_and(|id| { !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) }),
-        "查询已有 PR 返回的链接不可信：{url}"
+        "查询已有 MR 返回的链接不可信：{url}"
     );
     Ok(Some(url.to_owned()))
 }
@@ -444,11 +477,12 @@ fn find_existing_reference(
                 "--limit",
                 "10",
                 "--json",
-                "url",
+                "url,isCrossRepository",
             ])
             .env("GH_HOST", host);
     } else {
-        // `glab mr list` lists opened merge requests by default.
+        // `glab mr list` lists opened merge requests by default; its text
+        // table has no MR link, so request JSON for `web_url`.
         command
             .args([
                 "glab",
@@ -460,6 +494,8 @@ fn find_existing_reference(
                 task.branch.as_str(),
                 "--target-branch",
                 base,
+                "--output",
+                "json",
             ])
             .env("GITLAB_HOST", host);
     }
@@ -485,7 +521,7 @@ fn find_existing_reference(
     if host == "github.com" {
         parse_gh_pr_list(&stdout, reference)
     } else {
-        Ok(extract_reference_link(&stdout, reference))
+        parse_glab_mr_list(&stdout, reference)
     }
 }
 
@@ -643,7 +679,7 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
     assert_eq!(parse_gh_pr_list("[]", reference).unwrap(), None);
     assert_eq!(
         parse_gh_pr_list(
-            r#"[{"url":"https://github.com/team/project/pull/42"}]"#,
+            r#"[{"url":"https://github.com/team/project/pull/42","isCrossRepository":false}]"#,
             reference
         )
         .unwrap()
@@ -653,19 +689,55 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
     // A url outside the expected repository, or with a non-numeric tail,
     // is untrustworthy rather than silently reused.
     assert!(parse_gh_pr_list(
-        r#"[{"url":"https://github.com/other/project/pull/42"}]"#,
+        r#"[{"url":"https://github.com/other/project/pull/42","isCrossRepository":false}]"#,
         reference
     )
     .is_err());
     assert!(parse_gh_pr_list(
-        r#"[{"url":"https://github.com/team/project/pull/42x"}]"#,
+        r#"[{"url":"https://github.com/team/project/pull/42x","isCrossRepository":false}]"#,
         reference
     )
     .is_err());
     assert!(parse_gh_pr_list("not json", reference).is_err());
     assert!(parse_gh_pr_list("[{}]", reference).is_err());
+    // A same-named branch from a fork is not the pushed branch: it must not
+    // be reused, and must not hide a later same-repository entry.
+    assert_eq!(
+        parse_gh_pr_list(
+            r#"[{"url":"https://github.com/team/project/pull/41","isCrossRepository":true}]"#,
+            reference
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_gh_pr_list(
+            r#"[{"url":"https://github.com/team/project/pull/41","isCrossRepository":true},{"url":"https://github.com/team/project/pull/42","isCrossRepository":false}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://github.com/team/project/pull/42")
+    );
 
     let reference = "https://gitlab.com/team/sub/project/-/merge_requests/";
+    assert_eq!(parse_glab_mr_list("[]", reference).unwrap(), None);
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"iid":7,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
+    );
+    assert!(parse_glab_mr_list(
+        r#"[{"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
+        reference
+    )
+    .is_err());
+    assert!(parse_glab_mr_list("not json", reference).is_err());
+    assert!(parse_glab_mr_list("[{}]", reference).is_err());
     assert_eq!(
         extract_reference_link(
             "!7  Created with Vela\nhttps://gitlab.com/team/sub/project/-/merge_requests/7\n",
