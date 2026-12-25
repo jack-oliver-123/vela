@@ -23,7 +23,8 @@ const HANDSHAKE: Duration = Duration::from_secs(8);
 /// a 32 MiB frame before proving it holds the key (issue #163).
 const HANDSHAKE_LIMIT: usize = 4 * 1024;
 /// Per-connection handshake budget inside the overall HANDSHAKE window: a
-/// peer that connects and then stays silent is dropped after this long so
+/// peer that connects and then stays silent (or drip-feeds bytes to keep
+/// resetting a per-recv timeout) is dropped once this deadline passes, so
 /// the legitimate client queued behind it still gets accepted in time.
 const HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(2);
 /// Bound failed handshake attempts inside the window so a flood of garbage
@@ -64,7 +65,32 @@ fn send_frame(
 }
 
 fn read_frame(stream: &mut TcpStream, key: &[u8; 32], counter: &mut u64) -> Result<Value> {
-    read_frame_limited(stream, key, counter, LIMIT)
+    read_frame_limited(stream, key, counter, LIMIT, None)
+}
+
+/// Read exactly `buf.len()` bytes before `deadline`. SO_RCVTIMEO is a
+/// per-recv timeout, so a peer drip-feeding one byte at a time would keep
+/// resetting it and hold the handshake far past its budget; recomputing
+/// the timeout from the remaining time before every chunk makes the
+/// deadline absolute (issue #163 review).
+fn read_exact_by(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "WSL 握手超时");
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => bail!("WSL 连接已断开"),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn read_frame_limited(
@@ -72,15 +98,22 @@ fn read_frame_limited(
     key: &[u8; 32],
     counter: &mut u64,
     max_len: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Value> {
+    let mut read_exact = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<()> {
+        match deadline {
+            Some(deadline) => read_exact_by(stream, buf, deadline),
+            None => Ok(stream.read_exact(buf)?),
+        }
+    };
     let mut size = [0; 4];
-    stream.read_exact(&mut size)?;
+    read_exact(stream, &mut size)?;
     let len = u32::from_be_bytes(size) as usize;
     ensure!(len <= max_len, "核心消息过大");
     let mut tag = [0; 32];
-    stream.read_exact(&mut tag)?;
+    read_exact(stream, &mut tag)?;
     let mut data = vec![0; len];
-    stream.read_exact(&mut data)?;
+    read_exact(stream, &mut data)?;
     signature(key, *counter, &data)
         .verify_slice(&tag)
         .map_err(|_| anyhow::anyhow!("WSL 授权无效"))?;
@@ -120,13 +153,15 @@ impl Channel {
         read_frame(&mut self.stream, &self.key, &mut self.recv_counter)
     }
 
-    /// Read one handshake frame with the small pre-authentication cap.
-    fn read_handshake(&mut self) -> Result<Value> {
+    /// Read one handshake frame with the small pre-authentication cap,
+    /// completing before `deadline` even if the peer drip-feeds bytes.
+    fn read_handshake_by(&mut self, deadline: std::time::Instant) -> Result<Value> {
         read_frame_limited(
             &mut self.stream,
             &self.key,
             &mut self.recv_counter,
             HANDSHAKE_LIMIT,
+            Some(deadline),
         )
     }
 
@@ -544,13 +579,13 @@ fn accept_client_within(
         // Winsock inherits the listener's nonblocking mode. Framed reads
         // must wait for the peer, subject to the handshake timeout.
         let budget = remaining.min(attempt);
+        let deadline = std::time::Instant::now() + budget;
         let handshake = (|| -> Result<Channel> {
             stream.set_nonblocking(false)?;
             let mut channel = Channel::new(stream, key)?;
-            channel.stream.set_read_timeout(Some(budget))?;
             channel.stream.set_write_timeout(Some(budget))?;
             channel.send(&json!(["hello", VERSION, PROTOCOL]))?;
-            let reply = channel.read_handshake()?;
+            let reply = channel.read_handshake_by(deadline)?;
             ensure!(
                 reply == json!(["connect", VERSION, PROTOCOL]),
                 "核心版本不一致"
@@ -905,6 +940,49 @@ mod tests {
         let mut server = worker.join().unwrap()?;
         server.send(&json!("connected"))?;
         assert_eq!(client.read()?, "connected");
+        Ok(())
+    }
+
+    #[test]
+    fn drip_feeding_first_connection_is_dropped_for_the_legitimate_client() -> Result<()> {
+        // SO_RCVTIMEO resets on every recv, so a peer sending one byte at
+        // a time inside the per-attempt budget would hold the accept loop
+        // far past it. The handshake read is deadline-based: the drip
+        // feeder is dropped when the budget expires and the legitimate
+        // client queued behind it is accepted promptly.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            accept_client_within(
+                listener,
+                [7; 32],
+                Duration::from_secs(10),
+                Duration::from_millis(400),
+            )
+        });
+        let mut drip = TcpStream::connect(address)?;
+        let drip_thread = std::thread::spawn(move || {
+            for _ in 0..80 {
+                if drip.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "legitimate client waited {:?} behind the drip feeder",
+            started.elapsed()
+        );
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        let _ = drip_thread.join();
         Ok(())
     }
 
