@@ -43,7 +43,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     thread,
@@ -351,6 +351,7 @@ pub struct Core {
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,
+    verification_batch_executing: AtomicBool,
 }
 
 fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
@@ -452,6 +453,7 @@ impl Core {
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
             verification_batch: Mutex::new(()),
+            verification_batch_executing: AtomicBool::new(false),
         });
         core.recover_archives()?;
         let mut db = core.db()?;
