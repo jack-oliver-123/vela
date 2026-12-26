@@ -266,7 +266,7 @@ impl Core {
     }
 
     pub(super) fn recover_archives(&self) -> Result<()> {
-        let pending = event_log::archive_recovery_candidates(&self.db()?)?;
+        let pending = event_log::archive_recovery_candidates(&*self.db()?)?;
         for key in pending {
             let task = self.task(&key)?;
             if let Err(error) = self.reconcile_archive(&task) {
@@ -358,13 +358,13 @@ impl Core {
     }
 
     fn has_archive_started(&self, key: &str) -> Result<bool> {
-        event_log::exists(&self.db()?, key, "worktree.archive_started")
+        event_log::exists(&*self.db()?, key, "worktree.archive_started")
     }
 
     /// 最近一条归档事件是否为「目录已消失但对账不符」的警告。
     fn archive_force_warned(&self, key: &str) -> Result<bool> {
         let latest = event_log::latest(
-            &self.db()?,
+            &*self.db()?,
             key,
             &["worktree.archive_started", "worktree.archive_aborted"],
         )?;
@@ -380,7 +380,7 @@ impl Core {
         // 证据只认最近一次 archive_started；archive_aborted 是失败/警告
         // 记录，不作证据，否则落了 aborted 后手动重试永远对不上账。
         let evidence: Value = event_log::latest(
-            &self.db()?,
+            &*self.db()?,
             &task.id,
             &["worktree.archive_started"],
         )?

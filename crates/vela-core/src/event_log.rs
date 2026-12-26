@@ -511,8 +511,8 @@ mod tests {
             payloads(&db, "task-a", "message.delta")?,
             vec![json!({"chunk": 1})]
         );
-        let latest = latest(&db, "task-a", &["message.delta", "verify.result"])?.unwrap();
-        assert_eq!(latest.kind, "verify.result");
+        let newest = latest(&db, "task-a", &["message.delta", "verify.result"])?.unwrap();
+        assert_eq!(newest.kind, "verify.result");
         assert!(latest(&db, "task-b", &["verify.result"])?.is_none());
         Ok(())
     }
