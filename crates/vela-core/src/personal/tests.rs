@@ -795,15 +795,42 @@ fn budget_without_prices_fails_closed() -> Result<()> {
         json!({"input":0,"output":0,"estimatedCostUsd":null}),
     )?;
     check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
-    // Past usage with unknown cost was recorded as 0, so the budget total
-    // cannot be trusted for this task even after prices are configured.
+    // Local builtin estimates never called a model and cost nothing, so a
+    // null cost there must not poison a correctly configured budget (#250).
     crate::event_log::append(
         &db,
         task,
         "kernel.usage",
-        json!({"input":100,"output":10,"estimatedCostUsd":null}),
+        json!({"source":"vela-builtin-estimate","input":100,"output":10,"estimatedCostUsd":null}),
+    )?;
+    check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
+    // Past model usage with unknown cost was recorded as 0, so the budget
+    // total cannot be trusted for this task even after prices are configured.
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"source":"model-jsonl","input":100,"output":10,"estimatedCostUsd":null}),
     )?;
     let err = check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
+    assert!(err.to_string().contains("费用未知"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn budget_unknown_compact_cost_still_blocks() -> Result<()> {
+    // Compact summaries are real model calls: unknown cost there still
+    // blocks, unlike zero-cost local estimates.
+    let fixture = Fixture::new()?;
+    let db = fixture.core.db()?;
+    crate::event_log::append(
+        &db,
+        &fixture.task,
+        "kernel.usage",
+        json!({"source":"compact-summary","input":100,"output":10,"estimatedCostUsd":null}),
+    )?;
+    let err =
+        check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
     assert!(err.to_string().contains("费用未知"), "{err}");
     Ok(())
 }
