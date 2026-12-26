@@ -531,9 +531,7 @@ fn permission_detail(
     let sensitive = if kind == "edit" {
         kernel::sensitive_write_path(relative)
     } else {
-        relative
-            .split('/')
-            .any(|segment| kernel::hidden_from_model(segment))
+        relative.split('/').any(kernel::hidden_from_model)
     };
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut unknown = false;
