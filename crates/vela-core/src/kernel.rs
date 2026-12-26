@@ -1445,12 +1445,12 @@ impl Turn<'_> {
             }
         };
         if !matches!(decision.as_str(), "allow_once" | "allow_session") {
-            let (rule, reason): (String, String) = self.core.db()?.query_row(
-                "SELECT json_extract(payload_json,'$.rule'), json_extract(payload_json,'$.reason')
-                 FROM events WHERE task_id=?1 AND kind='permission.decision'
-                 AND json_extract(payload_json,'$.reqId')=?2 ORDER BY seq DESC LIMIT 1",
-                [self.task, &request], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?.context("审批裁决记录缺失")?;
+            let (rule, reason) = crate::approvals::latest_decision_rule_reason(
+                &*self.core.db()?,
+                self.task,
+                &request,
+            )?
+            .context("审批裁决记录缺失")?;
             bail!("审批拒绝：{rule} · {reason}");
         }
         ensure!(
