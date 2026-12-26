@@ -2010,6 +2010,139 @@ fn publish_portable_pointer(
     Ok(())
 }
 
+// The pointer is the commit point: publish it before touching the flat
+// outputs, so a pointer failure leaves the previous generation in place
+// everywhere. If the flat promotion then fails, it has already rolled the
+// flat outputs back, so restore the previous pointer to match. A crash
+// between the two steps leaves the pointer naming a complete generation
+// with flat outputs possibly behind or partial; the next run heals the
+// flat outputs from the pointer before publishing anything new.
+fn publish_portable_outputs(pending: &Path, release: &Path, name: &str) -> Result<()> {
+    heal_portable_outputs(release, name)?;
+    let generation = snapshot_portable_generation(pending, release)?;
+    let pointer_path = release.join(format!("{name}.current.json"));
+    let previous_pointer = match fs::read(&pointer_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).context(format!(
+                "read current portable pointer {}",
+                pointer_path.display()
+            ));
+        }
+    };
+    publish_portable_pointer(generation, release, name)?;
+    let zip = format!("{name}.zip");
+    let checksum = format!("{name}.zip.sha256");
+    if let Err(error) = promote_portable_outputs(pending, release, &[name, &zip, &checksum]) {
+        return match restore_portable_pointer(release, name, previous_pointer.as_deref()) {
+            Ok(()) => Err(error),
+            Err(restore_error) => bail!(
+                "{error:#}; also failed to restore the previous pointer \
+                 ({restore_error:#}); the pointer already names the complete \
+                 new generation and the flat outputs will be healed from it \
+                 on the next run"
+            ),
+        };
+    }
+    Ok(())
+}
+
+fn restore_portable_pointer(release: &Path, name: &str, previous: Option<&[u8]>) -> Result<()> {
+    use std::io::Write;
+    let pointer_path = release.join(format!("{name}.current.json"));
+    match previous {
+        Some(bytes) => {
+            let mut pointer = tempfile::NamedTempFile::new_in(release)?;
+            pointer.write_all(bytes)?;
+            pointer.flush()?;
+            pointer.as_file().sync_all()?;
+            pointer.persist(&pointer_path).with_context(|| {
+                format!(
+                    "restore previous portable pointer {}",
+                    pointer_path.display()
+                )
+            })?;
+            Ok(())
+        }
+        None => match fs::remove_file(&pointer_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context(format!(
+                "remove portable pointer {}",
+                pointer_path.display()
+            )),
+        },
+    }
+}
+
+// Materialize the flat outputs from the generation the pointer names when
+// they do not already match it (a previous run crashed after publishing
+// the pointer but before finishing the flat promotion). A missing,
+// unreadable or incomplete generation is left alone: the publish that
+// follows supersedes it.
+fn heal_portable_outputs(release: &Path, name: &str) -> Result<()> {
+    let pointer_path = release.join(format!("{name}.current.json"));
+    let bytes = match fs::read(&pointer_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).context(format!(
+                "read current portable pointer {}",
+                pointer_path.display()
+            ));
+        }
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(());
+    };
+    let zip = format!("{name}.zip");
+    let checksum = format!("{name}.zip.sha256");
+    let Some(directory) = data["directory"].as_str() else {
+        return Ok(());
+    };
+    if !directory.starts_with(".vela-generation-")
+        || directory.contains(['/', '\\'])
+        || data["folder"].as_str() != Some(name)
+        || data["zip"].as_str() != Some(zip.as_str())
+        || data["checksum"].as_str() != Some(checksum.as_str())
+    {
+        return Ok(());
+    }
+    let generation = release.join(directory);
+    if !generation.join(name).is_dir()
+        || !generation.join(&zip).is_file()
+        || !generation.join(&checksum).is_file()
+    {
+        return Ok(());
+    }
+    let flat_checksum = fs::read(release.join(&checksum)).ok();
+    let generation_checksum = fs::read(generation.join(&checksum)).ok();
+    let flat_zip_len = fs::metadata(release.join(&zip)).map(|meta| meta.len()).ok();
+    let generation_zip_len = fs::metadata(generation.join(&zip)).map(|meta| meta.len()).ok();
+    if release.join(name).is_dir()
+        && flat_checksum.is_some()
+        && flat_checksum == generation_checksum
+        && flat_zip_len.is_some()
+        && flat_zip_len == generation_zip_len
+    {
+        return Ok(());
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".vela-heal-")
+        .tempdir_in(release)?;
+    let mut files = Vec::new();
+    collect_files(&generation, &generation, &mut files)?;
+    for file in files {
+        let destination = staging.path().join(&file);
+        fs::create_dir_all(destination.parent().context("heal file parent")?)?;
+        fs::copy(generation.join(&file), destination)?;
+    }
+    promote_portable_outputs(staging.path(), release, &[name, &zip, &checksum])
+        .context("heal flat portable outputs from the generation named by the current pointer")?;
+    Ok(())
+}
+
 /// Validate the Linux core that is about to be packaged. Checking only the
 /// 4-byte ELF magic let arm64/32-bit/object/truncated files and stale
 /// `target/wsl/vela-wsl` copies from an older release into the portable
@@ -2445,13 +2578,7 @@ so stable and preview can run side by side. Override data directory with VELA_HO
     smoke_package(&stage, Some((&label, channel)))?;
     verify_zip(&zip, Some((&label, channel)))?;
 
-    let generation = snapshot_portable_generation(pending.path(), &release_dir)?;
-    promote_portable_outputs(
-        pending.path(),
-        &release_dir,
-        &[&name, &format!("{name}.zip"), &format!("{name}.zip.sha256")],
-    )?;
-    publish_portable_pointer(generation, &release_dir, &name)?;
+    publish_portable_outputs(pending.path(), &release_dir, &name)?;
     let final_zip = release_dir.join(format!("{name}.zip"));
     println!(
         "zip: {} ({:.1} MB)",
@@ -3232,6 +3359,103 @@ mod portable_promotion_tests {
         );
         drop(lock);
         assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
+        Ok(())
+    }
+
+    fn stage_pending(release: &Path, text: &str) -> Result<tempfile::TempDir> {
+        let pending = tempfile::Builder::new()
+            .prefix(".vela-package-")
+            .tempdir_in(release)?;
+        fs::create_dir(pending.path().join("fixture"))?;
+        fs::write(pending.path().join("fixture/version"), text)?;
+        fs::write(pending.path().join("fixture.zip"), format!("{text} zip"))?;
+        fs::write(
+            pending.path().join("fixture.zip.sha256"),
+            format!("{text} checksum"),
+        )?;
+        Ok(pending)
+    }
+
+    fn assert_flat_generation(release: &Path, text: &str) -> Result<()> {
+        assert_eq!(fs::read_to_string(release.join("fixture/version"))?, text);
+        assert_eq!(
+            fs::read_to_string(release.join("fixture.zip"))?,
+            format!("{text} zip")
+        );
+        assert_eq!(
+            fs::read_to_string(release.join("fixture.zip.sha256"))?,
+            format!("{text} checksum")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_flat_promotion_restores_previous_pointer() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pointer = release.path().join("fixture.current.json");
+        let pending = stage_pending(release.path(), "old")?;
+        publish_portable_outputs(pending.path(), release.path(), "fixture")?;
+        assert_flat_generation(release.path(), "old")?;
+        assert_eq!(current_zip(release.path(), &pointer)?, "old zip");
+
+        // The pointer is published first, so a promotion that then fails
+        // must roll the pointer back to the previous generation instead of
+        // leaving pointer and flat outputs on different generations.
+        let pending = stage_pending(release.path(), "new")?;
+        fs::remove_file(pending.path().join("fixture.zip.sha256"))?;
+        assert!(publish_portable_outputs(pending.path(), release.path(), "fixture").is_err());
+        assert_flat_generation(release.path(), "old")?;
+        assert_eq!(current_zip(release.path(), &pointer)?, "old zip");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_first_promotion_leaves_no_pointer_or_flat_outputs() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = stage_pending(release.path(), "new")?;
+        fs::remove_file(pending.path().join("fixture.zip.sha256"))?;
+        assert!(publish_portable_outputs(pending.path(), release.path(), "fixture").is_err());
+        assert!(!release.path().join("fixture.current.json").exists());
+        assert!(!release.path().join("fixture").exists());
+        assert!(!release.path().join("fixture.zip").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_failure_leaves_flat_outputs_on_previous_generation() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = stage_pending(release.path(), "old")?;
+        publish_portable_outputs(pending.path(), release.path(), "fixture")?;
+        // A directory where the pointer file belongs makes publishing the
+        // pointer fail; the flat outputs must not have switched.
+        let pointer = release.path().join("fixture.current.json");
+        fs::remove_file(&pointer)?;
+        fs::create_dir(&pointer)?;
+        let pending = stage_pending(release.path(), "new")?;
+        assert!(publish_portable_outputs(pending.path(), release.path(), "fixture").is_err());
+        assert_flat_generation(release.path(), "old")?;
+        Ok(())
+    }
+
+    #[test]
+    fn heal_materializes_flat_outputs_from_pointer_generation() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pointer = release.path().join("fixture.current.json");
+        let pending = stage_pending(release.path(), "old")?;
+        publish_portable_outputs(pending.path(), release.path(), "fixture")?;
+
+        // Simulate a crash after the pointer commit but during the flat
+        // promotion: pointer names the new generation, flat outputs are
+        // partial.
+        let pending = stage_pending(release.path(), "new")?;
+        let generation = snapshot_portable_generation(pending.path(), release.path())?;
+        publish_portable_pointer(generation, release.path(), "fixture")?;
+        fs::remove_file(release.path().join("fixture.zip"))?;
+        assert_eq!(current_zip(release.path(), &pointer)?, "new zip");
+
+        heal_portable_outputs(release.path(), "fixture")?;
+        assert_flat_generation(release.path(), "new")?;
+        assert_eq!(current_zip(release.path(), &pointer)?, "new zip");
         Ok(())
     }
 }

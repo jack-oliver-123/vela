@@ -67,6 +67,8 @@ cargo run --locked -p xtask -- build-portable --label 0.2.0-beta.1
 
 `build-portable` 会先重新构建前端，构建完成后自动对产物目录和解压后的 zip 做校验。不带 `--win-only` 时还需要先在 WSL2 里构建对应版本的 Linux 核心并放到 `target/wsl/vela-wsl`（它内部嵌入了同一编译期版本号，必须与 `--label` 完全一致）；只打 Windows 部分可加 `--win-only`。
 
+产物发布以 `release/<包名>.current.json` 指针为提交点：先把完整产物快照到 `release/.vela-generation-*` 并原子替换指针，再把平铺的目录、zip 与校验文件切换到同一代。指针发布失败时平铺产物不动；平铺切换失败时指针回滚到上一代。若进程在两步之间崩溃，指针已指向完整的新一代，下一次运行会先按指针把平铺产物自愈到同一代，再发布新产物。
+
 ## 提交纪律
 
 - 想法直接开 GitHub Issues 跟踪，想到什么做什么，不预排版本号；改动走短分支 + PR 合入 `main`，CI 的 `checks` 和 `repo-checks` 为必需门禁。
