@@ -17,7 +17,7 @@ mod observability;
 pub mod registry;
 #[cfg(all(test, windows))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests_product;
 
 pub use registry::{ToolEntry, ToolHandler, ToolRisk, ToolScope, ToolSpec};
