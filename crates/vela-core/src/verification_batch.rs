@@ -387,7 +387,7 @@ impl Core {
 
     pub fn run_verification_batch(
         self: &Arc<Self>,
-        nodes: Vec<TaskGraphNode>,
+        mut nodes: Vec<TaskGraphNode>,
         parallel: usize,
     ) -> Result<VerificationBatch> {
         let _guard = self
@@ -398,6 +398,14 @@ impl Core {
             (2..=5).contains(&nodes.len()) && (1..=3).contains(&parallel),
             "请选择 2–5 个工作树，并发上限为 1–3"
         );
+        // Node titles are copied from task titles, which have no length cap;
+        // the batch itself only looks steps up by id. Cap the copies here so
+        // a long-titled task is not permanently barred from batch
+        // verification. The persisted journal then also stays within the
+        // title limit that restore revalidates.
+        for node in &mut nodes {
+            node.normalize_title();
+        }
         let scheduler = Scheduler::new(nodes, parallel)?;
         let repo = self.task(&scheduler.plan()[0].id)?.repo;
         let hash = self.repo(&repo)?.trusted.context("仓库未信任")?;
