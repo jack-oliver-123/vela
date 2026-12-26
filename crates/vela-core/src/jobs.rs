@@ -443,9 +443,26 @@ pub(crate) fn verify_attempt(
             let started = Instant::now();
             let result = (|| {
                 if is_hook {
-                    let target = format!("hook:{}:{}", step.name, step.run);
-                    let reply =
-                        core.request_approval(&key, Some(&run_id), &crate::id(), &target)?;
+                    // 命令原文只走不落库的 detail.preview 给审批卡看；
+                    // target 只带哈希，否则 permission.request 事件落库后
+                    // 模型可经 vela_events 读回 hook 命令（含其中的
+                    // token/内网地址），绕过 #107 的隐藏边界（issue #251）。
+                    // 会话授权经 detail 哈希仍绑定这一份命令，换命令重新审批。
+                    let detail = crate::content_approval_detail("hook", &step.run, false);
+                    let target = format!(
+                        "hook:{}:sha256:{}",
+                        step.name,
+                        detail["sha256"].as_str().unwrap_or_default()
+                    );
+                    let reply = core.request_approval_inner(
+                        &key,
+                        Some(&run_id),
+                        &crate::id(),
+                        &target,
+                        None,
+                        Some(detail),
+                        true,
+                    )?;
                     let decision = reply.blocking_recv().context("钩子审批已取消")?;
                     ensure!(
                         matches!(decision.as_str(), "allow_once" | "allow_session"),
