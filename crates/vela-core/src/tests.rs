@@ -549,7 +549,7 @@ fn failed_create_cleans_worktree_and_branch_after_database_failure() {
         .unwrap()
         .execute_batch(
             "CREATE TEMP TRIGGER fail_create BEFORE INSERT ON tasks
-         BEGIN SELECT RAISE(ABORT, 'create interrupted'); END;",
+             BEGIN SELECT RAISE(ABORT, 'create interrupted'); END;",
         )
         .unwrap();
     let error = core.create(&repo_id, "创建失败", true).unwrap_err();
@@ -594,7 +594,7 @@ fn archive_recovers_after_git_removal_and_sqlite_failure() {
         .unwrap()
         .execute_batch(
             "CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF worktree_path ON tasks
-         WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
+             WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
         )
         .unwrap();
     let error = core.archive(&first).unwrap_err();
@@ -683,7 +683,7 @@ fn interrupted_archive() -> (
         .unwrap()
         .execute_batch(
             "CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF worktree_path ON tasks
-         WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
+             WHEN NEW.worktree_path IS NULL BEGIN SELECT RAISE(ABORT, 'archive interrupted'); END;",
         )
         .unwrap();
     assert!(core.archive(&key).is_err());
@@ -871,21 +871,21 @@ fn verify_uses_task_environment_and_drains_large_output_from_both_pipes() {
     fs::write(repo.path().join(".vela.yaml"), r#"version: 1
 isolation:
   ports:
-TEST_PORT: { base: 24040 }
+    TEST_PORT: { base: 24040 }
   env:
-TEST_LABEL: "${VELA_TASK_ID}:${VELA_SLOT}:${TEST_PORT}"
+    TEST_LABEL: "${VELA_TASK_ID}:${VELA_SLOT}:${TEST_PORT}"
 verify:
   fast:
-- name: 读取任务环境
-  cwd: src
-  run: 'echo %TEST_LABEL% & cd'
-- name: 大量输出
-  timeoutSec: 6
-  run: 'for /L %i in (1,1,4000) do @(echo output-%i-abcdefghijklmnop & echo error-%i-abcdefghijklmnop 1>&2)'
+    - name: 读取任务环境
+      cwd: src
+      run: 'echo %TEST_LABEL% & cd'
+    - name: 大量输出
+      timeoutSec: 6
+      run: 'for /L %i in (1,1,4000) do @(echo output-%i-abcdefghijklmnop & echo error-%i-abcdefghijklmnop 1>&2)'
   invalid:
-- name: 越界目录
-  cwd: ../outside
-  run: 'echo must-not-run'
+    - name: 越界目录
+      cwd: ../outside
+      run: 'echo must-not-run'
 "#).unwrap();
     let core = Core::open(home.path().to_owned()).unwrap();
     let repo_id = core.register(repo.path()).unwrap();
