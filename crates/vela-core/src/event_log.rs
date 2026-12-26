@@ -309,9 +309,13 @@ pub(crate) fn archive_recovery_candidates(db: &Connection) -> Result<Vec<String>
 }
 
 /// 是否存在费用未知的用量（`estimatedCostUsd` 为空且有实际 token）。
+/// 本地命令/本地工具的估算用量（`vela-builtin-estimate`）没有调用模型、
+/// 实际零花费，费用为空不算未知，否则配齐预算与单价的任务跑一次本地
+/// 命令就会被永久拦截（issue #250）。无 `source` 的旧事件仍按未知处理。
 pub(crate) fn has_unknown_cost_usage(db: &Connection, task: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=? AND kind='kernel.usage' \
+         AND json_extract(payload_json,'$.source') IS NOT 'vela-builtin-estimate' \
          AND json_extract(payload_json,'$.estimatedCostUsd') IS NULL \
          AND coalesce(json_extract(payload_json,'$.input'),0) \
            + coalesce(json_extract(payload_json,'$.output'),0) > 0)",

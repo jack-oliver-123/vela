@@ -317,9 +317,10 @@ fn check_budget_with(
         parse_rates(rates)?.is_some(),
         "已设任务预算但未配置 VELA_USD_PER_MILLION 单价，预算无法生效；请配置单价或移除 VELA_TASK_BUDGET_USD"
     );
-    // Past turns with unknown cost (no price then, or estimated usage) were
+    // Past model turns with unknown cost (no price configured then) were
     // recorded as 0, so the ledger total understates real spending and the
-    // budget cannot be verified for this task.
+    // budget cannot be verified for this task. Local builtin estimates cost
+    // nothing and do not count (issue #250).
     let unknown = event_log::has_unknown_cost_usage(db, task)?;
     ensure!(
         !unknown,
