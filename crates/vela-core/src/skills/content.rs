@@ -133,7 +133,7 @@ fn read_resource(
                 .map_err(|_| anyhow::anyhow!("技能资源不是有效 UTF-8：{relative}"))?;
             Ok(Resource::Text(value))
         }
-        None => bail!("技能资源超过 64 KiB：{relative}"),
+        _ => bail!("技能资源超过 64 KiB：{relative}"),
     }
 }
 
