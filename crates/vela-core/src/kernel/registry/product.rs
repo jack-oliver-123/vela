@@ -1,0 +1,1761 @@
+use super::{Binding, ToolEntry};
+use crate::bridge::BatchAction;
+use crate::kernel::{commands, observability, Turn};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const MAX_RESULT_CHARS: usize = 32_000;
+
+fn task_prop(description: &str) -> Value {
+    json!({"type":"string","minLength":1,"description":description})
+}
+
+fn action_variant(action: &str, properties: Value, required: &[&str]) -> Value {
+    let mut props = json!({"action":{"const":action}});
+    for (key, value) in properties.as_object().into_iter().flatten() {
+        props[key] = value.clone();
+    }
+    let mut req = vec!["action"];
+    req.extend(required.iter().copied());
+    json!({"type":"object","properties":props,"required":req,"additionalProperties":false})
+}
+
+fn domain_schema(variants: Vec<Value>) -> Value {
+    let mut action_enum = Vec::new();
+    let mut properties = serde_json::Map::new();
+    for variant in &variants {
+        action_enum.push(variant["properties"]["action"]["const"].clone());
+        for (key, value) in variant["properties"].as_object().into_iter().flatten() {
+            if key != "action" {
+                properties
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+    properties.insert("action".into(), json!({"type":"string","enum":action_enum}));
+    json!({
+        "type":"object",
+        "properties":properties,
+        "required":["action"],
+        "additionalProperties":false,
+    })
+}
+
+fn variants_for(tool: &str) -> Vec<Value> {
+    match tool {
+        "vela_task_control" => task_control_variants(),
+        "vela_workspace_ops" => workspace_ops_variants(),
+        "vela_catalog" => catalog_variants(),
+        "vela_policy_ops" => policy_ops_variants(),
+        "vela_memory_skills" => memory_skills_variants(),
+        "vela_terminal_ops" => terminal_ops_variants(),
+        "vela_ops_status" => ops_status_variants(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_variant(name: &str, action: &str, args: &Value) -> Result<()> {
+    let variant = variants_for(name)
+        .into_iter()
+        .find(|variant| variant["properties"]["action"]["const"] == action)
+        .with_context(|| format!("未知或未支持的 {name} 动作：{action}"))?;
+    let properties = variant["properties"]
+        .as_object()
+        .context("产品工具 schema 缺少 properties")?;
+    for key in args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+    {
+        ensure!(
+            properties.contains_key(key),
+            "动作 {action} 不支持参数 {key}"
+        );
+    }
+    for required in variant["required"].as_array().into_iter().flatten() {
+        if let Some(key) = required.as_str() {
+            ensure!(
+                args.get(key).is_some_and(|value| !value.is_null()),
+                "缺少必填参数：{key}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse<T: DeserializeOwned>(args: &Value) -> Result<T> {
+    serde_json::from_value(args.clone()).map_err(|error| anyhow::anyhow!("工具参数无效：{error}"))
+}
+
+fn non_empty(value: &str, label: &str) -> Result<()> {
+    ensure!(!value.trim().is_empty(), "{label}不能为空");
+    Ok(())
+}
+
+fn foreign_task<'a>(turn: &Turn<'_>, task: &'a str) -> Result<&'a str> {
+    non_empty(task, "任务 ID")?;
+    turn.core.task(task)?;
+    Ok(task)
+}
+
+fn other_task<'a>(turn: &Turn<'_>, task: &'a str, action: &str) -> Result<&'a str> {
+    foreign_task(turn, task)?;
+    ensure!(
+        task != turn.task,
+        "操作 {action} 不能作用于当前正在执行的任务，请在界面操作该任务或选择其他任务"
+    );
+    Ok(task)
+}
+
+fn read_task<'a>(
+    turn: &Turn<'_>,
+    task: &'a str,
+    action: &str,
+    call: &str,
+    timeout: Duration,
+) -> Result<&'a str> {
+    foreign_task(turn, task)?;
+    if task != turn.task {
+        turn.approve(call, &format!("kernel:{action}:task:{task}"), timeout)?;
+    }
+    Ok(task)
+}
+
+fn content_detail(kind: &str, content: &str) -> Value {
+    crate::content_approval_detail(kind, content, true)
+}
+
+fn meta_detail(kind: &str, summary: Value) -> Value {
+    let text = format!("{} {}", kind, summary);
+    crate::content_approval_detail(kind, &text, true)
+}
+
+fn receipt(action: &str, target: &str, extra: Value) -> Value {
+    let mut out = json!({"ok":true,"action":action,"target":target});
+    if let Some(object) = extra.as_object() {
+        for (key, value) in object {
+            out[key] = value.clone();
+        }
+    }
+    out
+}
+
+fn cap_value(value: Value) -> Value {
+    let serialized = value.to_string();
+    if serialized.chars().count() <= MAX_RESULT_CHARS {
+        return match value {
+            Value::Object(_) => {
+                let mut map = value.as_object().cloned().unwrap_or_default();
+                map.insert("truncated".into(), json!(false));
+                Value::Object(map)
+            }
+            _ => json!({"value":value,"truncated":false}),
+        };
+    }
+    json!({
+        "text":serialized.chars().take(MAX_RESULT_CHARS).collect::<String>(),
+        "truncated":true,
+    })
+}
+
+fn cap_string(text: String) -> Value {
+    let truncated = text.chars().count() > MAX_RESULT_CHARS;
+    let text: String = text.chars().take(MAX_RESULT_CHARS).collect();
+    json!({"text":text,"truncated":truncated})
+}
+
+fn run_product(
+    turn: &Turn<'_>,
+    args: &Value,
+    name: &str,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    ensure!(args.is_object(), "工具参数必须为 JSON 对象");
+    let action = args["action"]
+        .as_str()
+        .context("缺少 action 或 action 不是字符串")?;
+    validate_variant(name, action, args)?;
+    match name {
+        "vela_task_control" => task_control(turn, action, args, call, timeout),
+        "vela_workspace_ops" => workspace_ops(turn, action, args, call, timeout),
+        "vela_catalog" => catalog(turn, action, args, call, timeout),
+        "vela_policy_ops" => policy_ops(turn, action, args, call, timeout),
+        "vela_memory_skills" => memory_skills(turn, action, args, call, timeout),
+        "vela_terminal_ops" => terminal_ops(turn, action, args, call, timeout),
+        "vela_ops_status" => ops_status(turn, action, args, call, timeout),
+        _ => bail!("未知产品工具：{name}"),
+    }
+}
+
+fn task_control(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum Input {
+        Prompt { task: String, text: String },
+        Steer { task: String, text: String },
+        Queue { task: String, text: String },
+        Stop { task: String },
+        Sleep { task: String },
+        Wake { task: String },
+        Archive { task: String },
+        Cancel { task: String },
+    }
+    let input: Input = parse(args)?;
+    let (task, text) = match &input {
+        Input::Prompt { task, text }
+        | Input::Steer { task, text }
+        | Input::Queue { task, text } => (task.as_str(), Some(text.as_str())),
+        Input::Stop { task }
+        | Input::Sleep { task }
+        | Input::Wake { task }
+        | Input::Archive { task }
+        | Input::Cancel { task } => (task.as_str(), None),
+    };
+    other_task(turn, task, action)?;
+    if let Some(text) = text {
+        non_empty(text, "消息")?;
+        if matches!(input, Input::Prompt { .. }) {
+            ensure!(
+                commands::skill_invocation(text)?.is_none(),
+                "技能请由用户在对话中显式调用"
+            );
+        }
+    }
+    let title = turn.core.task(task)?.title;
+    let target = format!("kernel:vela_task_control.{action}:{task}");
+    let detail = match text {
+        Some(text) => {
+            let mut detail = content_detail(action, text);
+            detail["title"] = json!(title);
+            detail
+        }
+        None => meta_detail(action, json!({"task":task,"title":title})),
+    };
+    turn.approve_force(call, &target, timeout, detail)?;
+    ensure!(
+        turn.core.active_turn(turn.task).as_deref() == Some(turn.turn),
+        "工具轮次已结束"
+    );
+    match &input {
+        Input::Prompt { task, text } => turn.core.prompt(task, text)?,
+        Input::Steer { task, text } => turn.core.steer(task, text)?,
+        Input::Queue { task, text } => turn.core.queue(task, text)?,
+        Input::Stop { task } => turn.core.stop(task)?,
+        Input::Sleep { task } => turn.core.sleep(task)?,
+        Input::Wake { task } => turn.core.wake(task)?,
+        Input::Archive { task } => turn.core.archive(task)?,
+        Input::Cancel { task } => turn.core.cancel(task)?,
+    }
+    Ok(receipt(action, task, json!({})))
+}
+
+fn workspace_ops(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    match action {
+        "evidence_index" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                run: String,
+                step: u64,
+            }
+            let input: Input = parse(args)?;
+            let task = read_task(
+                turn,
+                &input.task,
+                "vela_workspace_ops.evidence_index",
+                call,
+                timeout,
+            )?;
+            return Ok(json!({
+                "entries":turn.core.evidence_index(task, &input.run, input.step)?,
+                "truncated":false
+            }));
+        }
+        "evidence" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                run: String,
+                step: u64,
+                name: String,
+            }
+            let input: Input = parse(args)?;
+            let task = read_task(
+                turn,
+                &input.task,
+                "vela_workspace_ops.evidence",
+                call,
+                timeout,
+            )?;
+            let data = turn
+                .core
+                .evidence(task, &input.run, input.step, &input.name)?;
+            ensure!(
+                data.len() <= MAX_RESULT_CHARS,
+                "证据超过 {} 字节，请在 Vela 界面或数据目录查看",
+                MAX_RESULT_CHARS
+            );
+            let bytes = data.len();
+            return Ok(json!({"encoding":"base64","data":data,"bytes":bytes,"truncated":false}));
+        }
+        "integration_preflight" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+            }
+            let input: Input = parse(args)?;
+            let task = read_task(
+                turn,
+                &input.task,
+                "vela_workspace_ops.integration_preflight",
+                call,
+                timeout,
+            )?;
+            let value = serde_json::to_value(turn.core.integration_preflight(task)?)?;
+            return Ok(cap_value(value));
+        }
+        "batch_action" => {
+            return workspace_batch(turn, args, call, timeout);
+        }
+        _ => {}
+    }
+
+    match action {
+        "preview_commit" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+            }
+            let input: Input = parse(args)?;
+            other_task(turn, &input.task, "preview_commit")?;
+            ensure!(
+                !turn.core.active()?.contains_key(&input.task),
+                "目标任务正在运行，请先停止后再预览提交"
+            );
+            let target = format!("kernel:vela_workspace_ops.preview_commit:{}", input.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("preview_commit", json!({"task":input.task}))),
+                true,
+                false,
+            )?;
+            Ok(serde_json::to_value(
+                turn.core.preview_commit(&input.task)?,
+            )?)
+        }
+        "commit" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                message: String,
+            }
+            let input: Input = parse(args)?;
+            other_task(turn, &input.task, "commit")?;
+            non_empty(&input.message, "提交说明")?;
+            ensure!(
+                !turn.core.active()?.contains_key(&input.task),
+                "目标任务正在运行，请先停止后再提交"
+            );
+            let preview = turn.core.preview_commit(&input.task)?;
+            let target = format!("kernel:vela_workspace_ops.commit:{}", input.task);
+            let mut detail = content_detail("commit_message", &input.message);
+            detail["diffBytes"] = json!(preview.diff.len());
+            turn.approve_force(call, &target, timeout, detail)?;
+            ensure!(
+                turn.core.active_turn(turn.task).as_deref() == Some(turn.turn),
+                "工具轮次已结束"
+            );
+            let oid = turn.core.commit(&preview, &input.message)?;
+            Ok(receipt(action, &input.task, json!({"commit":oid})))
+        }
+        "checkpoint" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                #[serde(default)]
+                restore: bool,
+            }
+            let input: Input = parse(args)?;
+            other_task(
+                turn,
+                &input.task,
+                if input.restore {
+                    "checkpoint(restore)"
+                } else {
+                    "checkpoint"
+                },
+            )?;
+            let target = format!("kernel:vela_workspace_ops.checkpoint:{}", input.task);
+            if input.restore {
+                turn.approve_force(
+                    call,
+                    &target,
+                    timeout,
+                    meta_detail("checkpoint", json!({"task":input.task,"restore":true})),
+                )?;
+            } else {
+                turn.approve_detailed(
+                    call,
+                    &target,
+                    timeout,
+                    Some(meta_detail(
+                        "checkpoint",
+                        json!({"task":input.task,"restore":false}),
+                    )),
+                    true,
+                    false,
+                )?;
+            }
+            ensure!(
+                turn.core.active_turn(turn.task).as_deref() == Some(turn.turn),
+                "工具轮次已结束"
+            );
+            let reference = turn.core.checkpoint(&input.task, input.restore)?;
+            Ok(receipt(
+                action,
+                &input.task,
+                json!({"gitRef":reference,"restored":input.restore}),
+            ))
+        }
+        "verify" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                tier: String,
+            }
+            let input: Input = parse(args)?;
+            other_task(turn, &input.task, "verify")?;
+            non_empty(&input.tier, "验收级别")?;
+            let config = turn
+                .core
+                .trusted_config(&turn.core.task(&input.task)?.repo)?;
+            ensure!(
+                config
+                    .verify
+                    .get(&input.tier)
+                    .is_some_and(|steps| !steps.is_empty()),
+                "未配置验收级别 {}，请先确认仓库 .vela.yaml 已配置该级别",
+                input.tier
+            );
+            ensure!(
+                !turn.core.active()?.contains_key(&input.task),
+                "目标任务正在运行，请先停止后再验收"
+            );
+            let target = format!("kernel:vela_workspace_ops.verify:{}", input.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "verify",
+                    json!({"task":input.task,"tier":input.tier}),
+                )),
+                true,
+                false,
+            )?;
+            let core = turn.core.clone();
+            let task = input.task.clone();
+            let tier = input.tier.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = crate::jobs::verify(core.clone(), task.clone(), tier) {
+                    if let Err(record) =
+                        core.event(&task, "verify.error", json!({"reason":error.to_string()}))
+                    {
+                        eprintln!("无法保存验收失败：{record}");
+                    }
+                }
+            });
+            Ok(receipt(
+                action,
+                &input.task,
+                json!({"tier":input.tier,"state":"started"}),
+            ))
+        }
+        "repair" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                run: String,
+            }
+            let input: Input = parse(args)?;
+            other_task(turn, &input.task, "repair")?;
+            non_empty(&input.run, "验收批次 ID")?;
+            let target = format!("kernel:vela_workspace_ops.repair:{}", input.task);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail("repair", json!({"task":input.task,"run":input.run})),
+            )?;
+            turn.core.repair(&input.task, &input.run)?;
+            Ok(receipt(action, &input.task, json!({"state":"dispatched"})))
+        }
+        "review_action" => {
+            #[derive(Deserialize)]
+            struct Input {
+                task: String,
+                review_action: String,
+            }
+            let input: Input = parse(args)?;
+            other_task(turn, &input.task, "review_action")?;
+            ensure!(
+                matches!(
+                    input.review_action.as_str(),
+                    "review" | "integrate" | "deliver"
+                ),
+                "review_action 仅支持 review / integrate / deliver"
+            );
+            ensure!(
+                !turn.core.active()?.contains_key(&input.task),
+                "目标任务正在运行，请先停止后再执行审查操作"
+            );
+            let target = format!("kernel:vela_workspace_ops.review_action:{}", input.task);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "review_action",
+                    json!({"task":input.task,"reviewAction":input.review_action}),
+                ),
+            )?;
+            turn.core.review_action(&input.task, &input.review_action)?;
+            Ok(receipt(
+                action,
+                &input.task,
+                json!({"reviewAction":input.review_action,"state":"started"}),
+            ))
+        }
+        _ => bail!("未知 vela_workspace_ops 动作：{action}"),
+    }
+}
+
+fn workspace_batch(turn: &Turn<'_>, args: &Value, call: &str, timeout: Duration) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Input {
+        kind: String,
+        nodes: Option<Vec<crate::task_graph::TaskGraphNode>>,
+        parallel: Option<usize>,
+        run: Option<String>,
+        revision: Option<u64>,
+        node: Option<String>,
+    }
+    let input: Input = parse(args)?;
+    match input.kind.as_str() {
+        "read" => Ok(json!({
+            "batch":turn.core.batch_action(BatchAction::Read)?,
+            "truncated":false
+        })),
+        "start" => {
+            let nodes = input.nodes.context("缺少 nodes")?;
+            let parallel = input.parallel.context("缺少 parallel")?;
+            ensure!(
+                (2..=5).contains(&nodes.len()) && (1..=3).contains(&parallel),
+                "批量验收需 2–5 个工作树，并发 1–3"
+            );
+            for task in nodes.iter().map(|node| &node.id) {
+                other_task(turn, task, "batch_action(start)")?;
+                ensure!(
+                    !turn.core.active()?.contains_key(task),
+                    "目标任务正在运行：{task}"
+                );
+            }
+            let target = "kernel:vela_workspace_ops.batch_action:start";
+            turn.approve_force(
+                call,
+                target,
+                timeout,
+                meta_detail(
+                    "batch_start",
+                    json!({"count":nodes.len(),"parallel":parallel}),
+                ),
+            )?;
+            let core = turn.core.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = core.batch_action(BatchAction::Start { nodes, parallel }) {
+                    eprintln!("批量验收执行失败：{error:#}");
+                }
+            });
+            Ok(receipt("batch_action", "start", json!({"state":"started"})))
+        }
+        "retry" => {
+            let run = input.run.context("缺少 run")?;
+            let revision = input.revision.context("缺少 revision")?;
+            let node = input.node.context("缺少 node")?;
+            other_task(turn, &node, "batch_action(retry)")?;
+            let target = format!("kernel:vela_workspace_ops.batch_action:retry:{run}:{node}");
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "batch_retry",
+                    json!({"run":run,"revision":revision,"node":node}),
+                ),
+            )?;
+            let core = turn.core.clone();
+            let worker_run = run.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = core.batch_action(BatchAction::Retry {
+                    run: worker_run,
+                    revision,
+                    node,
+                }) {
+                    eprintln!("批量验收重试失败：{error:#}");
+                }
+            });
+            Ok(receipt(
+                "batch_action",
+                &run,
+                json!({"state":"retry_started"}),
+            ))
+        }
+        _ => bail!(
+            "未知批量验收 kind：{}，仅支持 read / start / retry",
+            input.kind
+        ),
+    }
+}
+
+fn catalog(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    match action {
+        "repositories" => Ok(cap_value(json!({"repositories":turn.core.repositories()?}))),
+        "local_branch_refs" => {
+            #[derive(Deserialize)]
+            struct P {
+                repo: String,
+            }
+            let p: P = parse(args)?;
+            non_empty(&p.repo, "仓库 ID")?;
+            Ok(cap_value(
+                json!({"branches":turn.core.local_branch_refs(&p.repo)?}),
+            ))
+        }
+        "preview" => {
+            #[derive(Deserialize)]
+            struct P {
+                repo: String,
+            }
+            let p: P = parse(args)?;
+            let (hash, trusted_hash) = turn.core.preview(&p.repo)?;
+            Ok(json!({
+                "hash":hash,
+                "trustedHash":trusted_hash,
+                "trusted":hash == trusted_hash,
+                "truncated":false
+            }))
+        }
+        "engines" => {
+            let mut value = commands::agents(&turn.core.engines()?);
+            value["engines"] = value["agents"].take();
+            value.as_object_mut().map(|m| m.remove("agents"));
+            Ok(cap_value(value))
+        }
+        "mcp_servers" => {
+            let servers: Vec<Value> = turn
+                .core
+                .mcp_servers()?
+                .into_iter()
+                .map(|s| json!({"id":s.id,"name":s.name,"preset":s.preset,"status":s.status}))
+                .collect();
+            Ok(cap_value(json!({"servers":servers})))
+        }
+        "mcp_templates" => {
+            let templates: Vec<Value> = turn
+                .core
+                .mcp_templates()
+                .into_iter()
+                .map(|t| json!({"preset":t.preset,"name":t.name}))
+                .collect();
+            Ok(cap_value(json!({"templates":templates})))
+        }
+        "register" => {
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse(args)?;
+            non_empty(&p.path, "仓库路径")?;
+            let target = format!("kernel:vela_catalog.register:{}", p.path);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("register", json!({"path":p.path}))),
+                true,
+                false,
+            )?;
+            let id = turn.core.register(std::path::Path::new(&p.path))?;
+            Ok(receipt(action, &id, json!({})))
+        }
+        "trust" => {
+            #[derive(Deserialize)]
+            struct P {
+                repo: String,
+                hash: String,
+            }
+            let p: P = parse(args)?;
+            non_empty(&p.repo, "仓库 ID")?;
+            non_empty(&p.hash, "配置哈希")?;
+            let (current_hash, trusted_hash) = turn.core.preview(&p.repo)?;
+            ensure!(
+                current_hash == p.hash,
+                "仓库配置已变化，请重新 preview 获取最新 hash"
+            );
+            let target = format!("kernel:vela_catalog.trust:{}", p.repo);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "trust_repository",
+                    json!({
+                        "repo":p.repo,
+                        "hash":p.hash,
+                        "previousTrustedHash":trusted_hash,
+                        "effect":"解冻该仓库 .vela.yaml / .vela/hooks 钩子与第三方技能"
+                    }),
+                ),
+            )?;
+            turn.core.trust(&p.repo, &p.hash)?;
+            Ok(receipt(action, &p.repo, json!({})))
+        }
+        "add_engine" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+                command: String,
+                #[serde(default)]
+                args: Vec<String>,
+            }
+            let p: P = parse(args)?;
+            non_empty(&p.name, "引擎名称")?;
+            non_empty(&p.command, "引擎命令")?;
+            let command = std::path::PathBuf::from(&p.command);
+            ensure!(command.is_absolute(), "引擎命令必须为绝对路径");
+            let target = format!("kernel:vela_catalog.add_engine:{}", p.name);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "add_engine",
+                    json!({"name":p.name,"command":p.command,"args":p.args}),
+                )),
+                true,
+                false,
+            )?;
+            let id = turn.core.add_engine(&p.name, &command, &p.args)?;
+            Ok(receipt(action, &id, json!({})))
+        }
+        "probe_engine" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_catalog.probe_engine:{}", p.id);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("probe_engine", json!({"id":p.id}))),
+                true,
+                false,
+            )?;
+            Ok(serde_json::to_value(turn.core.probe_engine(&p.id)?)?)
+        }
+        "remove_engine" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_catalog.remove_engine:{}", p.id);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail("remove_engine", json!({"id":p.id})),
+            )?;
+            turn.core.remove_engine(&p.id)?;
+            Ok(receipt(action, &p.id, json!({})))
+        }
+        "add_mcp_template" => {
+            #[derive(Deserialize)]
+            struct P {
+                preset: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_catalog.add_mcp_template:{}", p.preset);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("add_mcp_template", json!({"preset":p.preset}))),
+                true,
+                false,
+            )?;
+            let id = turn.core.add_mcp_template(&p.preset)?;
+            Ok(receipt(action, &id, json!({})))
+        }
+        "probe_mcp" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_catalog.probe_mcp:{}", p.id);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("probe_mcp", json!({"id":p.id}))),
+                true,
+                false,
+            )?;
+            Ok(serde_json::to_value(turn.core.probe_mcp(&p.id)?)?)
+        }
+        "remove_mcp" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_catalog.remove_mcp:{}", p.id);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail("remove_mcp", json!({"id":p.id})),
+            )?;
+            turn.core.remove_mcp(&p.id)?;
+            Ok(receipt(action, &p.id, json!({})))
+        }
+        _ => bail!("未知 vela_catalog 动作：{action}"),
+    }
+}
+
+fn policy_ops(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    match action {
+        "policies" => Ok(cap_value(json!({"policies":turn.core.policies()?}))),
+        "pending_approval" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+            }
+            let p: P = parse(args)?;
+            foreign_task(turn, &p.task)?;
+            if let Some(pending) = turn.core.pending_approval(&p.task)? {
+                Ok(json!({
+                    "approval":{
+                        "task":pending.task,
+                        "request":pending.request,
+                        "target":pending.target,
+                        "rule":pending.rule,
+                        "reason":pending.reason,
+                        "session":pending.session,
+                    },
+                    "truncated":false,
+                }))
+            } else {
+                Ok(json!({"approval":Value::Null,"truncated":false}))
+            }
+        }
+        "set_policy" => {
+            #[derive(Deserialize)]
+            struct P {
+                pattern: String,
+                decision: String,
+                reason: String,
+            }
+            let p: P = parse(args)?;
+            non_empty(&p.pattern, "策略模式")?;
+            non_empty(&p.reason, "策略原因")?;
+            ensure!(
+                matches!(p.decision.as_str(), "Allow" | "Ask" | "Deny"),
+                "无效策略决定"
+            );
+            let target = format!("kernel:vela_policy_ops.set_policy:{}", p.pattern);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "set_policy",
+                    json!({"pattern":p.pattern,"decision":p.decision,"reason":p.reason,"globalScope":true}),
+                ),
+            )?;
+            let id = turn.core.set_policy(&p.pattern, &p.decision, &p.reason)?;
+            Ok(receipt(action, &id, json!({})))
+        }
+        "remove_policy" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_policy_ops.remove_policy:{}", p.id);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail("remove_policy", json!({"id":p.id})),
+            )?;
+            turn.core.remove_policy(&p.id)?;
+            Ok(receipt(action, &p.id, json!({})))
+        }
+        "decide" => {
+            #[derive(Deserialize)]
+            struct P {
+                request: String,
+                choice: String,
+            }
+            let p: P = parse(args)?;
+            decide_request(turn, &p.request, &p.choice, call, timeout)?;
+            Ok(receipt(action, &p.request, json!({"choice":p.choice})))
+        }
+        "decide_builtin_chat" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                turn: String,
+                request: String,
+                text: String,
+            }
+            let p: P = parse(args)?;
+            other_task(turn, &p.task, "decide_builtin_chat")?;
+            ensure!(
+                turn.core.active_turn(&p.task).as_deref() == Some(p.turn.as_str()),
+                "目标任务轮次已变化"
+            );
+            let choice = match p.text.trim() {
+                "允许这一次" => "allow_once",
+                "会话允许" => "allow_session",
+                "拒绝" => "deny",
+                _ => bail!("无效审批指令，仅支持：允许这一次 / 会话允许 / 拒绝"),
+            };
+            let (found_task, _) = find_pending(turn, &p.request)?;
+            ensure!(found_task == p.task, "审批不属于指定任务");
+            decide_request(turn, &p.request, choice, call, timeout)?;
+            Ok(receipt(action, &p.request, json!({"choice":choice})))
+        }
+        _ => bail!("未知 vela_policy_ops 动作：{action}"),
+    }
+}
+
+fn find_pending(turn: &Turn<'_>, request: &str) -> Result<(String, Value)> {
+    let tasks = turn.core.tasks()?;
+    for task in tasks {
+        if let Some(pending) = turn.core.pending_approval(&task.id)? {
+            if pending.request == request {
+                return Ok((
+                    task.id,
+                    json!({
+                        "task":pending.task,
+                        "request":pending.request,
+                        "target":pending.target,
+                        "rule":pending.rule,
+                        "reason":pending.reason,
+                        "session":pending.session,
+                    }),
+                ));
+            }
+        }
+    }
+    bail!("审批不存在或已处理：{request}")
+}
+
+fn decide_request(
+    turn: &Turn<'_>,
+    request: &str,
+    choice: &str,
+    call: &str,
+    timeout: Duration,
+) -> Result<()> {
+    ensure!(
+        matches!(choice, "allow_once" | "allow_session" | "deny"),
+        "无效审批选项，仅支持 allow_once / allow_session / deny"
+    );
+    let (task_id, summary) = find_pending(turn, request)?;
+    ensure!(
+        task_id != turn.task,
+        "不能通过工具裁决当前任务自身的审批，请用户在审批卡中操作"
+    );
+    let target = format!("kernel:vela_policy_ops.decide:{task_id}");
+    turn.approve_force(
+        call,
+        &target,
+        timeout,
+        meta_detail("decide", json!({"choice":choice,"approval":summary})),
+    )?;
+    turn.core.decide_for_agent(request, choice)
+}
+
+fn memory_skills(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    match action {
+        "today" => Ok(cap_string(turn.core.today()?)),
+        "doctor" => Ok(cap_value(turn.core.doctor()?)),
+        "memory_enabled" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+            }
+            let p: P = parse(args)?;
+            read_task(
+                turn,
+                &p.task,
+                "vela_memory_skills.memory_enabled",
+                call,
+                timeout,
+            )?;
+            Ok(json!({"enabled":turn.core.memory_enabled(&p.task)?,"truncated":false}))
+        }
+        "memory_status" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                #[serde(default)]
+                project: bool,
+            }
+            let p: P = parse(args)?;
+            read_task(
+                turn,
+                &p.task,
+                "vela_memory_skills.memory_status",
+                call,
+                timeout,
+            )?;
+            Ok(serde_json::to_value(
+                turn.core.memory_status(&p.task, p.project)?,
+            )?)
+        }
+        "memory" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                #[serde(default)]
+                project: bool,
+            }
+            let p: P = parse(args)?;
+            read_task(turn, &p.task, "vela_memory_skills.memory", call, timeout)?;
+            Ok(cap_string(turn.core.memory(&p.task, p.project)?))
+        }
+        "skills" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: Option<String>,
+            }
+            let p: P = parse(args)?;
+            if let Some(task) = p.task.as_deref() {
+                read_task(turn, task, "vela_memory_skills.skills", call, timeout)?;
+            }
+            Ok(
+                json!({"skills":commands::skills(&turn.core.skills(p.task.as_deref())?)["skills"],"truncated":false}),
+            )
+        }
+        "preview_skill" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+            }
+            let p: P = parse(args)?;
+            Ok(serde_json::to_value(turn.core.preview_skill(&p.name)?)?)
+        }
+        "preview_skill_install" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                name: String,
+                target: String,
+            }
+            let p: P = parse(args)?;
+            Ok(serde_json::to_value(
+                turn.core
+                    .preview_skill_install(&p.task, &p.name, &p.target)?,
+            )?)
+        }
+        "set_memory" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                enabled: bool,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.set_memory:{}", p.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "set_memory",
+                    json!({"task":p.task,"enabled":p.enabled}),
+                )),
+                true,
+                false,
+            )?;
+            turn.core.set_memory(&p.task, p.enabled)?;
+            Ok(receipt(action, &p.task, json!({"enabled":p.enabled})))
+        }
+        "save_memory" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                #[serde(default)]
+                project: bool,
+                expected: String,
+                content: String,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.save_memory:{}", p.task);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                content_detail("save_memory", &p.content),
+            )?;
+            turn.core
+                .save_memory(&p.task, p.project, &p.expected, &p.content)?;
+            Ok(receipt(action, &p.task, json!({"project":p.project})))
+        }
+        "set_skill_enabled" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: Option<String>,
+                name: String,
+                enabled: Option<bool>,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.set_skill_enabled:{}", p.name);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "set_skill_enabled",
+                    json!({"task":p.task,"name":p.name,"enabled":p.enabled}),
+                )),
+                true,
+                false,
+            )?;
+            turn.core
+                .set_skill_enabled(p.task.as_deref(), &p.name, p.enabled)?;
+            Ok(receipt(action, &p.name, json!({})))
+        }
+        "trust_skill" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                name: String,
+                digest: Option<String>,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.trust_skill:{}", p.name);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "trust_skill",
+                    json!({"task":p.task,"name":p.name,"digest":p.digest}),
+                ),
+            )?;
+            turn.core
+                .trust_skill(&p.task, &p.name, p.digest.as_deref())?;
+            Ok(receipt(action, &p.name, json!({})))
+        }
+        "generate_skill" => {
+            let target = "kernel:vela_memory_skills.generate_skill";
+            turn.approve_detailed(
+                call,
+                target,
+                timeout,
+                Some(meta_detail("generate_skill", json!({}))),
+                true,
+                false,
+            )?;
+            turn.core.generate_skill()?;
+            Ok(receipt(action, "vela", json!({})))
+        }
+        "skill_feedback" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                activation: i64,
+                useful: bool,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.skill_feedback:{}", p.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "skill_feedback",
+                    json!({"task":p.task,"activation":p.activation,"useful":p.useful}),
+                )),
+                true,
+                false,
+            )?;
+            turn.core.skill_feedback(&p.task, p.activation, p.useful)?;
+            Ok(receipt(action, &p.task, json!({})))
+        }
+        "install_skill" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                preview: crate::SkillInstallPreview,
+            }
+            let p: P = parse(args)?;
+            let target = format!("kernel:vela_memory_skills.install_skill:{}", p.preview.name);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                meta_detail(
+                    "install_skill",
+                    json!({"task":p.task,"name":p.preview.name,"target":p.preview.target,"digest":p.preview.digest}),
+                ),
+            )?;
+            let status = turn.core.install_skill(&p.task, p.preview)?;
+            Ok(receipt(action, "skill", json!({"status":status})))
+        }
+        _ => bail!("未知 vela_memory_skills 动作：{action}"),
+    }
+}
+
+fn terminal_ops(
+    turn: &Turn<'_>,
+    action: &str,
+    args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    #[cfg(not(windows))]
+    {
+        let _ = (turn, action, args, call, timeout);
+        bail!("WSL 不支持 Windows ConPTY");
+    }
+    #[cfg(windows)]
+    match action {
+        "snapshot" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+            }
+            let p: P = parse(args)?;
+            let task = read_task(turn, &p.task, "vela_terminal_ops.snapshot", call, timeout)?;
+            Ok(cap_string(turn.core.terminal_snapshot(task)?))
+        }
+        "frame" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+            }
+            let p: P = parse(args)?;
+            let task = read_task(turn, &p.task, "vela_terminal_ops.frame", call, timeout)?;
+            Ok(cap_value(serde_json::to_value(
+                turn.core.terminal_frame(task)?,
+            )?))
+        }
+        "open" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                #[serde(default = "default_rows")]
+                rows: u16,
+                #[serde(default = "default_cols")]
+                cols: u16,
+            }
+            fn default_rows() -> u16 {
+                24
+            }
+            fn default_cols() -> u16 {
+                80
+            }
+            let p: P = parse(args)?;
+            other_task(turn, &p.task, "terminal_open")?;
+            ensure!(
+                (1..=500).contains(&p.rows) && (1..=500).contains(&p.cols),
+                "终端尺寸无效"
+            );
+            let target = format!("kernel:vela_terminal_ops.open:{}", p.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "terminal_open",
+                    json!({"task":p.task,"rows":p.rows,"cols":p.cols}),
+                )),
+                true,
+                false,
+            )?;
+            let pid = turn.core.terminal_open(&p.task, p.rows, p.cols)?;
+            Ok(receipt(action, &p.task, json!({"pid":pid})))
+        }
+        "write" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                data: String,
+            }
+            let p: P = parse(args)?;
+            other_task(turn, &p.task, "terminal_write")?;
+            let target = format!("kernel:vela_terminal_ops.write:{}", p.task);
+            turn.approve_force(
+                call,
+                &target,
+                timeout,
+                content_detail("terminal_write", &p.data),
+            )?;
+            turn.core.terminal_write(&p.task, p.data.as_bytes())?;
+            Ok(receipt(action, &p.task, json!({"bytes":p.data.len()})))
+        }
+        "resize" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                rows: u16,
+                cols: u16,
+            }
+            let p: P = parse(args)?;
+            other_task(turn, &p.task, "terminal_resize")?;
+            ensure!(
+                (1..=500).contains(&p.rows) && (1..=500).contains(&p.cols),
+                "终端尺寸无效"
+            );
+            let target = format!("kernel:vela_terminal_ops.resize:{}", p.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "terminal_resize",
+                    json!({"task":p.task,"rows":p.rows,"cols":p.cols}),
+                )),
+                true,
+                false,
+            )?;
+            turn.core.terminal_resize(&p.task, p.rows, p.cols)?;
+            Ok(receipt(action, &p.task, json!({})))
+        }
+        "close" => {
+            #[derive(Deserialize)]
+            struct P {
+                task: String,
+                #[serde(default = "default_reason")]
+                reason: String,
+            }
+            fn default_reason() -> String {
+                "Agent 关闭终端".into()
+            }
+            let p: P = parse(args)?;
+            other_task(turn, &p.task, "terminal_close")?;
+            let target = format!("kernel:vela_terminal_ops.close:{}", p.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail(
+                    "terminal_close",
+                    json!({"task":p.task,"reason":p.reason}),
+                )),
+                true,
+                false,
+            )?;
+            let closed = turn.core.terminal_close(&p.task, &p.reason)?;
+            Ok(receipt(action, &p.task, json!({"closed":closed})))
+        }
+        _ => bail!("未知 vela_terminal_ops 动作：{action}"),
+    }
+}
+
+fn ops_status(
+    turn: &Turn<'_>,
+    action: &str,
+    _args: &Value,
+    call: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    match action {
+        "revision" => Ok(json!({"revision":turn.core.revision(),"truncated":false})),
+        "status" => {
+            let series = turn.core.kernel_usage_series(turn.task)?;
+            let durations = observability::tool_durations(&*turn.core.db()?, turn.task)?;
+            Ok(json!({
+                "engine":crate::kernel::ENGINE_ID,
+                "tools":crate::kernel::tools_for(turn.core, &turn.core.repo(&turn.core.task(turn.task)?.repo)?)?.len(),
+                "usage":{
+                    "turns":series.len(),
+                    "input":series.iter().map(|v| v["input"].as_u64().unwrap_or(0)).sum::<u64>(),
+                    "cached":series.iter().map(|v| v["cached"].as_u64().unwrap_or(0)).sum::<u64>(),
+                },
+                "toolDurations":durations,
+                "truncated":false,
+            }))
+        }
+        "compact" => {
+            // 当前轮次仍在执行，直接落 kernel.compacted 只影响后续轮次历史读取。
+            let history = turn.history()?;
+            let target = format!("kernel:vela_ops_status.compact:{}", turn.task);
+            turn.approve_detailed(
+                call,
+                &target,
+                timeout,
+                Some(meta_detail("compact", json!({"removed":history.len()}))),
+                true,
+                false,
+            )?;
+            turn.core.event(
+                turn.task,
+                "kernel.compacted",
+                json!({
+                    "turnId":turn.turn,
+                    "mode":"truncate",
+                    "summary":Value::Null,
+                    "removed":history.len(),
+                    "preserved":3,
+                    "historyRetainedOnDisk":true,
+                    "reason":"agent_tool",
+                }),
+            )?;
+            Ok(receipt(
+                action,
+                turn.task,
+                json!({"removedMessages":history.len()}),
+            ))
+        }
+        _ => bail!("未知 vela_ops_status 动作：{action}"),
+    }
+}
+
+fn task_control_variants() -> Vec<Value> {
+    let task = task_prop("目标任务 ID，不能是当前任务");
+    let text = json!({"type":"string","minLength":1});
+    vec![
+        action_variant(
+            "prompt",
+            json!({"task":task,"text":text}),
+            &["task", "text"],
+        ),
+        action_variant("steer", json!({"task":task,"text":text}), &["task", "text"]),
+        action_variant("queue", json!({"task":task,"text":text}), &["task", "text"]),
+        action_variant("stop", json!({"task":task}), &["task"]),
+        action_variant("sleep", json!({"task":task}), &["task"]),
+        action_variant("wake", json!({"task":task}), &["task"]),
+        action_variant("archive", json!({"task":task}), &["task"]),
+        action_variant("cancel", json!({"task":task}), &["task"]),
+    ]
+}
+
+fn workspace_ops_variants() -> Vec<Value> {
+    let task = task_prop("目标任务 ID");
+    vec![
+        action_variant("preview_commit", json!({"task":task}), &["task"]),
+        action_variant(
+            "commit",
+            json!({"task":task,"message":{"type":"string","minLength":1}}),
+            &["task", "message"],
+        ),
+        action_variant(
+            "checkpoint",
+            json!({"task":task,"restore":{"type":"boolean","default":false}}),
+            &["task"],
+        ),
+        action_variant(
+            "verify",
+            json!({"task":task,"tier":{"type":"string","minLength":1}}),
+            &["task", "tier"],
+        ),
+        action_variant(
+            "repair",
+            json!({"task":task,"run":{"type":"string","minLength":1}}),
+            &["task", "run"],
+        ),
+        action_variant(
+            "evidence_index",
+            json!({"task":task,"run":{"type":"string"},"step":{"type":"integer","minimum":0}}),
+            &["task", "run", "step"],
+        ),
+        action_variant(
+            "evidence",
+            json!({"task":task,"run":{"type":"string"},"step":{"type":"integer","minimum":0},"name":{"type":"string"}}),
+            &["task", "run", "step", "name"],
+        ),
+        action_variant(
+            "review_action",
+            json!({"task":task,"review_action":{"type":"string","enum":["review","integrate","deliver"]}}),
+            &["task", "review_action"],
+        ),
+        action_variant("integration_preflight", json!({"task":task}), &["task"]),
+        action_variant(
+            "batch_action",
+            json!({
+                "kind":{"type":"string","enum":["read","start","retry"]},
+                "nodes":{"type":"array","items":{"type":"object"}},
+                "parallel":{"type":"integer","minimum":1,"maximum":3},
+                "run":{"type":"string"},
+                "revision":{"type":"integer","minimum":0},
+                "node":{"type":"string"}
+            }),
+            &["kind"],
+        ),
+    ]
+}
+
+fn catalog_variants() -> Vec<Value> {
+    let repo = json!({"type":"string","minLength":1});
+    let id = json!({"type":"string","minLength":1});
+    let name = json!({"type":"string","minLength":1});
+    vec![
+        action_variant("repositories", json!({}), &[]),
+        action_variant(
+            "register",
+            json!({"path":{"type":"string","minLength":1}}),
+            &["path"],
+        ),
+        action_variant("preview", json!({"repo":repo}), &["repo"]),
+        action_variant(
+            "trust",
+            json!({"repo":repo,"hash":{"type":"string","minLength":1}}),
+            &["repo", "hash"],
+        ),
+        action_variant("local_branch_refs", json!({"repo":repo}), &["repo"]),
+        action_variant("engines", json!({}), &[]),
+        action_variant(
+            "add_engine",
+            json!({"name":name,"command":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}}}),
+            &["name", "command"],
+        ),
+        action_variant("probe_engine", json!({"id":id}), &["id"]),
+        action_variant("remove_engine", json!({"id":id}), &["id"]),
+        action_variant("mcp_servers", json!({}), &[]),
+        action_variant("mcp_templates", json!({}), &[]),
+        action_variant("add_mcp_template", json!({"preset":name}), &["preset"]),
+        action_variant("probe_mcp", json!({"id":id}), &["id"]),
+        action_variant("remove_mcp", json!({"id":id}), &["id"]),
+    ]
+}
+
+fn policy_ops_variants() -> Vec<Value> {
+    vec![
+        action_variant("policies", json!({}), &[]),
+        action_variant(
+            "set_policy",
+            json!({
+                "pattern":{"type":"string","minLength":1},
+                "decision":{"type":"string","enum":["Allow","Ask","Deny"]},
+                "reason":{"type":"string","minLength":1}
+            }),
+            &["pattern", "decision", "reason"],
+        ),
+        action_variant(
+            "remove_policy",
+            json!({"id":{"type":"string","minLength":1}}),
+            &["id"],
+        ),
+        action_variant(
+            "pending_approval",
+            json!({"task":{"type":"string","minLength":1}}),
+            &["task"],
+        ),
+        action_variant(
+            "decide",
+            json!({
+                "request":{"type":"string","minLength":1},
+                "choice":{"type":"string","enum":["allow_once","allow_session","deny"]}
+            }),
+            &["request", "choice"],
+        ),
+        action_variant(
+            "decide_builtin_chat",
+            json!({
+                "task":{"type":"string","minLength":1},
+                "turn":{"type":"string","minLength":1},
+                "request":{"type":"string","minLength":1},
+                "text":{"type":"string"}
+            }),
+            &["task", "turn", "request", "text"],
+        ),
+    ]
+}
+
+fn memory_skills_variants() -> Vec<Value> {
+    let task = task_prop("目标任务 ID");
+    vec![
+        action_variant("today", json!({}), &[]),
+        action_variant("doctor", json!({}), &[]),
+        action_variant("memory_enabled", json!({"task":task}), &["task"]),
+        action_variant(
+            "memory_status",
+            json!({"task":task,"project":{"type":"boolean","default":false}}),
+            &["task"],
+        ),
+        action_variant(
+            "memory",
+            json!({"task":task,"project":{"type":"boolean","default":false}}),
+            &["task"],
+        ),
+        action_variant(
+            "set_memory",
+            json!({"task":task,"enabled":{"type":"boolean"}}),
+            &["task", "enabled"],
+        ),
+        action_variant(
+            "save_memory",
+            json!({"task":task,"project":{"type":"boolean","default":false},"expected":{"type":"string"},"content":{"type":"string"}}),
+            &["task", "expected", "content"],
+        ),
+        action_variant("skills", json!({"task":{"type":"string"}}), &[]),
+        action_variant(
+            "preview_skill",
+            json!({"name":{"type":"string"}}),
+            &["name"],
+        ),
+        action_variant(
+            "set_skill_enabled",
+            json!({"task":{"type":"string"},"name":{"type":"string"},"enabled":{"type":["boolean","null"]}}),
+            &["name", "enabled"],
+        ),
+        action_variant(
+            "trust_skill",
+            json!({"task":task,"name":{"type":"string"},"digest":{"type":["string","null"]}}),
+            &["task", "name", "digest"],
+        ),
+        action_variant("generate_skill", json!({}), &[]),
+        action_variant(
+            "skill_feedback",
+            json!({"task":task,"activation":{"type":"integer"},"useful":{"type":"boolean"}}),
+            &["task", "activation", "useful"],
+        ),
+        action_variant(
+            "preview_skill_install",
+            json!({"task":task,"name":{"type":"string"},"target":{"type":"string","enum":["agents","claude"]}}),
+            &["task", "name", "target"],
+        ),
+        action_variant(
+            "install_skill",
+            json!({"task":task,"preview":{"type":"object"}}),
+            &["task", "preview"],
+        ),
+    ]
+}
+
+fn terminal_ops_variants() -> Vec<Value> {
+    let task = task_prop("目标任务 ID");
+    vec![
+        action_variant(
+            "open",
+            json!({"task":task,"rows":{"type":"integer","minimum":1,"maximum":500,"default":24},"cols":{"type":"integer","minimum":1,"maximum":500,"default":80}}),
+            &["task"],
+        ),
+        action_variant(
+            "write",
+            json!({"task":task,"data":{"type":"string","description":"要写入终端的 UTF-8 文本，回车用 \\r"}}),
+            &["task", "data"],
+        ),
+        action_variant(
+            "resize",
+            json!({"task":task,"rows":{"type":"integer","minimum":1,"maximum":500},"cols":{"type":"integer","minimum":1,"maximum":500}}),
+            &["task", "rows", "cols"],
+        ),
+        action_variant("snapshot", json!({"task":task}), &["task"]),
+        action_variant("frame", json!({"task":task}), &["task"]),
+        action_variant(
+            "close",
+            json!({"task":task,"reason":{"type":"string"}}),
+            &["task"],
+        ),
+    ]
+}
+
+fn ops_status_variants() -> Vec<Value> {
+    vec![
+        action_variant("status", json!({}), &[]),
+        action_variant("compact", json!({}), &[]),
+        action_variant("revision", json!({}), &[]),
+    ]
+}
+
+pub(super) const TOOLS: &[ToolEntry] = &[
+    ToolEntry::new(
+        "vela_task_control",
+        "操控其他 Vela 任务：prompt 派发新指令、steer 插话、queue 排队、stop 停止、sleep 休眠、wake 唤醒、archive 归档、cancel 取消。不能作用于当前任务，每次执行均需用户确认。",
+        |_| domain_schema(task_control_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_workspace_ops",
+        "查询或执行工作树提交、检查点、验收、证据、集成预检与审查操作。提交/检查点/验收/修复/审查/批量写不能作用于当前任务；批量验收通过 kind 传 read、start 或 retry。",
+        |_| domain_schema(workspace_ops_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_catalog",
+        "查询或管理 Vela 仓库、引擎与 MCP 服务：注册/信任仓库、添加/探针/删除引擎、从模板添加/探针/删除 MCP。信任仓库与删除操作每次需用户确认。",
+        |_| domain_schema(catalog_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_policy_ops",
+        "查询全局策略与待审请求，新增/删除全局策略或代为裁决其他任务的审批。修改策略与审批裁决强制每次用户确认；不能裁决当前任务自身的审批。",
+        |_| domain_schema(policy_ops_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_memory_skills",
+        "查看今日动态、体检与记忆/技能配置，开关会话记忆、保存记忆、管理技能启停/信任/安装。保存记忆、信任技能与安装技能每次需用户确认；日常记忆提议优先用 memory_suggest。",
+        |_| domain_schema(memory_skills_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_terminal_ops",
+        "操控其他本地任务的 Windows ConPTY 终端：open 打开、write 写入、resize 调整大小、snapshot 快照、frame 画面帧、close 关闭。WSL 环境不支持；write 每次需用户确认。",
+        |_| domain_schema(terminal_ops_variants()),
+        Binding::Product(run_product),
+    ),
+    ToolEntry::new(
+        "vela_ops_status",
+        "查看内核上下文用量与工具耗时统计（status）、核心修订号（revision），或压缩后续轮次的历史上下文（compact）。",
+        |_| domain_schema(ops_status_variants()),
+        Binding::Product(run_product),
+    ),
+];

@@ -89,6 +89,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
                     sensitive,
                 )),
                 !sensitive,
+                false,
             )?;
             turn.write(&path, content)
         }),
