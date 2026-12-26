@@ -157,7 +157,11 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
 /// pattern_syntax=2 是从旧版 LIKE 迁移来的规则：语法同上，但字面量保留旧 LIKE 的
 /// ASCII 大小写不敏感（`ascii_case_insensitive`），否则含大写字母的旧 Deny/Ask
 /// 迁移后不再命中小写 target、静默失效（issue #226）。新建规则一律为 1、大小写敏感。
-pub(crate) fn policy_pattern_matches(pattern: &str, target: &str, ascii_case_insensitive: bool) -> bool {
+pub(crate) fn policy_pattern_matches(
+    pattern: &str,
+    target: &str,
+    ascii_case_insensitive: bool,
+) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Token {
         Literal(char),

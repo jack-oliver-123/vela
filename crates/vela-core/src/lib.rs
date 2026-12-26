@@ -5310,9 +5310,17 @@ verify:
             "edit:notesA1xyz",
             false
         ));
-        assert!(!approvals::policy_pattern_matches("edit:%", "edit:anything", false));
+        assert!(!approvals::policy_pattern_matches(
+            "edit:%",
+            "edit:anything",
+            false
+        ));
         // 大小写敏感（LIKE 对 ASCII 不敏感）
-        assert!(!approvals::policy_pattern_matches("MCP:*", "mcp:prompt_send:t", false));
+        assert!(!approvals::policy_pattern_matches(
+            "MCP:*",
+            "mcp:prompt_send:t",
+            false
+        ));
         // `?` 单字符，`\\*` 是字面星号
         assert!(approvals::policy_pattern_matches("edit:notes?", "edit:notes1", false));
         assert!(!approvals::policy_pattern_matches(
