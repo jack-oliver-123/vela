@@ -16,6 +16,36 @@ export function approvalDetailMeta(
   return parts.length ? parts.join(' · ') : null;
 }
 
+/** 内容预览的取数状态：settled 表示已取回（可能不匹配/无预览）。 */
+export type ApprovalPreviewFetch = 'loading' | 'failed' | 'settled';
+
+/**
+ * 单张审批卡的预览就绪状态（issue #227）。
+ *
+ * detail 存在即本应有内容预览：预览未到达（loading）或取失败/返回
+ * 不匹配（unavailable）时不得盲批 allow_once/allow_session，拒绝保留。
+ * 例外：受保护文件的 read 审批预览故意不上卡（只以路径+哈希审批，
+ * 见 core acp 审批详情），detail 本就不存在的审批同样不门控。
+ */
+export type ApprovalPreviewState = 'not-needed' | 'ready' | 'loading' | 'unavailable';
+
+export function approvalPreviewState(
+  approval: Pick<Approval, 'request' | 'detail'>,
+  preview: { request: string; preview: string } | null | undefined,
+  fetch: ApprovalPreviewFetch,
+): ApprovalPreviewState {
+  if (!approval.detail) return 'not-needed';
+  if (approval.detail.kind === 'acp_read' && approval.detail.sensitive) return 'not-needed';
+  if (approval.detail.preview !== undefined) return 'ready';
+  if (preview?.request === approval.request) return 'ready';
+  return fetch === 'loading' ? 'loading' : 'unavailable';
+}
+
+/** 预览未就绪时 allow 类决定一律不可用；deny 不受影响。 */
+export function approvalAllowBlocked(state: ApprovalPreviewState): boolean {
+  return state === 'loading' || state === 'unavailable';
+}
+
 export function approvalTextChoice(text: string): 'allow_once' | 'allow_session' | 'deny' | null {
   switch (text.trim()) {
     case '允许这一次': return 'allow_once';

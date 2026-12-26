@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  approvalAllowBlocked,
   approvalCardKey,
   approvalDetailMeta,
   approvalDraftBound,
   approvalDraftCardChanged,
+  approvalPreviewState,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
@@ -19,6 +21,43 @@ it('summarizes approval content detail without inventing a session grant', () =>
     .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断');
   expect(approvalDetailMeta({ sensitive: true }, false)).toBe('敏感路径，每次都要单独确认');
   expect(approvalDetailMeta(undefined, true)).toBeNull();
+});
+
+describe('approval preview gating (issue #227)', () => {
+  const withDetail = { request: 'req-1', detail: { kind: 'write_file', bytes: 3, sha256: 'abc' } };
+  const preview = { request: 'req-1', preview: '内容' };
+
+  it('blocks allow while the preview is loading, failed, or mismatched', () => {
+    expect(approvalPreviewState(withDetail, null, 'loading')).toBe('loading');
+    expect(approvalPreviewState(withDetail, null, 'failed')).toBe('unavailable');
+    // 取回了但不是这张卡的预览（多卡时非当前 pending）同样不可盲批。
+    expect(approvalPreviewState(withDetail, { request: 'req-2', preview: 'x' }, 'settled'))
+      .toBe('unavailable');
+    expect(approvalPreviewState(withDetail, null, 'settled')).toBe('unavailable');
+    expect(approvalAllowBlocked('loading')).toBe(true);
+    expect(approvalAllowBlocked('unavailable')).toBe(true);
+  });
+
+  it('allows once the matching preview arrived, even during a refetch', () => {
+    expect(approvalPreviewState(withDetail, preview, 'settled')).toBe('ready');
+    expect(approvalPreviewState(withDetail, preview, 'loading')).toBe('ready');
+    expect(approvalAllowBlocked('ready')).toBe(false);
+  });
+
+  it('does not gate approvals without a content preview by design', () => {
+    expect(approvalPreviewState({ request: 'req-1' }, null, 'loading')).toBe('not-needed');
+    // 受保护文件 read：预览故意不上卡，只以路径+哈希审批。
+    const sensitiveRead = { request: 'req-1', detail: { kind: 'acp_read', sensitive: true } };
+    expect(approvalPreviewState(sensitiveRead, null, 'failed')).toBe('not-needed');
+    // 普通 read 与敏感 edit 仍须等预览。
+    expect(approvalPreviewState(
+      { request: 'req-1', detail: { kind: 'acp_read', sensitive: false } }, null, 'loading',
+    )).toBe('loading');
+    expect(approvalPreviewState(
+      { request: 'req-1', detail: { kind: 'acp_edit', sensitive: true } }, null, 'failed',
+    )).toBe('unavailable');
+    expect(approvalAllowBlocked('not-needed')).toBe(false);
+  });
 });
 
 it('only accepts whole approval commands', () => {

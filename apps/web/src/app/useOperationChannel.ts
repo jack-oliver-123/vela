@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '../lib/api';
+import { approvalTextChoice } from '../lib/approval';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh } from '../lib/operationSync';
 import { OperationGate } from '../lib/operationFlight';
 import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, SessionDraftStore, type HandoffPlacement } from '../lib/sessionHandoff';
@@ -119,7 +120,10 @@ export function useOperationChannel({ refreshAll, setError, setSyncError, select
 export function useTaskOperations(
   { selectedTask, tasks, draftScope, inboxStatus, setError }: Workspace,
   channel: OperationChannel,
-  { hasApproval, approvalPreview }: ReturnType<typeof useTaskProjection>,
+  {
+    hasApproval, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
+    approvalAllowBlockedFor,
+  }: ReturnType<typeof useTaskProjection>,
   navigateSession: (id: string | null, knownRepo?: string) => void,
 ) {
   const { busy, lifecycleBusy, lockedApprovals, runApproval, composeKey, run } = channel;
@@ -161,6 +165,12 @@ export function useTaskOperations(
       setError('审批已失效');
       return;
     }
+    // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
+    const choice = approvalTextChoice(text);
+    if (choice && choice !== 'deny' && approvalAllowBlockedFor(request)) {
+      setError('内容预览还没加载好，暂时不能允许；可以等预览出来，或先拒绝');
+      return;
+    }
     const accepted = runApproval(
       request,
       () => api.decideBuiltinChat(selectedTask.id, turn, request, text),
@@ -198,8 +208,15 @@ export function useTaskOperations(
     },
     approval: {
       lockedApprovals,
-      approvalPreview, onApprovalText,
-      onDecide: (request: string, choice: string) => runApproval(request, () => api.decide(request, choice)),
+      approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onApprovalText,
+      onDecide: (request: string, choice: string) => {
+        // 预览未就绪时 allow 不发出（issue #227）；拒绝照常。
+        if (choice !== 'deny' && approvalAllowBlockedFor(request)) {
+          setError('内容预览还没加载好，暂时不能允许；可以等预览出来，或先拒绝');
+          return;
+        }
+        runApproval(request, () => api.decide(request, choice));
+      },
     },
     onStop: () => run(() => api.stop(selectedTask.id)),
     onArchive: () => run(() => api.archive(selectedTask.id), () => navigateSession(null)),
