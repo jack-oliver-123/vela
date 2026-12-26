@@ -6,10 +6,12 @@
 //! 调用方（内核工具、ACP、MCP、桌面命令）只提交目标、内容与来源，
 //! 经 `Core::request_approval*` / `decide*` / `evaluate` 拿回决定，
 //! 不再直接碰 `operator_policies`、`session_grants` 与审批事件 SQL。
-//! `Active.pending` 仍是运行时待决项的存放处，但其类型与全部读写
-//! 语义都收敛在本 module；重启恢复与正常裁决共用 `record_decision`。
+//! `Active.pending` 仍是运行时待决项的存放处（回合占位与阶段在
+//! turn_lifecycle，issue #239），其类型与裁决语义都收敛在本 module；重启恢复与正常裁决共用 `record_decision`。
 
-use super::{append, event_log, id, kernel, now, transition, Active, Core, PromptDispatchResult};
+use super::{
+    append, event_log, id, kernel, now, transition, turn_lifecycle, Core, PromptDispatchResult,
+};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -436,7 +438,7 @@ impl Core {
                 "审批编号重复"
             );
             let entry = active.get_mut(task).context("任务未运行")?;
-            ensure!(entry.idle_state.is_none(), "任务等待派发");
+            ensure!(entry.is_live(), "任务等待派发");
             ensure!(turn.is_none_or(|turn| entry.turn == turn), "审批轮次已失效");
             ensure!(entry.pending.is_none(), "已有待处理审批");
             let mut db = self.db()?;
@@ -493,7 +495,7 @@ impl Core {
             };
             info.request(&tx, turn.zip(kernel_call))?;
             tx.commit()?;
-            entry.pending = Some(Pending {
+            entry.suspend(Pending {
                 info,
                 reply,
                 kernel_call: kernel_call.map(str::to_owned),
@@ -567,7 +569,7 @@ impl Core {
                 ensure!(
                     task == expected
                         && entry.turn == turn
-                        && entry.idle_state.is_none()
+                        && entry.is_live()
                         && (!kernel_only || pending.kernel_call.is_some()),
                     "审批已失效"
                 );
@@ -589,7 +591,7 @@ impl Core {
                 .filter(|(_, decision, _)| decision == "Deny")
             {
                 choice = "deny";
-                if entry.idle_state.is_some() {
+                if !entry.is_live() {
                     record_decision(
                         &tx,
                         task,
@@ -632,7 +634,7 @@ impl Core {
             if choice == "deny" {
                 entry.retry = None;
             }
-            let pending = entry.pending.take().context("审批已处理")?;
+            let pending = entry.resume().context("审批已处理")?;
             if let Some(key) = remove {
                 active.remove(&key);
             }
@@ -731,18 +733,16 @@ impl Core {
         } else {
             current.state
         };
-        active.insert(
-            task.into(),
-            Active {
-                turn: req_id.clone(),
-                idle_state: Some(idle_state),
-                pending: Some(Pending {
-                    info,
-                    reply,
-                    kernel_call: None,
-                    requested_at: std::time::Instant::now(),
-                }),
-                ..Default::default()
+        turn_lifecycle::place_pending_dispatch(
+            &mut active,
+            task,
+            req_id.clone(),
+            idle_state,
+            Pending {
+                info,
+                reply,
+                kernel_call: None,
+                requested_at: std::time::Instant::now(),
             },
         );
         self.changed();
@@ -761,15 +761,10 @@ impl Core {
         expired: bool,
     ) -> Result<()> {
         if expired {
-            let mut active = self.active()?;
-            if let Some(entry) = active.get(task).filter(|entry| {
-                entry
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.info.request == request)
-            }) {
-                let previous = entry.idle_state.as_deref().context("缺少审批前状态")?;
-                let mut db = self.db()?;
+            // 超时结算走回合状态机（issue #239）：仍挂起该审批时
+            // 记录裁决、恢复派发前状态并移除占位。
+            let settled = self.settle_pending_dispatch(task, request, |core, previous| {
+                let mut db = core.db()?;
                 let tx = db.transaction()?;
                 record_decision(
                     &tx,
@@ -781,22 +776,16 @@ impl Core {
                 )?;
                 transition(&tx, task, previous, "审批超时")?;
                 tx.commit()?;
-                active.remove(task);
-                self.changed();
+                Ok(())
+            })?;
+            if settled {
                 return Ok(());
             }
         }
         let _guard = self.workspace_lock()?;
-        let mut active = self.active()?;
-        let Some(entry) = active
-            .get(task)
-            .filter(|entry| entry.turn == request && entry.pending.is_none())
-        else {
+        let Some(previous) = self.take_awaiting_dispatch(task, request)? else {
             return Ok(());
         };
-        let previous = entry.idle_state.clone().context("缺少审批前状态")?;
-        active.remove(task);
-        drop(active);
         if let Err(error) = self.prompt_locked(task, text) {
             let mut db = self.db()?;
             let tx = db.transaction()?;

@@ -175,7 +175,7 @@ impl Batch {
                     task.repo == self.repo
                         && task.slot.is_some()
                         && !task.terminal_open
-                        && !core.active()?.contains_key(node),
+                        && !core.has_active_turn(node)?,
                     "工作树不可用或任务正在运行"
                 );
                 core.check_worktree(&task)?;
