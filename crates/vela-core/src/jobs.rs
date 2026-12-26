@@ -1,9 +1,10 @@
+/// 取消通道工作端（回合状态机，issue #239）；旧名保留供既有测试构造。
+#[cfg(test)]
+pub(crate) use crate::turn_lifecycle::CancelWork as Cancel;
 use crate::{
     turn_lifecycle::{cancel_channel, CancelSignal},
     workspace, Core, Task,
 };
-/// 取消通道工作端（回合状态机，issue #239）；旧名保留供既有测试构造。
-pub(crate) use crate::turn_lifecycle::CancelWork as Cancel;
 use anyhow::{ensure, Context, Result};
 use globset::Glob;
 use serde_json::json;

@@ -306,7 +306,7 @@ impl Core {
         self.interrupt(task, None, "已停止")
     }
 
-    fn interrupt(&self, task: &str, turn: Option<&str>, reason: &str) -> Result<()> {
+    pub(crate) fn interrupt(&self, task: &str, turn: Option<&str>, reason: &str) -> Result<()> {
         self.interrupt_with_kind(task, turn, "user_stop", reason)
     }
 
@@ -520,7 +520,6 @@ impl Core {
     pub fn cancel(&self, task: &str) -> Result<()> {
         self.interrupt_with_kind(task, None, "user_cancel", "已取消")
     }
-
 }
 
 #[cfg(test)]

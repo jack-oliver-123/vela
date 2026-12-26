@@ -1,16 +1,12 @@
 use crate::{
-    git, kernel,
+    git, jobs, kernel,
     turn_lifecycle::{cancel_channel, CancelSignal},
     workspace, Core, Task,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    fs,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, sync::Arc, time::Duration};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
