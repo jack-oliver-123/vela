@@ -3866,6 +3866,72 @@ mod tests {
     }
 
     #[test]
+    fn archive_refuses_to_delete_hidden_tracked_modifications() {
+        // Issue #206: skip-worktree / assume-unchanged 修改不出现在
+        // status 里，归档不得静默删除；标记但未改、以及 sparse 式
+        // 缺失的文件不拦截。
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        for name in ["config.txt", "local.txt", "sparse.txt"] {
+            fs::write(repo.path().join(name), "base\n").unwrap();
+        }
+        let git_in = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-m", "tracked"]);
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let managed = core.create(&repo_id, "hidden", true).unwrap();
+        let task = core.task(&managed).unwrap();
+        git_in(
+            &task.path,
+            &["update-index", "--skip-worktree", "config.txt"],
+        );
+        git_in(
+            &task.path,
+            &["update-index", "--assume-unchanged", "local.txt"],
+        );
+        git_in(
+            &task.path,
+            &["update-index", "--skip-worktree", "sparse.txt"],
+        );
+        fs::write(task.path.join("config.txt"), "local config\n").unwrap();
+        fs::write(task.path.join("local.txt"), "local edit\n").unwrap();
+        fs::remove_file(task.path.join("sparse.txt")).unwrap();
+        let error = core.archive(&managed).unwrap_err().to_string();
+        assert!(error.contains("config.txt"), "{error}");
+        assert!(error.contains("local.txt"), "{error}");
+        assert!(!error.contains("sparse.txt"), "{error}");
+        assert_eq!(
+            fs::read_to_string(task.path.join("config.txt")).unwrap(),
+            "local config\n"
+        );
+        assert_eq!(
+            fs::read_to_string(task.path.join("local.txt")).unwrap(),
+            "local edit\n"
+        );
+        assert_eq!(core.task(&managed).unwrap().slot, task.slot);
+        assert_eq!(core.task(&managed).unwrap().state, task.state);
+        // 标记仍在但内容恢复与 index 一致后，归档不再拦截。
+        fs::write(task.path.join("config.txt"), "base\n").unwrap();
+        fs::write(task.path.join("local.txt"), "base\n").unwrap();
+        core.archive(&managed).unwrap();
+        assert!(!task.path.exists());
+    }
+
+    #[test]
     fn failed_create_cleans_worktree_and_branch_after_prepare_copies_files() {
         // Issue #169: prepare 先复制未跟踪的 .env.local 再因源是
         // 目录失败，旧代码普通 `worktree remove` 必被拒绝、掩盖
