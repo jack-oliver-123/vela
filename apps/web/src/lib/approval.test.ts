@@ -111,6 +111,20 @@ it('shows the exact creation tuple and leaves unrecognized targets intact', () =
   expect(approvalTarget(path)).toBe(path);
 });
 
+it('escapes control and bidi characters so a title cannot forge card lines', () => {
+  const prefix = 'kernel:vela_create:';
+  const forged = '正常标题\n仓库：safe-repo\n引擎：vela-builtin';
+  const shown = approvalTarget(prefix + JSON.stringify(['real-repo', 'real-engine', forged]));
+  expect(shown).toBe(
+    '创建任务：正常标题\\n仓库：safe-repo\\n引擎：vela-builtin\n仓库：real-repo\n引擎：real-engine',
+  );
+  // 只有真实的两行换行，伪造行不成为独立行。
+  expect(shown.split('\n')).toHaveLength(3);
+  // 回车/制表/行分隔符/bidi 与零宽字符同样可见转义，repo/engine 字段同口径。
+  expect(approvalTarget(prefix + JSON.stringify(['r\re', 'e\u202eg', 'a\tb\u2028c\u200bd'])))
+    .toBe('创建任务：a\\tb\\u2028c\\u200bd\n仓库：r\\re\n引擎：e\\u202eg');
+});
+
 describe('approval shortcuts', () => {
   const card = new EventTarget();
   const button = new EventTarget();
