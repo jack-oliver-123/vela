@@ -5291,41 +5291,41 @@ verify:
     #[test]
     fn policy_pattern_star_wildcard_and_percent_underscore_are_literal() {
         // 界面提示的 `*` 必须真的通配（旧版 LIKE 里只是字面量，Deny 静默失效）
-        assert!(policy_pattern_matches(
+        assert!(approvals::policy_pattern_matches(
             "mcp:prompt_send:*",
             "mcp:prompt_send:task-1",
             false
         ));
-        assert!(policy_pattern_matches("*", "anything", false));
-        assert!(policy_pattern_matches("a*c", "abbbc", false));
-        assert!(!policy_pattern_matches("a*c", "abbbd", false));
+        assert!(approvals::policy_pattern_matches("*", "anything", false));
+        assert!(approvals::policy_pattern_matches("a*c", "abbbc", false));
+        assert!(!approvals::policy_pattern_matches("a*c", "abbbd", false));
         // `%`、`_` 是字面量，精确 Allow 不得被放大成通配
-        assert!(policy_pattern_matches(
+        assert!(approvals::policy_pattern_matches(
             "edit:notes_1%",
             "edit:notes_1%",
             false
         ));
-        assert!(!policy_pattern_matches(
+        assert!(!approvals::policy_pattern_matches(
             "edit:notes_1%",
             "edit:notesA1xyz",
             false
         ));
-        assert!(!policy_pattern_matches("edit:%", "edit:anything", false));
+        assert!(!approvals::policy_pattern_matches("edit:%", "edit:anything", false));
         // 大小写敏感（LIKE 对 ASCII 不敏感）
-        assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t", false));
+        assert!(!approvals::policy_pattern_matches("MCP:*", "mcp:prompt_send:t", false));
         // `?` 单字符，`\\*` 是字面星号
-        assert!(policy_pattern_matches("edit:notes?", "edit:notes1", false));
-        assert!(!policy_pattern_matches(
+        assert!(approvals::policy_pattern_matches("edit:notes?", "edit:notes1", false));
+        assert!(!approvals::policy_pattern_matches(
             "edit:notes?",
             "edit:notes12",
             false
         ));
-        assert!(policy_pattern_matches(
+        assert!(approvals::policy_pattern_matches(
             "edit:notes\\*",
             "edit:notes*",
             false
         ));
-        assert!(!policy_pattern_matches(
+        assert!(!approvals::policy_pattern_matches(
             "edit:notes\\*",
             "edit:notes1",
             false
@@ -5349,7 +5349,7 @@ verify:
                 )
                 .unwrap();
             }
-            migrate_legacy_policy_patterns(&db).unwrap();
+            approvals::migrate_legacy_policy_patterns(&db).unwrap();
             let mut stmt = db
                 .prepare("SELECT action_pattern FROM operator_policies")
                 .unwrap();
@@ -5408,7 +5408,7 @@ verify:
             )
             .unwrap();
         }
-        migrate_legacy_policy_patterns(&db).unwrap();
+        approvals::migrate_legacy_policy_patterns(&db).unwrap();
         let migrated = |id: &str| {
             db.query_row(
                 "SELECT action_pattern FROM operator_policies WHERE id=?1",
@@ -5474,7 +5474,7 @@ verify:
             )
             .unwrap();
         }
-        migrate_legacy_policy_patterns(&db).unwrap();
+        approvals::migrate_legacy_policy_patterns(&db).unwrap();
         let syntax: i64 = db
             .query_row(
                 "SELECT pattern_syntax FROM operator_policies WHERE id='legacy-upper-deny'",
