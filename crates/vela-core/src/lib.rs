@@ -3262,15 +3262,18 @@ fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
 
 /// 旧版 pattern（pattern_syntax=0）按 SQL LIKE 语义落库：`%` 任意长度、`_` 单字符、
 /// `*`/`?`/`\` 都是字面量。迁移到新语法时保留原命中范围，避免已有 Deny 静默失效：
-/// `%`→`*`、`_`→`?`，字面 `?`/`\` 转义；字面 `*` 按界面提示的直觉视为通配
-/// （旧版写 `mcp:prompt_send:*` 的 Deny 本就从未命中，迁移后才真正生效）。
-fn legacy_policy_pattern(pattern: &str) -> String {
+/// `%`→`*`、`_`→`?`，字面 `?`/`\` 转义。字面 `*` 按 decision 区分：Deny/Ask
+/// 按界面提示的直觉视为通配（旧版写 `mcp:prompt_send:*` 的 Deny 本就从未命中，
+/// 迁移后才真正生效）；Allow 转义为字面 `\*`，否则一条从未生效过的旧 Allow
+/// 会被放大成免审通道，绕过敏感路径逐次确认（issue #224）。
+fn legacy_policy_pattern(pattern: &str, decision: &str) -> String {
     let mut migrated = String::with_capacity(pattern.len());
     for ch in pattern.chars() {
         match ch {
-            '%' | '*' => migrated.push('*'),
+            '%' => migrated.push('*'),
+            '*' if matches!(decision, "Deny" | "Ask") => migrated.push('*'),
             '_' => migrated.push('?'),
-            '?' | '\\' => {
+            '?' | '\\' | '*' => {
                 migrated.push('\\');
                 migrated.push(ch);
             }
@@ -3282,17 +3285,22 @@ fn legacy_policy_pattern(pattern: &str) -> String {
 
 fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
     let legacy = {
-        let mut stmt =
-            db.prepare("SELECT id,action_pattern FROM operator_policies WHERE pattern_syntax=0")?;
+        let mut stmt = db.prepare(
+            "SELECT id,action_pattern,decision FROM operator_policies WHERE pattern_syntax=0",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (id, pattern) in legacy {
+    for (id, pattern, decision) in legacy {
         db.execute(
             "UPDATE operator_policies SET action_pattern=?1,pattern_syntax=1 WHERE id=?2 AND pattern_syntax=0",
-            params![legacy_policy_pattern(&pattern), id],
+            params![legacy_policy_pattern(&pattern, &decision), id],
         )?;
     }
     Ok(())
@@ -6084,6 +6092,66 @@ verify:
         let db = core.db().unwrap();
         assert!(matching_policy(&db, "file:read_1%").unwrap().is_some());
         assert!(matching_policy(&db, "file:readA1xyz").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_allow_star_migrates_to_literal_not_wildcard() {
+        // 旧版 LIKE 下 `*` 是字面量：旧 Allow `mcp:prompt_send:*` 从未命中，
+        // 迁移后不得放大成通配免审通道（issue #224）；Deny/Ask 的 `*` 仍按
+        // 界面直觉转通配，旧 `%` 本就是通配、迁移后保持通配。
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let db = core.db().unwrap();
+        for (id, pattern, decision) in [
+            ("legacy-allow-star", "mcp:prompt_send:*", "Allow"),
+            ("legacy-allow-write", "kernel:write_file:*", "Allow"),
+            ("legacy-ask-star", "mcp:ask_send:*", "Ask"),
+            ("legacy-allow-percent", "file:read:%", "Allow"),
+        ] {
+            db.execute(
+                "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,'旧版规则',1,0)",
+                params![id, pattern, decision],
+            )
+            .unwrap();
+        }
+        migrate_legacy_policy_patterns(&db).unwrap();
+        let migrated = |id: &str| {
+            db.query_row(
+                "SELECT action_pattern FROM operator_policies WHERE id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(migrated("legacy-allow-star"), "mcp:prompt?send:\\*");
+        assert_eq!(migrated("legacy-allow-write"), "kernel:write?file:\\*");
+        assert_eq!(migrated("legacy-ask-star"), "mcp:ask?send:*");
+        assert_eq!(migrated("legacy-allow-percent"), "file:read:*");
+        // 迁移后的 Allow 只命中字面 `*`，不放行任意任务/任意路径
+        assert!(matching_policy(&db, "mcp:prompt_send:task-1").unwrap().is_none());
+        assert!(matching_policy(&db, "kernel:write_file:AGENTS.md").unwrap().is_none());
+        assert_eq!(
+            matching_policy(&db, "mcp:prompt_send:*")
+                .unwrap()
+                .unwrap()
+                .1,
+            "Allow"
+        );
+        // Ask 的 `*` 与 Allow 的旧 `%` 迁移后仍通配
+        assert_eq!(
+            matching_policy(&db, "mcp:ask_send:task-1")
+                .unwrap()
+                .unwrap()
+                .1,
+            "Ask"
+        );
+        assert_eq!(
+            matching_policy(&db, "file:read:anything")
+                .unwrap()
+                .unwrap()
+                .1,
+            "Allow"
+        );
     }
 
     #[test]
