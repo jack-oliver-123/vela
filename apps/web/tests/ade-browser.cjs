@@ -2239,7 +2239,7 @@ async function main() {
       emit('tool.result',{turnId:'turn-expired',callId:'expired',status:'failed',durationMs:12,
         outputPreview:'审批已失效'});
       await next('deny');
-      await expired.waitFor();
+      await cardChanged.waitFor();
       await composer.fill('');
       await composer.fill('拒绝');
       await composer.press('Enter');
