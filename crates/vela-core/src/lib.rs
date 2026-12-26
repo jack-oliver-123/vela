@@ -6128,8 +6128,12 @@ verify:
         assert_eq!(migrated("legacy-ask-star"), "mcp:ask?send:*");
         assert_eq!(migrated("legacy-allow-percent"), "file:read:*");
         // 迁移后的 Allow 只命中字面 `*`，不放行任意任务/任意路径
-        assert!(matching_policy(&db, "mcp:prompt_send:task-1").unwrap().is_none());
-        assert!(matching_policy(&db, "kernel:write_file:AGENTS.md").unwrap().is_none());
+        assert!(matching_policy(&db, "mcp:prompt_send:task-1")
+            .unwrap()
+            .is_none());
+        assert!(matching_policy(&db, "kernel:write_file:AGENTS.md")
+            .unwrap()
+            .is_none());
         assert_eq!(
             matching_policy(&db, "mcp:prompt_send:*")
                 .unwrap()
