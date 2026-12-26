@@ -12,7 +12,7 @@ export function approvalDetailMeta(
   if (detail.sha256) parts.push(`SHA-256 ${detail.sha256.slice(0, 12)}…`);
   if (detail.previewTruncated) parts.push('预览已截断');
   if (session && detail.sha256) parts.push('会话授权只绑定这一份内容');
-  if (detail.sensitive) parts.push('敏感路径，每次写入都要单独确认');
+  if (detail.sensitive) parts.push('敏感路径，每次都要单独确认');
   return parts.length ? parts.join(' · ') : null;
 }
 

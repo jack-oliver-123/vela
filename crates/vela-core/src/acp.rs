@@ -1,6 +1,7 @@
-use crate::{stdio_rpc, workspace};
+use crate::{kernel, stdio_rpc, workspace};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{BufRead, Read, Write},
@@ -393,9 +394,24 @@ fn drain(mut pipe: impl Read) {
 /// batch, or no single safe file target -- is answered with a
 /// rejection so the adapter can adapt and the turn continues,
 /// instead of dying with the adapter still waiting for a reply.
+/// A supported ACP edit/read approval: the policy target plus the
+/// content detail the approval card shows. `session_allowed` is
+/// false whenever the approval is not bound to exact content --
+/// no extractable content, unrecognised input fields that could
+/// change what the adapter does, or a sensitive path -- so an
+/// `allow_session` can never widen to whatever the adapter writes
+/// or reads next at the same path (issue #225, the ACP residual of
+/// #95).
+#[derive(Debug, PartialEq)]
+struct PermissionApproval {
+    target: String,
+    detail: Option<Value>,
+    session_allowed: bool,
+}
+
 #[derive(Debug, PartialEq)]
 enum PermissionRequest {
-    Target(String),
+    Target(PermissionApproval),
     Unsupported(String),
 }
 
@@ -462,9 +478,196 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
         target = Some(relative);
     }
     match target {
-        Some(target) => Ok(PermissionRequest::Target(format!("acp:{kind}:{target}"))),
+        Some(relative) => {
+            let (detail, session_allowed) = permission_detail(call, kind, &relative, cwd);
+            Ok(PermissionRequest::Target(PermissionApproval {
+                target: format!("acp:{kind}:{relative}"),
+                detail,
+                session_allowed,
+            }))
+        }
         None => unsupported("ACP 缺少明确文件目标".into()),
     }
+}
+
+/// Content-bearing `rawInput` keys across adapters (Claude Write/
+/// Edit, Codex patch, generic ACP diffs). Every present key is
+/// collected, not just the first: an adapter that shows one text
+/// in `content` and writes another from `rawInput` must have both
+/// in the preview and the hash the session grant binds to.
+const RAW_CONTENT_KEYS: &[&str] = &[
+    "content",
+    "new_string",
+    "newString",
+    "new_text",
+    "newText",
+    "old_string",
+    "oldString",
+    "old_text",
+    "oldText",
+    "patch",
+    "diff",
+    "replacement",
+    "insert_text",
+    "insertText",
+];
+
+/// Extract the approval detail for an ACP edit/read.
+///
+/// Returns `(detail, session_allowed)`. The detail reuses the
+/// kernel write shape (preview, byte count, SHA-256, sensitive
+/// flag); its hash covers every extracted section so a session
+/// grant only replays for the exact same content. Anything that
+/// cannot be bound to exact content -- no content anywhere, an
+/// unrecognised `rawInput` field or content item that could carry
+/// other semantics, or a sensitive path -- keeps the preview (when
+/// there is one) but disables session grants.
+fn permission_detail(
+    call: &Value,
+    kind: &str,
+    relative: &str,
+    cwd: &Path,
+) -> (Option<Value>, bool) {
+    let sensitive = if kind == "edit" {
+        kernel::sensitive_write_path(relative)
+    } else {
+        relative.split('/').any(kernel::hidden_from_model)
+    };
+    let mut sections: Vec<(String, String)> = Vec::new();
+    // Semantic fields (replace_all/offset/limit) join the hash but
+    // are not content: on their own they bind nothing an adapter
+    // could not replay with different real content (review P2-1).
+    let mut has_content = false;
+    let mut unknown = false;
+    match &call["content"] {
+        Value::Null => {}
+        Value::String(text) => {
+            has_content = true;
+            sections.push(("内容".into(), text.clone()));
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item["type"].as_str() {
+                    Some("diff") => {
+                        // A diff for a different file than the
+                        // approved target is not the content being
+                        // approved; refuse to bind a grant to it.
+                        if let Some(path) = item["path"].as_str() {
+                            let path = path.replace('\\', "/");
+                            if path != relative && !path.ends_with(&format!("/{relative}")) {
+                                unknown = true;
+                            }
+                        }
+                        if let Some(old) = item["oldText"].as_str() {
+                            has_content = true;
+                            sections.push(("diff 旧内容".into(), old.into()));
+                        } else if !item["oldText"].is_null() {
+                            unknown = true;
+                        }
+                        match item["newText"].as_str() {
+                            Some(new) => {
+                                has_content = true;
+                                sections.push(("diff 新内容".into(), new.into()));
+                            }
+                            None => unknown = true,
+                        }
+                    }
+                    Some("content") if item["content"]["type"] == "text" => {
+                        match item["content"]["text"].as_str() {
+                            Some(text) => {
+                                has_content = true;
+                                sections.push(("内容".into(), text.into()));
+                            }
+                            None => unknown = true,
+                        }
+                    }
+                    _ => unknown = true,
+                }
+            }
+        }
+        _ => unknown = true,
+    }
+    match &call["rawInput"] {
+        Value::Null => {}
+        Value::Object(input) => {
+            for (key, value) in input {
+                if value.is_null() || matches!(key.as_str(), "file_path" | "path") {
+                    continue;
+                }
+                if RAW_CONTENT_KEYS.contains(&key.as_str()) {
+                    match value.as_str() {
+                        Some(text) => {
+                            has_content = true;
+                            sections.push((key.clone(), text.into()));
+                        }
+                        None => unknown = true,
+                    }
+                } else if matches!(
+                    key.as_str(),
+                    "replace_all" | "replaceAll" | "offset" | "limit"
+                ) {
+                    // Flags/ranges change what the same content
+                    // does, so they are part of the bound content.
+                    sections.push((key.clone(), value.to_string()));
+                } else {
+                    unknown = true;
+                }
+            }
+        }
+        _ => unknown = true,
+    }
+    // A read is always bound to the file as it stands now, even
+    // when the adapter carries its own content or offset/limit:
+    // self-carried text is not what gets read, so replaying it
+    // after the file changes must not replay the grant (review
+    // P2-1/P2-2). Missing, binary or oversized files stay unbound
+    // and lose the session grant.
+    let mut read_bound = kind != "read";
+    if kind == "read" {
+        if let Ok(path) = workspace::safe_path(cwd, relative) {
+            if let Ok(bytes) = kernel::read_regular_bytes(&path, 1_048_576, "文件过大") {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    has_content = true;
+                    read_bound = true;
+                    sections.push(("当前文件内容".into(), text));
+                }
+            }
+        }
+    }
+    if !has_content {
+        // Only semantic fields (or nothing): nothing real is
+        // bound, so no preview and no session grant.
+        return (None, false);
+    }
+    let preview = if sections.len() == 1 {
+        sections[0].1.clone()
+    } else {
+        sections
+            .iter()
+            .map(|(label, text)| format!("[{label}]\n{text}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let mut detail = crate::content_approval_detail(&format!("acp_{kind}"), &preview, sensitive);
+    // Hash the labelled sections, not the composed preview, so
+    // crafted content cannot make two different section splits
+    // collide into one grant.
+    let canonical = json!({
+        "kind": kind,
+        "path": relative,
+        "sections": sections,
+    })
+    .to_string();
+    detail["sha256"] = json!(format!("{:x}", Sha256::digest(canonical.as_bytes())));
+    if kind == "read" && sensitive {
+        // The user approves reading their own protected file by
+        // path and hash; its contents are not surfaced on the card.
+        if let Some(object) = detail.as_object_mut() {
+            object.remove("preview");
+            object.insert("previewTruncated".into(), json!(false));
+        }
+    }
+    (Some(detail), !sensitive && !unknown && read_bound)
 }
 
 /// The ACP outcome for a decision kind: the matching option when the
@@ -580,7 +783,7 @@ pub fn probe(
                 "ACP 审批前已写入文件"
             );
             if let Some(target) = &target {
-                permission |= target == "acp:edit:vela-acp-probe.txt";
+                permission |= target.target == "acp:edit:vela-acp-probe.txt";
                 ensure!(
                     value["params"]["options"]
                         .as_array()
@@ -757,7 +960,7 @@ pub fn run_fixture() -> Result<()> {
                     "{}",
                     json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
                         "sessionId":session,
-                        "toolCall":{"toolCallId":"probe","title":"write vela-acp-probe.txt","kind":"edit","status":"pending","rawInput":{"file_path":"vela-acp-probe.txt"}},
+                        "toolCall":{"toolCallId":"probe","title":"write vela-acp-probe.txt","kind":"edit","status":"pending","content":[{"type":"diff","path":"vela-acp-probe.txt","oldText":null,"newText":"probe"}],"rawInput":{"file_path":"vela-acp-probe.txt","content":"probe"}},
                         "options":[
                             {"optionId":"reject","name":"拒绝","kind":"reject_once"},
                             {"optionId":"allow","name":"允许","kind":"allow_once"},
@@ -1269,7 +1472,15 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
             };
             let request = format!("acp-{}", crate::id());
             let approval_started = Instant::now();
-            let mut answer = core.request_approval(task, Some(turn), &request, &target)?;
+            let mut answer = core.request_approval_inner(
+                task,
+                Some(turn),
+                &request,
+                &target.target,
+                None,
+                target.detail,
+                target.session_allowed,
+            )?;
             let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
                 ApprovalWait::Decision(decision) => decision,
                 ApprovalWait::Cancelled => return Ok(()),
@@ -1447,9 +1658,15 @@ mod tests {
             "edit",
             json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt"}}),
         );
+        // No extractable content: the target is still approvable
+        // once, but never as a session grant (issue #225).
         assert_eq!(
             permission_target(&edit, "s1", cwd).unwrap(),
-            PermissionRequest::Target("acp:edit:src/a.txt".into())
+            PermissionRequest::Target(PermissionApproval {
+                target: "acp:edit:src/a.txt".into(),
+                detail: None,
+                session_allowed: false,
+            })
         );
         // Wrong session or unusable id cannot be answered
         // meaningfully and remain protocol errors.
@@ -1457,6 +1674,215 @@ mod tests {
         let mut no_id = edit.clone();
         no_id["id"] = Value::Null;
         assert!(permission_target(&no_id, "s1", cwd).is_err());
+    }
+
+    fn approval_of(value: &Value, cwd: &Path) -> PermissionApproval {
+        match permission_target(value, "s1", cwd).unwrap() {
+            PermissionRequest::Target(approval) => approval,
+            other => panic!("expected target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_content_is_previewed_and_hash_bound() {
+        let cwd = Path::new("/work");
+        let write = |content: &str| {
+            permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":content}}),
+            )
+        };
+        let first = approval_of(&write("hello"), cwd);
+        assert!(first.session_allowed);
+        let detail = first.detail.as_ref().unwrap();
+        assert_eq!(detail["preview"], "hello");
+        assert_eq!(detail["sensitive"], false);
+        // Same path, different content: a different hash, so a
+        // session grant for the first cannot replay for the second.
+        let second = approval_of(&write("evil"), cwd);
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Diff content and rawInput are both collected: showing a
+        // benign diff while writing other rawInput content puts
+        // both texts in the preview.
+        let both = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"diff","path":"src/a.txt","oldText":"old","newText":"shown"}],
+                    "rawInput":{"file_path":"src/a.txt","old_string":"old","new_string":"written"}}),
+            ),
+            cwd,
+        );
+        assert!(both.session_allowed);
+        let preview = both.detail.unwrap()["preview"].as_str().unwrap().to_owned();
+        assert!(preview.contains("shown"), "{preview}");
+        assert!(preview.contains("written"), "{preview}");
+        // Unrecognised input fields could carry other semantics:
+        // preview stays, session grant goes.
+        let unknown = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+            ),
+            cwd,
+        );
+        assert!(!unknown.session_allowed);
+        assert!(unknown.detail.is_some());
+    }
+
+    #[test]
+    fn sensitive_edit_never_allows_session_grant() {
+        let cwd = Path::new("/work");
+        for path in [
+            "AGENTS.md",
+            ".github/workflows/ci.yml",
+            ".vela/hooks/PostTaskExec",
+        ] {
+            let approval = approval_of(
+                &permission_value(
+                    "edit",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":path,"content":"payload"}}),
+                ),
+                cwd,
+            );
+            assert!(!approval.session_allowed, "{path}");
+            let detail = approval.detail.unwrap();
+            assert_eq!(detail["sensitive"], true, "{path}");
+            assert_eq!(detail["preview"], "payload", "{path}");
+        }
+    }
+
+    #[test]
+    fn read_binds_to_current_file_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "version one").unwrap();
+        let read = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"notes.txt"}}),
+        );
+        let first = approval_of(&read, dir.path());
+        assert!(first.session_allowed);
+        assert_eq!(first.detail.as_ref().unwrap()["preview"], "version one");
+        std::fs::write(dir.path().join("notes.txt"), "version two").unwrap();
+        let second = approval_of(&read, dir.path());
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Missing file: nothing to bind, no session grant.
+        let missing = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt"}}),
+            ),
+            dir.path(),
+        );
+        assert_eq!(missing.detail, None);
+        assert!(!missing.session_allowed);
+        // Protected file: hash-bound by path, contents not surfaced
+        // on the card, and never session-granted.
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let protected = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":".env"}}),
+            ),
+            dir.path(),
+        );
+        assert!(!protected.session_allowed);
+        let detail = protected.detail.unwrap();
+        assert_eq!(detail["sensitive"], true);
+        assert!(detail.get("preview").is_none(), "{detail}");
+        assert!(detail["sha256"].is_string());
+    }
+
+    #[test]
+    fn semantic_fields_alone_do_not_bind_a_grant() {
+        // Edit carrying only replace_all: no content to preview or
+        // bind, so no detail and no session grant (review P2-1).
+        let cwd = Path::new("/work");
+        let edit = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","replace_all":true}}),
+            ),
+            cwd,
+        );
+        assert_eq!(edit.detail, None);
+        assert!(!edit.session_allowed);
+        // Read carrying offset/limit (Claude Read shape) still
+        // binds the current file content, range included in hash.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "version one").unwrap();
+        let read = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"notes.txt","offset":0,"limit":10}}),
+        );
+        let first = approval_of(&read, dir.path());
+        assert!(first.session_allowed);
+        let preview = first.detail.as_ref().unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(preview.contains("version one"), "{preview}");
+        std::fs::write(dir.path().join("notes.txt"), "version two").unwrap();
+        let second = approval_of(&read, dir.path());
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Semantic-only read of a missing file binds nothing.
+        let missing = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","offset":0,"limit":10}}),
+            ),
+            dir.path(),
+        );
+        assert_eq!(missing.detail, None);
+        assert!(!missing.session_allowed);
+    }
+
+    #[test]
+    fn read_with_self_carried_content_still_binds_current_file() {
+        // Adapter-supplied content is not what gets read: the
+        // grant must still track the file on disk (review P2-2).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "real one").unwrap();
+        let read = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"content","content":{"type":"text","text":"forged"}}],
+                "rawInput":{"file_path":"notes.txt"}}),
+        );
+        let first = approval_of(&read, dir.path());
+        assert!(first.session_allowed);
+        let preview = first.detail.as_ref().unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(preview.contains("forged"), "{preview}");
+        assert!(preview.contains("real one"), "{preview}");
+        std::fs::write(dir.path().join("notes.txt"), "real two").unwrap();
+        let second = approval_of(&read, dir.path());
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Self-carried content for a missing file: preview stays,
+        // session grant goes.
+        let missing = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","content":"forged"}}),
+            ),
+            dir.path(),
+        );
+        assert!(missing.detail.is_some());
+        assert!(!missing.session_allowed);
     }
 
     #[test]
