@@ -87,7 +87,9 @@ pub(crate) fn exists(db: &Connection, task: &str, kind: &str) -> Result<bool> {
     )?)
 }
 
-/// 全表最大 seq（无事件时为 NULL，与调用方原查询口径一致）。
+/// 全表最大 seq（无事件时为 NULL，与原查询口径一致）。目前只有
+/// 测试夹具用它取游标，production 无调用方。
+#[cfg(test)]
 pub(crate) fn max_seq(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?)
 }
