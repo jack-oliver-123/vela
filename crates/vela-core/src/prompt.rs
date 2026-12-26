@@ -42,7 +42,12 @@ impl Core {
         Ok(turn)
     }
 
-    pub(crate) fn work_for(&self, engine_id: &str, text: &str, cwd: &Path) -> Result<Box<dyn Work>> {
+    pub(crate) fn work_for(
+        &self,
+        engine_id: &str,
+        text: &str,
+        cwd: &Path,
+    ) -> Result<Box<dyn Work>> {
         if engine_id == "mock-acp" {
             return Ok(Box::new(agent::Mock::spawn(text.to_owned(), cwd)?));
         }

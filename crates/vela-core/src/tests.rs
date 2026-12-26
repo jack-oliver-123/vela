@@ -5,11 +5,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     thread,
 };
-use workspace::git;
 use std::{
     process::Command,
     time::{Duration, Instant},
 };
+use workspace::git;
 
 pub(super) fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -54,8 +54,7 @@ fn wait_event(core: &Core, task: &str, kind: &str) -> Event {
     loop {
         for event in core.events(task, cursor).unwrap() {
             cursor = event.seq;
-            if event.kind == kind && (kind != "message.delta" || event.data["role"] == "agent")
-            {
+            if event.kind == kind && (kind != "message.delta" || event.data["role"] == "agent") {
                 return event;
             }
         }
@@ -993,9 +992,7 @@ fn mission_control_isolates_three_worktrees() -> Result<()> {
         ensure!(!task.path.exists());
     }
     ensure!(core.tasks()?.is_empty());
-    println!(
-        "PASS: Mission Control verified three worktrees, approvals, cancellation and cleanup"
-    );
+    println!("PASS: Mission Control verified three worktrees, approvals, cancellation and cleanup");
     Ok(())
 }
 
@@ -1012,8 +1009,7 @@ fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
     let deny = core.set_policy("kernel:vela_create:*禁止创建*", "Deny", "禁止建任务")?;
     let policies_before = core.policies()?;
     let actor = core.create_with_engine(&repo_id, "审批验收", true, Some(kernel::ENGINE_ID))?;
-    let other =
-        core.create_with_engine(&repo_id, "跨任务目标", true, Some(kernel::ENGINE_ID))?;
+    let other = core.create_with_engine(&repo_id, "跨任务目标", true, Some(kernel::ENGINE_ID))?;
     core.state(&actor, "READY_FOR_REVIEW", "准备审批验收")?;
     core.state(&other, "READY_FOR_REVIEW", "准备跨任务读取")?;
     let actor_path = core.task(&actor)?.path;
@@ -1033,8 +1029,8 @@ fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
         .env(kernel::MODEL_COMMAND_ENV, &desktop)
         .env(kernel::MODEL_ARGS_ENV, r#"["--model-fixture","中文 参数"]"#)
         .spawn()?;
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/test-webview-accessibility.ps1");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test-webview-accessibility.ps1");
     let pwsh_available = Command::new("pwsh")
         .args(["-NoProfile", "-Command", "exit 0"])
         .status()
@@ -1183,9 +1179,9 @@ fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
     ensure!(core.task(&other)?.state == "READY_FOR_REVIEW");
     ensure!(core.active()?.is_empty());
     ensure!(core.policies()? == policies_before);
-    let grants: i64 =
-        core.db()?
-            .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))?;
+    let grants: i64 = core
+        .db()?
+        .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))?;
     ensure!(grants == 0);
     for name in [
         "approval-write-card",
@@ -2029,8 +2025,7 @@ fn builtin_kernel_keeps_a_stable_prefix_and_runs_workspace_tools() {
         .unwrap()
         .iter()
         .any(|file| file.as_str() == Some("notes.ts")));
-    let grep =
-        kernel::run_tool(repo.path(), "grep", &json!({"query":"velaKernelProbe"})).unwrap();
+    let grep = kernel::run_tool(repo.path(), "grep", &json!({"query":"velaKernelProbe"})).unwrap();
     assert_eq!(grep["matches"][0]["path"], "notes.ts");
     assert!(kernel::run_tool(repo.path(), "read_file", &json!({"path":"../outside"})).is_err());
     let outside = tempfile::tempdir().unwrap();
@@ -2046,13 +2041,11 @@ fn builtin_kernel_keeps_a_stable_prefix_and_runs_workspace_tools() {
     )
     .is_err());
     assert_eq!(
-        kernel::run_tool(repo.path(), "grep", &json!({"query":"privateProbe"})).unwrap()
-            ["matches"],
+        kernel::run_tool(repo.path(), "grep", &json!({"query":"privateProbe"})).unwrap()["matches"],
         json!([])
     );
     assert_eq!(
-        kernel::run_tool(repo.path(), "glob", &json!({"pattern":"outside.ts"})).unwrap()
-            ["files"],
+        kernel::run_tool(repo.path(), "glob", &json!({"pattern":"outside.ts"})).unwrap()["files"],
         json!([])
     );
     junction::delete(link).unwrap();
@@ -2521,9 +2514,7 @@ fn approval_timeout_settles_non_kernel_pending_as_deny() {
         .events(&task, 0)
         .unwrap()
         .into_iter()
-        .find(|event| {
-            event.kind == "permission.decision" && event.data["reqId"] == "acp-timeout"
-        })
+        .find(|event| event.kind == "permission.decision" && event.data["reqId"] == "acp-timeout")
         .unwrap();
     assert_eq!(decision.data["decision"], "deny");
     assert_eq!(decision.data["decidedBy"], "timeout");
@@ -3156,9 +3147,11 @@ fn stopping_a_task_closes_its_terminal() {
     core.stop(&task).unwrap();
     assert!(!process_alive(pid));
     assert!(!core.task(&task).unwrap().terminal_open);
-    assert!(core.events(&task, 0).unwrap().iter().any(|event| {
-        event.kind == "terminal.closed" && event.data["reason"] == "已停止"
-    }));
+    assert!(core
+        .events(&task, 0)
+        .unwrap()
+        .iter()
+        .any(|event| { event.kind == "terminal.closed" && event.data["reason"] == "已停止" }));
 }
 
 #[test]

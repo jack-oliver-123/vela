@@ -2,15 +2,15 @@ mod acp;
 pub(crate) mod approvals;
 pub use approvals::Approval;
 pub(crate) use approvals::{content_approval_detail, DecisionSource};
-mod catalog;
-mod core_context;
-mod core_terminal;
-mod prompt;
-mod tasks;
 mod agent;
 mod archive;
 pub mod bridge;
+mod catalog;
+mod core_context;
+mod core_terminal;
 mod delivery;
+mod prompt;
+mod tasks;
 pub use delivery::{IntegrationPreflight, PreflightWorkingTree, PreflightWorkingTreeReason};
 mod event_log;
 mod evidence;
@@ -400,7 +400,6 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("运行时锁异常"))
     }
-
 
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);

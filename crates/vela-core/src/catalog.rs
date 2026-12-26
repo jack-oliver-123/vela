@@ -2,8 +2,7 @@
 
 use super::{
     acp, id, json_column, kernel, mcp, now, workspace, Core, Engine, McpServer, McpTemplate,
-    Repository,
-    VERSION,
+    Repository, VERSION,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};

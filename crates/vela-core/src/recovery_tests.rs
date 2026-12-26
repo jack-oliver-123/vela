@@ -57,8 +57,10 @@ fn reopen_keeps_settled_needs_you_but_recovers_pending_approval() {
     assert_eq!(failed.state, "NEEDS_YOU", "验收失败停点重启后必须保留");
     let events = reopened.events("verify-failed", 0).unwrap();
     assert!(
-        !events.iter().any(|event| event.kind == "message.delta"
-            || event.data["nextState"] == "READY_FOR_REVIEW"),
+        !events
+            .iter()
+            .any(|event| event.kind == "message.delta"
+                || event.data["nextState"] == "READY_FOR_REVIEW"),
         "已结算 NEEDS_YOU 不得发中断消息或翻状态：{events:?}"
     );
     assert!(
