@@ -788,24 +788,20 @@ fn budget_without_prices_fails_closed() -> Result<()> {
     // Budget with valid prices and no usage passes.
     check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
     // A zero-token turn costs nothing even when its price was unknown.
-    db.execute(
-        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
-         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
-        rusqlite::params![
-            task,
-            json!({"input":0,"output":0,"estimatedCostUsd":null}).to_string()
-        ],
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"input":0,"output":0,"estimatedCostUsd":null}),
     )?;
     check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
     // Past usage with unknown cost was recorded as 0, so the budget total
     // cannot be trusted for this task even after prices are configured.
-    db.execute(
-        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
-         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
-        rusqlite::params![
-            task,
-            json!({"input":100,"output":10,"estimatedCostUsd":null}).to_string()
-        ],
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"input":100,"output":10,"estimatedCostUsd":null}),
     )?;
     let err = check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
     assert!(err.to_string().contains("费用未知"), "{err}");

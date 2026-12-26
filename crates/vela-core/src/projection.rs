@@ -7,9 +7,9 @@
 //! `null`（工具描述已声明）。调用方只负责协议 adapter、审批与参数校验
 //! 的入口选择，不再自拼投影字段。
 
-use crate::{Event, Task};
+use crate::{event_log, Event, Task};
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -168,20 +168,7 @@ pub(crate) fn include_paths_arg(args: &Value) -> Result<bool> {
 /// 一页事件。`limit` 为负数表示不限（桌面内部全量读取），对外入口
 /// 一律先经 `parse_limit` 收口。
 pub(crate) fn events(db: &Connection, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
-    let mut stmt = db.prepare(
-        "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
-    )?;
-    let mut rows = stmt.query(params![task, cursor, limit])?;
-    let mut result = vec![];
-    while let Some(row) = rows.next()? {
-        result.push(Event {
-            seq: row.get(0)?,
-            task: task.to_string(),
-            kind: row.get(1)?,
-            data: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
-        });
-    }
-    Ok(result)
+    event_log::read_page(db, task, cursor, limit)
 }
 
 /// MCP `events_query` / 内核 `vela_events` 共用的分页形态：空页时
@@ -263,8 +250,10 @@ mod tests {
                  state TEXT NOT NULL, worktree_path TEXT, branch_name TEXT, base_ref TEXT NOT NULL,
                  slot INTEGER, ports_json TEXT NOT NULL, owns_worktree INTEGER NOT NULL,
                  engine_id TEXT NOT NULL, updated_at INTEGER NOT NULL);
-             CREATE TABLE events(seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL,
-                 kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 task_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL);
              INSERT INTO repositories VALUES('repo-1','示例仓库');
              INSERT INTO tasks VALUES('task-a','repo-1','甲','WORKING','/wt/a','vela/a','main',1,'{}',1,'kernel',200);
              INSERT INTO tasks VALUES('task-b','repo-1','乙','READY','/wt/b',NULL,'main',NULL,'{}',0,'acp',200);
@@ -334,10 +323,7 @@ mod tests {
     fn events_page_cursor_and_limit_modes() -> Result<()> {
         let db = fixture();
         for seq in 1..=3 {
-            db.execute(
-                "INSERT INTO events VALUES(?1,'task-a','message.delta',?2)",
-                params![seq, json!({"chunk": seq}).to_string()],
-            )?;
+            event_log::append(&db, "task-a", "message.delta", json!({"chunk": seq}))?;
         }
         let page = events_value(&db, "task-a", 0, 2)?;
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
@@ -371,18 +357,12 @@ mod tests {
     fn approvals_exclude_decided() -> Result<()> {
         let db = fixture();
         let request = json!({"reqId":"r1","target":"edit:a","ruleName":"r","reason":"why"});
-        db.execute(
-            "INSERT INTO events(task_id,kind,payload_json) VALUES('task-a','permission.request',?1)",
-            [request.to_string()],
-        )?;
+        event_log::append(&db, "task-a", "permission.request", request)?;
         let pending = approvals(&db, None)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["reqId"], "r1");
         assert!(pending[0].get("detail").is_none());
-        db.execute(
-            "INSERT INTO events(task_id,kind,payload_json) VALUES('task-a','permission.decision',?1)",
-            [json!({"reqId":"r1"}).to_string()],
-        )?;
+        event_log::append(&db, "task-a", "permission.decision", json!({"reqId":"r1"}))?;
         assert!(approvals(&db, Some("task-a"))?.is_empty());
         Ok(())
     }

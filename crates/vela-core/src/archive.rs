@@ -1,6 +1,5 @@
-use super::{git, port_open, transition, workspace, Core, Task};
+use super::{event_log, git, port_open, transition, workspace, Core, Task};
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path, time::Duration};
 
@@ -267,11 +266,7 @@ impl Core {
     }
 
     pub(super) fn recover_archives(&self) -> Result<()> {
-        let pending = self.db()?.prepare(
-            "SELECT id FROM tasks WHERE owns_worktree=1 AND worktree_path IS NOT NULL AND
-             (SELECT kind FROM events WHERE task_id=tasks.id AND kind IN
-              ('worktree.archive_started','worktree.archive_aborted') ORDER BY seq DESC LIMIT 1)='worktree.archive_started'"
-        )?.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let pending = event_log::archive_recovery_candidates(&*self.db()?)?;
         for key in pending {
             let task = self.task(&key)?;
             if let Err(error) = self.reconcile_archive(&task) {
@@ -363,47 +358,31 @@ impl Core {
     }
 
     fn has_archive_started(&self, key: &str) -> Result<bool> {
-        Ok(self.db()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?
-             AND kind='worktree.archive_started')",
-            [key],
-            |row| row.get(0),
-        )?)
+        event_log::exists(&*self.db()?, key, "worktree.archive_started")
     }
 
     /// 最近一条归档事件是否为「目录已消失但对账不符」的警告。
     fn archive_force_warned(&self, key: &str) -> Result<bool> {
-        let latest: Option<(String, Value)> = self
-            .db()?
-            .query_row(
-                "SELECT kind,payload_json FROM events WHERE task_id=? AND kind IN
-                 ('worktree.archive_started','worktree.archive_aborted')
-                 ORDER BY seq DESC LIMIT 1",
-                [key],
-                |row| Ok((row.get(0)?, super::json_column(row, 1)?)),
-            )
-            .optional()?;
+        let latest = event_log::latest(
+            &*self.db()?,
+            key,
+            &["worktree.archive_started", "worktree.archive_aborted"],
+        )?;
         Ok(matches!(
             latest,
-            Some((kind, payload))
-                if kind == "worktree.archive_aborted"
-                    && payload["worktreeMissing"] == json!(true)
+            Some(event)
+                if event.kind == "worktree.archive_aborted"
+                    && event.data["worktreeMissing"] == json!(true)
         ))
     }
 
     fn reconcile_archive(&self, task: &Task) -> Result<()> {
         // 证据只认最近一次 archive_started；archive_aborted 是失败/警告
         // 记录，不作证据，否则落了 aborted 后手动重试永远对不上账。
-        let evidence: Value = self
-            .db()?
-            .query_row(
-                "SELECT payload_json FROM events WHERE task_id=?
-                 AND kind='worktree.archive_started' ORDER BY seq DESC LIMIT 1",
-                [&task.id],
-                |row| super::json_column(row, 0),
-            )
-            .optional()?
-            .context("目录已丢失，缺少归档记录")?;
+        let evidence: Value =
+            event_log::latest(&*self.db()?, &task.id, &["worktree.archive_started"])?
+                .map(|event| event.data)
+                .context("目录已丢失，缺少归档记录")?;
         let root = self.repo(&task.repo)?.root;
         ensure!(
             task.path == self.home.join("wt").join(&task.id)

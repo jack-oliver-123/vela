@@ -1,4 +1,4 @@
-use super::{append, id, Core, FollowUpDelivery, Work};
+use super::{append, event_log, id, Core, FollowUpDelivery, Work};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::json;
@@ -99,18 +99,14 @@ impl FollowUps {
 }
 
 pub(super) fn recover(db: &Connection, task: &str) -> Result<()> {
-    let pending = db.prepare(
-        "SELECT json_extract(payload_json,'$.queueId') AS queue_id,
-                COALESCE(MAX(json_extract(payload_json,'$.text')), ''), MAX(kind='prompt.dispatching')
-         FROM events WHERE task_id=?1 AND kind IN
-            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown')
-            AND json_extract(payload_json,'$.queueId') IS NOT NULL
-         GROUP BY queue_id HAVING MAX(kind='prompt.queued')=1
-            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown'))=0
-         ORDER BY MIN(seq)"
-    )?.query_map([task], |row| Ok(Prompt {
-        id: row.get(0)?, text: row.get(1)?, dispatching: row.get(2)?,
-    }))?.collect::<rusqlite::Result<VecDeque<_>>>()?;
+    let pending = event_log::pending_queue(db, task)?
+        .into_iter()
+        .map(|prompt| Prompt {
+            id: prompt.id,
+            text: prompt.text,
+            dispatching: prompt.dispatching,
+        })
+        .collect();
     FollowUps(pending).settle(db, task, "进程中断")
 }
 
@@ -168,7 +164,7 @@ mod recovery_tests {
                 };
                 append(&tx, task, kind, data)?;
             }
-            let cursor: i64 = tx.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
+            let cursor = event_log::max_seq(&tx)?;
             tx.commit()?;
             cursor
         };

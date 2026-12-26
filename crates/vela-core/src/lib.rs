@@ -7,6 +7,7 @@ mod archive;
 pub mod bridge;
 mod delivery;
 pub use delivery::{IntegrationPreflight, PreflightWorkingTree, PreflightWorkingTreeReason};
+mod event_log;
 mod evidence;
 mod jobs;
 pub mod kernel;
@@ -277,10 +278,9 @@ pub struct Core {
     verification_batch_executing: AtomicBool,
 }
 
-fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
-    db.execute("INSERT INTO events(task_id,session_id,kind,payload_json,created_at) VALUES(?1,'session-'||?1,?2,?3,?4)",params![task,kind,data.to_string(),now()])?;
-    Ok(())
-}
+/// 事件追加的唯一入口在 event_log module（issue #238），此处转发
+/// 保持既有调用点不变。
+pub(crate) use event_log::append;
 
 fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<()> {
     let prev: String = db.query_row("SELECT state FROM tasks WHERE id=?", [task], |row| {
@@ -371,12 +371,7 @@ impl Core {
             // 消息、不翻状态。等待批准的 NEEDS_YOU 有待审审批，等待方
             // 已随进程退出，仍按中断恢复（issue #105）。
             let settled_needs_you = state == "NEEDS_YOU" && pending.is_empty();
-            let steering = tx.prepare(
-                "SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
-                 WHERE task_id=?1 AND kind='prompt.steer_requested'
-                 EXCEPT SELECT json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.steerId') FROM events
-                 WHERE task_id=?1 AND kind IN ('prompt.steered','prompt.steer_rejected')"
-            )?.query_map([&task], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let steering = event_log::unresolved_steers(&tx, &task)?;
             for (turn, request) in steering {
                 append(
                     &tx,
@@ -400,15 +395,7 @@ impl Core {
                     json!({"note":"进程中断"}),
                 )?;
             }
-            let last_turn: Option<String> = tx
-                .query_row(
-                    "SELECT json_extract(payload_json,'$.turnId') FROM events
-                     WHERE task_id=?1 AND json_extract(payload_json,'$.turnId') IS NOT NULL
-                     ORDER BY seq DESC LIMIT 1",
-                    [&task],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let last_turn = event_log::last_turn_id(&tx, &task)?;
             if engine == kernel::ENGINE_ID {
                 append(
                     &tx,
@@ -463,15 +450,15 @@ impl Core {
     }
 
     fn prior_transcript(&self, task: &str, turn: &str) -> Result<Vec<(String, String)>> {
+        // 与内核 Turn::history 共用 event_log 对话投影；此处保留
+        // 包含无 turnId 行、且无 seq 下界的既有口径。
         let db = self.db()?;
-        let mut stmt = db.prepare(
-            "SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk')
-             FROM events WHERE task_id=? AND kind='message.delta'
-             AND json_extract(payload_json,'$.turnId') IS NOT ?2
-             AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq",
-        )?;
-        let rows = stmt.query_map([task, turn], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(
+            event_log::conversation(&db, task, turn, i64::MIN, event_log::UntaggedTurns::Include)?
+                .into_iter()
+                .map(|entry| (entry.role, entry.chunk))
+                .collect(),
+        )
     }
 
     pub(crate) fn record_usage(
@@ -529,32 +516,23 @@ impl Core {
 
     pub fn kernel_usage_series(&self, task_id: &str) -> Result<Vec<Value>> {
         let db = self.db()?;
-        let mut stmt = db.prepare(
-            "SELECT json_extract(payload_json,'$.turnId'),
-                    json_extract(payload_json,'$.input'),
-                    json_extract(payload_json,'$.cached'),
-                    json_extract(payload_json,'$.output')
-             FROM events WHERE task_id=?1 AND kind='kernel.usage' ORDER BY seq",
-        )?;
-        let rows = stmt.query_map([task_id], |row| {
-            let turn: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-            let input = row.get::<_, Option<i64>>(1)?.unwrap_or_default().max(0) as u64;
-            let cached = row.get::<_, Option<i64>>(2)?.unwrap_or_default().max(0) as u64;
-            let output = row.get::<_, Option<i64>>(3)?.unwrap_or_default().max(0) as u64;
-            let cache_hit_ratio = if input == 0 {
-                0.0
-            } else {
-                cached as f64 / input as f64
-            };
-            Ok(json!({
-                "turnId": turn,
-                "input": input,
-                "cached": cached,
-                "output": output,
-                "cacheHitRatio": cache_hit_ratio
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(event_log::usage_series(&db, task_id)?
+            .into_iter()
+            .map(|sample| {
+                let cache_hit_ratio = if sample.input == 0 {
+                    0.0
+                } else {
+                    sample.cached as f64 / sample.input as f64
+                };
+                json!({
+                    "turnId": sample.turn,
+                    "input": sample.input,
+                    "cached": sample.cached,
+                    "output": sample.output,
+                    "cacheHitRatio": cache_hit_ratio
+                })
+            })
+            .collect())
     }
 
     fn workspace_lock(&self) -> Result<MutexGuard<'_, ()>> {

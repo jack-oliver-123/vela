@@ -9,9 +9,9 @@
 //! `Active.pending` 仍是运行时待决项的存放处，但其类型与全部读写
 //! 语义都收敛在本 module；重启恢复与正常裁决共用 `record_decision`。
 
-use super::{append, id, json_column, kernel, now, transition, Active, Core, PromptDispatchResult};
+use super::{append, event_log, id, kernel, now, transition, Active, Core, PromptDispatchResult};
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -111,28 +111,11 @@ pub(crate) fn approval_summary(task: &str, data: &Value) -> Value {
     summary
 }
 
-// Request IDs may be reused after a decision. Match within a task and only
-// subtract decisions newer than the latest request for that ID.
 pub(crate) fn pending_requests(
     db: &Connection,
     task: Option<&str>,
 ) -> Result<Vec<(String, Value)>> {
-    let mut stmt = db.prepare(
-        "WITH requests AS (
-            SELECT task_id, json_extract(payload_json,'$.reqId') AS req, MAX(seq) AS seq
-            FROM events WHERE kind='permission.request' AND (?1 IS NULL OR task_id=?1)
-            GROUP BY task_id, req
-         ), pending AS (
-            SELECT seq FROM requests
-            EXCEPT
-            SELECT r.seq FROM requests r JOIN events d ON d.task_id=r.task_id
-            WHERE d.kind='permission.decision' AND d.seq>r.seq
-              AND json_extract(d.payload_json,'$.reqId')=r.req
-         )
-         SELECT task_id,payload_json FROM events WHERE seq IN pending ORDER BY seq",
-    )?;
-    let rows = stmt.query_map([task], |row| Ok((row.get(0)?, json_column(row, 1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    event_log::pending_permission_requests(db, task)
 }
 
 /// 待审项对外列表（MCP approvals_list 与内核工具共用同一口径）。
@@ -362,15 +345,7 @@ pub(crate) fn latest_decision_rule_reason(
     task: &str,
     request: &str,
 ) -> Result<Option<(String, String)>> {
-    Ok(db
-        .query_row(
-            "SELECT json_extract(payload_json,'$.rule'), json_extract(payload_json,'$.reason')
-             FROM events WHERE task_id=?1 AND kind='permission.decision'
-             AND json_extract(payload_json,'$.reqId')=?2 ORDER BY seq DESC LIMIT 1",
-            [task, request],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
+    event_log::latest_permission_decision(db, task, request)
 }
 
 impl Core {
