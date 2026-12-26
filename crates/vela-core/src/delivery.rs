@@ -1,12 +1,12 @@
-use crate::{git, jobs, kernel, workspace, Core, Task};
+use crate::{
+    git, jobs, kernel,
+    turn_lifecycle::{cancel_channel, CancelSignal},
+    workspace, Core, Task,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    fs,
-    sync::{mpsc, Arc},
-    time::Duration,
-};
+use std::{fs, sync::Arc, time::Duration};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,10 +151,9 @@ impl Core {
         );
         let _guard = self.workspace_lock()?;
         let task = self.commit_task(key)?;
-        let (cancel, cancelled) = mpsc::channel();
-        let (done, stopped) = mpsc::channel();
+        let (work, cancelled, done) = cancel_channel();
         let turn = crate::id();
-        self.start_locked(key, Box::new(jobs::Cancel(cancel, stopped)), turn.clone())?;
+        self.begin_turn(key, Box::new(work), turn.clone())?;
         let core = self.clone();
         let action = action.to_owned();
         std::thread::spawn(move || {
@@ -164,10 +163,10 @@ impl Core {
                 Ok(text) => text.clone(),
                 Err(error) => format!("操作失败，保留本地分支，可重试：{error:#}"),
             };
+            // 结算收尾走回合状态机（issue #239）：仅当前回合写结果
+            // 事件与状态，已被取消/取代时不做任何事。
             let finish = || -> Result<()> {
-                let mut active = core.active()?;
-                if active.get(&task.id).is_some_and(|entry| entry.turn == turn) {
-                    active.remove(&task.id);
+                core.settle_turn(&task.id, &turn, |core| {
                     core.event(
                         &task.id,
                         "review.result",
@@ -181,8 +180,8 @@ impl Core {
                             "NEEDS_YOU"
                         },
                         "审查操作结束",
-                    )?;
-                }
+                    )
+                })?;
                 Ok(())
             };
             if let Err(error) = finish() {
@@ -197,7 +196,7 @@ impl Core {
         task: &Task,
         action: &str,
         turn: &str,
-        cancel: &mpsc::Receiver<()>,
+        cancel: &CancelSignal,
     ) -> Result<String> {
         let key = &task.id;
         let approve = |target: &str| -> Result<()> {
@@ -209,7 +208,7 @@ impl Core {
                 matches!(decision.as_str(), "allow_once" | "allow_session"),
                 "操作未获批准"
             );
-            ensure!(cancel.try_recv().is_err(), "操作已取消");
+            ensure!(!cancel.is_cancelled(), "操作已取消");
             Ok(())
         };
         if action == "review" {
@@ -270,7 +269,7 @@ impl Core {
             "git.pushed",
             json!({"branch":task.branch,"commit":head,"host":host,"repository":repo}),
         )?;
-        ensure!(cancel.try_recv().is_err(), "分支已推送，取消创建 PR/MR");
+        ensure!(!cancel.is_cancelled(), "分支已推送，取消创建 PR/MR");
         let reference = if host == "github.com" {
             format!("https://{host}/{repo}/pull/")
         } else {
@@ -318,7 +317,7 @@ impl Core {
         task: &Task,
         head: &str,
         target: &str,
-        cancel: &mpsc::Receiver<()>,
+        cancel: &CancelSignal,
     ) -> Result<String> {
         let config = self.trusted_config(&task.repo)?;
         let steps = integration_steps(&config)?;
@@ -333,7 +332,7 @@ impl Core {
         let result = (|| -> Result<String> {
             git(&path, &["rebase", target]).context("Git rebase 冲突或执行失败")?;
             for step in steps {
-                ensure!(cancel.try_recv().is_err(), "集成检查已停止");
+                ensure!(!cancel.is_cancelled(), "集成检查已停止");
                 let cwd = match step.cwd.as_deref() {
                     None | Some(".") => path.clone(),
                     Some(cwd) => workspace::safe_path(&path, cwd)?,

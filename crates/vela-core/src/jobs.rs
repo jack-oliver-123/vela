@@ -1,4 +1,10 @@
-use crate::{workspace, Core, Task};
+/// 取消通道工作端（回合状态机，issue #239）；旧名保留供既有测试构造。
+#[cfg(test)]
+pub(crate) use crate::turn_lifecycle::CancelWork as Cancel;
+use crate::{
+    turn_lifecycle::{cancel_channel, CancelSignal},
+    workspace, Core, Task,
+};
 use anyhow::{ensure, Context, Result};
 use globset::Glob;
 use serde_json::json;
@@ -208,7 +214,7 @@ fn wait_bounded(
 pub(crate) fn run(
     command: &mut Command,
     timeout: Duration,
-    cancelled: &mpsc::Receiver<()>,
+    cancelled: &CancelSignal,
     directory: &Path,
 ) -> Result<(&'static str, String, Option<i32>)> {
     run_bounded(
@@ -224,7 +230,7 @@ pub(crate) fn run(
 fn run_bounded(
     command: &mut Command,
     timeout: Duration,
-    cancelled: &mpsc::Receiver<()>,
+    cancelled: &CancelSignal,
     directory: &Path,
     drain_grace: Duration,
     terminate_wait: Duration,
@@ -253,7 +259,7 @@ fn run_bounded(
                 exit.code(),
             );
         }
-        let stopped = cancelled.try_recv().is_ok();
+        let stopped = cancelled.is_cancelled();
         if stopped || started.elapsed() >= timeout {
             workspace::terminate(&mut child)?;
             // Termination itself must be bounded too: a process ignoring
@@ -389,16 +395,15 @@ pub(crate) fn verify_attempt(
         steps.insert(0, pre);
     }
     steps.extend(post);
-    let (cancel, cancelled) = mpsc::channel();
-    let (_done, stopped) = mpsc::channel();
-    core.start_locked(&key, Box::new(Cancel(cancel, stopped)), run_id.clone())?;
+    let (work, cancelled, _ack) = cancel_channel();
+    core.begin_turn(&key, Box::new(work), run_id.clone())?;
     let result = (|| -> Result<bool> {
         core.state(&key, "VERIFYING", "开始验收")?;
         drop(guard);
         let mut passed = true;
         let mut checked = false;
         for (index, step) in steps.iter().enumerate() {
-            if cancelled.try_recv().is_ok() {
+            if cancelled.is_cancelled() {
                 return Ok(false);
             }
             if !passed && index < end {
@@ -450,12 +455,7 @@ pub(crate) fn verify_attempt(
                 }
                 let latest = load_config()?;
                 ensure!(latest.hooks == config.hooks, "钩子已变更，停止本轮验收");
-                ensure!(
-                    core.active()?
-                        .get(&key)
-                        .is_some_and(|entry| entry.turn == run_id),
-                    "验收已停止"
-                );
+                ensure!(core.is_turn_current(&key, &run_id)?, "验收已停止");
                 fs::create_dir_all(&artifacts)?;
                 let mut command = step_command(&task, &config, step, &artifacts)?;
                 command.env(
@@ -505,15 +505,16 @@ pub(crate) fn verify_attempt(
         }
         Ok(passed)
     })();
-    let mut active = core.active()?;
-    if active.get(&key).is_some_and(|entry| entry.turn == run_id) {
-        active.remove(&key);
+    // 结算收尾走回合状态机（issue #239）：仅当前回合可结算，
+    // 已被取消/取代时不写状态，验收结果按未通过上报。
+    let settled = core.settle_turn(&key, &run_id, |core| {
         if matches!(result, Ok(true)) {
-            core.state(&key, "READY_FOR_REVIEW", "验收通过")?;
+            core.state(&key, "READY_FOR_REVIEW", "验收通过")
         } else {
-            core.state(&key, "NEEDS_YOU", "验收失败")?;
+            core.state(&key, "NEEDS_YOU", "验收失败")
         }
-    } else {
+    })?;
+    if !settled {
         return result.map(|_| false);
     }
     result
@@ -542,16 +543,6 @@ fn step_command(
         .env("VELA_ARTIFACTS_DIR", artifacts)
         .arg(script);
     Ok(command)
-}
-
-pub struct Cancel(pub mpsc::Sender<()>, pub mpsc::Receiver<()>);
-impl Work for Cancel {
-    fn cancel(&mut self) {
-        if self.0.send(()).is_ok() {
-            let _ = self.1.recv();
-        }
-    }
-    fn join(self) {}
 }
 
 #[cfg(test)]
@@ -583,7 +574,7 @@ mod tests {
         #[cfg(not(windows))]
         let script = "echo hello; sleep 5 &";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, log, code) = run_bounded(
             &mut shell(script),
@@ -608,7 +599,7 @@ mod tests {
     #[test]
     fn normal_run_collects_output_without_truncation_note() {
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let (status, log, code) = run_bounded(
             &mut shell("echo hello"),
             Duration::from_secs(30),
@@ -704,7 +695,7 @@ mod tests {
         let script =
             "echo hello; sh -c 'i=0; while [ $i -lt 2000000 ]; do echo floodfloodflood; i=$((i+1)); done' &";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, log, code) = run_bounded(
             &mut shell(script),
@@ -736,7 +727,7 @@ mod tests {
         #[cfg(not(windows))]
         let script = "sleep 30";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, _log, _code) = run_bounded(
             &mut shell(script),

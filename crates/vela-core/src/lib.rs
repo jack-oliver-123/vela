@@ -32,6 +32,8 @@ pub mod task_graph;
 mod terminal;
 #[cfg(any(windows, test))]
 mod terminal_frame;
+mod turn_lifecycle;
+pub(crate) use turn_lifecycle::Active;
 pub mod verification_batch;
 #[cfg(target_os = "linux")]
 use linux as terminal;
@@ -222,39 +224,6 @@ pub enum PromptDispatchResult {
     },
 }
 
-#[derive(Default)]
-struct Active {
-    skills: BTreeMap<String, String>,
-    kernel_tool: Option<(String, std::time::Instant)>,
-    skill_disclosed: BTreeSet<String>,
-    skill_monitor: bool,
-    pending_skill: Option<String>,
-    memory_warned: [bool; 2],
-    idle_state: Option<String>,
-    retry: Option<String>,
-    turn: String,
-    mcp: Option<Arc<Mutex<std::process::Child>>>,
-    steering: HashMap<String, String>,
-    work: Option<Box<dyn Work>>,
-    pending: Option<approvals::Pending>,
-    queued: queue::FollowUps,
-    coalescer: Option<kernel::ChunkCoalescer>,
-}
-
-impl Active {
-    fn reject_steers(&self, db: &Connection, task: &str, reason: &str) -> Result<()> {
-        for request in self.steering.keys() {
-            append(
-                db,
-                task,
-                "prompt.steer_rejected",
-                json!({"turnId":self.turn,"steerId":request,"reason":reason}),
-            )?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct SkillInvalidated(pub String);
 impl std::fmt::Display for SkillInvalidated {
@@ -433,7 +402,7 @@ impl Core {
         self.active()
             .ok()?
             .get(task)
-            .filter(|entry| entry.idle_state.is_none())
+            .filter(|entry| entry.is_live())
             .map(|entry| entry.turn.clone())
     }
 
@@ -1492,193 +1461,6 @@ impl Core {
         Ok((hash, entry.trusted.unwrap_or_default()))
     }
 
-    pub fn start(self: &Arc<Self>, task: &str, work: Box<dyn Work>) -> Result<()> {
-        let _guard = self.workspace_lock()?;
-        ensure!(self.task(task)?.slot.is_some(), "请先唤醒任务");
-        self.start_locked(task, work, id())
-    }
-
-    fn start_locked(
-        self: &Arc<Self>,
-        task: &str,
-        mut work: Box<dyn Work>,
-        turn: String,
-    ) -> Result<()> {
-        let mut active = self.active()?;
-        ensure!(!active.contains_key(task), "任务正在运行");
-        let batch_chunks = work.batch_chunks();
-        if let Err(error) = work.begin(self, task, &turn) {
-            work.cancel();
-            self.state(task, "READY_FOR_REVIEW", "启动失败")?;
-            return Err(error);
-        }
-        active.insert(
-            task.to_owned(),
-            Active {
-                turn,
-                work: Some(work),
-                coalescer: batch_chunks.then(kernel::ChunkCoalescer::default),
-                ..Default::default()
-            },
-        );
-        self.changed();
-        Ok(())
-    }
-
-    pub fn stop(&self, task: &str) -> Result<()> {
-        self.interrupt(task, None, "已停止")
-    }
-
-    fn interrupt(&self, task: &str, turn: Option<&str>, reason: &str) -> Result<()> {
-        self.interrupt_with_kind(task, turn, "user_stop", reason)
-    }
-
-    pub(crate) fn interrupt_with_kind(
-        &self,
-        task: &str,
-        turn: Option<&str>,
-        kind: &str,
-        reason: &str,
-    ) -> Result<()> {
-        // Stop must not be starved by a long workspace operation holding
-        // `workspace_lock` (e.g. a network push). If the lock is not free
-        // promptly, cancel the engine/MCP first — that is the actual
-        // stop — then take the lock for the bookkeeping below. Holders
-        // are themselves bounded (git/gh deadlines), so the wait ends.
-        let mut guard = self.workspace_lock_try(Duration::from_millis(500));
-        let mut pre_cancelled_turn: Option<String> = None;
-        if guard.is_none() {
-            let taken = {
-                let mut active = self.active()?;
-                match active.get_mut(task) {
-                    Some(entry) if turn.is_none_or(|expected| entry.turn == expected) => {
-                        pre_cancelled_turn = Some(entry.turn.clone());
-                        (entry.work.take(), entry.mcp.take())
-                    }
-                    _ => (None, None),
-                }
-            };
-            if let Some(child) = taken.1 {
-                if let Ok(mut child) = child.lock() {
-                    workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
-                }
-            }
-            if let Some(mut work) = taken.0 {
-                work.cancel();
-            }
-            guard = Some(self.workspace_lock()?);
-        }
-        let guard = guard.expect("workspace lock held");
-        let mut active = self.active()?;
-        if turn
-            .is_some_and(|expected| !active.get(task).is_some_and(|entry| entry.turn == expected))
-        {
-            return Ok(());
-        }
-        // The pre-cancelled turn may already have settled and been
-        // removed (or replaced by a newer turn) while we waited for the
-        // lock; that stop already took effect.
-        if let Some(cancelled) = &pre_cancelled_turn {
-            match active.get(task) {
-                Some(entry) if &entry.turn == cancelled => {}
-                _ => return Ok(()),
-            }
-        }
-        let entry = active.get_mut(task).context("任务未运行")?;
-        let entry_turn = entry.turn.clone();
-        let mut db = self.db()?;
-        let tx = db.transaction()?;
-        let engine: String =
-            tx.query_row("SELECT engine_id FROM tasks WHERE id=?1", [task], |row| {
-                row.get(0)
-            })?;
-        if let Some(chunk) = entry
-            .coalescer
-            .as_mut()
-            .and_then(kernel::ChunkCoalescer::take)
-        {
-            append(
-                &tx,
-                task,
-                "message.delta",
-                json!({"role":"agent","chunk":chunk,"turnId":entry_turn}),
-            )?;
-        }
-        entry.reject_steers(&tx, task, reason)?;
-        if let Some(pending) = &entry.pending {
-            approvals::record_decision(
-                &tx,
-                task,
-                &pending.info.request,
-                "deny",
-                "user",
-                json!({"note":reason,"rule":pending.info.rule,"reason":reason}),
-            )?;
-        }
-        // Cancellation may win after approval, or during a read with no approval.
-        let interrupted = entry
-            .kernel_tool
-            .as_ref()
-            .map(|(id, start)| (id, *start))
-            .or_else(|| {
-                let pending = entry.pending.as_ref()?;
-                Some((pending.kernel_call.as_ref()?, pending.requested_at))
-            });
-        if let Some((call, started)) = interrupted {
-            append(
-                &tx,
-                task,
-                "tool.result",
-                json!({
-                    "turnId":entry_turn, "callId":call, "status":"failed",
-                    "durationMs":started.elapsed().as_millis() as u64,
-                    "outputPreview":reason, "truncated":false, "previewTruncated":false
-                }),
-            )?;
-        }
-        entry.queued.settle(&tx, task, reason)?;
-        if engine == kernel::ENGINE_ID {
-            append(
-                &tx,
-                task,
-                "kernel.interrupt",
-                json!({"turnId":entry_turn,"kind":kind,"reason":reason}),
-            )?;
-        }
-        append(
-            &tx,
-            task,
-            "message.delta",
-            json!({"role":"system","chunk":format!("{reason}。"),"turnId":id()}),
-        )?;
-        transition(
-            &tx,
-            task,
-            entry.idle_state.as_deref().unwrap_or("READY_FOR_REVIEW"),
-            reason,
-        )?;
-        tx.commit()?;
-        drop(db);
-        let entry = active.remove(task).context("任务未运行")?;
-        drop(active);
-        drop(entry.pending);
-        self.changed();
-        // Release the workspace lock before process teardown: an MCP
-        // server ignoring SIGTERM must not keep holding it (and thereby
-        // block every other workspace operation) while we wait.
-        drop(guard);
-        if let Some(child) = entry.mcp {
-            if let Ok(mut child) = child.lock() {
-                workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
-            }
-        }
-        if let Some(mut work) = entry.work {
-            work.cancel();
-        }
-        self.terminal_close(task, reason)?;
-        Ok(())
-    }
-
     pub fn prompt(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         self.prompt_locked(task, text).map(drop)
@@ -1696,7 +1478,7 @@ impl Core {
         personal::check_budget(&*self.db()?, task)?;
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
-        ensure!(!self.active()?.contains_key(task), "任务正在运行");
+        ensure!(!self.has_active_turn(task)?, "任务正在运行");
         Ok(current)
     }
 
@@ -1711,7 +1493,7 @@ impl Core {
             "message.delta",
             json!({"role":"user","chunk":text,"turnId":turn}),
         )?;
-        self.start_locked(task, work, turn.clone())?;
+        self.begin_turn(task, work, turn.clone())?;
         Ok(turn)
     }
 
@@ -1875,71 +1657,6 @@ impl Core {
             return Ok(());
         };
         entry.queued.confirm(self, task, turn)
-    }
-
-    fn complete(self: &Arc<Self>, task: &str, turn: &str) -> Result<Option<String>> {
-        let _guard = self.workspace_lock()?;
-        let mut active = self.active()?;
-        let entry = active.get_mut(task).context("任务已停止")?;
-        ensure!(entry.turn == turn, "完成事件轮次已失效");
-        ensure!(entry.pending.is_none(), "审批未结算");
-        ensure!(entry.mcp.is_none(), "MCP 尚未结束");
-        self.validate_activated(task, &entry.skills, true)?;
-        if let Some(chunk) = entry
-            .coalescer
-            .as_mut()
-            .and_then(kernel::ChunkCoalescer::take)
-        {
-            let db = self.db()?;
-            append(
-                &db,
-                task,
-                "message.delta",
-                json!({"role":"agent","chunk":chunk,"turnId":turn}),
-            )?;
-        }
-        if !entry.steering.is_empty() {
-            let db = self.db()?;
-            entry.reject_steers(&db, task, "当前轮已结束，未收到引擎确认")?;
-            entry.steering.clear();
-        }
-        if let Some(next) = entry
-            .queued
-            .dispatch(self, task, entry.work.as_deref_mut())?
-        {
-            entry.skills.clear();
-            entry.skill_disclosed.clear();
-            entry.skill_monitor = false;
-            entry.pending_skill = None;
-            entry.memory_warned = [false; 2];
-            entry.turn = next;
-            return Ok(Some(entry.turn.clone()));
-        }
-        self.state(task, "READY_FOR_REVIEW", "回复完成")?;
-        let retry = entry.retry.take();
-        let work = active.remove(task).and_then(|entry| entry.work);
-        drop(active);
-        if let Some(mut work) = work {
-            work.cancel();
-        }
-        if let Some(tier) = retry {
-            let core = self.clone();
-            let key = task.to_owned();
-            std::thread::spawn(move || {
-                if let Err(error) = verify(core.clone(), key.clone(), tier) {
-                    if let Err(record) =
-                        core.event(&key, "verify.error", json!({"reason":error.to_string()}))
-                    {
-                        eprintln!("无法记录复验失败：{record}");
-                    }
-                }
-            });
-        }
-        Ok(None)
-    }
-
-    pub fn cancel(&self, task: &str) -> Result<()> {
-        self.interrupt_with_kind(task, None, "user_cancel", "已取消")
     }
 
     pub fn diff(&self, task: &str) -> Result<String> {
@@ -4459,7 +4176,7 @@ verify:
         // check compares against it, and repo.path() may differ in form on
         // Windows (git toplevel vs tempdir), so mirror production here.
         let cwd = core.task(&task).unwrap().path;
-        core.start_locked(
+        core.begin_turn(
             &task,
             Box::new(kernel::KernelWork::fixture("写入", &cwd).unwrap()),
             "first".into(),
