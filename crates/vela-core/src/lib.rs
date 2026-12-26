@@ -5322,7 +5322,11 @@ verify:
             false
         ));
         // `?` 单字符，`\\*` 是字面星号
-        assert!(approvals::policy_pattern_matches("edit:notes?", "edit:notes1", false));
+        assert!(approvals::policy_pattern_matches(
+            "edit:notes?",
+            "edit:notes1",
+            false
+        ));
         assert!(!approvals::policy_pattern_matches(
             "edit:notes?",
             "edit:notes12",
