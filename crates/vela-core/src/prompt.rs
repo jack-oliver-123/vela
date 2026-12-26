@@ -1,0 +1,206 @@
+//! prompt 派发：prompt/steer/queue、agent 更新落库与送达确认（issue #240 从 lib.rs 拆出）。
+
+use super::{acp, agent, id, kernel, personal, Core, Task, Work};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{path::Path, sync::Arc};
+
+impl Core {
+    pub fn prompt(self: &Arc<Self>, task: &str, text: &str) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        self.prompt_locked(task, text).map(drop)
+    }
+
+    pub(crate) fn check_managed_task_directory(&self, task: &Task) -> Result<()> {
+        if task.managed {
+            self.check_worktree(task)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prompt_task(&self, task: &str, text: &str) -> Result<Task> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        personal::check_budget(&*self.db()?, task)?;
+        let current = self.task(task)?;
+        ensure!(current.slot.is_some(), "请先唤醒任务");
+        ensure!(!self.has_active_turn(task)?, "任务正在运行");
+        Ok(current)
+    }
+
+    pub(crate) fn prompt_locked(self: &Arc<Self>, task: &str, text: &str) -> Result<String> {
+        let current = self.prompt_task(task, text)?;
+        self.check_managed_task_directory(&current)?;
+        let work = self.work_for(&current.engine, text, &current.path)?;
+        let turn = id();
+        self.state(task, "WORKING", "发送消息")?;
+        self.event(
+            task,
+            "message.delta",
+            json!({"role":"user","chunk":text,"turnId":turn}),
+        )?;
+        self.begin_turn(task, work, turn.clone())?;
+        Ok(turn)
+    }
+
+    pub(crate) fn work_for(&self, engine_id: &str, text: &str, cwd: &Path) -> Result<Box<dyn Work>> {
+        if engine_id == "mock-acp" {
+            return Ok(Box::new(agent::Mock::spawn(text.to_owned(), cwd)?));
+        }
+        if engine_id == kernel::ENGINE_ID {
+            return Ok(Box::new(kernel::KernelWork::new(
+                text.to_owned(),
+                cwd.to_owned(),
+            )?));
+        }
+        let engine = self.engine(engine_id)?;
+        ensure!(
+            engine.status == "verified",
+            "引擎未通过准入探针：{}",
+            engine.reason
+        );
+        let command = engine.command.context("引擎缺少命令")?;
+        ensure!(
+            Self::profile_digest(engine_id, &command, &engine.args, &engine.env)? == engine.digest,
+            "引擎文件已变化，请重新探针"
+        );
+        let mut work = acp::AcpWork::new(
+            command,
+            engine.args,
+            engine.version.context("缺少已核验的适配器版本")?,
+            text.to_owned(),
+            cwd.to_owned(),
+        );
+        work.set_env(engine.env);
+        if engine_id == "claude-acp" {
+            work.set_profile(acp::claude_profile());
+        }
+        Ok(Box::new(work))
+    }
+
+    pub fn steer(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务未运行")?;
+        let work = entry.work.as_mut().context("任务未运行")?;
+        let request = id();
+        self.event(
+            task,
+            "prompt.steer_requested",
+            json!({"turnId":entry.turn,"steerId":request,"text":text.trim()}),
+        )?;
+        if let Err(error) = work.steer(&request, text.trim()) {
+            self.event(
+                task,
+                "prompt.steer_rejected",
+                json!({"turnId":entry.turn,"steerId":request,"reason":error.to_string()}),
+            )?;
+            return Err(error);
+        }
+        entry.steering.insert(request, text.trim().into());
+        Ok(())
+    }
+
+    pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务已停止")?;
+        ensure!(entry.turn == turn, "回复轮次已失效");
+        match message["type"].as_str() {
+            Some("chunk") => {
+                let text = message["text"].as_str().context("缺少消息内容")?;
+                if let Some(coalescer) = entry.coalescer.as_mut() {
+                    if let Some(chunk) = coalescer.push(text) {
+                        self.event(
+                            task,
+                            "message.delta",
+                            json!({"role":"agent","chunk":chunk,"turnId":turn}),
+                        )?;
+                    }
+                } else {
+                    self.event(
+                        task,
+                        "message.delta",
+                        json!({"role":"agent","chunk":text,"turnId":turn}),
+                    )?;
+                }
+            }
+            Some("steered") => {
+                if let Some(chunk) = entry
+                    .coalescer
+                    .as_mut()
+                    .and_then(kernel::ChunkCoalescer::take)
+                {
+                    self.event(
+                        task,
+                        "message.delta",
+                        json!({"role":"agent","chunk":chunk,"turnId":turn}),
+                    )?;
+                }
+                let request = message["steerId"].as_str().context("缺少插话编号")?;
+                if let Some(text) = entry.steering.get(request) {
+                    self.event(
+                        task,
+                        "prompt.steered",
+                        json!({"turnId":turn,"steerId":request,"text":text}),
+                    )?;
+                    entry.steering.remove(request);
+                }
+            }
+            _ => bail!("未知引擎事件"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_agent_chunks(&self, task: &str, turn: &str) -> Result<()> {
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.coalescer.is_some())
+        else {
+            return Ok(());
+        };
+        let Some(chunk) = entry
+            .coalescer
+            .as_mut()
+            .and_then(kernel::ChunkCoalescer::take)
+        else {
+            return Ok(());
+        };
+        self.event(
+            task,
+            "message.delta",
+            json!({"role":"agent","chunk":chunk,"turnId":turn}),
+        )
+    }
+
+    pub fn queue(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息不能为空");
+        let mut active = self.active()?;
+        let entry = active.get_mut(task).context("任务未运行")?;
+        ensure!(
+            entry
+                .work
+                .as_ref()
+                .is_some_and(|work| work.accepts_follow_up()),
+            "当前执行不支持排队"
+        );
+        entry.queued.push(self, task, text.trim())
+    }
+
+    /// Confirm that a dispatching queued prompt was actually transmitted to
+    /// the engine, so it may be recorded as a sent user message. Workers
+    /// whose `follow_up` only hands the prompt to a local channel call this
+    /// at the real transmission point (ACP: after `session/prompt` is
+    /// written; kernel: once the turn request is assembled for the model).
+    /// A stale turn, a stopped task, or an already settled prompt is a
+    /// no-op, so a late confirmation never resurrects a settled prompt.
+    pub(crate) fn confirm_prompt_delivery(&self, task: &str, turn: &str) -> Result<()> {
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+        else {
+            return Ok(());
+        };
+        entry.queued.confirm(self, task, turn)
+    }
+}
