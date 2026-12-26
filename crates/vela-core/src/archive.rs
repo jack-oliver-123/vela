@@ -138,11 +138,7 @@ fn gitlink_differs(full: &Path, oid: &str) -> Result<bool> {
     if git(full, &["rev-parse", "HEAD"])? != oid {
         return Ok(true);
     }
-    Ok(!git(
-        full,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )?
-    .is_empty())
+    Ok(!git(full, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
 
 fn summarize_paths(paths: &[String]) -> String {

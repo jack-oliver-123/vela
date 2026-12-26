@@ -3895,12 +3895,18 @@ mod tests {
             .unwrap();
         let managed = core.create(&repo_id, "hidden", true).unwrap();
         let task = core.task(&managed).unwrap();
-        git_in(&task.path, &["update-index", "--skip-worktree", "config.txt"]);
+        git_in(
+            &task.path,
+            &["update-index", "--skip-worktree", "config.txt"],
+        );
         git_in(
             &task.path,
             &["update-index", "--assume-unchanged", "local.txt"],
         );
-        git_in(&task.path, &["update-index", "--skip-worktree", "sparse.txt"]);
+        git_in(
+            &task.path,
+            &["update-index", "--skip-worktree", "sparse.txt"],
+        );
         fs::write(task.path.join("config.txt"), "local config\n").unwrap();
         fs::write(task.path.join("local.txt"), "local edit\n").unwrap();
         fs::remove_file(task.path.join("sparse.txt")).unwrap();
