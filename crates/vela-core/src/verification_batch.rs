@@ -112,6 +112,51 @@ impl Batch {
         Ok(())
     }
 
+    // Nodes this execute() may still reserve, in plan order. A node can only
+    // be dispatched while it is pending (Ready/AwaitingDependencies/Blocked)
+    // and every ancestor can still succeed during this run: Succeeded
+    // ancestors already have, pending ancestors may, but a Failed ancestor
+    // that was not explicitly retried, an Unreconciled ancestor, or a
+    // pre-existing Running lease never turns into a success here, so their
+    // dependents (Blocked, or awaiting that lease) cannot dispatch either.
+    // Succeeded and unretried Failed nodes themselves never re-run. Only
+    // dispatchable nodes are availability-checked below, so archiving,
+    // sleeping, or opening a terminal on a node that will not run again
+    // cannot block a local retry; verify_attempt rechecks each node at
+    // dispatch time regardless.
+    fn dispatchable_nodes(&self) -> Vec<&str> {
+        let plan = self.scheduler.plan();
+        let status = |id: &str| self.scheduler.status(id).expect("validated plan");
+        plan.iter()
+            .filter(|node| {
+                matches!(
+                    status(&node.id),
+                    Status::Ready | Status::AwaitingDependencies | Status::Blocked
+                )
+            })
+            .filter(|node| {
+                let mut seen = std::collections::HashSet::new();
+                let mut stack: Vec<&str> = node.depends_on.iter().map(String::as_str).collect();
+                while let Some(ancestor) = stack.pop() {
+                    if !seen.insert(ancestor) {
+                        continue;
+                    }
+                    if matches!(
+                        status(ancestor),
+                        Status::Failed | Status::Unreconciled | Status::Running
+                    ) {
+                        return false;
+                    }
+                    if let Some(parent) = plan.iter().find(|parent| parent.id == ancestor) {
+                        stack.extend(parent.depends_on.iter().map(String::as_str));
+                    }
+                }
+                true
+            })
+            .map(|node| node.id.as_str())
+            .collect()
+    }
+
     fn execute(mut self, core: &Arc<Core>) -> Result<VerificationBatch> {
         {
             let _guard = core.workspace_lock()?;
@@ -124,13 +169,13 @@ impl Batch {
                 config.verify.get("fast").is_some_and(|s| !s.is_empty()),
                 "未配置快速验收"
             );
-            for node in self.scheduler.plan() {
-                let task = core.task(&node.id)?;
+            for node in self.dispatchable_nodes() {
+                let task = core.task(node)?;
                 ensure!(
                     task.repo == self.repo
                         && task.slot.is_some()
                         && !task.terminal_open
-                        && !core.active()?.contains_key(&node.id),
+                        && !core.active()?.contains_key(node),
                     "工作树不可用或任务正在运行"
                 );
                 core.check_worktree(&task)?;
@@ -439,6 +484,59 @@ mod tests {
 
     fn steps(saves: &Saves) -> Vec<(String, Status)> {
         saves.borrow().last().unwrap().2.clone()
+    }
+
+    fn lease(node: &str) -> Lease {
+        Lease {
+            node: node.into(),
+            attempt: 1,
+            token: format!("lease-{node}"),
+        }
+    }
+
+    fn finish(batch: &mut Batch, node: &str, outcome: Outcome) -> Result<()> {
+        batch.apply(Change::Reserve { lease: lease(node) })?;
+        batch.apply(Change::Finish {
+            lease: lease(node),
+            outcome,
+        })
+    }
+
+    #[test]
+    fn precheck_only_covers_nodes_that_may_still_dispatch() -> Result<()> {
+        // Fresh batch: every node may still run.
+        assert_eq!(batch().dispatchable_nodes(), ["a", "b", "c"]);
+
+        // Retry after a succeeded: a never re-runs, so its availability
+        // (archived, asleep, terminal open) must not block retrying c;
+        // b became ready once a succeeded and is still checked.
+        let mut retried = batch();
+        finish(&mut retried, "a", Outcome::Succeeded)?;
+        finish(&mut retried, "c", Outcome::Failed)?;
+        retried.apply(Change::Retry { node: "c".into() })?;
+        assert_eq!(retried.dispatchable_nodes(), ["b", "c"]);
+
+        // An unretried failure and its blocked dependent cannot dispatch
+        // during this run either; only the retried node is checked.
+        let mut blocked = batch();
+        finish(&mut blocked, "a", Outcome::Failed)?;
+        finish(&mut blocked, "c", Outcome::Failed)?;
+        blocked.apply(Change::Retry { node: "c".into() })?;
+        assert_eq!(blocked.dispatchable_nodes(), ["c"]);
+
+        // Unreconciled steps and their dependents are not re-run; the
+        // independent ready step still is.
+        let mut unreconciled = batch();
+        unreconciled.apply(Change::Reserve { lease: lease("a") })?;
+        unreconciled.apply(Change::Restarted)?;
+        assert_eq!(unreconciled.dispatchable_nodes(), ["c"]);
+
+        // A dependent awaiting a pre-existing running lease cannot dispatch
+        // in this run; the independent ready step still can.
+        let mut running = batch();
+        running.apply(Change::Reserve { lease: lease("a") })?;
+        assert_eq!(running.dispatchable_nodes(), ["c"]);
+        Ok(())
     }
 
     #[test]
