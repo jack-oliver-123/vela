@@ -2163,8 +2163,17 @@ async function main() {
       decideKernel({request:'kernel-old'});
       await next('changed');
       const expired = page.getByRole('alert').filter({hasText:'审批已失效'});
-      await expired.waitFor();
+      const cardChanged = page.getByRole('alert').filter({hasText:'审批已变更，请清空后重新输入'});
+      await cardChanged.waitFor();
       await composer.press('Enter');
+      // 换卡后增删尾随空格不得改绑新卡（issue #203）。
+      await composer.press('Space');
+      await cardChanged.waitFor();
+      await composer.press('Enter');
+      assert.equal(await composer.inputValue(),'允许这一次 ');
+      assert.deepEqual(decisions(),expected);
+      // 清空重输后才绑定新卡。
+      await composer.fill('');
       await composer.fill('会话允许');
       await button('会话允许').waitFor();
       await ensureSidebarOpen();
@@ -2205,6 +2214,21 @@ async function main() {
       await card.press('Escape');
       await cleared();
       expected.push(gui('escape','deny'));
+      // 打字中途换卡：敲完最后一个字不得改绑新卡（issue #203）。
+      await next('typing');
+      await composer.fill('允许这一');
+      decideKernel({request:'kernel-typing'});
+      await next('typing-changed');
+      await composer.focus();
+      await page.keyboard.type('次');
+      assert.equal(await composer.inputValue(),'允许这一次');
+      await cardChanged.waitFor();
+      await composer.press('Enter');
+      assert.deepEqual(decisions(),expected);
+      await composer.fill('');
+      await card.press('Enter');
+      await cleared();
+      expected.push(gui('typing-changed','allow_once'));
       await next('expired');
       await composer.fill('拒绝');
       await composer.press('Enter');
