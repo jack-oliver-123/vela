@@ -117,10 +117,7 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
     git(&root, &["commit", "-m", "base"])?;
     git(&root, &["init", "--bare", real.to_str().unwrap()])?;
     git(&root, &["init", "--bare", evil.to_str().unwrap()])?;
-    git(
-        &root,
-        &["remote", "add", "origin", real.to_str().unwrap()],
-    )?;
+    git(&root, &["remote", "add", "origin", real.to_str().unwrap()])?;
 
     // A local insteadOf/pushInsteadOf rewrite would send the push to
     // `evil` while `remote get-url` (and the approval text built from
