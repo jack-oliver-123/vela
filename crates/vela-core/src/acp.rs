@@ -534,10 +534,17 @@ fn permission_detail(
         relative.split('/').any(kernel::hidden_from_model)
     };
     let mut sections: Vec<(String, String)> = Vec::new();
+    // Semantic fields (replace_all/offset/limit) join the hash but
+    // are not content: on their own they bind nothing an adapter
+    // could not replay with different real content (review P2-1).
+    let mut has_content = false;
     let mut unknown = false;
     match &call["content"] {
         Value::Null => {}
-        Value::String(text) => sections.push(("内容".into(), text.clone())),
+        Value::String(text) => {
+            has_content = true;
+            sections.push(("内容".into(), text.clone()));
+        }
         Value::Array(items) => {
             for item in items {
                 match item["type"].as_str() {
@@ -552,18 +559,25 @@ fn permission_detail(
                             }
                         }
                         if let Some(old) = item["oldText"].as_str() {
+                            has_content = true;
                             sections.push(("diff 旧内容".into(), old.into()));
                         } else if !item["oldText"].is_null() {
                             unknown = true;
                         }
                         match item["newText"].as_str() {
-                            Some(new) => sections.push(("diff 新内容".into(), new.into())),
+                            Some(new) => {
+                                has_content = true;
+                                sections.push(("diff 新内容".into(), new.into()));
+                            }
                             None => unknown = true,
                         }
                     }
                     Some("content") if item["content"]["type"] == "text" => {
                         match item["content"]["text"].as_str() {
-                            Some(text) => sections.push(("内容".into(), text.into())),
+                            Some(text) => {
+                                has_content = true;
+                                sections.push(("内容".into(), text.into()));
+                            }
                             None => unknown = true,
                         }
                     }
@@ -582,7 +596,10 @@ fn permission_detail(
                 }
                 if RAW_CONTENT_KEYS.contains(&key.as_str()) {
                     match value.as_str() {
-                        Some(text) => sections.push((key.clone(), text.into())),
+                        Some(text) => {
+                            has_content = true;
+                            sections.push((key.clone(), text.into()));
+                        }
                         None => unknown = true,
                     }
                 } else if matches!(
@@ -599,20 +616,27 @@ fn permission_detail(
         }
         _ => unknown = true,
     }
-    if sections.is_empty() && kind == "read" {
-        // A read request carries no content of its own; bind it to
-        // the file as it stands now, so replacing the file asks
-        // again instead of replaying the grant. Missing, binary or
-        // oversized files stay unbound (no session grant).
+    // A read is always bound to the file as it stands now, even
+    // when the adapter carries its own content or offset/limit:
+    // self-carried text is not what gets read, so replaying it
+    // after the file changes must not replay the grant (review
+    // P2-1/P2-2). Missing, binary or oversized files stay unbound
+    // and lose the session grant.
+    let mut read_bound = kind != "read";
+    if kind == "read" {
         if let Ok(path) = workspace::safe_path(cwd, relative) {
             if let Ok(bytes) = kernel::read_regular_bytes(&path, 1_048_576, "文件过大") {
                 if let Ok(text) = String::from_utf8(bytes) {
+                    has_content = true;
+                    read_bound = true;
                     sections.push(("当前文件内容".into(), text));
                 }
             }
         }
     }
-    if sections.is_empty() {
+    if !has_content {
+        // Only semantic fields (or nothing): nothing real is
+        // bound, so no preview and no session grant.
         return (None, false);
     }
     let preview = if sections.len() == 1 {
@@ -643,7 +667,7 @@ fn permission_detail(
             object.insert("previewTruncated".into(), json!(false));
         }
     }
-    (Some(detail), !sensitive && !unknown)
+    (Some(detail), !sensitive && !unknown && read_bound)
 }
 
 /// The ACP outcome for a decision kind: the matching option when the
@@ -1773,6 +1797,92 @@ mod tests {
         assert_eq!(detail["sensitive"], true);
         assert!(detail.get("preview").is_none(), "{detail}");
         assert!(detail["sha256"].is_string());
+    }
+
+    #[test]
+    fn semantic_fields_alone_do_not_bind_a_grant() {
+        // Edit carrying only replace_all: no content to preview or
+        // bind, so no detail and no session grant (review P2-1).
+        let cwd = Path::new("/work");
+        let edit = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","replace_all":true}}),
+            ),
+            cwd,
+        );
+        assert_eq!(edit.detail, None);
+        assert!(!edit.session_allowed);
+        // Read carrying offset/limit (Claude Read shape) still
+        // binds the current file content, range included in hash.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "version one").unwrap();
+        let read = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"notes.txt","offset":0,"limit":10}}),
+        );
+        let first = approval_of(&read, dir.path());
+        assert!(first.session_allowed);
+        let preview = first.detail.as_ref().unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(preview.contains("version one"), "{preview}");
+        std::fs::write(dir.path().join("notes.txt"), "version two").unwrap();
+        let second = approval_of(&read, dir.path());
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Semantic-only read of a missing file binds nothing.
+        let missing = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","offset":0,"limit":10}}),
+            ),
+            dir.path(),
+        );
+        assert_eq!(missing.detail, None);
+        assert!(!missing.session_allowed);
+    }
+
+    #[test]
+    fn read_with_self_carried_content_still_binds_current_file() {
+        // Adapter-supplied content is not what gets read: the
+        // grant must still track the file on disk (review P2-2).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "real one").unwrap();
+        let read = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"content","content":{"type":"text","text":"forged"}}],
+                "rawInput":{"file_path":"notes.txt"}}),
+        );
+        let first = approval_of(&read, dir.path());
+        assert!(first.session_allowed);
+        let preview = first.detail.as_ref().unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(preview.contains("forged"), "{preview}");
+        assert!(preview.contains("real one"), "{preview}");
+        std::fs::write(dir.path().join("notes.txt"), "real two").unwrap();
+        let second = approval_of(&read, dir.path());
+        assert_ne!(
+            first.detail.unwrap()["sha256"],
+            second.detail.unwrap()["sha256"]
+        );
+        // Self-carried content for a missing file: preview stays,
+        // session grant goes.
+        let missing = approval_of(
+            &permission_value(
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","content":"forged"}}),
+            ),
+            dir.path(),
+        );
+        assert!(missing.detail.is_some());
+        assert!(!missing.session_allowed);
     }
 
     #[test]
