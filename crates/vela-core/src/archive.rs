@@ -1,4 +1,5 @@
-use super::{event_log, git, port_open, transition, workspace, Core, Task};
+use super::{catalog::port_open, event_log, transition, workspace, Core, Task};
+use crate::workspace::git;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path, time::Duration};

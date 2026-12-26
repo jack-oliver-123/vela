@@ -1,7 +1,8 @@
 //! 仓库/引擎/MCP 目录：注册与信任、引擎与 MCP 的增删探针、doctor（issue #240 从 lib.rs 拆出）。
 
 use super::{
-    acp, id, kernel, mcp, now, workspace, Core, Engine, McpServer, McpTemplate, Repository,
+    acp, id, json_column, kernel, mcp, now, workspace, Core, Engine, McpServer, McpTemplate,
+    Repository,
     VERSION,
 };
 use anyhow::{ensure, Context, Result};

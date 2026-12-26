@@ -1,6 +1,6 @@
 //! 回合上下文与用量：活动回合/外部会话、对话历史、用量账本、技能激活与监控（issue #240 从 lib.rs 拆出）。
 
-use super::{append, event_log, kernel, now, personal, skills, Core};
+use super::{append, event_log, kernel, now, personal, skills, Core, SkillInvalidated};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};

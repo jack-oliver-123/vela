@@ -1,6 +1,9 @@
 //! 任务生命周期：投影查询、创建、休眠/唤醒、提交与检查点（issue #240 从 lib.rs 拆出）。
 
-use super::{agent, append, id, now, projection, transition, workspace, Core, Event, Task};
+use super::{
+    agent, append, catalog::port_open, id, now, projection, transition, workspace, Core, Event,
+    Task,
+};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};

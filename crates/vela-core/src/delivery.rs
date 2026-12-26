@@ -1,8 +1,9 @@
 use crate::{
-    git, jobs, kernel,
+    jobs, kernel,
     turn_lifecycle::{cancel_channel, CancelSignal},
     workspace, Core, Task,
 };
+use crate::workspace::git;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
