@@ -200,7 +200,6 @@ pub struct Event {
     pub data: Value,
 }
 
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PromptDispatchResult {
@@ -220,7 +219,6 @@ pub enum PromptDispatchResult {
         reason: String,
     },
 }
-
 
 #[derive(Default)]
 struct Active {
@@ -5385,7 +5383,9 @@ verify:
             .unwrap();
         let db = core.db().unwrap();
         assert!(approvals::evaluate(&db, "file:read_1%").unwrap().is_some());
-        assert!(approvals::evaluate(&db, "file:readA1xyz").unwrap().is_none());
+        assert!(approvals::evaluate(&db, "file:readA1xyz")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

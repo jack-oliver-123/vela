@@ -135,7 +135,6 @@ pub(crate) fn pending_requests(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-
 /// 待审项对外列表（MCP approvals_list 与内核工具共用同一口径）。
 pub(crate) fn pending_summaries(db: &Connection, task: Option<&str>) -> Result<Vec<Value>> {
     Ok(pending_requests(db, task)?
@@ -333,7 +332,6 @@ fn policy_decision(
     Ok(())
 }
 
-
 /// 会话授权落库的唯一写入点（与 session_granted 的查询口径同处一地）。
 fn grant_session(db: &Connection, task: &str, grant_target: &str) -> Result<()> {
     db.execute(
@@ -370,7 +368,6 @@ pub(crate) fn latest_decision_rule_reason(
         )
         .optional()?)
 }
-
 
 impl Core {
     pub fn ask(&self, task: &str, request: &str, target: &str) -> Result<String> {
@@ -845,7 +842,11 @@ mod tests {
 
     #[test]
     fn policy_pattern_syntax_is_literal_except_star_and_question() {
-        assert!(policy_pattern_matches("mcp:prompt_send:*", "mcp:prompt_send:t1", false));
+        assert!(policy_pattern_matches(
+            "mcp:prompt_send:*",
+            "mcp:prompt_send:t1",
+            false
+        ));
         assert!(policy_pattern_matches("a?c", "abc", false));
         assert!(!policy_pattern_matches("a?c", "ac", false));
         assert!(!policy_pattern_matches("a%c", "abc", false));
@@ -866,12 +867,18 @@ mod tests {
 
     #[test]
     fn grant_target_binds_content_hash_when_present() {
-        assert_eq!(Approval::grant_target_for("write:a.txt", None), "write:a.txt");
+        assert_eq!(
+            Approval::grant_target_for("write:a.txt", None),
+            "write:a.txt"
+        );
         let detail = content_approval_detail("write", "hello", false);
         let bound = Approval::grant_target_for("write:a.txt", Some(&detail));
         assert!(bound.starts_with("write:a.txt#sha256:"));
         let other = content_approval_detail("write", "changed", false);
-        assert_ne!(bound, Approval::grant_target_for("write:a.txt", Some(&other)));
+        assert_ne!(
+            bound,
+            Approval::grant_target_for("write:a.txt", Some(&other))
+        );
         assert_eq!(detail["bytes"], 5);
     }
 }
