@@ -110,11 +110,7 @@ pub(crate) fn safe_file(root: &Path, relative: &str) -> Result<PathBuf> {
 /// iterating, so an oversized directory errors out after at most
 /// MAX_ENUMERATED_ENTRIES + 1 entries instead of being collected and
 /// sorted in full first (issue #254).
-fn read_dir_bounded(
-    path: &Path,
-    relative: &str,
-    seen: &mut usize,
-) -> Result<Vec<DirEntry>> {
+fn read_dir_bounded(path: &Path, relative: &str, seen: &mut usize) -> Result<Vec<DirEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         *seen += 1;
