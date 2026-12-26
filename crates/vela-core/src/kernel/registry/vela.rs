@@ -113,10 +113,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
                 turn.approve(call, "kernel:vela_approvals:all", timeout)?;
                 None
             };
-            let approvals: Vec<_> = crate::pending_requests(&*turn.core.db()?, filter)?
-                .into_iter()
-                .map(|(task, data)| crate::approval_summary(&task, &data))
-                .collect();
+            let approvals = crate::approvals::pending_summaries(&*turn.core.db()?, filter)?;
             Ok(json!({"approvals":approvals}))
         }),
     ),
