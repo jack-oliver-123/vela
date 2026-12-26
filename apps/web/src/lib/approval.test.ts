@@ -17,7 +17,7 @@ it('summarizes approval content detail without inventing a session grant', () =>
     .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断 · 会话授权只绑定这一份内容');
   expect(approvalDetailMeta(detail, false))
     .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断');
-  expect(approvalDetailMeta({ sensitive: true }, false)).toBe('敏感路径，每次写入都要单独确认');
+  expect(approvalDetailMeta({ sensitive: true }, false)).toBe('敏感路径，每次都要单独确认');
   expect(approvalDetailMeta(undefined, true)).toBeNull();
 });
 
