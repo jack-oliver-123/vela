@@ -296,6 +296,7 @@ enum DecisionSource<'a> {
     Gui,
     BuiltinChat { task: &'a str, turn: &'a str },
     Timeout { task: &'a str, turn: &'a str },
+    AgentTool,
 }
 
 #[derive(Default)]
@@ -1847,7 +1848,7 @@ impl Core {
         request: &str,
         target: &str,
     ) -> Result<oneshot::Receiver<String>> {
-        self.request_approval_inner(task, turn, request, target, None, None, true)
+        self.request_approval_inner(task, turn, request, target, None, None, true, false)
     }
 
     /// 当前待审项（含内容预览），供桌面审批卡展示；无待审返回 None。
@@ -1869,6 +1870,7 @@ impl Core {
         kernel_call: Option<&str>,
         detail: Option<Value>,
         session_allowed: bool,
+        force_prompt: bool,
     ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
@@ -1906,10 +1908,10 @@ impl Core {
                     "需要确认后继续。".into(),
                 )
             });
-            if granted || decision != "Ask" {
+            if granted || !force_prompt && decision == "Allow" || decision == "Deny" {
                 let choice = if granted {
                     "allow_session"
-                } else if decision == "Allow" {
+                } else if decision == "Allow" && !force_prompt {
                     "allow_once"
                 } else {
                     "deny"
@@ -1956,6 +1958,10 @@ impl Core {
 
     pub fn decide(&self, request: &str, choice: &str) -> Result<()> {
         self.decide_from(request, choice, DecisionSource::Gui)
+    }
+
+    pub(crate) fn decide_for_agent(&self, request: &str, choice: &str) -> Result<()> {
+        self.decide_from(request, choice, DecisionSource::AgentTool)
     }
 
     pub fn decide_builtin_chat(
@@ -2019,6 +2025,7 @@ impl Core {
             }
             let decided_by = match source {
                 DecisionSource::Gui => "user",
+                DecisionSource::AgentTool => "agent_tool",
                 DecisionSource::BuiltinChat { .. } => "builtin_harness_user",
                 DecisionSource::Timeout { .. } => {
                     ensure!(choice == "deny", "无效审批选项");

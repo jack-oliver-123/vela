@@ -1893,7 +1893,7 @@ fn v1011_disable_model_invocation_blocks_implicit_but_not_explicit() -> Result<(
 }
 
 #[test]
-fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
+fn v1011_skill_denial_and_thirty_two_call_limit_are_enforced() -> Result<()> {
     let home = tempfile::tempdir()?;
     let capture = home.path().join("requests.jsonl");
     let mut env = fixture_model_env();
@@ -1927,7 +1927,7 @@ fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
             .iter()
             .filter(|event| event.kind == "tool.call" && event.data["name"] == "skill_read")
             .count(),
-        8
+        32
     );
     assert!(events.iter().any(|event| {
         event.kind == "message.delta"

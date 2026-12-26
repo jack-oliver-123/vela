@@ -3,6 +3,7 @@
 //! Only the model-facing fields of a declaration enter the cache prefix.
 
 mod personal;
+mod product;
 mod vela;
 mod workspace;
 
@@ -61,6 +62,8 @@ pub enum ToolHandler {
     Memory,
     /// External MCP server call (`Core::mcp_call`).
     Mcp,
+    /// Domain-grouped product management tools (`registry::product`).
+    Product,
 }
 
 /// When a tool is offered to the model.
@@ -134,6 +137,7 @@ enum Binding {
     Skill(TurnHandler),
     Memory(TurnHandler),
     Mcp(TurnHandler),
+    Product(QueryHandler),
 }
 
 impl Binding {
@@ -148,6 +152,7 @@ impl Binding {
             Self::Skill(_) => (Read, Vela, ToolHandler::Skill),
             Self::Memory(_) => (Write, Vela, ToolHandler::Memory),
             Self::Mcp(_) => (Write, External, ToolHandler::Mcp),
+            Self::Product(_) => (Write, Vela, ToolHandler::Product),
         }
     }
 }
@@ -187,6 +192,13 @@ impl ToolEntry {
             Binding::Memory(_) => Value::Null,
             Binding::VelaWrite(_) => args["title"].clone(),
             Binding::VelaRead(_) => args["task"].clone(),
+            Binding::Product(_) => {
+                if args["task"].is_string() {
+                    args["task"].clone()
+                } else {
+                    args["action"].clone()
+                }
+            }
             Binding::File(_) | Binding::Write(_) | Binding::Mcp(_) => args["path"].clone(),
         }
     }
@@ -208,7 +220,9 @@ impl ToolEntry {
         }
         match self.binding {
             Binding::File(run) => run(turn.cwd, args, &|| turn.cancelled()),
-            Binding::VelaRead(run) => run(turn, args, self.name, call, timeout),
+            Binding::VelaRead(run) | Binding::Product(run) => {
+                run(turn, args, self.name, call, timeout)
+            }
             Binding::Write(run)
             | Binding::VelaWrite(run)
             | Binding::Skill(run)
@@ -251,8 +265,16 @@ const MCP_CALL: ToolEntry = ToolEntry {
     )
 };
 
-static REGISTRY: LazyLock<Vec<ToolEntry>> =
-    LazyLock::new(|| [personal::TOOLS, workspace::TOOLS, vela::TOOLS, &[MCP_CALL]].concat());
+static REGISTRY: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
+    [
+        personal::TOOLS,
+        workspace::TOOLS,
+        vela::TOOLS,
+        product::TOOLS,
+        &[MCP_CALL],
+    ]
+    .concat()
+});
 
 #[cfg(test)]
 pub(crate) fn run_tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
@@ -321,6 +343,13 @@ mod tests {
             ("vela_diff", Read, Vela, H::Vela),
             ("vela_approvals", Read, Vela, H::Vela),
             ("vela_create", Write, Vela, H::Vela),
+            ("vela_task_control", Write, Vela, H::Product),
+            ("vela_workspace_ops", Write, Vela, H::Product),
+            ("vela_catalog", Write, Vela, H::Product),
+            ("vela_policy_ops", Write, Vela, H::Product),
+            ("vela_memory_skills", Write, Vela, H::Product),
+            ("vela_terminal_ops", Write, Vela, H::Product),
+            ("vela_ops_status", Write, Vela, H::Product),
             ("mcp_call", Write, External, H::Mcp),
         ] {
             let entry = lookup(name).unwrap_or_else(|| panic!("{name} not registered"));

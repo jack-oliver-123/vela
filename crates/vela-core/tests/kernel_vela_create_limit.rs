@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! Turn-level proof that `vela_create` is not capped by the bounded
-//! per-turn tool-call limit (8): the model fixture emits ten
+//! per-turn tool-call limit (32): the model fixture emits ten
 //! `vela_create` calls inside a single turn and all ten must succeed
 //! with paired, observable tool events. No cap of any kind is added
 //! (user decision); this guards the registry exemption end to end.
