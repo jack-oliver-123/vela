@@ -3208,7 +3208,10 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
 /// `\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）都是字面量，匹配大小写敏感。
 /// 不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与 ASCII 大小写不敏感会让 Allow 被意外放大，
 /// 而界面提示的 `*` 在 LIKE 里只是字面量、Deny 会静默失效（issue #96）。
-fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
+/// pattern_syntax=2 是从旧版 LIKE 迁移来的规则：语法同上，但字面量保留旧 LIKE 的
+/// ASCII 大小写不敏感（`ascii_case_insensitive`），否则含大写字母的旧 Deny/Ask
+/// 迁移后不再命中小写 target、静默失效（issue #226）。新建规则一律为 1、大小写敏感。
+fn policy_pattern_matches(pattern: &str, target: &str, ascii_case_insensitive: bool) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Token {
         Literal(char),
@@ -3235,7 +3238,10 @@ fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
                 t += 1;
                 p += 1;
             }
-            Some(Token::Literal(ch)) if *ch == target[t] => {
+            Some(Token::Literal(ch))
+                if *ch == target[t]
+                    || (ascii_case_insensitive && ch.eq_ignore_ascii_case(&target[t])) =>
+            {
                 t += 1;
                 p += 1;
             }
@@ -3261,7 +3267,9 @@ fn policy_pattern_matches(pattern: &str, target: &str) -> bool {
 }
 
 /// 旧版 pattern（pattern_syntax=0）按 SQL LIKE 语义落库：`%` 任意长度、`_` 单字符、
-/// `*`/`?`/`\` 都是字面量。迁移到新语法时保留原命中范围，避免已有 Deny 静默失效：
+/// `*`/`?`/`\` 都是字面量，且 ASCII 大小写不敏感。迁移到新语法时保留原命中范围，
+/// 避免已有 Deny 静默失效：迁移结果标 pattern_syntax=2，匹配时字面量仍按 ASCII
+/// 大小写不敏感（issue #226；旧 Allow 的不敏感本就实际生效，保留不算放大）；
 /// `%`→`*`、`_`→`?`，字面 `?`/`\` 转义。字面 `*` 按 decision 区分：Deny/Ask
 /// 按界面提示的直觉视为通配（旧版写 `mcp:prompt_send:*` 的 Deny 本就从未命中，
 /// 迁移后才真正生效）；Allow 转义为字面 `\*`，否则一条从未生效过的旧 Allow
@@ -3299,7 +3307,7 @@ fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
     };
     for (id, pattern, decision) in legacy {
         db.execute(
-            "UPDATE operator_policies SET action_pattern=?1,pattern_syntax=1 WHERE id=?2 AND pattern_syntax=0",
+            "UPDATE operator_policies SET action_pattern=?1,pattern_syntax=2 WHERE id=?2 AND pattern_syntax=0",
             params![legacy_policy_pattern(&pattern, &decision), id],
         )?;
     }
@@ -3308,7 +3316,7 @@ fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
 
 fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, String, String)>> {
     let mut stmt = db.prepare(
-        "SELECT id,action_pattern,decision,reason FROM operator_policies WHERE scope='global'
+        "SELECT id,action_pattern,decision,reason,pattern_syntax FROM operator_policies WHERE scope='global'
          ORDER BY CASE decision WHEN 'Deny' THEN 0 WHEN 'Ask' THEN 1 ELSE 2 END, created_at DESC, rowid DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -3317,11 +3325,13 @@ fn matching_policy(db: &Connection, target: &str) -> Result<Option<(String, Stri
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
         ))
     })?;
     for row in rows {
-        let (id, pattern, decision, reason) = row?;
-        if policy_pattern_matches(&pattern, target) {
+        let (id, pattern, decision, reason, pattern_syntax) = row?;
+        // 只有从旧版 LIKE 迁移来的规则（pattern_syntax=2）保留 ASCII 大小写不敏感。
+        if policy_pattern_matches(&pattern, target, pattern_syntax == 2) {
             return Ok(Some((id, decision, reason)));
         }
     }
@@ -6022,22 +6032,43 @@ verify:
         // 界面提示的 `*` 必须真的通配（旧版 LIKE 里只是字面量，Deny 静默失效）
         assert!(policy_pattern_matches(
             "mcp:prompt_send:*",
-            "mcp:prompt_send:task-1"
+            "mcp:prompt_send:task-1",
+            false
         ));
-        assert!(policy_pattern_matches("*", "anything"));
-        assert!(policy_pattern_matches("a*c", "abbbc"));
-        assert!(!policy_pattern_matches("a*c", "abbbd"));
+        assert!(policy_pattern_matches("*", "anything", false));
+        assert!(policy_pattern_matches("a*c", "abbbc", false));
+        assert!(!policy_pattern_matches("a*c", "abbbd", false));
         // `%`、`_` 是字面量，精确 Allow 不得被放大成通配
-        assert!(policy_pattern_matches("edit:notes_1%", "edit:notes_1%"));
-        assert!(!policy_pattern_matches("edit:notes_1%", "edit:notesA1xyz"));
-        assert!(!policy_pattern_matches("edit:%", "edit:anything"));
+        assert!(policy_pattern_matches(
+            "edit:notes_1%",
+            "edit:notes_1%",
+            false
+        ));
+        assert!(!policy_pattern_matches(
+            "edit:notes_1%",
+            "edit:notesA1xyz",
+            false
+        ));
+        assert!(!policy_pattern_matches("edit:%", "edit:anything", false));
         // 大小写敏感（LIKE 对 ASCII 不敏感）
-        assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t"));
+        assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t", false));
         // `?` 单字符，`\\*` 是字面星号
-        assert!(policy_pattern_matches("edit:notes?", "edit:notes1"));
-        assert!(!policy_pattern_matches("edit:notes?", "edit:notes12"));
-        assert!(policy_pattern_matches("edit:notes\\*", "edit:notes*"));
-        assert!(!policy_pattern_matches("edit:notes\\*", "edit:notes1"));
+        assert!(policy_pattern_matches("edit:notes?", "edit:notes1", false));
+        assert!(!policy_pattern_matches(
+            "edit:notes?",
+            "edit:notes12",
+            false
+        ));
+        assert!(policy_pattern_matches(
+            "edit:notes\\*",
+            "edit:notes*",
+            false
+        ));
+        assert!(!policy_pattern_matches(
+            "edit:notes\\*",
+            "edit:notes1",
+            false
+        ));
     }
 
     #[test]
@@ -6156,6 +6187,86 @@ verify:
                 .1,
             "Allow"
         );
+    }
+
+    #[test]
+    fn legacy_uppercase_policy_migration_keeps_ascii_case_insensitive() {
+        // 旧版 LIKE 对 ASCII 大小写不敏感：含大写字母的旧 Deny/Ask 迁移后若变
+        // 大小写敏感，会不再命中小写 target 而静默失效（issue #226）。迁移结果
+        // 标 pattern_syntax=2 保留不敏感；新建规则仍大小写敏感。旧 Allow 的
+        // 不敏感本就实际生效，保留它不算放大授权（与 #224 的字面 `*` 不同）。
+        let home = tempfile::tempdir().unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let db = core.db().unwrap();
+        for (id, pattern, decision) in [
+            ("legacy-upper-deny", "MCP:%", "Deny"),
+            ("legacy-mixed-deny", "Kernel:Vela_Create:%", "Deny"),
+            ("legacy-upper-file", "kernel:WRITE_FILE:AGENTS.MD", "Deny"),
+            ("legacy-upper-allow", "FILE:READ:%", "Allow"),
+            ("legacy-nonascii", "edit:\u{c4}nderung%", "Deny"),
+        ] {
+            db.execute(
+                "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,'旧版规则',1,0)",
+                params![id, pattern, decision],
+            )
+            .unwrap();
+        }
+        migrate_legacy_policy_patterns(&db).unwrap();
+        let syntax: i64 = db
+            .query_row(
+                "SELECT pattern_syntax FROM operator_policies WHERE id='legacy-upper-deny'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(syntax, 2);
+        // 迁移后的大写 Deny 仍命中小写 target
+        assert_eq!(
+            matching_policy(&db, "mcp:prompt_send:task-1")
+                .unwrap()
+                .unwrap()
+                .0,
+            "legacy-upper-deny"
+        );
+        assert_eq!(
+            matching_policy(&db, "kernel:vela_create:标题")
+                .unwrap()
+                .unwrap()
+                .0,
+            "legacy-mixed-deny"
+        );
+        assert_eq!(
+            matching_policy(&db, "kernel:write_file:agents.md")
+                .unwrap()
+                .unwrap()
+                .0,
+            "legacy-upper-file"
+        );
+        // 旧 Allow 的大小写不敏感本就生效，迁移后保持
+        assert_eq!(
+            matching_policy(&db, "file:read:notes.txt")
+                .unwrap()
+                .unwrap()
+                .1,
+            "Allow"
+        );
+        // 只保留 ASCII 不敏感（与 SQLite LIKE 一致）：非 ASCII 大小写仍敏感
+        assert!(matching_policy(&db, "edit:\u{e4}nderung")
+            .unwrap()
+            .is_none());
+        assert!(matching_policy(&db, "edit:\u{c4}nderung")
+            .unwrap()
+            .is_some());
+        drop(db);
+        // 新建规则大小写敏感，不受旧规则标记影响
+        core.set_policy("ACP:*", "Deny", "新规则").unwrap();
+        let db = core.db().unwrap();
+        assert!(matching_policy(&db, "acp:prompt_send:task-1")
+            .unwrap()
+            .is_none());
+        assert!(matching_policy(&db, "ACP:prompt_send:task-1")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
