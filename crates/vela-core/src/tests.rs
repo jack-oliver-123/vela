@@ -1,9 +1,8 @@
-use super::*;
+use super::{catalog::port_open, *};
 use anyhow::{bail, ensure, Context};
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    thread,
 };
 use std::{
     process::Command,
