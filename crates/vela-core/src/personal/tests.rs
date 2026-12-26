@@ -829,8 +829,7 @@ fn budget_unknown_compact_cost_still_blocks() -> Result<()> {
         "kernel.usage",
         json!({"source":"compact-summary","input":100,"output":10,"estimatedCostUsd":null}),
     )?;
-    let err =
-        check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
+    let err = check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
     assert!(err.to_string().contains("费用未知"), "{err}");
     Ok(())
 }
