@@ -5,11 +5,16 @@ import {
   approvalPreviewState,
   type ApprovalPreviewFetch,
 } from '../lib/approval';
-import { applyEvents, applyMemoryCandidate, emptyTranscript } from '../lib/transcript';
-import type { MemorySave, TranscriptRow, TranscriptState } from '../lib/types';
+import {
+  applyMemoryCandidate,
+  applyTaskEvents,
+  emptyTaskProjection,
+  type TaskProjection,
+} from '../lib/taskProjection';
+import type { MemorySave, TranscriptRow } from '../lib/types';
 import type { Workspace } from './useSnapshot';
 
-const emptyTaskTranscript = emptyTranscript();
+const emptyTaskTranscript = emptyTaskProjection();
 const EVENT_PAGE_SIZE = 1000;
 
 export function useTaskProjection({
@@ -17,7 +22,7 @@ export function useTaskProjection({
 }: Pick<Workspace, 'selectedTaskId' | 'draftScope' | 'refreshTick' | 'setError' | 'refreshAll'>) {
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
     taskKey: string;
-    state: TranscriptState;
+    state: TaskProjection;
   } | null>(null);
   const transcriptRef = useRef(transcriptSnapshot);
   const transcriptTaskKeyRef = useRef<string | null>(null);
@@ -46,8 +51,8 @@ export function useTaskProjection({
         if (events.length > 0) {
           setTranscriptSnapshot((current) => ({
             taskKey,
-            state: applyEvents(
-              current?.taskKey === taskKey ? current.state : emptyTranscript(),
+            state: applyTaskEvents(
+              current?.taskKey === taskKey ? current.state : emptyTaskProjection(),
               taskId,
               events,
             ),

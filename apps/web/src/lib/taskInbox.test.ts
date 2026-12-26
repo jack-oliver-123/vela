@@ -90,7 +90,7 @@ describe('task inbox', () => {
       e(3, 'permission.decision', { reqId: 'unrelated' }),
       e(4, 'task.state_changed', { nextState: 'READY_FOR_REVIEW' }, 'other'),
     ], previous);
-    expect(next).toEqual({ cursor: 3, requests: ['req'], state: 'NEEDS_YOU', reason: '等待批准' });
+    expect(next).toEqual({ cursor: 3, requests: ['req'], state: 'NEEDS_YOU', reason: '等待批准', reasonKind: 'awaiting-approval' });
     expect(inboxKind({ state: 'WORKING' }, next)).toBeNull();
   });
 });
