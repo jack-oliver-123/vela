@@ -17,6 +17,23 @@ pub struct TaskGraphNode {
     pub(crate) depends_on: Vec<String>,
 }
 
+impl TaskGraphNode {
+    /// Batch verification copies the task title into the node title, but task
+    /// titles have no length cap and a batch only ever looks steps up by id.
+    /// Normalize instead of rejecting, so existing long-titled tasks can
+    /// still be verified: trim, cap at `MAX_TITLE_CHARS` characters (not
+    /// bytes, so multibyte titles stay valid UTF-8), and fall back to the id
+    /// when nothing but whitespace remains.
+    pub(crate) fn normalize_title(&mut self) {
+        let trimmed = self.title.trim();
+        self.title = if trimmed.is_empty() {
+            self.id.clone()
+        } else {
+            trimmed.chars().take(MAX_TITLE_CHARS).collect()
+        };
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct TaskGraphPreview {
     pub layers: Vec<Vec<String>>,
@@ -172,6 +189,32 @@ mod tests {
         assert_invalid(&[node("a", &["x"; 51])], "填写 50");
         let many: Vec<_> = (0..51).map(|i| node(&i.to_string(), &[])).collect();
         assert_invalid(&many, "最多 50 个");
+    }
+
+    #[test]
+    fn normalize_title_caps_long_titles_and_falls_back_to_id() {
+        // A long multibyte task title copied into a batch node is capped by
+        // characters, not bytes, and then passes preview validation.
+        let mut long = node("a", &[]);
+        long.title = "界".repeat(200);
+        long.normalize_title();
+        assert_eq!(long.title, "界".repeat(MAX_TITLE_CHARS));
+        assert!(preview_task_graph(&[long]).is_ok());
+
+        // Leading whitespace must not eat the whole budget: trimming first
+        // keeps the real title instead of leaving an all-blank node title.
+        let mut padded = node("b", &[]);
+        padded.title = format!("{}标题{}", " ".repeat(200), "长".repeat(200));
+        padded.normalize_title();
+        assert!(padded.title.starts_with("标题"));
+        assert_eq!(padded.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(preview_task_graph(&[padded]).is_ok());
+
+        let mut blank = node("c", &[]);
+        blank.title = "   ".into();
+        blank.normalize_title();
+        assert_eq!(blank.title, "c");
+        assert!(preview_task_graph(&[blank]).is_ok());
     }
 
     #[test]
