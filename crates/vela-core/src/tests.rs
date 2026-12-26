@@ -1,6 +1,5 @@
 use super::*;
 use anyhow::{bail, ensure, Context};
-use rusqlite::OptionalExtension;
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
