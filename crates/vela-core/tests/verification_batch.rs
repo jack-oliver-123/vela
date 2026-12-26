@@ -163,10 +163,7 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     );
     assert!(request.data["detail"].get("preview").is_none());
     assert_eq!(
-        core.pending_approval(&ids[0])?
-            .unwrap()
-            .detail
-            .unwrap()["preview"],
+        core.pending_approval(&ids[0])?.unwrap().detail.unwrap()["preview"],
         "echo approved"
     );
     assert!(core.run_verification_batch(graph(&ids), 2).is_err());
