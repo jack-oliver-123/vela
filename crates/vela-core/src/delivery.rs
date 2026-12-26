@@ -1,5 +1,6 @@
+use crate::workspace::git;
 use crate::{
-    git, jobs, kernel,
+    jobs, kernel,
     turn_lifecycle::{cancel_channel, CancelSignal},
     workspace, Core, Task,
 };
