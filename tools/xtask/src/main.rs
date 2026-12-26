@@ -2119,7 +2119,9 @@ fn heal_portable_outputs(release: &Path, name: &str) -> Result<()> {
     let flat_checksum = fs::read(release.join(&checksum)).ok();
     let generation_checksum = fs::read(generation.join(&checksum)).ok();
     let flat_zip_len = fs::metadata(release.join(&zip)).map(|meta| meta.len()).ok();
-    let generation_zip_len = fs::metadata(generation.join(&zip)).map(|meta| meta.len()).ok();
+    let generation_zip_len = fs::metadata(generation.join(&zip))
+        .map(|meta| meta.len())
+        .ok();
     if release.join(name).is_dir()
         && flat_checksum.is_some()
         && flat_checksum == generation_checksum
