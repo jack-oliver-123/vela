@@ -13,6 +13,22 @@ import { Button } from './ui/button';
 
 type InstallTarget = SkillInstallPreview['target'];
 
+/** 人话总大小：小于 1 KiB 显示字节，其余保留一位小数（issue #254）。 */
+export function formatSkillBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) {
+    return `${Math.max(0, Math.trunc(bytes) || 0)} 字节`;
+  }
+  const units = ['KiB', 'MiB', 'GiB'];
+  let value = bytes / 1024;
+  let unit = units[0];
+  for (const next of units.slice(1)) {
+    if (value < 1024) break;
+    value /= 1024;
+    unit = next;
+  }
+  return `${value.toFixed(1)} ${unit}`;
+}
+
 interface SkillNotice {
   error: boolean;
   text: string;
@@ -531,7 +547,7 @@ function SkillRow({
                       <div className="break-all font-mono text-[11px] text-muted-foreground">
                         摘要：{trust.digest}
                       </div>
-                      <div className="mt-1">文件（{trust.files.length}）</div>
+                      <div className="mt-1">文件（{trust.files.length}，共 {formatSkillBytes(trust.totalBytes)}）</div>
                       <ul className="mt-1 max-h-28 space-y-0.5 overflow-auto font-mono text-[11px] text-muted-foreground">
                         {trust.files.map((file) => (
                           <li key={file} className="break-all">
@@ -597,7 +613,7 @@ function SkillRow({
                     <div className="font-medium">安装预览</div>
                     <div className="mt-1">版本：{install.version || '未标版本'}</div>
                     <div>来源：{install.source}</div>
-                    <div>文件数：{install.files.length}</div>
+                    <div>文件数：{install.files.length}，共 {formatSkillBytes(install.totalBytes)}</div>
                     <div className="break-all font-mono text-[11px] text-muted-foreground">
                       目标：{install.destination}
                     </div>

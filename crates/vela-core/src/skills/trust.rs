@@ -23,6 +23,9 @@ pub struct SkillPreview {
     pub name: String,
     pub digest: String,
     pub files: Vec<String>,
+    /// Sum of the manifest file sizes, shown before trust/install (issue #254).
+    #[serde(default)]
+    pub total_bytes: u64,
     pub version: String,
     pub source: String,
 }
@@ -64,6 +67,10 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.files.values().map(|stamp| stamp.bytes).sum()
+    }
+
     pub(super) fn digest(&self) -> Result<String> {
         let entries = self
             .files
@@ -586,6 +593,7 @@ impl Core {
             name: name.to_owned(),
             digest,
             files: manifest.files.keys().cloned().collect(),
+            total_bytes: manifest.total_bytes(),
             version: header.version,
             source: header.source,
         })
@@ -848,6 +856,7 @@ impl Core {
                 name: name.to_owned(),
                 digest,
                 files: manifest.files.keys().cloned().collect(),
+                total_bytes: manifest.total_bytes(),
                 version: crate::VERSION.to_owned(),
                 source: "generated".into(),
             };
@@ -862,6 +871,7 @@ impl Core {
             name: name.to_owned(),
             digest,
             files: manifest.files.keys().cloned().collect(),
+            total_bytes: manifest.total_bytes(),
             version: header.version,
             source: header.source,
         };
