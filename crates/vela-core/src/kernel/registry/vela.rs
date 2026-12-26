@@ -1,5 +1,6 @@
 use super::{Binding, ToolEntry};
 use crate::kernel::{Turn, ENGINE_ID};
+use crate::projection::{self, LimitMode};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,32 +18,15 @@ pub(super) const TOOLS: &[ToolEntry] = &[
             json!({"type":"object","properties":{"includePaths":{"type":"boolean","default":false}},"additionalProperties":false})
         },
         Binding::VelaRead(|turn, args, _, call, timeout| {
-            let include_paths = match args.get("includePaths") {
-                None => false,
-                Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
-            };
+            let include_paths = projection::include_paths_arg(args)?;
             let target = if include_paths {
                 "kernel:vela_tasks:paths"
             } else {
                 "kernel:vela_tasks:summary"
             };
             turn.approve(call, target, timeout)?;
-            let repos = turn.core.repositories()?;
-            let mut tasks = Vec::new();
-            for entry in turn.core.tasks()?.into_iter().filter(|entry| entry.managed) {
-                let repo = repos
-                    .iter()
-                    .find(|repo| repo.id == entry.repo)
-                    .context("任务所属仓库不存在")?;
-                let mut summary = json!({
-                    "id":entry.id, "title":entry.title, "state":entry.state,
-                    "repo":repo.id, "repoName":repo.name, "branch":entry.branch, "engine":entry.engine
-                });
-                if include_paths {
-                    summary["path"] = json!(entry.path);
-                }
-                tasks.push(summary);
-            }
+            // 与 MCP tasks_list 同一投影（issue #237），带实时运行时状态。
+            let tasks = turn.core.task_summaries(include_paths)?;
             Ok(json!({"tasks":tasks}))
         }),
     ),
@@ -63,25 +47,11 @@ pub(super) const TOOLS: &[ToolEntry] = &[
             json!({"type":"object","properties":{"task":task_id_schema(),"cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":200}},"required":["task"],"additionalProperties":false})
         },
         Binding::VelaRead(|turn, args, name, call, timeout| {
-            let cursor = match args.get("cursor") {
-                None => 0,
-                Some(value) => value
-                    .as_i64()
-                    .filter(|n| *n >= 0)
-                    .context("cursor 必须是非负整数")?,
-            };
-            let limit = match args.get("limit") {
-                None => 200,
-                Some(value) => value
-                    .as_u64()
-                    .context("limit 必须是非负整数")?
-                    .clamp(1, 500) as i64,
-            };
+            let cursor = projection::parse_cursor(args)?;
+            let limit = projection::parse_limit(args, LimitMode::Clamp)?;
             let id = task_id(turn, args, name, call, timeout)?;
             turn.core.task(id)?;
-            let events = turn.core.event_page(id, cursor, limit)?;
-            let next = events.last().map_or(cursor, |event| event.seq);
-            Ok(json!({"events":events, "nextCursor":next}))
+            projection::events_value(&*turn.core.db()?, id, cursor, limit)
         }),
     ),
     ToolEntry::new(
@@ -91,13 +61,8 @@ pub(super) const TOOLS: &[ToolEntry] = &[
             json!({"type":"object","properties":{"task":task_id_schema()},"required":["task"],"additionalProperties":false})
         },
         Binding::VelaRead(|turn, args, name, call, timeout| {
-            const LIMIT: usize = 256 * 1024;
-            let mut diff = turn.core.diff(task_id(turn, args, name, call, timeout)?)?;
-            let truncated = diff.len() > LIMIT;
-            if truncated {
-                diff.truncate(diff.floor_char_boundary(LIMIT));
-            }
-            Ok(json!({"diff":diff, "truncated":truncated}))
+            let diff = turn.core.diff(task_id(turn, args, name, call, timeout)?)?;
+            Ok(projection::diff_value(diff))
         }),
     ),
     ToolEntry::new(
@@ -113,10 +78,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
                 turn.approve(call, "kernel:vela_approvals:all", timeout)?;
                 None
             };
-            let approvals: Vec<_> = crate::pending_requests(&*turn.core.db()?, filter)?
-                .into_iter()
-                .map(|(task, data)| crate::approval_summary(&task, &data))
-                .collect();
+            let approvals = projection::approvals(&*turn.core.db()?, filter)?;
             Ok(json!({"approvals":approvals}))
         }),
     ),

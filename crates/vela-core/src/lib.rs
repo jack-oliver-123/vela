@@ -15,6 +15,7 @@ pub mod mcp_pipe;
 pub mod mcp_server;
 mod operations;
 mod personal;
+mod projection;
 pub use personal::{MemorySave, MemoryStatus};
 mod skills;
 pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
@@ -2537,51 +2538,65 @@ impl Core {
     }
 
     pub fn diff(&self, task: &str) -> Result<String> {
-        let entry = self.task(task)?;
-        workspace::diff(&entry.path, &entry.base)
+        let (path, base) = projection::diff_target(&*self.db()?, task)?;
+        workspace::diff(&path, &base)
     }
 
-    pub fn tasks(&self) -> Result<Vec<Task>> {
+    /// 实时运行时状态快照，供任务投影（issue #237）注入
+    /// accepting_prompts / terminal_open。
+    fn runtime_states(
+        &self,
+    ) -> Result<HashMap<String, projection::RuntimeState>> {
         let active = self.active()?;
         let terminals = self
             .terminals
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
-        let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,repo_id,title,state,worktree_path,branch_name,base_ref,slot,ports_json,owns_worktree,engine_id,updated_at FROM tasks WHERE worktree_path IS NOT NULL ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let key: String = row.get(0)?;
-            let terminal_open = terminals.contains_key(&key);
-            let accepting_prompts = active
-                .get(&key)
-                .and_then(|entry| entry.work.as_ref())
-                .is_some_and(|work| work.accepts_follow_up());
-            Ok((
-                Task {
-                    id: key,
-                    repo: row.get(1)?,
-                    title: row.get(2)?,
-                    state: row.get(3)?,
-                    path: PathBuf::from(row.get::<_, String>(4)?),
-                    branch: row.get(5)?,
-                    base: row.get(6)?,
-                    slot: row.get(7)?,
-                    ports: Ports::new(),
-                    managed: row.get(9)?,
-                    engine: row.get(10)?,
-                    updated: row.get(11)?,
-                    accepting_prompts,
-                    terminal_open,
-                },
-                row.get::<_, String>(8)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (mut task, ports) = row?;
-            task.ports = serde_json::from_str(&ports)?;
-            Ok(task)
+        let mut states: HashMap<String, projection::RuntimeState> = HashMap::new();
+        for (key, entry) in active.iter() {
+            states.insert(
+                key.clone(),
+                projection::RuntimeState::live(
+                    entry
+                        .work
+                        .as_ref()
+                        .is_some_and(|work| work.accepts_follow_up()),
+                    terminals.contains_key(key),
+                ),
+            );
+        }
+        for key in terminals.keys() {
+            states
+                .entry(key.clone())
+                .or_insert_with(|| projection::RuntimeState::live(false, true));
+        }
+        Ok(states)
+    }
+
+    /// 内核 `vela_tasks` 的任务摘要：与 MCP `tasks_list` 同一投影，
+    /// 只是带实时运行时状态且只列受管任务（issue #237）。
+    pub(crate) fn task_summaries(&self, include_paths: bool) -> Result<Vec<Value>> {
+        let states = self.runtime_states()?;
+        projection::summaries(&*self.db()?, include_paths, true, &|id| {
+            states
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| projection::RuntimeState::live(false, false))
         })
-        .collect()
+    }
+
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        let states = self.runtime_states()?;
+        projection::task_rows(&*self.db()?)?
+            .into_iter()
+            .map(|row| {
+                let runtime = states
+                    .get(&row.id)
+                    .copied()
+                    .unwrap_or_else(|| projection::RuntimeState::live(false, false));
+                row.into_task(runtime)
+            })
+            .collect()
     }
 
     pub fn task(&self, key: &str) -> Result<Task> {
@@ -2604,24 +2619,7 @@ impl Core {
     }
 
     fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
-        Self::query_events(&*self.db()?, task, cursor, limit)
-    }
-
-    fn query_events(db: &Connection, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
-        let mut stmt = db.prepare(
-            "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
-        )?;
-        let mut rows = stmt.query(params![task, cursor, limit])?;
-        let mut result = vec![];
-        while let Some(row) = rows.next()? {
-            result.push(Event {
-                seq: row.get(0)?,
-                task: task.to_string(),
-                kind: row.get(1)?,
-                data: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
-            });
-        }
-        Ok(result)
+        projection::events(&*self.db()?, task, cursor, limit)
     }
 
     pub fn create(&self, repo: &str, title: &str, managed: bool) -> Result<String> {

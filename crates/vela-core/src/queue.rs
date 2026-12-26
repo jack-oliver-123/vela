@@ -1,4 +1,4 @@
-use super::{append, id, Core, FollowUpDelivery, Work};
+use super::{append, id, projection, Core, FollowUpDelivery, Work};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::json;
@@ -180,7 +180,7 @@ mod recovery_tests {
             let tx = db.transaction()?;
             recover(&tx, "alpha")?;
             tx.commit()?;
-            let alpha = Core::query_events(&db, "alpha", cursor, -1)?;
+            let alpha = projection::events(&db, "alpha", cursor, -1)?;
             assert_eq!(alpha.len(), 2);
             assert_eq!(alpha[0].kind, "prompt.delivery_unknown");
             assert_eq!(
@@ -192,11 +192,11 @@ mod recovery_tests {
                 alpha[1].data,
                 json!({"queueId":"shared","text":"Alpha 未派出","reason":"进程中断"})
             );
-            assert!(Core::query_events(&db, "beta", cursor, -1)?.is_empty());
+            assert!(projection::events(&db, "beta", cursor, -1)?.is_empty());
         }
         let db = open()?;
         recover(&db, "beta")?;
-        let beta = Core::query_events(&db, "beta", cursor, -1)?;
+        let beta = projection::events(&db, "beta", cursor, -1)?;
         assert_eq!(beta.len(), 1);
         assert_eq!(beta[0].kind, "prompt.cancelled");
         assert_eq!(
