@@ -7,7 +7,7 @@
 //! `null`（工具描述已声明）。调用方只负责协议 adapter、审批与参数校验
 //! 的入口选择，不再自拼投影字段。
 
-use crate::{approval_summary, pending_requests, Event, Task};
+use crate::{Event, Task};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -246,12 +246,9 @@ pub(crate) fn diff_target(db: &Connection, id: &str) -> Result<(PathBuf, String)
 }
 
 /// 待审列表：MCP `approvals_list` 与内核 `vela_approvals` 共用，
-/// 已决项排除规则在 `pending_requests` 一处。
+/// 已决项排除与摘要口径在 approvals module 一处（#236），这里只转发。
 pub(crate) fn approvals(db: &Connection, filter: Option<&str>) -> Result<Vec<Value>> {
-    Ok(pending_requests(db, filter)?
-        .into_iter()
-        .map(|(task, data)| approval_summary(&task, &data))
-        .collect())
+    crate::approvals::pending_summaries(db, filter)
 }
 
 #[cfg(test)]
