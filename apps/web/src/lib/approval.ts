@@ -89,6 +89,25 @@ export function approvalDraftCardChanged(
   );
 }
 
+/**
+ * 审批卡字段的可见转义（issue #204）：title 是模型可控自由文本，含换行
+ * 时能在卡片上伪造「仓库：/引擎：」行，bidi/零宽等格式字符同理可扰乱
+ * 阅读顺序。控制与格式字符一律显示为字面转义，字段本身永不产生新行，
+ * 卡片上只有一组真实的仓库/引擎行。
+ */
+function escapeApprovalField(value: string): string {
+  return value.replace(
+    // C0/C1 控制符、DEL、行/段分隔符、bidi 控制与零宽/方向标记。
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g,
+    (ch) => {
+      if (ch === '\n') return '\\n';
+      if (ch === '\r') return '\\r';
+      if (ch === '\t') return '\\t';
+      return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    },
+  );
+}
+
 export function approvalTarget(target: string): string {
   const prefix = 'kernel:vela_create:';
   if (!target.startsWith(prefix)) return target;
@@ -96,7 +115,7 @@ export function approvalTarget(target: string): string {
     const parts: unknown = JSON.parse(target.slice(prefix.length));
     if (Array.isArray(parts) && parts.length === 3 && parts.every((part) => typeof part === 'string' && part.trim())) {
       const [repo, engine, title] = parts;
-      return `创建任务：${title}\n仓库：${repo}\n引擎：${engine}`;
+      return `创建任务：${escapeApprovalField(title)}\n仓库：${escapeApprovalField(repo)}\n引擎：${escapeApprovalField(engine)}`;
     }
   } catch {
     // Legacy targets aren't necessarily JSON.
