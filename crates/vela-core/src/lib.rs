@@ -7,8 +7,8 @@ mod archive;
 pub mod bridge;
 mod delivery;
 pub use delivery::{IntegrationPreflight, PreflightWorkingTree, PreflightWorkingTreeReason};
-mod evidence;
 mod event_log;
+mod evidence;
 mod jobs;
 pub mod kernel;
 #[cfg(target_os = "linux")]
@@ -453,16 +453,12 @@ impl Core {
         // 与内核 Turn::history 共用 event_log 对话投影；此处保留
         // 包含无 turnId 行、且无 seq 下界的既有口径。
         let db = self.db()?;
-        Ok(event_log::conversation(
-            &db,
-            task,
-            turn,
-            i64::MIN,
-            event_log::UntaggedTurns::Include,
-        )?
-        .into_iter()
-        .map(|entry| (entry.role, entry.chunk))
-        .collect())
+        Ok(
+            event_log::conversation(&db, task, turn, i64::MIN, event_log::UntaggedTurns::Include)?
+                .into_iter()
+                .map(|entry| (entry.role, entry.chunk))
+                .collect(),
+        )
     }
 
     pub(crate) fn record_usage(

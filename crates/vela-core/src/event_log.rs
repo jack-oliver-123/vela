@@ -46,9 +46,8 @@ pub(crate) fn read_page(
 
 /// 某任务某类事件的全部 payload，按 seq 升序。
 pub(crate) fn payloads(db: &Connection, task: &str, kind: &str) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare(
-        "SELECT payload_json FROM events WHERE task_id=?1 AND kind=?2 ORDER BY seq",
-    )?;
+    let mut stmt =
+        db.prepare("SELECT payload_json FROM events WHERE task_id=?1 AND kind=?2 ORDER BY seq")?;
     let rows = stmt.query_map(params![task, kind], |row| json_column(row, 0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -425,9 +424,7 @@ pub(crate) fn skill_activation(
         )
         .optional()?;
     payload
-        .map(|payload| {
-            serde_json::from_str::<Value>(&payload).context("技能激活记录损坏")
-        })
+        .map(|payload| serde_json::from_str::<Value>(&payload).context("技能激活记录损坏"))
         .transpose()
 }
 
@@ -552,7 +549,10 @@ mod tests {
                 json!({"reqId": "r1", "rule": "rule-a", "reason": "why"}),
             ),
             // reqId 在裁决后复用：新请求重新待决。
-            ("permission.request", json!({"reqId": "r1", "target": "edit:b"})),
+            (
+                "permission.request",
+                json!({"reqId": "r1", "target": "edit:b"}),
+            ),
             ("permission.request", json!({"reqId": "r2"})),
             ("prompt.queued", json!({"queueId": "q1", "text": "一"})),
             ("prompt.queued", json!({"queueId": "q2", "text": "二"})),
@@ -660,8 +660,12 @@ mod tests {
             json!({"name": "demo", "version": "1", "source": "s",
                    "digest": "d", "target": "t"}),
         )?;
-        assert!(skill_install_recorded(&db, "task-a", "demo", "1", "s", "d", "t")?);
-        assert!(!skill_install_recorded(&db, "task-a", "demo", "2", "s", "d", "t")?);
+        assert!(skill_install_recorded(
+            &db, "task-a", "demo", "1", "s", "d", "t"
+        )?);
+        assert!(!skill_install_recorded(
+            &db, "task-a", "demo", "2", "s", "d", "t"
+        )?);
         Ok(())
     }
 }

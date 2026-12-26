@@ -757,8 +757,8 @@ impl Core {
     pub fn skill_feedback(&self, task: &str, activation: i64, useful: bool) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let payload = event_log::skill_activation(&tx, task, activation)?
-            .context("技能激活记录不存在")?;
+        let payload =
+            event_log::skill_activation(&tx, task, activation)?.context("技能激活记录不存在")?;
         ensure!(
             payload
                 .get("name")

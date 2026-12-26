@@ -379,13 +379,10 @@ impl Core {
     fn reconcile_archive(&self, task: &Task) -> Result<()> {
         // 证据只认最近一次 archive_started；archive_aborted 是失败/警告
         // 记录，不作证据，否则落了 aborted 后手动重试永远对不上账。
-        let evidence: Value = event_log::latest(
-            &*self.db()?,
-            &task.id,
-            &["worktree.archive_started"],
-        )?
-        .map(|event| event.data)
-        .context("目录已丢失，缺少归档记录")?;
+        let evidence: Value =
+            event_log::latest(&*self.db()?, &task.id, &["worktree.archive_started"])?
+                .map(|event| event.data)
+                .context("目录已丢失，缺少归档记录")?;
         let root = self.repo(&task.repo)?.root;
         ensure!(
             task.path == self.home.join("wt").join(&task.id)
