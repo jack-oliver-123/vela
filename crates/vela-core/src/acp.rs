@@ -549,9 +549,7 @@ fn permission_detail(
                         // approved; refuse to bind a grant to it.
                         if let Some(path) = item["path"].as_str() {
                             let path = path.replace('\\', "/");
-                            if path != relative
-                                && !path.ends_with(&format!("/{relative}"))
-                            {
+                            if path != relative && !path.ends_with(&format!("/{relative}")) {
                                 unknown = true;
                             }
                         }
