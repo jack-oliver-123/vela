@@ -91,6 +91,7 @@ export interface SkillPreview {
   name: string;
   digest: string;
   files: string[];
+  totalBytes: number;
   version: string;
   source: string;
 }

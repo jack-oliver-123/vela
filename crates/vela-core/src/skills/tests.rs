@@ -828,3 +828,38 @@ fn v1011_skill_paths_links_and_corrupt_policy_are_isolated() {
         .unwrap();
     let _ = dir;
 }
+
+#[test]
+fn skill_preview_reports_total_bytes_and_enumeration_is_bounded() {
+    let (dir, core, _task) = setup();
+    let home = &core.home;
+    write_skill(home, "review", "", "BODY\n");
+    let root = home.join("skills/review");
+    fs::create_dir_all(root.join("assets")).unwrap();
+    fs::write(root.join("assets/data.bin"), [7u8; 100]).unwrap();
+    core.refresh_skills().unwrap();
+    let preview = core.preview_skill("review").unwrap();
+    let skill_bytes = fs::metadata(root.join("SKILL.md")).unwrap().len();
+    assert_eq!(preview.total_bytes, skill_bytes + 100);
+
+    // 海量空目录也要在枚举阶段被条目上限截停，而不是先全量 collect+sort。
+    for index in 0..513 {
+        fs::create_dir(root.join(format!("assets/d{index:04}"))).unwrap();
+    }
+    let error = core.preview_skill("review").unwrap_err().to_string();
+    assert!(error.contains("条目超过 512"), "{error}");
+    let _ = dir;
+}
+
+#[test]
+fn skill_catalog_refresh_is_bounded_by_entry_count() {
+    let (dir, core, _task) = setup();
+    let skills = core.home.join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    for index in 0..1025 {
+        fs::write(skills.join(format!("junk{index:04}")), "").unwrap();
+    }
+    let error = core.refresh_skills().unwrap_err().to_string();
+    assert!(error.contains("技能目录条目超过 1024"), "{error}");
+    let _ = dir;
+}
