@@ -1,5 +1,6 @@
 use super::{file_digest, safe_file, Manifest};
 use crate::{
+    event_log,
     workspace::{self, linked},
     Core,
 };
@@ -945,27 +946,15 @@ fn write_stream(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Res
 
 fn installed_recorded(core: &Core, task: &str, preview: &SkillInstallPreview) -> Result<bool> {
     let db = core.db()?;
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-            WHERE task_id=?1 AND kind='skill.installed'
-              AND json_extract(payload_json,'$.name')=?2
-              AND json_extract(payload_json,'$.version')=?3
-              AND json_extract(payload_json,'$.source')=?4
-              AND json_extract(payload_json,'$.digest')=?5
-              AND json_extract(payload_json,'$.target')=?6
-        )",
-        rusqlite::params![
-            task,
-            preview.name,
-            preview.version,
-            preview.source,
-            preview.digest,
-            preview.target
-        ],
-        |row| row.get(0),
-    )?;
-    Ok(exists)
+    event_log::skill_install_recorded(
+        &db,
+        task,
+        &preview.name,
+        &preview.version,
+        &preview.source,
+        &preview.digest,
+        &preview.target,
+    )
 }
 
 fn ensure_installed_record(core: &Core, task: &str, preview: &SkillInstallPreview) -> Result<()> {

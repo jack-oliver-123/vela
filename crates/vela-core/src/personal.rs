@@ -1,4 +1,4 @@
-use crate::{append, kernel::TurnBudget, workspace::safe_path, Core};
+use crate::{append, event_log, kernel::TurnBudget, workspace::safe_path, Core};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -320,14 +320,7 @@ fn check_budget_with(
     // Past turns with unknown cost (no price then, or estimated usage) were
     // recorded as 0, so the ledger total understates real spending and the
     // budget cannot be verified for this task.
-    let unknown: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=? AND kind='kernel.usage' \
-         AND json_extract(payload_json,'$.estimatedCostUsd') IS NULL \
-         AND coalesce(json_extract(payload_json,'$.input'),0) \
-           + coalesce(json_extract(payload_json,'$.output'),0) > 0)",
-        [task],
-        |row| row.get(0),
-    )?;
+    let unknown = event_log::has_unknown_cost_usage(db, task)?;
     ensure!(
         !unknown,
         "已暂停：本任务已有费用未知的用量，任务预算无法核对；请新建任务或移除 VELA_TASK_BUDGET_USD"
@@ -347,42 +340,38 @@ fn check_budget_with(
 impl Core {
     pub fn today(&self) -> Result<String> {
         let db = self.db()?;
-        let mut timeline = db.prepare("SELECT strftime('%H:%M',e.created_at/1000,'unixepoch','localtime'),t.title,e.kind,coalesce(json_extract(e.payload_json,'$.decision'),json_extract(e.payload_json,'$.status'),json_extract(e.payload_json,'$.nextState'),json_extract(e.payload_json,'$.action'),json_extract(e.payload_json,'$.branch'),'') FROM events e JOIN tasks t ON t.id=e.task_id WHERE date(e.created_at/1000,'unixepoch','localtime')=date('now','localtime') AND e.kind IN ('permission.decision','git.committed','git.pushed','verify.result','review.result','task.state_changed') ORDER BY e.seq DESC LIMIT 80")?;
-        let lines = timeline
-            .query_map([], |row| {
-                Ok(format!(
+        let lines = event_log::today_timeline(&db)?
+            .into_iter()
+            .map(|entry| {
+                format!(
                     "{}  {} · {}  {}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut ledger = db.prepare("SELECT t.title,t.engine_id,json_extract(e.payload_json,'$.source') source,sum(json_extract(e.payload_json,'$.input')),sum(json_extract(e.payload_json,'$.cached')),sum(json_extract(e.payload_json,'$.output')),CASE WHEN count(*)=count(json_extract(e.payload_json,'$.estimatedCostUsd')) THEN sum(json_extract(e.payload_json,'$.estimatedCostUsd')) END FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.kind='kernel.usage' AND date(e.created_at/1000,'unixepoch','localtime')=date('now','localtime') GROUP BY t.id,t.engine_id,source ORDER BY max(e.seq) DESC LIMIT 100")?;
-        let usage = ledger
-            .query_map([], |row| {
-                let input: u64 = row.get(3)?;
-                let cached: u64 = row.get(4)?;
+                    entry.time, entry.title, entry.kind, entry.detail
+                )
+            })
+            .collect::<Vec<_>>();
+        let usage = event_log::today_usage(&db)?
+            .into_iter()
+            .map(|row| {
                 let price = row
-                    .get::<_, Option<f64>>(6)?
+                    .cost
                     .map(|amount| format!("${amount:.6}"))
                     .unwrap_or_else(|| "费用未知".into());
-                let ratio = if input == 0 {
+                let ratio = if row.input == 0 {
                     "—".into()
                 } else {
-                    format!("{:.1}%", cached as f64 * 100. / input as f64)
+                    format!("{:.1}%", row.cached as f64 * 100. / row.input as f64)
                 };
-                Ok(format!(
-                    "{} / {} · {}\n新输入 {} · 缓存 {cached} ({ratio}) · 输出 {} · {price}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    input.saturating_sub(cached),
-                    row.get::<_, u64>(5)?
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+                format!(
+                    "{} / {} · {}\n新输入 {} · 缓存 {} ({ratio}) · 输出 {} · {price}",
+                    row.title,
+                    row.engine,
+                    row.source,
+                    row.input.saturating_sub(row.cached),
+                    row.cached,
+                    row.output
+                )
+            })
+            .collect::<Vec<_>>();
         Ok(format!(
             "Today · 最近动态\n{}\n\n今日 Token 与已知费用 · 按任务和引擎\n{}",
             if lines.is_empty() {
@@ -399,7 +388,13 @@ impl Core {
     }
 
     pub fn memory_enabled(&self, task: &str) -> Result<bool> {
-        Ok(self.db()?.query_row("SELECT memory_capture_on AND EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='memory.switch') FROM sessions WHERE task_id=?1", [task], |row| row.get(0))?)
+        let db = self.db()?;
+        let capture_on: bool = db.query_row(
+            "SELECT memory_capture_on FROM sessions WHERE task_id=?1",
+            [task],
+            |row| row.get(0),
+        )?;
+        Ok(capture_on && event_log::exists(&db, task, "memory.switch")?)
     }
 
     pub fn set_memory(&self, task: &str, enabled: bool) -> Result<()> {
@@ -568,12 +563,7 @@ impl Core {
         prune_candidates(&mut candidates);
         let db = self.db()?;
         // The event outlives the candidate, including if it was already ignored.
-        let suggested: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='memory.suggested'
-             AND json_extract(payload_json,'$.turnId')=?2)",
-            (task, turn),
-            |row| row.get(0),
-        )?;
+        let suggested = event_log::memory_suggested_for_turn(&db, task, turn)?;
         ensure!(!suggested, "每轮只能提议一条记忆");
         append(&db, task, "memory.suggested", json!({"turnId":turn}))?;
         candidates.insert((task.into(), turn.into()), encode_candidate(text));
