@@ -5,9 +5,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { workspacePortRows } from '../lib/workspacePorts';
 import { api } from '../lib/api';
 import {
-  InboxDetailLoader, inboxDestination, inboxKind, inboxTasks,
-  type InboxDestination, type InboxDetails, type InboxKind,
+  InboxDetailLoader, inboxDestination, inboxTasks,
+  type InboxDestination, type InboxDetails,
 } from '../lib/taskInbox';
+import { inboxKind, type InboxKind } from '../lib/taskProjection';
 import type { Event, Repository, Task } from '../lib/types';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';

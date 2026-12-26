@@ -1,4 +1,3 @@
-import { taskCapabilities } from '../lib/taskState';
 import {
   approvalAllowBlocked,
   approvalCardKey,
@@ -26,7 +25,7 @@ import {
   Sun,
   XCircle,
 } from 'lucide-react';
-import type { Approval, MemorySave, Task, TranscriptRow, TranscriptState } from '../lib/types';
+import type { Approval, MemorySave, Task, TranscriptRow } from '../lib/types';
 import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
@@ -36,13 +35,15 @@ import type { HandoffPlacement } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 import {
   TRANSCRIPT_RENDER_WINDOW,
+  chatTaskView,
   transcriptRowKey,
   visibleTranscriptRows,
-} from '../lib/transcript';
+  type TaskProjection,
+} from '../lib/taskProjection';
 
 interface ChatViewProps {
   task: Task;
-  transcript: TranscriptState;
+  transcript: TaskProjection;
   busy: boolean;
   reviewOpen: boolean;
   onStop: () => void;
@@ -348,15 +349,9 @@ export function ChatView({
   );
   const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
 
-  // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
-  // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
-  const eligible =
-    task.engine === 'vela-builtin' && transcript.task === task.id
-      ? transcript.approvals.filter(
-          (pending) =>
-            pending.task === task.id && pending.turnId && pending.callId && pending.request,
-        )
-      : [];
+  // 运行/审批态只消费任务投影的派生字段（issue #241）。
+  const view = chatTaskView(task, transcript);
+  const eligible = view.eligibleApprovals;
   const card = eligible.length === 1 ? eligible[0] : null;
   const cardKey = approvalCardKey(card);
   const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
@@ -387,12 +382,9 @@ export function ChatView({
             ? '此操作不允许会话授权'
             : null;
 
-  const meta = taskCapabilities(
-    task,
-    transcript.task === task.id && transcript.approvals.length > 0,
-  );
-  const running = meta.running;
-  const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
+  const meta = view.meta;
+  const running = view.running;
+  const skillCommand = view.builtin && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_prompts && !skillCommand;
 
   useEffect(() => {
@@ -532,7 +524,7 @@ export function ChatView({
               );
             }
             if (row.kind === 'memory') {
-              return task.engine === 'vela-builtin' ? (
+              return view.builtin ? (
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
