@@ -2544,9 +2544,7 @@ impl Core {
 
     /// 实时运行时状态快照，供任务投影（issue #237）注入
     /// accepting_prompts / terminal_open。
-    fn runtime_states(
-        &self,
-    ) -> Result<HashMap<String, projection::RuntimeState>> {
+    fn runtime_states(&self) -> Result<HashMap<String, projection::RuntimeState>> {
         let active = self.active()?;
         let terminals = self
             .terminals

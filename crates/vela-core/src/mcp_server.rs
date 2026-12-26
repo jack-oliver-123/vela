@@ -247,7 +247,9 @@ fn events_query(db: &Connection, args: &Value) -> Result<Value> {
 fn diff_get(db: &Connection, args: &Value) -> Result<Value> {
     let id = task_arg(args)?;
     let (path, base) = projection::diff_target(db, id)?;
-    Ok(projection::diff_value(crate::workspace::diff(&path, &base)?))
+    Ok(projection::diff_value(crate::workspace::diff(
+        &path, &base,
+    )?))
 }
 
 fn verify_evidence(db: &Connection, home: &Path, args: &Value) -> Result<Value> {

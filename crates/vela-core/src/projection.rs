@@ -167,12 +167,7 @@ pub(crate) fn include_paths_arg(args: &Value) -> Result<bool> {
 
 /// 一页事件。`limit` 为负数表示不限（桌面内部全量读取），对外入口
 /// 一律先经 `parse_limit` 收口。
-pub(crate) fn events(
-    db: &Connection,
-    task: &str,
-    cursor: i64,
-    limit: i64,
-) -> Result<Vec<Event>> {
+pub(crate) fn events(db: &Connection, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
     let mut stmt = db.prepare(
         "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
     )?;
@@ -191,12 +186,7 @@ pub(crate) fn events(
 
 /// MCP `events_query` / 内核 `vela_events` 共用的分页形态：空页时
 /// `nextCursor` 保持入参 cursor，调用方据此判断已读完。
-pub(crate) fn events_value(
-    db: &Connection,
-    task: &str,
-    cursor: i64,
-    limit: i64,
-) -> Result<Value> {
+pub(crate) fn events_value(db: &Connection, task: &str, cursor: i64, limit: i64) -> Result<Value> {
     let events = events(db, task, cursor, limit)?;
     let next = events.last().map_or(cursor, |event| event.seq);
     Ok(json!({"events": events, "nextCursor": next}))
@@ -307,7 +297,9 @@ mod tests {
         assert_eq!(live[0]["accepting_prompts"], true);
         assert_eq!(live[0]["terminal_open"], false);
         assert_eq!(live[0]["path"], "/wt/a");
-        for field in ["id", "repo", "repoName", "title", "state", "branch", "engine", "updated"] {
+        for field in [
+            "id", "repo", "repoName", "title", "state", "branch", "engine", "updated",
+        ] {
             assert_eq!(live[0][field], readonly[0][field], "{field}");
         }
 
