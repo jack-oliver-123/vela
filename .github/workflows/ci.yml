@@ -39,10 +39,14 @@ jobs:
         run: cargo run --locked -p xtask -- check-workflow-pins
       - name: Check IPC command contract
         run: cargo run --locked -p xtask -- check-ipc-contract
+      - name: Check local verify config coverage
+        run: cargo run --locked -p xtask -- check-verify-config
       - name: Test xtask checks
         run: cargo test --locked -p xtask
       - name: Test Codex ACP bundle verifier
         run: python3 tools/test-verify-codex-acp-bundle.py
+      - name: Test Windows smoke checker
+        run: python3 tools/test-check-windows-smoke.py
 
   native-linux:
     runs-on: ubuntu-24.04
@@ -98,6 +102,8 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Test WebView smoke CDP fallback logic
+        run: node --test apps/web/tests/windows-webview.test.cjs
       - name: Build the production frontend
         run: |
           pnpm --dir apps/web install --frozen-lockfile
@@ -128,6 +134,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check PowerShell acceptance script syntax
+        shell: pwsh
+        run: |
+          foreach ($script in 'tools/test-windows-live-acp.ps1', 'tools/test-webview-accessibility.ps1') {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              foreach ($parseError in $errors) {
+                Write-Host "::error::$($parseError.Extent.File):$($parseError.Extent.StartLineNumber): $($parseError.Message)"
+              }
+              exit 1
+            }
+          }
       - name: Set up Rust nightly
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -194,8 +218,10 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'
-          cargo test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1 --format pretty --color never |
-            Tee-Object -FilePath $log
+          # The runner merges cargo stderr (per-binary `Running ...`
+          # headers) into the log so check-windows-smoke.py can
+          # attribute passes to the vela-core lib tests.
+          python tools/run-windows-release-tests.py $log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check-windows-smoke.py $log
       - name: Exercise settings and diagnostics in the release WebView2

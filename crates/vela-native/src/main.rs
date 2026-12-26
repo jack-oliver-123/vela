@@ -494,12 +494,138 @@ fn check_err(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(message.into()))
 }
 
+/// Retained bytes per stream from a login-status probe. Output past the
+/// cap is still drained (so the CLI never blocks on a full pipe) but
+/// discarded; the login verdict only needs the head of the output.
+const AUTH_OUTPUT_CAP: usize = 1024 * 1024;
+
+struct AuthOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+enum AuthCollectError {
+    Timeout,
+    Io(io::Error),
+}
+
+/// Wait for a login-status probe while concurrently draining both pipes.
+///
+/// The previous shape only polled `try_wait` and then called the unbounded
+/// `wait_with_output`: a CLI writing more than the pipe buffer blocked on
+/// its write end and was misreported as a timeout, and a descendant
+/// inheriting the pipe write ends kept `wait_with_output` from ever seeing
+/// EOF after the CLI itself had exited. Here reader threads forward chunks
+/// as they arrive, the probe gets `timeout` to exit (then it is killed and
+/// reaped within a bounded wait), and after it exits collection continues
+/// only for `drain_grace` more — a descendant still holding a pipe cannot
+/// hang the check, and the verdict uses the output already received.
+/// Reader threads are never joined; one left blocked on a descendant-held
+/// pipe ends when that pipe closes or the doctor process exits (the probe
+/// already runs inside doctor's kill-on-close Job Object).
+fn collect_auth_output(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+    drain_grace: std::time::Duration,
+) -> std::result::Result<AuthOutput, AuthCollectError> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let (sender, receiver) = mpsc::channel::<(bool, Vec<u8>)>();
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
+        (
+            true,
+            child
+                .stdout
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        ),
+        (
+            false,
+            child
+                .stderr
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        ),
+    ];
+    for (is_stdout, pipe) in pipes {
+        let Some(mut pipe) = pipe else { continue };
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if sender.send((is_stdout, buffer[..count].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(sender);
+
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drain_deadline = None;
+    let mut readers_done = false;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut truncated = false;
+    loop {
+        if status.is_none() {
+            match child.try_wait().map_err(AuthCollectError::Io)? {
+                Some(exited) => {
+                    status = Some(exited);
+                    drain_deadline = Some(Instant::now() + drain_grace);
+                }
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    // Bounded reap: TerminateProcess normally settles this
+                    // at once, but never wait without a deadline.
+                    let reap_deadline = Instant::now() + std::time::Duration::from_secs(2);
+                    while child.try_wait().map_err(AuthCollectError::Io)?.is_none()
+                        && Instant::now() < reap_deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    return Err(AuthCollectError::Timeout);
+                }
+                None => {}
+            }
+        }
+        if let Some(exited) = status {
+            if readers_done || drain_deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Ok(AuthOutput {
+                    status: exited,
+                    stdout,
+                    stderr,
+                    truncated,
+                });
+            }
+        }
+        match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok((is_stdout, chunk)) => {
+                let retained = if is_stdout { &mut stdout } else { &mut stderr };
+                let room = AUTH_OUTPUT_CAP.saturating_sub(retained.len());
+                if chunk.len() > room {
+                    truncated = true;
+                }
+                retained.extend_from_slice(&chunk[..room.min(chunk.len())]);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => readers_done = true,
+        }
+    }
+}
+
 fn auth_status(codex: bool) -> CheckResult {
-    use std::{
-        path::PathBuf,
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    use std::{path::PathBuf, process::Stdio, time::Duration};
     let user = PathBuf::from(std::env::var_os("USERPROFILE").ok_or("缺少 USERPROFILE")?);
     let home = std::env::var_os("VELA_HOME")
         .filter(|value| !value.is_empty())
@@ -590,16 +716,12 @@ fn auth_status(codex: bool) -> CheckResult {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait()?;
-            return Err(check_err("登录态检查超时"));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output()?;
+    let output =
+        match collect_auth_output(&mut child, Duration::from_secs(8), Duration::from_secs(2)) {
+            Ok(output) => output,
+            Err(AuthCollectError::Timeout) => return Err(check_err("登录态检查超时")),
+            Err(AuthCollectError::Io(error)) => return Err(Box::new(error)),
+        };
     let logged_in = output.status.success()
         && if codex {
             [&output.stdout, &output.stderr].iter().any(|bytes| {
@@ -613,6 +735,10 @@ fn auth_status(codex: bool) -> CheckResult {
         };
     if logged_in {
         Ok("logged_in".into())
+    } else if output.truncated {
+        Err(check_err(
+            "未确认登录，请检查该 ACP 使用的账号（登录态输出超限已截断）",
+        ))
     } else {
         Err(check_err("未确认登录，请检查该 ACP 使用的账号"))
     }
@@ -649,5 +775,72 @@ mod tests {
             doctor_line("Claude login", &DoctorOutcome::Passed("logged_in".into())),
             "Claude login: OK (logged_in)"
         );
+    }
+
+    fn spawn_probe(script: &str) -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{script}\""))
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().expect("spawn cmd probe")
+    }
+
+    #[test]
+    fn auth_output_drains_past_the_pipe_buffer() {
+        // ~800 KiB of stdout: far past any pipe buffer, so a collector
+        // that only polls try_wait would block the writer and time out.
+        let mut child = spawn_probe(
+            "for /L %i in (1,1,20000) do @echo 0123456789012345678901234567890123456789",
+        );
+        let output = collect_auth_output(
+            &mut child,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(2),
+        );
+        let Ok(output) = output else {
+            panic!("large output not collected");
+        };
+        assert!(output.status.success());
+        assert!(output.stdout.len() > 500_000, "{}", output.stdout.len());
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn auth_output_does_not_hang_on_descendant_holding_a_pipe() {
+        // The probe exits at once, but the background ping inherits the
+        // stderr pipe write end for ~9 seconds; collection must settle
+        // within the drain grace using the output already received.
+        let mut child = spawn_probe("start /b ping -n 10 127.0.0.1 >nul & echo logged in");
+        let started = std::time::Instant::now();
+        let output = collect_auth_output(
+            &mut child,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(300),
+        );
+        let Ok(output) = output else {
+            panic!("descendant-held pipe not collected");
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("logged in"));
+    }
+
+    #[test]
+    fn auth_output_times_out_and_kills_a_stuck_probe() {
+        let mut child = spawn_probe("ping -n 30 127.0.0.1");
+        let started = std::time::Instant::now();
+        let result = collect_auth_output(
+            &mut child,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(300),
+        );
+        assert!(matches!(result, Err(AuthCollectError::Timeout)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -67,6 +67,142 @@ pub fn tools(allow_write: bool) -> Vec<ToolDef> {
     tools
 }
 
+/// 按工具自己公布的 schema 校验参数（issue #171）：未知字段、必填、类型与
+/// 字符串长度/数值范围一律在执行（及 prompt_send 审计 intent/派发）前拒绝，
+/// 不静默改义（如把超限 limit 钳到上限）。校验器只认识当前 schema 用到的
+/// 关键字；出现未支持的关键字时失败关闭，避免新约束被静默忽略。
+fn validate_args(def: &ToolDef, args: &Value) -> std::result::Result<(), String> {
+    validate_value("参数", &def.schema, args)
+}
+
+fn validate_value(field: &str, schema: &Value, value: &Value) -> std::result::Result<(), String> {
+    let schema = schema
+        .as_object()
+        .ok_or_else(|| format!("{field} 的 schema 无效"))?;
+    for keyword in schema.keys() {
+        if !matches!(
+            keyword.as_str(),
+            "type"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "description"
+                | "default"
+                | "minLength"
+                | "maxLength"
+                | "minimum"
+                | "maximum"
+        ) {
+            return Err(format!("{field} 的 schema 含未支持的约束 {keyword}"));
+        }
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| format!("{field} 必须是对象"))?;
+            let properties = schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("{field} 的 schema 缺少 properties"))?;
+            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                for key in obj.keys() {
+                    if !properties.contains_key(key) {
+                        return Err(format!("未知参数 {key}"));
+                    }
+                }
+            }
+            if let Some(required) = schema.get("required") {
+                let required = required
+                    .as_array()
+                    .ok_or_else(|| format!("{field} 的 schema required 无效"))?;
+                for name in required {
+                    let name = name
+                        .as_str()
+                        .ok_or_else(|| format!("{field} 的 schema required 无效"))?;
+                    if !obj.contains_key(name) {
+                        return Err(format!("缺少必填参数 {name}"));
+                    }
+                }
+            }
+            for (key, item) in obj {
+                if let Some(item_schema) = properties.get(key) {
+                    validate_value(key, item_schema, item)?;
+                }
+            }
+            Ok(())
+        }
+        Some("string") => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{field} 必须是字符串"))?;
+            let length = text.chars().count() as u64;
+            if let Some(min) = schema
+                .get("minLength")
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| format!("{field} 的 schema minLength 无效"))
+                })
+                .transpose()?
+            {
+                if length < min {
+                    return Err(format!("{field} 长度至少为 {min}"));
+                }
+            }
+            if let Some(max) = schema
+                .get("maxLength")
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| format!("{field} 的 schema maxLength 无效"))
+                })
+                .transpose()?
+            {
+                if length > max {
+                    return Err(format!("{field} 长度至多为 {max}"));
+                }
+            }
+            Ok(())
+        }
+        Some("boolean") => value
+            .as_bool()
+            .map(|_| ())
+            .ok_or_else(|| format!("{field} 必须是布尔值")),
+        Some("integer") => {
+            let number = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+                .ok_or_else(|| format!("{field} 必须是整数"))?;
+            if let Some(min) = schema
+                .get("minimum")
+                .map(|v| {
+                    v.as_i64()
+                        .ok_or_else(|| format!("{field} 的 schema minimum 无效"))
+                })
+                .transpose()?
+            {
+                if number < i128::from(min) {
+                    return Err(format!("{field} 至少为 {min}"));
+                }
+            }
+            if let Some(max) = schema
+                .get("maximum")
+                .map(|v| {
+                    v.as_i64()
+                        .ok_or_else(|| format!("{field} 的 schema maximum 无效"))
+                })
+                .transpose()?
+            {
+                if number > i128::from(max) {
+                    return Err(format!("{field} 至多为 {max}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("{field} 的 schema 类型未支持")),
+    }
+}
+
 fn open_read_only(home: &Path) -> Result<Connection> {
     let path = crate::workspace::safe_path(home, "native.db")?;
     ensure!(path.is_file(), "未找到 Vela 数据库，请先启动桌面端");
@@ -144,8 +280,8 @@ fn events_query(db: &Connection, args: &Value) -> Result<Value> {
         None => 200,
         Some(value) => value
             .as_u64()
-            .context("limit 必须是非负整数")?
-            .clamp(1, 500) as i64,
+            .filter(|n| (1..=500).contains(n))
+            .context("limit 必须是 1 到 500 的整数")? as i64,
     };
     let events = crate::Core::query_events(db, id, cursor, limit)?;
     let next = events.last().map_or(cursor, |event| event.seq);
@@ -349,20 +485,10 @@ pub fn invoke(
     let def = tools(allow_write)
         .into_iter()
         .find(|tool| tool.name == name);
-    let args_valid = def.as_ref().is_some_and(|def| {
-        args.as_object().is_some_and(|obj| {
-            obj.keys()
-                .all(|key| def.schema["properties"].get(key).is_some())
-        })
-    });
+    let validation = def.as_ref().map(|def| validate_args(def, &args));
+    let args_valid = matches!(validation, Some(Ok(())));
     let supplied_key = args.get("idempotencyKey");
-    let key_valid = name != "prompt_send"
-        || supplied_key.is_none_or(|value| {
-            value
-                .as_str()
-                .is_some_and(|key| !key.is_empty() && key.chars().count() <= 128)
-        });
-    if name == "prompt_send" && args_valid && key_valid {
+    if name == "prompt_send" && args_valid {
         let key = supplied_key
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -401,8 +527,14 @@ pub fn invoke(
             format!("未注册工具：{name}"),
             None,
         )),
-        Some(_) if !args_valid || !key_valid => Err(ErrorData::invalid_params(
-            "工具参数无效或包含未知字段",
+        Some(_) if !args_valid => Err(ErrorData::invalid_params(
+            format!(
+                "工具参数无效：{}",
+                match &validation {
+                    Some(Err(reason)) => reason.as_str(),
+                    _ => "参数不符合 schema",
+                }
+            ),
             None,
         )),
         Some(_) => match execute(home, name, &args, None) {

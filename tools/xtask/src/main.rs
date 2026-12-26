@@ -21,15 +21,41 @@ fn run() -> Result<()> {
     let command = args.next().unwrap_or_else(|| "help".into());
     let rest: Vec<String> = args.collect();
     match command.as_str() {
-        "version" => println!("{}", workspace_version()?),
-        "check-versions" => check_versions()?,
-        "check-release-workflow" => check_release_workflow()?,
-        "check-workflow-pins" => check_workflow_pins()?,
-        "check-ipc-contract" => check_ipc_contract()?,
+        "version" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            println!("{}", workspace_version()?)
+        }
+        "check-versions" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_versions()?
+        }
+        "check-release-workflow" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_release_workflow()?
+        }
+        "check-workflow-pins" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_workflow_pins()?
+        }
+        "check-ipc-contract" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_ipc_contract()?
+        }
+        "check-verify-config" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            check_verify_config()?
+        }
         "resolve-release" => {
-            let channel = required_arg(&rest, "--channel")?;
-            let base = optional_arg(&rest, "--base")?;
-            let existing = optional_arg(&rest, "--existing-tags")?.unwrap_or_default();
+            let parsed = parse_args(
+                &command,
+                &rest,
+                &["--channel", "--base", "--existing-tags"],
+                &[],
+                0,
+            )?;
+            let channel = parsed.required("--channel")?;
+            let base = parsed.optional("--base");
+            let existing = parsed.optional("--existing-tags").unwrap_or_default();
             let tags: Vec<String> = existing
                 .split(|ch: char| ch == ',' || ch.is_whitespace())
                 .filter(|s| !s.is_empty())
@@ -51,16 +77,19 @@ fn run() -> Result<()> {
             );
         }
         "tauri-config" => {
-            let label = required_arg(&rest, "--version")?;
+            let parsed = parse_args(&command, &rest, &["--version"], &[], 0)?;
+            let label = parsed.required("--version")?;
             let channel = channel_from_label(&label)?;
             println!("{}", tauri_config_override(&label, channel));
         }
         "smoke" => {
-            let folder = rest
+            let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
+            let folder = parsed
+                .positionals
                 .first()
                 .context("usage: xtask smoke <folder> [--version <label> --channel <channel>]")?;
-            let label = optional_arg(&rest, "--version")?;
-            let channel = optional_arg(&rest, "--channel")?;
+            let label = parsed.optional("--version");
+            let channel = parsed.optional("--channel");
             match (label, channel) {
                 (Some(v), Some(c)) => {
                     if channel_from_label(&v)? != c {
@@ -73,11 +102,13 @@ fn run() -> Result<()> {
             }
         }
         "verify-zip" => {
-            let zip = rest
+            let parsed = parse_args(&command, &rest, &["--version", "--channel"], &[], 1)?;
+            let zip = parsed
+                .positionals
                 .first()
                 .context("usage: xtask verify-zip <zip> [--version <label> --channel <channel>]")?;
-            let label = optional_arg(&rest, "--version")?;
-            let channel = optional_arg(&rest, "--channel")?;
+            let label = parsed.optional("--version");
+            let channel = parsed.optional("--channel");
             match (label, channel) {
                 (Some(v), Some(c)) => {
                     verify_zip(Path::new(zip), Some((&v, &c)))?;
@@ -87,7 +118,10 @@ fn run() -> Result<()> {
             }
         }
         "build-portable" => build_portable(&rest)?,
-        "help" | "-h" | "--help" => print_help(),
+        "help" | "-h" | "--help" => {
+            parse_args(&command, &rest, &[], &[], 0)?;
+            print_help()
+        }
         other => bail!("unknown xtask command: {other}"),
     }
     Ok(())
@@ -100,6 +134,7 @@ fn print_help() {
     println!("  check-release-workflow");
     println!("  check-workflow-pins");
     println!("  check-ipc-contract");
+    println!("  check-verify-config");
     println!("  resolve-release --channel <beta|stable> [--base <x.y.z>] [--existing-tags <list>]");
     println!("  tauri-config --version <label>");
     println!("  smoke <folder> [--version <label> --channel <stable|preview>]");
@@ -107,27 +142,68 @@ fn print_help() {
     println!("  build-portable [--label <label>] [--win-only]");
 }
 
-fn required_arg(args: &[String], key: &str) -> Result<String> {
-    optional_arg(args, key)?.with_context(|| format!("{key} is required"))
+/// Strictly parsed xtask arguments. Unknown options, extra
+/// positionals, and repeated options/flags are errors rather than
+/// silently ignored: a mistyped invocation (extra folder, repeated
+/// `--label`) must not run against the wrong target and report
+/// success.
+struct ParsedArgs {
+    positionals: Vec<String>,
+    options: HashMap<String, String>,
+    flags: BTreeSet<String>,
 }
 
-fn optional_arg(args: &[String], key: &str) -> Result<Option<String>> {
-    let mut found: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == key {
+impl ParsedArgs {
+    fn required(&self, key: &str) -> Result<String> {
+        self.optional(key)
+            .with_context(|| format!("{key} is required"))
+    }
+
+    fn optional(&self, key: &str) -> Option<String> {
+        self.options.get(key).cloned()
+    }
+}
+
+fn parse_args(
+    command: &str,
+    args: &[String],
+    value_options: &[&str],
+    flag_options: &[&str],
+    max_positionals: usize,
+) -> Result<ParsedArgs> {
+    let mut parsed = ParsedArgs {
+        positionals: Vec::new(),
+        options: HashMap::new(),
+        flags: BTreeSet::new(),
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if value_options.contains(&arg.as_str()) {
             let value = args
-                .get(i + 1)
-                .with_context(|| format!("{key} requires a value"))?;
-            if found.replace(value.clone()).is_some() {
-                bail!("duplicate argument {key}");
+                .get(index + 1)
+                .filter(|value| !value.starts_with("--"))
+                .with_context(|| format!("{arg} requires a value"))?;
+            if parsed.options.insert(arg.clone(), value.clone()).is_some() {
+                bail!("duplicate argument {arg} for {command}");
             }
-            i += 2;
+            index += 2;
+        } else if flag_options.contains(&arg.as_str()) {
+            if !parsed.flags.insert(arg.clone()) {
+                bail!("duplicate argument {arg} for {command}");
+            }
+            index += 1;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            bail!("unknown argument {arg} for {command}");
         } else {
-            i += 1;
+            if parsed.positionals.len() >= max_positionals {
+                bail!("unexpected argument {arg:?} for {command}");
+            }
+            parsed.positionals.push(arg.clone());
+            index += 1;
         }
     }
-    Ok(found)
+    Ok(parsed)
 }
 
 fn version_re() -> Regex {
@@ -1107,6 +1183,81 @@ fn permissions_contents_read(doc: &YamlValue) -> bool {
         == Some("read")
 }
 
+/// The local verify gate in `.vela.yaml` must cover the same surfaces
+/// as AGENTS.md and CI: a frontend-only, workflow-only or docs-only
+/// change must not pass local acceptance on a cargo step alone, or on
+/// no step at all (issue #179). Deleting a step or narrowing its
+/// `when` patterns fails here, and CI runs this check in repo-checks.
+fn check_verify_config() -> Result<()> {
+    let root = workspace_root()?;
+    let text = fs::read_to_string(root.join(".vela.yaml")).context("read .vela.yaml")?;
+    check_verify_config_text(&text)?;
+    println!("verify config coverage check passed");
+    Ok(())
+}
+
+fn check_verify_config_text(text: &str) -> Result<()> {
+    let doc = parse_yaml(text, ".vela.yaml")?;
+    let verify = yget(&doc, "verify").context(".vela.yaml missing verify")?;
+    for tier in ["fast", "full"] {
+        let list = yget(verify, tier)
+            .and_then(YamlValue::as_sequence)
+            .with_context(|| format!(".vela.yaml verify.{tier} must be a step sequence"))?;
+        let steps: Vec<(Vec<String>, String)> = list
+            .iter()
+            .map(|step| {
+                let when = yget(step, "when")
+                    .and_then(YamlValue::as_sequence)
+                    .map(|patterns| {
+                        patterns
+                            .iter()
+                            .filter_map(|pattern| pattern.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (when, step_run(step).to_owned())
+            })
+            .collect();
+        let covered = |pattern: &str, needles: &[&str]| {
+            steps.iter().any(|(when, run)| {
+                when.iter().any(|entry| entry == pattern)
+                    && needles.iter().all(|needle| run.contains(needle))
+            })
+        };
+        let repo_checks = [
+            "check-workflow-pins",
+            "check-release-workflow",
+            "check-verify-config",
+        ];
+        if !covered("apps/web/**", &["pnpm --dir apps/web typecheck"]) {
+            bail!("verify.{tier} must typecheck the frontend on apps/web/** changes");
+        }
+        if tier == "full"
+            && !covered(
+                "apps/web/**",
+                &["pnpm --dir apps/web test", "pnpm --dir apps/web build"],
+            )
+        {
+            bail!("verify.full must test and build the frontend on apps/web/** changes");
+        }
+        if !covered(".github/**", &repo_checks) {
+            bail!("verify.{tier} must run the repository checks on .github/** changes");
+        }
+        if !covered("*.md", &repo_checks) {
+            bail!("verify.{tier} must run the repository checks on *.md changes");
+        }
+        let rust_needle = if tier == "fast" {
+            "cargo +nightly check"
+        } else {
+            "cargo +nightly test"
+        };
+        if !covered("crates/**", &[rust_needle]) {
+            bail!("verify.{tier} must run `{rust_needle}` on crates/** changes");
+        }
+    }
+    Ok(())
+}
+
 fn check_release_workflow() -> Result<()> {
     let root = workspace_root()?;
     let release_text = fs::read_to_string(root.join(".github/workflows/release.yml"))
@@ -1161,6 +1312,42 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         .is_none()
     {
         bail!("ci.yml must declare on.workflow_call so release.yml can reuse it");
+    }
+
+    // Security-relevant tooling must stay wired into CI: the bundle
+    // verifier tests run on Linux, and the live-ACP acceptance script
+    // is at least syntax-checked on Windows, so neither can rot until
+    // acceptance day (issue #177). The WebView smoke CDP fallback tests
+    // (issue #183), the Windows smoke checker tests (issue #184) and the
+    // UIA fallback script syntax check (issue #185) are guarded the
+    // same way.
+    let ci_jobs = yget(&ci, "jobs")
+        .and_then(YamlValue::as_mapping)
+        .context("ci jobs mapping")?;
+    let mut ci_runs = String::new();
+    for (job_key, job_val) in ci_jobs {
+        let job_name = job_key.as_str().unwrap_or("<non-string>");
+        for step in steps(job_val, job_name)? {
+            ci_runs.push_str(step_run(step));
+            ci_runs.push('\n');
+        }
+    }
+    if !ci_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
+        || !ci_runs.contains("tools/test-windows-live-acp.ps1")
+        || !ci_runs.contains("tools/test-webview-accessibility.ps1")
+        || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
+        || !ci_runs.contains("check-verify-config")
+        || !ci_runs.contains("node --test apps/web/tests/windows-webview.test.cjs")
+        || !ci_runs.contains("python3 tools/test-check-windows-smoke.py")
+        || !ci_runs.contains("python tools/run-windows-release-tests.py")
+        || !ci_runs.contains("python tools/check-windows-smoke.py")
+    {
+        bail!(
+            "ci.yml must run bundle verifier tests, syntax-check the live-ACP and \
+             UIA fallback scripts, check the local verify config coverage, run \
+             the WebView smoke CDP fallback tests and run the Windows smoke \
+             checker with its tests"
+        );
     }
 
     let mut write_jobs = Vec::new();
@@ -1219,7 +1406,13 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         .map(|s| step_run(s))
         .collect::<Vec<_>>()
         .join("\n");
-    for required in ["vela-test-model", "build-portable", "verify-zip"] {
+    for required in [
+        "vela-test-model",
+        "build-portable",
+        "verify-zip",
+        "python tools/run-windows-release-tests.py",
+        "python tools/check-windows-smoke.py",
+    ] {
         if !windows_runs.contains(required) {
             bail!("windows-portable steps must include `{required}`");
         }
@@ -2059,22 +2252,13 @@ fn run_cargo(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
 }
 
 fn build_portable(args: &[String]) -> Result<()> {
+    let parsed = parse_args("build-portable", args, &["--label"], &["--win-only"], 0)?;
     let root = workspace_root()?;
     let workspace_base = workspace_version()?;
-    let mut label = format!("{workspace_base}-beta.1");
-    let mut win_only = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--label" => {
-                index += 1;
-                label = args.get(index).context("--label requires a value")?.clone();
-            }
-            "--win-only" => win_only = true,
-            other => bail!("unknown build-portable argument: {other}"),
-        }
-        index += 1;
-    }
+    let label = parsed
+        .optional("--label")
+        .unwrap_or_else(|| format!("{workspace_base}-beta.1"));
+    let win_only = parsed.flags.contains("--win-only");
     let channel = channel_from_label(&label)?;
     if !cfg!(target_os = "windows") || !cfg!(target_arch = "x86_64") {
         bail!("build the native package on Windows x64");
@@ -2653,6 +2837,129 @@ mod tests {
         assert!(check_dependabot_text("updates:\n  - package-ecosystem: cargo\n").is_err());
     }
 
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_rejects_unknown_extra_and_duplicate_arguments() {
+        // No-argument commands reject anything trailing.
+        assert!(parse_args("version", &owned(&["extra"]), &[], &[], 0).is_err());
+        assert!(parse_args("check-versions", &owned(&["--force"]), &[], &[], 0).is_err());
+        // Unknown options and stray positionals on option commands.
+        assert!(parse_args(
+            "resolve-release",
+            &owned(&["--channel", "beta", "--chanel", "stable"]),
+            &["--channel", "--base", "--existing-tags"],
+            &[],
+            0,
+        )
+        .is_err());
+        assert!(parse_args(
+            "tauri-config",
+            &owned(&["0.2.0", "--version", "0.2.0"]),
+            &["--version"],
+            &[],
+            0,
+        )
+        .is_err());
+        // A second positional must not be silently dropped: smoke
+        // would otherwise check the first folder and report success.
+        assert!(parse_args(
+            "smoke",
+            &owned(&["folder-a", "folder-b"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+        assert!(parse_args(
+            "verify-zip",
+            &owned(&["a.zip", "--bogus"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+        // Repeated options/flags error instead of last-one-wins.
+        assert!(parse_args(
+            "build-portable",
+            &owned(&["--label", "0.2.0", "--label", "0.2.1"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .is_err());
+        assert!(parse_args(
+            "build-portable",
+            &owned(&["--win-only", "--win-only"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .is_err());
+        // Missing values, including a following option in place of one.
+        assert!(parse_args(
+            "tauri-config",
+            &owned(&["--version"]),
+            &["--version"],
+            &[],
+            0
+        )
+        .is_err());
+        assert!(parse_args(
+            "smoke",
+            &owned(&["folder", "--version", "--channel", "stable"]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_args_accepts_documented_invocations() {
+        let parsed = parse_args(
+            "resolve-release",
+            &owned(&["--channel", "beta", "--existing-tags", ""]),
+            &["--channel", "--base", "--existing-tags"],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(parsed.required("--channel").unwrap(), "beta");
+        assert_eq!(parsed.optional("--existing-tags").as_deref(), Some(""));
+        assert!(parsed.optional("--base").is_none());
+        let parsed = parse_args(
+            "verify-zip",
+            &owned(&[
+                "release/vela-0.2.0-win-x64.zip",
+                "--version",
+                "0.2.0",
+                "--channel",
+                "stable",
+            ]),
+            &["--version", "--channel"],
+            &[],
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.positionals,
+            owned(&["release/vela-0.2.0-win-x64.zip"])
+        );
+        let parsed = parse_args(
+            "build-portable",
+            &owned(&["--label", "0.2.0-beta.1", "--win-only"]),
+            &["--label"],
+            &["--win-only"],
+            0,
+        )
+        .unwrap();
+        assert!(parsed.flags.contains("--win-only"));
+        assert!(parse_args("check-versions", &[], &[], &[], 0).is_ok());
+    }
+
     #[test]
     fn resolve_release_beta_increments_from_existing_tags() {
         let tags = vec![
@@ -2742,6 +3049,26 @@ mod tests {
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
     const REAL_CI_YML: &str = include_str!("../../../.github/workflows/ci.yml");
+    const REAL_VELA_YAML: &str = include_str!("../../../.vela.yaml");
+
+    #[test]
+    fn shipped_verify_config_covers_frontend_workflows_and_docs() {
+        check_verify_config_text(REAL_VELA_YAML).unwrap();
+        for mutated in [
+            REAL_VELA_YAML.replace("pnpm --dir apps/web typecheck", "echo skip"),
+            REAL_VELA_YAML.replace("pnpm --dir apps/web build", "echo skip"),
+            REAL_VELA_YAML.replace("\"apps/web/**\"", "\"apps/web/src/**\""),
+            REAL_VELA_YAML.replace("\".github/**\"", "\".github/workflows/**\""),
+            REAL_VELA_YAML.replace("\"*.md\"", "\"*.txt\""),
+            REAL_VELA_YAML.replace("check-workflow-pins", "echo skip"),
+        ] {
+            assert!(
+                check_verify_config_text(&mutated).is_err(),
+                "must reject verify config mutation"
+            );
+        }
+        assert!(parse_args("check-verify-config", &owned(&["extra"]), &[], &[], 0).is_err());
+    }
 
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
@@ -2785,6 +3112,44 @@ mod tests {
         )
         .is_err());
         assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", "")).is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("python3 tools/test-verify-codex-acp-bundle.py", "")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("tools/test-webview-accessibility.ps1", "tools/removed.ps1")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("check-verify-config", "echo skip")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace(
+                "node --test apps/web/tests/windows-webview.test.cjs",
+                "echo skip"
+            )
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("python3 tools/test-check-windows-smoke.py", "echo skip")
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            &ok.replace("python tools/check-windows-smoke.py", "echo skip"),
+            ci_ok
+        )
+        .is_err());
     }
 }
 

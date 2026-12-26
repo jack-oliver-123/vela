@@ -43,7 +43,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     thread,
@@ -352,6 +352,7 @@ pub struct Core {
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,
+    verification_batch_executing: AtomicBool,
 }
 
 fn append(db: &Connection, task: &str, kind: &str, data: Value) -> Result<()> {
@@ -453,6 +454,7 @@ impl Core {
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
             verification_batch: Mutex::new(()),
+            verification_batch_executing: AtomicBool::new(false),
         });
         core.recover_archives()?;
         let mut db = core.db()?;
@@ -1515,9 +1517,16 @@ impl Core {
                 approved_server.status == "verified"
                     && approved_server.digest == server.digest
                     && approved_server.command == server.command
-                    && approved_server.args == server.args,
+                    && approved_server.args == server.args
+                    && approved_server.preset == server.preset
+                    && approved_server.protocol == server.protocol,
                 "审批后 MCP 服务器已变化，请重新确认"
             );
+            // 审批等待期间路径组件可能被换成指向 worktree 外的链接
+            // （已运行终端/外部进程可做，workspace_lock 挡不住），
+            // spawn 前必须重跑 validate，与 kernel write 审批后重做
+            // safe_path 同口径（issue #191）。
+            mcp::validate(&approved_server, &refreshed.path, tool, arguments)?;
             ensure!(
                 self.trusted(&refreshed.repo)?
                     .mcp_servers
@@ -6205,6 +6214,135 @@ verify:
         assert!(events.iter().any(|event| {
             event.kind == "permission.decision" && event.data["decidedBy"] == "session_grant"
         }));
+        core.stop(&task).unwrap();
+    }
+
+    #[test]
+    fn mcp_call_revalidates_after_approval() {
+        // Issue #191: 审批前 validate 通过后，等待期间相对路径组件被
+        // 换成指向 worktree 外的 junction，审批后必须重跑 validate
+        // 拒绝 spawn；preset/protocol 在等待期间被改同样拒绝。
+        let home = tempfile::tempdir().unwrap();
+        let repo = repo();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "outside\n").unwrap();
+        let core = Core::open(home.path().to_owned()).unwrap();
+        let repo_id = core.register(repo.path()).unwrap();
+        let fixture = workspace::desktop().unwrap();
+        // fixture 只提供 echo，serena 预设探针要求 search_for_pattern，
+        // 故先以 test 预设探针通过，再把行 preset 改为 serena，
+        // 模拟已注册核验的 Serena 服务器（digest 不覆盖 preset）。
+        let server = core
+            .add_mcp("fixture", &fixture, &["--mcp-fixture".into()], "test")
+            .unwrap();
+        assert_eq!(core.probe_mcp(&server).unwrap().status, "verified");
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_profiles SET preset='serena' WHERE id=?",
+                [&server],
+            )
+            .unwrap();
+        fs::write(
+            repo.path().join(".vela.yaml"),
+            format!("mcpServers: [{server}]\n"),
+        )
+        .unwrap();
+        core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+            .unwrap();
+        let task = core.create(&repo_id, "MCP 复核", false).unwrap();
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        core.start(&task, Box::new(jobs::Cancel(cancel, stopped)))
+            .unwrap();
+        let linked = repo.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        fs::write(linked.join("inside.txt"), "inside\n").unwrap();
+
+        let call = |core: &Arc<Core>| {
+            let worker = core.clone();
+            let call_task = task.clone();
+            let call_server = server.clone();
+            std::thread::spawn(move || {
+                worker.mcp_call(
+                    &call_task,
+                    &call_server,
+                    "search_for_pattern",
+                    &json!({"relative_path":"linked","substring_pattern":"inside"}),
+                )
+            })
+        };
+
+        // 1) 审批窗口内目录被换成指向 worktree 外的 junction。
+        let handle = call(&core);
+        let request = wait_event(&core, &task, "permission.request");
+        fs::remove_dir_all(&linked).unwrap();
+        let output = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&linked)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+            .unwrap();
+        let error = handle.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("拒绝链接路径"), "{error}");
+        assert!(!core
+            .events(&task, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "mcp.tool_result"));
+        fs::remove_dir(&linked).unwrap();
+        fs::create_dir(&linked).unwrap();
+        fs::write(linked.join("inside.txt"), "inside\n").unwrap();
+
+        // 2) 审批窗口内 preset 被改（validate 口径随之变化）。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        let handle = call(&core);
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_profiles SET preset='test' WHERE id=?",
+                [&server],
+            )
+            .unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+            .unwrap();
+        let error = handle.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("审批后 MCP 服务器已变化"), "{error}");
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_profiles SET preset='serena' WHERE id=?",
+                [&server],
+            )
+            .unwrap();
+
+        // 3) 审批窗口内 protocol 被改。
+        let cursor = core.events(&task, 0).unwrap().last().unwrap().seq;
+        let handle = call(&core);
+        let request = wait_event_after(&core, &task, cursor, "permission.request");
+        core.db()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_profiles SET protocol_version='2099-01-01' WHERE id=?",
+                [&server],
+            )
+            .unwrap();
+        core.decide(request.data["reqId"].as_str().unwrap(), "allow_once")
+            .unwrap();
+        let error = handle.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("审批后 MCP 服务器已变化"), "{error}");
+        assert!(!core
+            .events(&task, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "mcp.tool_result"));
         core.stop(&task).unwrap();
     }
 
