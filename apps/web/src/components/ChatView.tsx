@@ -1,14 +1,18 @@
 import { taskCapabilities } from '../lib/taskState';
 import {
+  approvalAllowBlocked,
   approvalCardKey,
   approvalDetailMeta,
   approvalDraftBound,
   approvalDraftCardChanged,
+  approvalPreviewState,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
   editApprovalDraftBinding,
   type ApprovalDraftBinding,
+  type ApprovalPreviewFetch,
+  type ApprovalPreviewState,
 } from '../lib/approval';
 import { memo, useEffect, useRef, useState } from 'react';
 import {
@@ -65,6 +69,9 @@ interface ChatViewProps {
     lockedApprovals: ReadonlySet<string>;
     /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
     approvalPreview?: { request: string; preview: string } | null;
+    /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
+    approvalPreviewFetch: ApprovalPreviewFetch;
+    onRetryApprovalPreview: () => void;
     onApprovalText: (turn: string, request: string, text: string) => void;
     onDecide: (request: string, choice: string) => void;
   };
@@ -135,17 +142,24 @@ const VerifyInlineRow = memo(function VerifyInlineRow({
 function ApprovalCard({
   approval,
   disabled,
+  previewState,
+  onRetryPreview,
   onDecide,
 }: {
   approval: Approval;
   disabled: boolean;
+  previewState: ApprovalPreviewState;
+  onRetryPreview: () => void;
   onDecide: (request: string, choice: string) => void;
 }) {
+  // 预览未就绪时允许类决定不可用（按钮与 Enter 快捷键同口径），拒绝保留（issue #227）。
+  const allowBlocked = approvalAllowBlocked(previewState);
   const handleKey = (event: React.KeyboardEvent) => {
     if (disabled) return;
     const choice = approvalShortcut(event);
     if (!choice) return;
     event.preventDefault();
+    if (choice !== 'deny' && allowBlocked) return;
     onDecide(approval.request, choice);
   };
   return (
@@ -182,6 +196,22 @@ function ApprovalCard({
         </pre>
       )}
 
+      {previewState === 'loading' && (
+        <div role="status" className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
+          <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+          <span>正在加载内容预览，加载好之前不能允许。</span>
+        </div>
+      )}
+
+      {previewState === 'unavailable' && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-danger">
+          <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
+          <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
+            重试加载预览
+          </Button>
+        </div>
+      )}
+
       {approvalDetailMeta(approval.detail, approval.session) && (
         <div className="text-[11px] text-muted-foreground">
           {approvalDetailMeta(approval.detail, approval.session)}
@@ -202,7 +232,7 @@ function ApprovalCard({
           <Button
             size="sm"
             variant="secondary"
-            disabled={disabled}
+            disabled={disabled || allowBlocked}
             onClick={() => onDecide(approval.request, 'allow_session')}
             className="h-8 px-3"
           >
@@ -211,7 +241,7 @@ function ApprovalCard({
         )}
         <Button
           size="sm"
-          disabled={disabled}
+          disabled={disabled || allowBlocked}
           onClick={() => onDecide(approval.request, 'allow_once')}
           className="h-8 px-3.5"
         >
@@ -298,7 +328,10 @@ export function ChatView({
     onApplyHandoff,
     onSend,
   },
-  approval: { lockedApprovals, approvalPreview, onApprovalText, onDecide },
+  approval: {
+    lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
+    onApprovalText, onDecide,
+  },
   lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
   rows: { onSkillFeedback, onReadMemory, onResolveMemory },
 }: ChatViewProps) {
@@ -335,6 +368,10 @@ export function ChatView({
     revision: draftRevision,
     text,
   });
+  // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
+  const cardPreviewState = card
+    ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
+    : null;
   const approvalError =
     eligible.length > 1
       ? '多个待审批，请在卡片上逐条处理'
@@ -342,9 +379,13 @@ export function ChatView({
         ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
           ? '审批已变更，请清空后重新输入'
           : '审批已失效'
-        : choice === 'allow_session' && !card?.session
-          ? '此操作不允许会话授权'
-          : null;
+        : choice && choice !== 'deny' && cardPreviewState && approvalAllowBlocked(cardPreviewState)
+          ? cardPreviewState === 'loading'
+            ? '内容预览还在加载，加载好之前不能允许'
+            : '内容预览没取到，暂时不能允许；请在卡片上重试预览，或先拒绝'
+          : choice === 'allow_session' && !card?.session
+            ? '此操作不允许会话授权'
+            : null;
 
   const meta = taskCapabilities(
     task,
@@ -514,6 +555,8 @@ export function ChatView({
                   : pending
               }
               disabled={busy || lockedApprovals.has(pending.request)}
+              previewState={approvalPreviewState(pending, approvalPreview, approvalPreviewFetch)}
+              onRetryPreview={onRetryApprovalPreview}
               onDecide={onDecide}
             />
           ))}
