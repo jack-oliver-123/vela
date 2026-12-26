@@ -1,5 +1,15 @@
 import { taskCapabilities } from '../lib/taskState';
-import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
+import {
+  approvalCardKey,
+  approvalDetailMeta,
+  approvalDraftBound,
+  approvalDraftCardChanged,
+  approvalShortcut,
+  approvalTarget,
+  approvalTextChoice,
+  editApprovalDraftBinding,
+  type ApprovalDraftBinding,
+} from '../lib/approval';
 import { memo, useEffect, useRef, useState } from 'react';
 import {
   Archive,
@@ -303,7 +313,7 @@ export function ChatView({
     transcript.rows,
     renderLimit,
   );
-  const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
+  const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
 
   // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
   // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
@@ -315,14 +325,23 @@ export function ChatView({
         )
       : [];
   const card = eligible.length === 1 ? eligible[0] : null;
+  const cardKey = approvalCardKey(card);
   const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
-  const bound =
-    card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
+  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡后，
+  // 继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
+  const bound = approvalDraftBound(binding, {
+    task: task.id,
+    card: cardKey,
+    revision: draftRevision,
+    text,
+  });
   const approvalError =
     eligible.length > 1
       ? '多个待审批，请在卡片上逐条处理'
       : !bound
-        ? '审批已失效'
+        ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
+          ? '审批已变更，请清空后重新输入'
+          : '审批已失效'
         : choice === 'allow_session' && !card?.session
           ? '此操作不允许会话授权'
           : null;
@@ -543,7 +562,15 @@ export function ChatView({
                 const next = event.currentTarget.value;
                 const reply = card && approvalTextChoice(next);
                 const revision = onChangeText(next, !!reply);
-                setBinding(card && reply ? { card, revision, text: next } : null);
+                setBinding((previous) =>
+                  editApprovalDraftBinding(previous, {
+                    task: task.id,
+                    card: cardKey,
+                    before: text,
+                    next,
+                    revision,
+                  }),
+                );
               }}
               onKeyDown={(event) => {
                 if (

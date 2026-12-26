@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from 'react';
-import type { ApprovalDetail } from './types';
+import type { Approval, ApprovalDetail } from './types';
 
 /** 审批卡内容元数据一行：大小 + 哈希前缀 + 截断/敏感提示（issue #95）。 */
 export function approvalDetailMeta(
@@ -23,6 +23,70 @@ export function approvalTextChoice(text: string): 'allow_once' | 'allow_session'
     case '拒绝': return 'deny';
     default: return null;
   }
+}
+
+/**
+ * 文字审批草稿的绑定锚点（issue #203）。
+ *
+ * 锚点在草稿从空开始输入时记录当时的任务与唯一合格审批卡，之后同一
+ * 草稿的任何编辑都不改绑：打字中途卡片被超时/GUI 决定后换成新卡，
+ * 敲完最后一个字或增删尾随空格都不能把指令改绑到未审阅的新卡。
+ * 只有清空草稿后重新输入，才按当时的卡片重新锚定。卡片为 null 表示
+ * 开始输入时没有唯一合格卡（无卡或多卡），同样不能事后改绑。
+ */
+export interface ApprovalDraftBinding {
+  task: string;
+  card: string | null;
+  revision: number;
+  text: string;
+}
+
+export function approvalCardKey(
+  card: Pick<Approval, 'turnId' | 'callId' | 'request'> | null,
+): string | null {
+  return card ? JSON.stringify([card.turnId ?? null, card.callId ?? null, card.request]) : null;
+}
+
+export function editApprovalDraftBinding(
+  previous: ApprovalDraftBinding | null,
+  edit: { task: string; card: string | null; before: string; next: string; revision: number },
+): ApprovalDraftBinding | null {
+  // 清空（含只剩空白）解除锚点，下一次输入重新锚定当时的卡片。
+  if (!edit.next.trim()) return null;
+  if (!edit.before.trim()) {
+    return { task: edit.task, card: edit.card, revision: edit.revision, text: edit.next };
+  }
+  // 同一任务的既有草稿只推进 revision/文本，锚定的卡片永不随编辑改变。
+  if (previous?.task === edit.task) {
+    return { ...previous, revision: edit.revision, text: edit.next };
+  }
+  // 预填草稿（重挂载、切任务带入）没有可信锚点：编辑不产生绑定，
+  // 必须清空重输。保留旧锚点，切回原任务时仍按原卡片核对。
+  return previous;
+}
+
+export function approvalDraftBound(
+  binding: ApprovalDraftBinding | null,
+  current: { task: string; card: string | null; revision: number; text: string },
+): boolean {
+  return Boolean(
+    binding &&
+      binding.task === current.task &&
+      binding.card !== null &&
+      binding.card === current.card &&
+      binding.revision === current.revision &&
+      binding.text === current.text,
+  );
+}
+
+/** 草稿锚定后卡片已换成另一张（或从无卡/多卡变成有卡），须清空重输。 */
+export function approvalDraftCardChanged(
+  binding: ApprovalDraftBinding | null,
+  current: { task: string; card: string | null },
+): boolean {
+  return Boolean(
+    binding && binding.task === current.task && current.card !== null && binding.card !== current.card,
+  );
 }
 
 export function approvalTarget(target: string): string {
