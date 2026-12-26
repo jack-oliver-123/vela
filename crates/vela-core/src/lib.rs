@@ -6039,16 +6039,36 @@ verify:
         assert!(policy_pattern_matches("a*c", "abbbc", false));
         assert!(!policy_pattern_matches("a*c", "abbbd", false));
         // `%`、`_` 是字面量，精确 Allow 不得被放大成通配
-        assert!(policy_pattern_matches("edit:notes_1%", "edit:notes_1%", false));
-        assert!(!policy_pattern_matches("edit:notes_1%", "edit:notesA1xyz", false));
+        assert!(policy_pattern_matches(
+            "edit:notes_1%",
+            "edit:notes_1%",
+            false
+        ));
+        assert!(!policy_pattern_matches(
+            "edit:notes_1%",
+            "edit:notesA1xyz",
+            false
+        ));
         assert!(!policy_pattern_matches("edit:%", "edit:anything", false));
         // 大小写敏感（LIKE 对 ASCII 不敏感）
         assert!(!policy_pattern_matches("MCP:*", "mcp:prompt_send:t", false));
         // `?` 单字符，`\\*` 是字面星号
         assert!(policy_pattern_matches("edit:notes?", "edit:notes1", false));
-        assert!(!policy_pattern_matches("edit:notes?", "edit:notes12", false));
-        assert!(policy_pattern_matches("edit:notes\\*", "edit:notes*", false));
-        assert!(!policy_pattern_matches("edit:notes\\*", "edit:notes1", false));
+        assert!(!policy_pattern_matches(
+            "edit:notes?",
+            "edit:notes12",
+            false
+        ));
+        assert!(policy_pattern_matches(
+            "edit:notes\\*",
+            "edit:notes*",
+            false
+        ));
+        assert!(!policy_pattern_matches(
+            "edit:notes\\*",
+            "edit:notes1",
+            false
+        ));
     }
 
     #[test]
@@ -6231,14 +6251,22 @@ verify:
             "Allow"
         );
         // 只保留 ASCII 不敏感（与 SQLite LIKE 一致）：非 ASCII 大小写仍敏感
-        assert!(matching_policy(&db, "edit:\u{e4}nderung").unwrap().is_none());
-        assert!(matching_policy(&db, "edit:\u{c4}nderung").unwrap().is_some());
+        assert!(matching_policy(&db, "edit:\u{e4}nderung")
+            .unwrap()
+            .is_none());
+        assert!(matching_policy(&db, "edit:\u{c4}nderung")
+            .unwrap()
+            .is_some());
         drop(db);
         // 新建规则大小写敏感，不受旧规则标记影响
         core.set_policy("ACP:*", "Deny", "新规则").unwrap();
         let db = core.db().unwrap();
-        assert!(matching_policy(&db, "acp:prompt_send:task-1").unwrap().is_none());
-        assert!(matching_policy(&db, "ACP:prompt_send:task-1").unwrap().is_some());
+        assert!(matching_policy(&db, "acp:prompt_send:task-1")
+            .unwrap()
+            .is_none());
+        assert!(matching_policy(&db, "ACP:prompt_send:task-1")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
