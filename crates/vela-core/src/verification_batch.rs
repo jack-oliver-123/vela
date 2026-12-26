@@ -12,7 +12,7 @@ use serde_json::json;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, MutexGuard, TryLockError,
     },
     thread,
 };
@@ -358,6 +358,22 @@ impl Drop for Executing<'_> {
     }
 }
 
+// The batch mutex guards no data: batch state lives in the persisted
+// journal, which each run loads or replaces, and the executing flag above
+// is cleared on unwind. A panic while holding it therefore leaves nothing
+// inconsistent behind, so a poisoned lock is recovered instead of being
+// misreported as a batch still running for the rest of the process. Only
+// WouldBlock means another executor actually holds the lock. The poison
+// flag itself is never cleared, so every later acquisition recovers the
+// same way.
+fn lock_verification_batch(mutex: &Mutex<()>) -> Result<MutexGuard<'_, ()>> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::WouldBlock) => Err(anyhow::anyhow!("已有批量验收在运行")),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+    }
+}
+
 impl Core {
     pub fn verification_batch(&self) -> Result<Option<VerificationBatch>> {
         Ok(Batch::load(self)?.map(|(mut batch, phase)| {
@@ -390,10 +406,7 @@ impl Core {
         mut nodes: Vec<TaskGraphNode>,
         parallel: usize,
     ) -> Result<VerificationBatch> {
-        let _guard = self
-            .verification_batch
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("已有批量验收在运行"))?;
+        let _guard = lock_verification_batch(&self.verification_batch)?;
         ensure!(
             (2..=5).contains(&nodes.len()) && (1..=3).contains(&parallel),
             "请选择 2–5 个工作树，并发上限为 1–3"
@@ -425,10 +438,7 @@ impl Core {
         revision: u64,
         node: String,
     ) -> Result<VerificationBatch> {
-        let _guard = self
-            .verification_batch
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("已有批量验收在运行"))?;
+        let _guard = lock_verification_batch(&self.verification_batch)?;
         let (mut batch, phase) = Batch::load(self)?.context("找不到验收批次")?;
         ensure!(
             phase == "settled" && batch.run == run && batch.scheduler.next_seq() == revision,
@@ -686,5 +696,31 @@ mod tests {
         assert_eq!(recovered.steps, read.steps);
         assert_eq!(recovered.revision, read.revision);
         Ok(())
+    }
+
+    #[test]
+    fn poisoned_batch_lock_recovers_instead_of_reporting_a_running_batch() {
+        let mutex = Arc::new(Mutex::new(()));
+        // A panic while holding the lock poisons it, as an executor panic
+        // during execute() would.
+        let held = mutex.clone();
+        let panicked = thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("executor boom");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(mutex.is_poisoned());
+
+        // Recovery acquires the lock; it does not claim a batch is running.
+        let guard = lock_verification_batch(&mutex).unwrap();
+        // While that recovered guard is held, a concurrent attempt still
+        // gets the running-batch error.
+        let error = lock_verification_batch(&mutex).unwrap_err();
+        assert_eq!(error.to_string(), "已有批量验收在运行");
+        drop(guard);
+        // The poison flag is never cleared, so the next run recovers again
+        // instead of failing for the rest of the process.
+        drop(lock_verification_batch(&mutex).unwrap());
     }
 }
