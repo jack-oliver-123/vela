@@ -1284,8 +1284,19 @@ fn condition_text(value: Option<&YamlValue>) -> Option<String> {
 }
 
 fn check_if_allowed(label: &str, job_name: &str, node: &YamlValue, what: &str) -> Result<()> {
+    // The allowlist is positional: `always()` on a job would run it
+    // even when a needed gate job failed (release linux-core), and
+    // the dispatch-only condition outside ci.yml is simply false
+    // there, silently skipping the job/step it decorates.
     if let Some(condition) = condition_text(yget(node, "if")) {
-        if condition != "always()" && condition != DISPATCH_ONLY_IF {
+        let allowed = if condition == "always()" {
+            what == "step" || (label == "ci.yml" && job_name == "checks")
+        } else if condition == DISPATCH_ONLY_IF {
+            label == "ci.yml" && (what == "step" || job_name == "wsl-smoke")
+        } else {
+            false
+        };
+        if !allowed {
             bail!(
                 "{label} job `{job_name}` {what} has a non-allowlisted if condition: {condition}"
             );
@@ -1302,7 +1313,8 @@ fn check_continue_on_error_absent(
 ) -> Result<()> {
     if let Some(value) = yget(node, "continue-on-error") {
         let disabled = value.as_bool() == Some(false)
-            || condition_text(Some(value)).as_deref() == Some("false");
+            || condition_text(Some(value))
+                .is_some_and(|text| text.eq_ignore_ascii_case("false"));
         if !disabled {
             bail!("{label} job `{job_name}` {what} must not set continue-on-error");
         }
@@ -1321,6 +1333,36 @@ fn check_job_execution_guards(label: &str, job_name: &str, job_val: &YamlValue) 
     if yget(job_val, "strategy").is_some() {
         bail!("{label} job `{job_name}` must not set strategy/matrix");
     }
+    // A container image or service can shadow cargo/pnpm with
+    // shims that always succeed; gated jobs run on the plain
+    // GitHub-hosted image.
+    if yget(job_val, "container").is_some() || yget(job_val, "services").is_some() {
+        bail!("{label} job `{job_name}` must not set container/services");
+    }
+    if let Some(runs_on) = yget(job_val, "runs-on") {
+        let allowed = runs_on
+            .as_str()
+            .is_some_and(|image| matches!(image, "ubuntu-24.04" | "windows-2025"));
+        if !allowed {
+            bail!(
+                "{label} job `{job_name}` runs-on must be ubuntu-24.04 or windows-2025"
+            );
+        }
+    }
+    // Only the two known reusable-workflow jobs may delegate;
+    // turning a gate job into a call to some other workflow would
+    // replace its steps wholesale.
+    if let Some(uses) = yget(job_val, "uses").and_then(YamlValue::as_str) {
+        let allowed = (label == "ci.yml"
+            && job_name == "windows-worktrees"
+            && uses == "./.github/workflows/windows-worktree-acceptance.yml")
+            || (label == "release.yml"
+                && job_name == "ci-gates"
+                && uses == "./.github/workflows/ci.yml");
+        if !allowed {
+            bail!("{label} job `{job_name}` must not call reusable workflow `{uses}`");
+        }
+    }
     Ok(())
 }
 
@@ -1332,21 +1374,69 @@ fn check_step_execution_guards(label: &str, job_name: &str, step: &YamlValue) ->
             bail!("{label} job `{job_name}` step shell must be pwsh or bash, got {shell}");
         }
     }
-    // `cmd || true` is continue-on-error spelled in shell.
+    // `cmd || true` is continue-on-error spelled in shell. Match on
+    // a whitespace-free lowercase form so spacing/case variants
+    // (`||true`, `||  echo ok`, `$ErrorActionPreference='Continue'`)
+    // cannot slip past a fixed-substring blacklist.
     for line in step_run(step).lines() {
+        let line = strip_shell_comment(line);
+        let compact: String = line
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
         for swallow in [
-            "|| true",
-            "|| exit 0",
-            "|| :",
-            "set +e",
-            "$ErrorActionPreference = 'Continue'",
-            "$ErrorActionPreference = \"Continue\"",
+            "||true",
+            "||echo",
+            "||printf",
+            "||:",
+            "||exit0",
+            "||return0",
+            "||write-host",
+            "||write-output",
+            "set+e",
+            "set+oerrexit",
+            "set+opipefail",
+            "$erroractionpreference='continue'",
+            "$erroractionpreference=\"continue\"",
+            "$erroractionpreference=continue",
+            "lastexitcode=0",
+            "iffalse;",
+            "if($false)",
+            "whilefalse;",
+            "while($false)",
+            "untiltrue;",
         ] {
-            if line.contains(swallow) {
+            if compact.contains(swallow) {
                 bail!(
                     "{label} job `{job_name}` step swallows command failures ({swallow}): {}",
                     line.trim()
                 );
+            }
+        }
+        if matches!(compact.as_str(), "iffalse" | "whilefalse" | "untiltrue") {
+            bail!(
+                "{label} job `{job_name}` step has a never-true condition: {}",
+                line.trim()
+            );
+        }
+        // A segment that is `exit 0` / `return 0` ends the step
+        // successfully wherever it sits, making every later line
+        // (including a required command) dead code. Anchored to a
+        // segment start so `cmd.exe /c "... & exit 0"` is untouched.
+        for (_, segment) in split_shell_segments(line) {
+            let segment = segment.trim();
+            for dead in ["exit 0", "return 0"] {
+                if segment == dead
+                    || segment
+                        .strip_prefix(dead)
+                        .is_some_and(|rest| rest.starts_with([';', ' ', '\t', '}']))
+                {
+                    bail!(
+                        "{label} job `{job_name}` step exits 0 before finishing: {}",
+                        line.trim()
+                    );
+                }
             }
         }
     }
@@ -1374,41 +1464,187 @@ fn require_needs(doc: &YamlValue, label: &str, job_name: &str, required: &[&str]
     Ok(())
 }
 
+/// Strip a trailing shell comment (` # ...` outside quotes) so a
+/// required command mentioned in a comment does not count as run.
+fn strip_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if in_double => i += 1,
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+            {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Split one shell line into `(operator_before, segment)` pairs at
+/// `;`, `|`, `||`, `&&` and a lone `&`, respecting quotes so an
+/// operator inside a quoted string does not split.
+fn split_shell_segments(line: &str) -> Vec<(&'static str, &str)> {
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut operator: &'static str = "";
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if in_double => i += 1,
+            _ if !in_single && !in_double => {
+                let (op, len): (&'static str, usize) = match &bytes[i..] {
+                    [b'|', b'|', ..] => ("||", 2),
+                    [b'&', b'&', ..] => ("&&", 2),
+                    [b';', ..] => (";", 1),
+                    [b'|', ..] => ("|", 1),
+                    [b'&', ..] => ("&", 1),
+                    _ => ("", 0),
+                };
+                if len > 0 {
+                    segments.push((operator, &line[start..i]));
+                    operator = op;
+                    i += len;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segments.push((operator, &line[start..]));
+    segments
+}
+
+fn segment_is_false_literal(segment: &str) -> bool {
+    matches!(segment.trim(), "false" | "$false" | "exit" | "return")
+        || segment.trim().starts_with("exit ")
+        || segment.trim().starts_with("return ")
+}
+
 /// Whether one `run:` line actually executes `needle`, as opposed to
-/// merely mentioning it in an echo or comment. Command needles (with
-/// spaces) must start a shell segment or follow an env assignment;
-/// bare path/token needles may appear inside the segment that uses
-/// them (a foreach list, a test-name filter).
+/// merely mentioning it in an echo or comment. A command needle
+/// (with spaces) must start a shell segment — after optional env
+/// assignments or a path prefix — in a position that runs
+/// unconditionally: not behind `false &&`, not only on failure
+/// (`cmd || needle`), and not backgrounded (`needle &`). Bare
+/// path/token needles may appear inside the segment that uses them
+/// (a foreach list, a test-name filter), but not in an echo or a
+/// trailing comment.
 fn run_line_executes(line: &str, needle: &str) -> bool {
-    let line = line.trim();
-    if line.starts_with('#') {
+    let line = strip_shell_comment(line).trim();
+    if line.is_empty() {
         return false;
     }
-    for segment in line.split([';', '|']) {
-        for segment in segment.split("&&").flat_map(|part| part.split("||")) {
-            let segment = segment.trim();
-            if segment.starts_with("echo ")
-                || segment.contains(" echo ")
-                || segment.contains("$(echo")
-                || segment.starts_with("printf ")
-                || segment.starts_with("Write-Host")
-            {
-                continue;
+    let segments = split_shell_segments(line);
+    let mut dead = false;
+    let mut previous_false = false;
+    for (index, (operator, segment)) in segments.iter().enumerate() {
+        let segment = segment.trim();
+        // A lone `&` after this segment backgrounds it: the step
+        // succeeds without waiting for (or failing on) the command.
+        let backgrounded = segments
+            .get(index + 1)
+            .is_some_and(|(next_operator, _)| *next_operator == "&");
+        let runs = !dead
+            && !backgrounded
+            && match *operator {
+                // Only runs when the previous command failed, unless
+                // that command is a literal false/exit.
+                "||" => previous_false,
+                "&&" => !previous_false,
+                _ => true,
+            };
+        if runs && segment_executes(segment, needle) {
+            return true;
+        }
+        if segment_is_false_literal(segment) && *operator != "||" {
+            if segment.starts_with("exit") || segment.starts_with("return") {
+                dead = true;
             }
-            if needle.contains(' ') {
-                if segment == needle
-                    || segment
-                        .strip_prefix(needle)
-                        .is_some_and(|rest| rest.starts_with([' ', '\t']))
-                    || segment.contains(&format!(" {needle}"))
-                    || segment.contains(&format!("\\{needle}"))
-                    || segment.contains(&format!("/{needle}"))
-                {
-                    return true;
-                }
-            } else if segment.contains(needle) {
-                return true;
-            }
+            previous_false = true;
+        } else if !segment.is_empty() {
+            previous_false = false;
+        }
+    }
+    false
+}
+
+fn segment_executes(segment: &str, needle: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    for mention in [
+        "echo ",
+        "printf ",
+        "Write-Host",
+        "Write-Output",
+        ": ",
+        "true ",
+        "false ",
+    ] {
+        if segment.starts_with(mention) {
+            return false;
+        }
+    }
+    if !needle.contains(' ') {
+        return segment.contains(needle);
+    }
+    // Strip leading `NAME=value` env assignments; the value must be
+    // one balanced token so `x="cargo test ..."` stays a mention.
+    let mut rest = segment;
+    loop {
+        let Some((token, tail)) = rest.split_once(char::is_whitespace) else {
+            break;
+        };
+        let Some((name, value)) = token.split_once('=') else {
+            break;
+        };
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+        let value_ok = !value.contains(['\'', '"'])
+            || (value.len() >= 2
+                && ((value.starts_with('"') && value.ends_with('"'))
+                    || (value.starts_with('\'') && value.ends_with('\''))));
+        if !name_ok || !value_ok {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    if rest == needle
+        || rest
+            .strip_prefix(needle)
+            .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    {
+        return true;
+    }
+    // Path-prefixed invocation: `.\tools\script.ps1 -Flag` for the
+    // needle `script.ps1 -Flag`. The prefix must be a single token
+    // ending in a path separator, not arbitrary preceding words.
+    if let Some(position) = rest.find(needle) {
+        let prefix = &rest[..position];
+        if !prefix.is_empty()
+            && !prefix.contains(char::is_whitespace)
+            && prefix.ends_with(['/', '\\'])
+        {
+            return true;
         }
     }
     false
@@ -1416,7 +1652,9 @@ fn run_line_executes(line: &str, needle: &str) -> bool {
 
 /// Every required command must execute in an unconditional step of
 /// the named job itself — not in another job, not behind an `if:`,
-/// and not as an echoed string.
+/// not as an echoed string, and not in dead code after a top-level
+/// `exit`/`return`, inside a heredoc, or inside a function body
+/// that may never be called.
 fn require_job_commands(
     doc: &YamlValue,
     label: &str,
@@ -1432,12 +1670,73 @@ fn require_job_commands(
     for needle in required {
         let executed = unconditional_runs
             .iter()
-            .any(|run| run.lines().any(|line| run_line_executes(line, needle)));
+            .any(|run| run_script_executes(run, needle));
         if !executed {
             bail!("{label} job `{job_name}` must unconditionally run `{needle}`");
         }
     }
     Ok(())
+}
+
+fn run_script_executes(run: &str, needle: &str) -> bool {
+    let mut dead = false;
+    let mut heredoc: Option<String> = None;
+    let mut in_function = false;
+    for raw_line in run.lines() {
+        let line = raw_line.trim();
+        if let Some(delimiter) = &heredoc {
+            if line == delimiter {
+                heredoc = None;
+            }
+            continue;
+        }
+        if in_function {
+            if line == "}" {
+                in_function = false;
+            }
+            continue;
+        }
+        if dead {
+            continue;
+        }
+        // Function definition: `name() {`, `function name {`. The
+        // body only runs if called, so it cannot satisfy a needle.
+        let function_start = (line.starts_with("function ") && line.contains('{'))
+            || (line.contains("()") && line.trim_end().ends_with('{'));
+        if function_start {
+            if !line.contains('}') {
+                in_function = true;
+            }
+            continue;
+        }
+        if run_line_executes(raw_line, needle) {
+            return true;
+        }
+        // Heredoc body lines are data, not commands.
+        if let Some(position) = line.find("<<") {
+            let tail = line[position + 2..].trim_start_matches(['-', ' ', '\t']);
+            let tail = tail.trim_start_matches(['\'', '"']);
+            let delimiter: String = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !delimiter.is_empty() && !line[..position].contains("<<<") {
+                heredoc = Some(delimiter);
+            }
+        }
+        // A top-level (unindented) exit/return ends the script;
+        // everything after it is dead code. Indented exits sit in
+        // if/for bodies and do not end the whole script.
+        if !raw_line.starts_with(char::is_whitespace)
+            && (line == "exit"
+                || line.starts_with("exit ")
+                || line == "return"
+                || line.starts_with("return "))
+        {
+            dead = true;
+        }
+    }
+    false
 }
 
 fn check_release_workflow() -> Result<()> {
@@ -1491,8 +1790,40 @@ fn check_release_workflow_docs(
             check_job_execution_guards(label, job_name, job_val)?;
             for step in steps(job_val, job_name)? {
                 check_step_execution_guards(label, job_name, step)?;
-                if is_checkout_step(step) && !step_persist_credentials_is_false(step) {
-                    bail!("{label} job `{job_name}` checkout must set persist-credentials: false");
+                let uses = step_uses(step);
+                if uses.starts_with("./") || uses.starts_with("docker://") {
+                    bail!(
+                        "{label} job `{job_name}` step must not use a local/docker action `{uses}`"
+                    );
+                }
+                if is_checkout_step(step) {
+                    if !step_persist_credentials_is_false(step) {
+                        bail!(
+                            "{label} job `{job_name}` checkout must set persist-credentials: false"
+                        );
+                    }
+                    // `with.ref`/`repository`/`path` would check out
+                    // different (e.g. old green) code than the commit
+                    // under test while every command still runs. Only
+                    // the release packaging jobs may pin the ref, and
+                    // only to the prepare-verified sha.
+                    if let Some(with) = yget(step, "with").and_then(YamlValue::as_mapping) {
+                        for (key, value) in with {
+                            match key.as_str() {
+                                Some("persist-credentials" | "fetch-depth") => {}
+                                Some("ref")
+                                    if label == "release.yml"
+                                        && matches!(job_name, "linux-core" | "windows-portable")
+                                        && value.as_str()
+                                            == Some("${{ needs.prepare.outputs.sha }}") => {}
+                                other => {
+                                    bail!(
+                                        "{label} job `{job_name}` checkout with.{other:?} is not allowlisted"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 for line in step_run(step).lines() {
                     let line = line.trim();
@@ -1589,6 +1920,7 @@ fn check_release_workflow_docs(
             &[
                 "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"",
                 "if [ \"$WSL_SMOKE\" != \"success\" ]",
+                "exit 1",
             ],
         ),
     ];
@@ -1636,6 +1968,40 @@ fn check_release_workflow_docs(
     let wsl_job = job(&ci, "wsl-smoke", "ci.yml")?;
     if condition_text(yget(wsl_job, "if")).as_deref() != Some(DISPATCH_ONLY_IF) {
         bail!("ci.yml wsl-smoke job must keep its workflow_dispatch-only condition");
+    }
+    // The aggregator only means something if its env really carries
+    // each needed job's result; literal `success` values (or a step
+    // env shadowing them) would make checks always green.
+    let checks_env = yget(checks_job, "env")
+        .and_then(YamlValue::as_mapping)
+        .context("ci.yml checks job must set env from needs results")?;
+    let expected_env: [(&str, &str); 6] = [
+        ("REPO_CHECKS", "${{ needs.repo-checks.result }}"),
+        ("NATIVE_LINUX", "${{ needs.native-linux.result }}"),
+        ("NATIVE_WINDOWS", "${{ needs.native-windows.result }}"),
+        ("WINDOWS_WORKTREES", "${{ needs.windows-worktrees.result }}"),
+        ("ADE_HEADLESS", "${{ needs.ade-headless.result }}"),
+        ("WSL_SMOKE", "${{ needs.wsl-smoke.result }}"),
+    ];
+    if checks_env.len() != expected_env.len() {
+        bail!("ci.yml checks env must contain exactly the six needs results");
+    }
+    for (key, expected) in expected_env {
+        let actual = checks_env
+            .get(YamlValue::String(key.to_owned()))
+            .and_then(YamlValue::as_str);
+        if actual != Some(expected) {
+            bail!("ci.yml checks env {key} must be {expected}, got {actual:?}");
+        }
+    }
+    for step in steps(checks_job, "checks")? {
+        if let Some(step_env) = yget(step, "env").and_then(YamlValue::as_mapping) {
+            for (key, _) in expected_env {
+                if step_env.get(YamlValue::String(key.to_owned())).is_some() {
+                    bail!("ci.yml checks step must not shadow env {key}");
+                }
+            }
+        }
     }
 
     let mut write_jobs = Vec::new();
@@ -3696,6 +4062,111 @@ mod tests {
                 "uses: ./.github/workflows/windows-worktree-acceptance.yml",
                 "uses: ./.github/workflows/ci.yml",
             ),
+            // `always()` on a gate job runs it despite a failed need.
+            ci_ok.replace(
+                "  native-linux:\n",
+                "  native-linux:\n    if: always()\n",
+            ),
+            // Dead code / mentions impersonating a required command.
+            ci_ok.replace(
+                "        run: cargo run --locked -p xtask -- check-release-workflow\n",
+                "        run: |\n          exit 0\n          cargo run --locked -p xtask -- check-release-workflow\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: true # cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: ': cargo test --locked -p vela-core'\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: false && cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core &\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: Write-Output cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: if false; then cargo test --locked -p vela-core; fi\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cat <<'EOF'\n          cargo test --locked -p vela-core\n          EOF\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          f() {\n            cargo test --locked -p vela-core\n          }\n",
+            ),
+            // Failure-swallowing spelling variants.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || echo ok\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core||true\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core ||  true\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          set +o errexit\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: $ErrorActionPreference='Continue'; cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: $ErrorActionPreference = 'continue'; cargo test --locked -p vela-core\n",
+            ),
+            // Aggregator env wiring and failure exit.
+            ci_ok.replace(
+                "REPO_CHECKS: ${{ needs.repo-checks.result }}",
+                "REPO_CHECKS: success",
+            ),
+            ci_ok.replace(
+                "              echo \"Required job failed: $result\"\n              exit 1",
+                "              echo \"Required job failed: $result\"\n              exit 0",
+            ),
+            // Checkout of other code, container shim, self-hosted.
+            ci_ok.replacen(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ref: main\n",
+                1,
+            ),
+            ci_ok.replacen(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          repository: someone/else\n",
+                1,
+            ),
+            ci_ok.replace(
+                "  repo-checks:\n",
+                "  repo-checks:\n    container: shim:latest\n",
+            ),
+            ci_ok.replacen("runs-on: ubuntu-24.04", "runs-on: [self-hosted]", 1),
+            // defaults / strategy / shell overrides.
+            ci_ok.replace(
+                "  repo-checks:\n",
+                "  repo-checks:\n    defaults:\n      run:\n        shell: bash\n",
+            ),
+            ci_ok.replace(
+                "  repo-checks:\n",
+                "  repo-checks:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo run --locked -p xtask -- check-release-workflow\n",
+                "        shell: python\n        run: cargo run --locked -p xtask -- check-release-workflow\n",
+            ),
         ] {
             assert!(
                 check_release_workflow_docs(ok, &mutated_ci, acc_ok).is_err(),
@@ -3717,12 +4188,31 @@ mod tests {
                 "      - name: Verify target commit is on main\n        if: false\n",
             ),
             ok.replace("  publish:\n", "  publish:\n    continue-on-error: true\n"),
+            // Job-level always() would package despite red CI gates.
+            ok.replace("  linux-core:\n", "  linux-core:\n    if: always()\n"),
+            // Dispatch-only condition is false under Release.
+            ok.replace(
+                "      - name: Verify target commit is on main\n",
+                "      - name: Verify target commit is on main\n        if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'\n",
+            ),
+            // Packaging checkout pinned away from the verified sha.
+            ok.replace("ref: ${{ needs.prepare.outputs.sha }}", "ref: main"),
         ] {
             assert!(
                 check_release_workflow_docs(&mutated_release, ci_ok, acc_ok).is_err(),
                 "must reject weakened release.yml"
             );
         }
+        // A quoted 'False' continue-on-error is still disabled.
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace(
+                "  repo-checks:\n",
+                "  repo-checks:\n    continue-on-error: 'False'\n",
+            ),
+            acc_ok
+        )
+        .is_ok());
         // The called acceptance workflow cannot be gutted either.
         for mutated_acc in [
             acc_ok.replace(
@@ -3732,6 +4222,10 @@ mod tests {
             acc_ok.replace(
                 "  isolated-backend:\n",
                 "  isolated-backend:\n    if: false\n",
+            ),
+            acc_ok.replace(
+                "  isolated-backend:\n",
+                "  isolated-backend:\n    if: always()\n",
             ),
         ] {
             assert!(
