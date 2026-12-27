@@ -309,14 +309,48 @@ pub(super) fn safe_read_path(root: &Path, relative: &str) -> Result<PathBuf> {
     crate::workspace::safe_path(root, relative)
 }
 
+/// 受保护路径段的精确名单（issue #123）。`protected_base` 与
+/// `protected_ignored_patterns`（Serena `ignored_paths`，issue #290）
+/// 共用同一份名单，避免两处手写漂移后备份变体只堵一边。
+const PROTECTED_NAMES: &[&str] = &[
+    ".git",
+    ".ssh",
+    ".aws",
+    ".codex",
+    ".kube",
+    ".gnupg",
+    ".docker",
+    ".azure",
+    ".claude",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+    ".pypirc",
+    ".pgpass",
+    "auth.json",
+    "credential",
+    "credentials",
+    ".vela.local.yaml",
+];
+/// 凭据文件扩展名：任意词干以这些后缀结尾即受保护。
+const PROTECTED_EXTENSIONS: &[&str] = &[".key", ".pem", ".pfx", ".p12", ".keystore"];
+/// 凭据词干：后接 `.`/`-`/`_` 分隔变体同样受保护。
+const CREDENTIAL_STEMS: &[&str] = &["credential", "credentials"];
+/// SSH 私钥词干：后接分隔符或数字变体同样受保护。
+const SSH_KEY_STEMS: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+/// 对模型隐藏但写入不硬禁的配置/钩子名（issue #107）。
+const HIDDEN_NAMES: &[&str] = &[".vela.yaml", ".vela.yml", ".vela"];
+/// 备份/副本后缀（issue #123），判定前反复剥掉。
+const BACKUP_SUFFIXES: &[&str] = &[
+    ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp", ".txt",
+    ".copy",
+];
+
 /// 对模型隐藏的单个路径段：受保护文件，以及 `.vela.yaml`/`.vela.yml`
 /// 配置与 `.vela/` 目录（含钩子命令与隔离环境声明，备份后缀变体同样隐藏）。
 pub(crate) fn hidden_from_model(name: &str) -> bool {
     protected(name)
-        || matches!(
-            strip_backup_suffixes(&normalize_segment(name)),
-            ".vela.yaml" | ".vela.yml" | ".vela"
-        )
+        || HIDDEN_NAMES.contains(&strip_backup_suffixes(&normalize_segment(name)))
 }
 
 /// 路径段归一化：大小写不敏感，Windows 尾随点/空格与 NTFS 备用数据流
@@ -333,12 +367,9 @@ fn strip_backup_suffixes(name: &str) -> &str {
     let mut name = name;
     loop {
         let stripped = name.strip_suffix('~').or_else(|| {
-            [
-                ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp",
-                ".txt", ".copy",
-            ]
-            .iter()
-            .find_map(|suffix| name.strip_suffix(suffix))
+            BACKUP_SUFFIXES
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
         });
         if let Some(stripped) = stripped {
             name = stripped;
@@ -359,50 +390,80 @@ fn strip_backup_suffixes(name: &str) -> &str {
 }
 
 fn protected_base(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".ssh"
-            | ".aws"
-            | ".codex"
-            | ".kube"
-            | ".gnupg"
-            | ".docker"
-            | ".azure"
-            | ".claude"
-            | ".npmrc"
-            | ".netrc"
-            | ".git-credentials"
-            | ".pypirc"
-            | ".pgpass"
-            | "auth.json"
-            | "credential"
-            | "credentials"
-            | ".vela.local.yaml"
-    ) || name.starts_with(".env")
-        || [".key", ".pem", ".pfx", ".p12", ".keystore"]
+    PROTECTED_NAMES.contains(&name)
+        || name.starts_with(".env")
+        || PROTECTED_EXTENSIONS
             .iter()
             .any(|suffix| name.ends_with(suffix))
         // 凭据词干的任意扩展名/分隔变体：credentials.yaml、credentials-prod.json。
-        || ["credential", "credentials"].iter().any(|stem| {
+        || CREDENTIAL_STEMS.iter().any(|stem| {
             name.strip_prefix(stem)
                 .is_some_and(|rest| rest.starts_with(['.', '-', '_']))
         })
         // SSH 私钥词干变体：id_rsa.pub、id_ed25519-old、id_ecdsa2。
-        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
-            .iter()
-            .any(|stem| {
-                name.strip_prefix(stem).is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest.starts_with(['.', '-', '_'])
-                        || rest.starts_with(|ch: char| ch.is_ascii_digit())
-                })
+        || SSH_KEY_STEMS.iter().any(|stem| {
+            name.strip_prefix(stem).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(['.', '-', '_'])
+                    || rest.starts_with(|ch: char| ch.is_ascii_digit())
             })
+        })
 }
 
 pub(crate) fn protected(name: &str) -> bool {
     let name = normalize_segment(name);
     protected_base(&name) || protected_base(strip_backup_suffixes(&name))
+}
+
+/// 字面量转大小写不敏感的 gitignore 字符类模式：`auth` →
+/// `[aA][uU][tT][hH]`。`protected` 先小写归一化再判定，Serena 的
+/// pathspec 匹配则大小写敏感，模式侧必须自己补齐（issue #290）。
+fn case_insensitive(literal: &str) -> String {
+    let mut pattern = String::new();
+    for ch in literal.chars() {
+        if ch.is_ascii_alphabetic() {
+            pattern.push('[');
+            pattern.push(ch.to_ascii_lowercase());
+            pattern.push(ch.to_ascii_uppercase());
+            pattern.push(']');
+        } else {
+            pattern.push(ch);
+        }
+    }
+    pattern
+}
+
+/// Serena `ignored_paths` 模式，与 `protected`/`hidden_from_model`
+/// 同源生成（issue #290）：全树 `search_for_pattern` 不带
+/// `relative_path` 时不走 `safe_read_path`，这份名单是唯一防线，
+/// 必须覆盖 #123 的备份变体。模式不含 `/`，按 gitignore 语义匹配
+/// 任意层级的路径段，目录命中即排除其内容（如 `.kube.bak/config`）。
+/// 精确名用 `.*` 覆盖任意备份后缀链与编号备份（`auth.json.bak`、
+/// `.netrc.bak.txt`、`auth.json.1`），用 `~*` 覆盖 `auth.json~`，
+/// 用 `:*` 覆盖 NTFS 备用数据流；`.*` 要求点分隔，不会误伤
+/// `.github` 这类仅前缀相同的名字。词干与 `.env` 前缀沿用原有的
+/// `*` 过近似（宁可误拦文档名，不漏放凭据变体）。
+pub(crate) fn protected_ignored_patterns() -> Vec<String> {
+    let mut patterns = Vec::new();
+    for name in PROTECTED_NAMES.iter().chain(HIDDEN_NAMES) {
+        let base = case_insensitive(name);
+        patterns.push(base.clone());
+        patterns.push(format!("{base}.*"));
+        patterns.push(format!("{base}~*"));
+        patterns.push(format!("{base}:*"));
+    }
+    patterns.push(format!("{}*", case_insensitive(".env")));
+    for extension in PROTECTED_EXTENSIONS {
+        let base = format!("*{}", case_insensitive(extension));
+        patterns.push(base.clone());
+        patterns.push(format!("{base}.*"));
+        patterns.push(format!("{base}~*"));
+        patterns.push(format!("{base}:*"));
+    }
+    for stem in CREDENTIAL_STEMS.iter().chain(SSH_KEY_STEMS) {
+        patterns.push(format!("{}*", case_insensitive(stem)));
+    }
+    patterns
 }
 
 #[cfg(test)]
