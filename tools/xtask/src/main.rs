@@ -1384,7 +1384,7 @@ fn run_line_executes(line: &str, needle: &str) -> bool {
     if line.starts_with('#') {
         return false;
     }
-    for segment in line.split(|ch| ch == ';' || ch == '|') {
+    for segment in line.split([';', '|']) {
         for segment in segment.split("&&").flat_map(|part| part.split("||")) {
             let segment = segment.trim();
             if segment.starts_with("echo ")
@@ -1401,6 +1401,8 @@ fn run_line_executes(line: &str, needle: &str) -> bool {
                         .strip_prefix(needle)
                         .is_some_and(|rest| rest.starts_with([' ', '\t']))
                     || segment.contains(&format!(" {needle}"))
+                    || segment.contains(&format!("\\{needle}"))
+                    || segment.contains(&format!("/{needle}"))
                 {
                     return true;
                 }
