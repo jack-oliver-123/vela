@@ -215,28 +215,54 @@ fn read_agents(cwd: &Path) -> Result<String> {
     if !path.try_exists()? {
         return Ok(String::new());
     }
-    let bytes = read_regular_bytes(&path, 256 * 1024, "AGENTS.md 超过大小限制")?;
+    let bytes = read_regular_bytes(cwd, &path, 256 * 1024, "AGENTS.md 超过大小限制")?;
     String::from_utf8(bytes).context("AGENTS.md 不是 UTF-8 文本")
 }
 
-/// 只读普通文件且不超过 `max_bytes`（issue #124）：FIFO 长度为 0、
-/// 设备文件长度不可信，只查长度就打开读取会永久阻塞。先查路径
-/// 类型，打开后再查句柄类型，防校验与打开之间被换成特殊文件；
-/// Linux 以 `O_NONBLOCK` 打开，换成 FIFO 也不会阻塞在打开上。
-/// 读取本身同样封顶，文件在读取中变大也不能无界读入。
-pub(crate) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -> Result<Vec<u8>> {
+/// 逐级打开时同时持有的目录句柄上限：层级封顶，超深路径不把
+/// 文件描述符耗尽（真实仓库路径远低于此）。
+const MAX_READ_DEPTH: usize = 128;
+
+/// 只读 `root` 内的普通文件且不超过 `max_bytes`（issue #124/#292）。
+///
+/// `safe_path` / `safe_read_path` 的链接检查与真正打开之间存在
+/// TOCTOU 窗口：并发写者（已运行终端、外部进程、共享 worktree 的
+/// 另一任务）把目标或父目录换成指向工作区外/受保护文件的链接，
+/// 按完整路径打开就会照常读出。因此这里不按完整路径打开，而是
+/// 从 `root` 起逐级打开每个组件并拒绝任一级链接：Linux 用
+/// `openat` + `O_NOFOLLOW`，每一级目录句柄钉住 inode，之后父目录
+/// 被换名也不影响已打开的链；Windows 逐级以
+/// `FILE_FLAG_OPEN_REPARSE_POINT` 打开并查 reparse 属性，持有期间
+/// 共享模式不含 delete，父目录不能被改名/删除替换。`root` 本身
+/// 是受管工作区根，沿用既有语义跟随（其祖先不在工作区写者可达
+/// 范围内），根以下每一级都不许是链接。
+///
+/// FIFO 长度为 0、设备文件长度不可信：打开后查句柄类型，Linux
+/// 以 `O_NONBLOCK` 打开，换成 FIFO 也不会阻塞在打开上。读取本身
+/// 同样封顶，文件在读取中变大也不能无界读入。
+pub(crate) fn read_regular_bytes(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+    too_large: &str,
+) -> Result<Vec<u8>> {
     use std::io::Read;
-    let metadata = path.metadata()?;
-    ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
-    ensure!(metadata.len() <= max_bytes, "{too_large}");
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+    let relative = path
+        .strip_prefix(root)
+        .context("读取路径不在工作区根内，拒绝读取")?;
+    let mut components = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            bail!("读取路径无效，拒绝读取");
+        };
+        components.push(name.to_os_string());
     }
-    let file = options.open(path)?;
+    ensure!(!components.is_empty(), "不是普通文件，拒绝读取");
+    ensure!(
+        components.len() <= MAX_READ_DEPTH,
+        "读取路径层级超过 {MAX_READ_DEPTH} 层，拒绝读取"
+    );
+    let file = open_no_links(root, &components)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
     ensure!(metadata.len() <= max_bytes, "{too_large}");
@@ -244,6 +270,124 @@ pub(crate) fn read_regular_bytes(path: &Path, max_bytes: u64, too_large: &str) -
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= max_bytes, "{too_large}");
     Ok(bytes)
+}
+
+/// Linux：`openat` 逐级打开，`O_NOFOLLOW` 使任一级符号链接在
+/// 打开当下即失败（`ELOOP`），不存在「查完再换」的窗口；中间级
+/// 另加 `O_DIRECTORY`，被换成普通文件/FIFO 也当场失败。
+#[cfg(target_os = "linux")]
+fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::File> {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawFd, FromRawFd},
+    };
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let mut dir = options.open(root)?;
+    ensure!(dir.metadata()?.is_dir(), "工作区根不是目录，拒绝读取");
+    for (index, component) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        let name = std::ffi::CString::new(component.as_bytes())
+            .context("读取路径无效，拒绝读取")?;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !last {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: dir 是已打开的目录句柄，name 是 NUL 结尾的单级
+        // 组件名；成功返回的新 fd 立即由 File 接管所有权。
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                bail!("拒绝链接路径：{}", component.to_string_lossy());
+            }
+            if !last && error.raw_os_error() == Some(libc::ENOTDIR) {
+                bail!("不是目录，拒绝读取");
+            }
+            return Err(error.into());
+        }
+        // SAFETY: fd 是上面 openat 刚返回的有效描述符，未被别处持有。
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if last {
+            return Ok(file);
+        }
+        ensure!(file.metadata()?.is_dir(), "不是目录，拒绝读取");
+        dir = file;
+    }
+    bail!("不是普通文件，拒绝读取")
+}
+
+/// Windows：逐级以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开，符号链接/
+/// junction 打开的是链接本身，查句柄 reparse 属性即可拒绝，不会
+/// 跟随到目标；中间级句柄在打开下一级前一直持有且共享模式不含
+/// `FILE_SHARE_DELETE`，并发写者无法把已打开的父目录改名或删除
+/// 后换成 junction。最终文件句柄打开后即钉住 inode，父级句柄
+/// 随即释放不影响读取。
+#[cfg(windows)]
+fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    fn open(path: &Path, flags: u32) -> Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(flags);
+        Ok(options.open(path)?)
+    }
+    let root_handle = open(root, FILE_FLAG_BACKUP_SEMANTICS)?;
+    ensure!(
+        root_handle.metadata()?.is_dir(),
+        "工作区根不是目录，拒绝读取"
+    );
+    let mut held = vec![root_handle];
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        current.push(component);
+        // 最终级也带 BACKUP_SEMANTICS：最终级被换成 junction 时
+        // 才能打开链接本身并按 reparse 属性拒绝，而不是在打开
+        // 目录型 reparse point 时先吃一个含糊的访问错误。
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        let file = open(&current, flags)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            !crate::workspace::linked(&metadata),
+            "拒绝链接路径：{}",
+            component.to_string_lossy()
+        );
+        if last {
+            return Ok(file);
+        }
+        ensure!(metadata.is_dir(), "不是目录，拒绝读取");
+        held.push(file);
+    }
+    drop(held);
+    bail!("不是普通文件，拒绝读取")
+}
+
+/// 其他平台（非 Linux/Windows 的受支持面之外）：逐级查
+/// `symlink_metadata` 拒绝链接后打开最终文件。仍有检查与打开
+/// 之间的竞态窗口，仅作兜底，不作为安全边界宣传。
+#[cfg(not(any(target_os = "linux", windows)))]
+fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::File> {
+    let mut current = root.to_path_buf();
+    for component in components {
+        current.push(component);
+        let metadata = current.symlink_metadata()?;
+        ensure!(
+            !crate::workspace::linked(&metadata),
+            "拒绝链接路径：{}",
+            component.to_string_lossy()
+        );
+    }
+    Ok(fs::File::open(current)?)
 }
 
 #[cfg(all(test, unix))]
@@ -256,6 +400,127 @@ fn read_agents_rejects_fifo_without_blocking() -> Result<()> {
     assert!(status.success(), "mkfifo failed");
     let error = read_agents(root.path()).unwrap_err();
     assert!(error.to_string().contains("普通文件"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn read_regular_bytes_reads_nested_file_and_rejects_escape_and_depth() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    fs::create_dir_all(root.path().join("a/b"))?;
+    fs::write(root.path().join("a/b/file.txt"), "inside")?;
+    let bytes = read_regular_bytes(
+        root.path(),
+        &root.path().join("a/b/file.txt"),
+        1024,
+        "文件过大",
+    )?;
+    assert_eq!(bytes, b"inside");
+    // 根外路径与含 `..` 的词法路径都不读。
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("secret.txt"), "outside")?;
+    assert!(read_regular_bytes(
+        root.path(),
+        &outside.path().join("secret.txt"),
+        1024,
+        "文件过大",
+    )
+    .is_err());
+    assert!(read_regular_bytes(
+        root.path(),
+        &root.path().join("../secret.txt"),
+        1024,
+        "文件过大",
+    )
+    .is_err());
+    // 超深路径在打开任何一级之前即拒绝，不耗文件描述符。
+    let mut deep = root.path().to_path_buf();
+    for _ in 0..=MAX_READ_DEPTH {
+        deep.push("d");
+    }
+    let error = read_regular_bytes(root.path(), &deep, 1024, "文件过大").unwrap_err();
+    assert!(error.to_string().contains("层级"), "{error}");
+    Ok(())
+}
+
+/// issue #292：校验后把目标或父目录换成链接，打开当下必须拒绝，
+/// 不能跟随到工作区外。直接测 `read_regular_bytes` 本身（上层
+/// `safe_path` 的事前检查挡不住检查之后的替换）。
+#[cfg(unix)]
+#[test]
+fn read_regular_bytes_rejects_final_and_parent_symlinks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("secret.txt"), "outside")?;
+    // 最终级是链接。
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        root.path().join("link.txt"),
+    )?;
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("link.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("链接"), "{error}");
+    // 父目录是链接。
+    std::os::unix::fs::symlink(outside.path(), root.path().join("linkdir"))?;
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("linkdir/secret.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("链接"), "{error}");
+    // 指向工作区内的链接同样拒绝（与 safe_path 口径一致，不做
+    // 「目标还在根内」的跟随放行，避免目标再被换走的二次竞态）。
+    fs::write(root.path().join("real.txt"), "inside")?;
+    std::os::unix::fs::symlink(root.path().join("real.txt"), root.path().join("alias.txt"))?;
+    assert!(read_regular_bytes(
+        root.path(),
+        &root.path().join("alias.txt"),
+        1024,
+        "文件过大",
+    )
+    .is_err());
+    // root 本身是链接时沿用既有语义跟随（受管工作区根），
+    // 根以下仍逐级拒绝链接。
+    let root_link = outside.path().join("root-link");
+    std::os::unix::fs::symlink(root.path(), &root_link)?;
+    let bytes = read_regular_bytes(&root_link, &root_link.join("real.txt"), 1024, "文件过大")?;
+    assert_eq!(bytes, b"inside");
+    assert!(read_regular_bytes(&root_link, &root_link.join("alias.txt"), 1024, "文件过大").is_err());
+    Ok(())
+}
+
+/// Windows 对应形态：父目录 junction 与最终级 junction 都必须在
+/// 打开当下按 reparse point 拒绝（文件符号链接需特权，CI 不保证
+/// 可创建，junction 覆盖同一 reparse 检查路径）。
+#[cfg(windows)]
+#[test]
+fn read_regular_bytes_rejects_parent_and_final_junctions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("secret.txt"), "outside")?;
+    junction::create(outside.path(), root.path().join("linkdir"))?;
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("linkdir/secret.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("链接"), "{error}");
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("linkdir"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("链接"), "{error}");
     Ok(())
 }
 

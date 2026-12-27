@@ -612,6 +612,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         // 有界读取：只读普通文件且不超过上限，读取本身封顶，
         // 大文件/FIFO/特殊文件在信任预览阶段即被拒绝（issue #141）。
         let bytes = crate::kernel::read_regular_bytes(
+            root,
             &path,
             MAX_CONFIG_BYTES,
             &format!("{name} 超过 256 KiB 大小上限"),
