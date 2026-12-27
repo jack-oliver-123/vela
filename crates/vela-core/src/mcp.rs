@@ -638,6 +638,22 @@ mod tests {
             ".auth (1).json.swp",
             "...npmrc",
             "prod.env.local",
+            // PR #432 审核第三轮：词干空格副本两层组合（括号标记
+            // 后接 copy 词）与标记边界前缀，逐样本与
+            // hidden_from_model 一致
+            "auth (1) copy.json",
+            "auth (1) copy 2.json",
+            "auth (1) - copy.json",
+            "#auth (1) copy.json#",
+            "secrets (1) copy.yaml",
+            "auth (1) (2) (3) (4) (5) (6) (7) (8) copy.json",
+            "copy of auth (1) copy.json",
+            ".auth (1) copy.json",
+            "auth (1) copy (2).json",
+            ".vela (1) copy.yaml",
+            "kubeconfig (1) copy",
+            "credentials (1) copy.json",
+            "id_rsa (1) copy",
             // issue #291 标准凭据名与扩展名
             "application_default_credentials.json",
             "nested/application_default_credentials.json.bak",
@@ -693,8 +709,22 @@ mod tests {
             "my.environment",
             "secrets-guide.md",
             "auth copycat.json",
+            // PR #432 审核第三轮：精确名/词干模式只认标记边界
+            // 前缀，受保护名之前不是空格/`#`/`.` 的普通文件不
+            // 误拦，kernel 同步不拦截
+            "oauth.json",
+            "foo.git/config",
+            "app.secrets",
+            "x.npmrc",
+            "my.vela.yaml",
+            "company-credentials",
+            "backup-auth.json",
         ] {
             assert!(!ignored(path), "{path}");
+            assert!(
+                !path.split('/').any(crate::kernel::hidden_from_model),
+                "{path}"
+            );
         }
     }
 

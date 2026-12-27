@@ -614,82 +614,92 @@ fn strip_date_suffix(name: &str) -> Option<&str> {
 /// 链），候选上限只兜底交替标记的病态组合，不会被多层同类标记
 /// 绕过（PR #432 审核）；普通文件名剥完仍不命中名单，不受影响
 /// （`copy of notes.md`、`#notes.md#`）。
+///
+/// 展开顺序是深度优先且一次剥完的候选优先（PR #432 审核第三轮）：
+/// 每步变换都使名字变短，沿一次剥完的候选走下去几步就到原名；
+/// 若按广度展开，交替标记洪泛（`copy of  (1) (2) … (19)auth
+/// (99).json-2024`）逐个剥的子集组合会先把候选队列填满，使还差
+/// 一层其他标记的一次剥完候选（`copy of auth.json-2024`）永远
+/// 排不到展开。上限按已展开节点数计而非队列长度，队列只截断
+/// 低优先级的队尾子集候选，不截断队首的一次剥完候选。
 fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
-    // 登记一个候选：命中判定即返回 true（调用方早退），未命中且
-    // 未见过则入队待展开。
-    fn consider(
-        candidates: &mut Vec<String>,
-        candidate: &str,
-        matches: &impl Fn(&str) -> bool,
-    ) -> bool {
-        if candidate.is_empty() {
-            return false;
-        }
-        if matches(candidate) {
-            return true;
-        }
-        if !candidates.iter().any(|existing| existing == candidate) {
-            candidates.push(candidate.to_owned());
-        }
-        false
-    }
-
     if matches(name) {
         return true;
     }
+    // 已展开的候选留在队首之前作去重记录；新候选插到队首
+    // （index 处）实现深度优先，生成顺序即优先级：一次剥完的
+    // 候选在前、剥一层/逐个剥的子集候选在后。
     let mut candidates = vec![name.to_owned()];
     let mut index = 0;
-    while index < candidates.len() && candidates.len() < 256 {
+    let mut expanded = 0;
+    while index < candidates.len() && expanded < 256 {
         let current = candidates[index].clone();
         index += 1;
+        expanded += 1;
+        let mut generated: Vec<String> = Vec::new();
         macro_rules! consider {
-            ($candidate:expr) => {
-                if consider(&mut candidates, $candidate, &matches) {
-                    return true;
+            ($candidate:expr) => {{
+                let candidate = $candidate;
+                if !candidate.is_empty() {
+                    if matches(candidate) {
+                        return true;
+                    }
+                    if !candidates.iter().any(|existing| existing == candidate)
+                        && !generated.iter().any(|existing| existing == candidate)
+                    {
+                        generated.push(candidate.to_owned());
+                    }
                 }
-            };
+            }};
         }
         consider!(strip_backup_suffixes(&current));
-        // 副本前缀：先登记剥一层的结果，再把连续组合标记一次剥完
+        // 副本前缀：连续组合标记一次剥完优先，剥一层的结果随后
         // （`.#copy of .#auth.json`、多层 `copy of`）。
         if let Some(rest) = strip_copy_prefix(&current) {
-            consider!(rest);
             let mut stripped = rest;
             while let Some(next) = strip_copy_prefix(stripped) {
                 stripped = next;
             }
             consider!(stripped);
+            consider!(rest);
         }
-        // Emacs 自动保存 `#auth.json#`：剥一层与剥完嵌套 `##...##`
-        // 都登记（`#auth.json.bak#` 剥一层后靠备份后缀判定）。
+        // Emacs 自动保存 `#auth.json#`：剥完嵌套 `##...##` 优先，
+        // 剥一层随后（`#auth.json.bak#` 剥一层后靠备份后缀判定）。
         if current.len() > 2 && current.starts_with('#') && current.ends_with('#') {
-            consider!(&current[1..current.len() - 1]);
             let mut stripped = current.as_str();
             while stripped.len() > 2 && stripped.starts_with('#') && stripped.ends_with('#') {
                 stripped = &stripped[1..stripped.len() - 1];
             }
             consider!(stripped);
+            consider!(&current[1..current.len() - 1]);
         }
-        // Vim swap 的前导点：剥一层（`..npmrc` → `.npmrc`）与一次
-        // 剥完多层（`...auth.json` → `auth.json`）都登记，原名本身
-        // 已判定，`.npmrc` 不受影响。
+        // Vim swap 的前导点：一次剥完多层（`...auth.json` →
+        // `auth.json`）优先，剥一层（`..npmrc` → `.npmrc`）随后；
+        // 一次剥完过头（`..npmrc` → `npmrc`）不命中时深度优先
+        // 会回溯到剥一层的候选，原名本身已判定，`.npmrc` 不受影响。
         if let Some(rest) = current.strip_prefix('.') {
-            consider!(rest);
             consider!(current.trim_start_matches('.'));
+            consider!(rest);
         }
+        // 空格副本：`without_space_copy` 已把一次剥完的候选排在
+        // 逐个剥的子集候选之前。
         for candidate in without_space_copy(&current) {
             consider!(&candidate);
         }
-        // 日期/编号与备份词后缀：剥一层与一次剥完连字符日期链
-        // （`auth.json-2024-01-01`）都登记。
+        // 日期/编号与备份词后缀：一次剥完连字符日期链
+        // （`auth.json-2024-01-01`）优先，剥一层随后。
         if let Some(stem) = strip_date_suffix(&current) {
-            consider!(stem);
             let mut stripped = stem;
             while let Some(next) = strip_date_suffix(stripped) {
                 stripped = next;
             }
             consider!(stripped);
+            consider!(stem);
         }
+        candidates.splice(index..index, generated);
+        // 只截断低优先级的队尾（逐个剥的子集组合），队首的
+        // 一次剥完候选不受队列长度影响。
+        candidates.truncate(1024);
     }
     false
 }
@@ -747,25 +757,43 @@ fn case_insensitive(literal: &str) -> String {
 /// 模式不含 `/`，按 gitignore 语义匹配任意层级的路径段，目录
 /// 命中即排除其内容（如 `.kube.bak/config`）。
 ///
-/// 生成口径是边界闭包而非逐层枚举组合（PR #432 审核：两层组合
-/// 矩阵逐条补永远补不全）：kernel 的变体是「任意层副本标记 +
-/// 受保护名 + 边界后缀」，glob 侧等价地写成 `*{base}` 与
-/// `*{base}[.~: _#-]*`——前导 `*` 吞掉任意前缀组合（`copy of
-/// copy of `、`copy (2) of copy of `、`copy of #`、`#copy of `、
-/// `.#`、多层前导点），后缀字符类只认边界字符（备份后缀的
-/// `.`、Emacs 的 `#` 与 `~`、ADS 的 `:`、空格副本与尾随空格的
-/// ` `、日期后缀的 `-`/`_`），所以 `.github`（`.git` 后是字母）
-/// 与 `my.environment`（`.env` 后是字母）不误伤。空格副本插入
-/// 在词干与扩展名之间（`auth (1).json`），单独用前导 `*` 的
-/// 词干形态覆盖任意前缀组合（`#auth (1).json#`、
-/// `Copy (2) of auth - copy.json`）；`copy` 词后只认 `.` 或
-/// 空格编号，`auth copycat.json` 不误伤。词干（`credentials`、
-/// `id_rsa`）只认标记边界前缀（行首、空格、`#`、`.`），扩展名
-/// 沿用 `*` 前缀，`.env` 前缀形态（`.env.local`、`.envrc`）
-/// 只认标记边界前缀，避免 `my.environment` 被吞。
+/// 生成口径是标记边界闭包而非逐层枚举组合（PR #432 审核：两层
+/// 组合矩阵逐条补永远补不全）：kernel 的前缀变换（`copy of `、
+/// `copy (2) of `、Emacs `#` 与 `.#`、Vim swap 前导点）剥掉的
+/// 前缀都以空格/`#`/`.` 结尾，所以 glob 侧只需「行首」与
+/// 「任意前缀 + 边界字符」两种前缀——`{base}` 与 `*[ #.] {base}`
+/// （字符类即 `* {base}`/`*#{base}`/`*.{base}` 三式的合并）——
+/// 即可覆盖任意层前缀组合（`copy of copy of `、`copy of #`、
+/// `#copy of `、`.#`、多层前导点），且不误拦普通文件：
+/// `oauth.json`、`foo.git`、`app.secrets`、`x.npmrc`、
+/// `my.vela.yaml`、`company-credentials`、`backup-auth.json`
+/// 在受保护名之前都不是边界字符（PR #432 审核第三轮；无边界
+/// 前导 `*` 会把它们全部误拦）。后缀字符类只认边界字符（备份
+/// 后缀的 `.`、Emacs 的 `#` 与 `~`、ADS 的 `:`、空格副本与
+/// 尾随空格的 ` `、日期后缀的 `-`/`_`），所以 `.github`
+/// （`.git` 后是字母）与 `my.environment`（`.env` 后是字母）
+/// 不误伤。空格副本插入在词干与扩展名之间（`auth (1).json`），
+/// 用同样的两种前缀的词干形态覆盖任意前缀组合（`#auth
+/// (1).json#`、`Copy (2) of auth - copy.json`），含括号标记后
+/// 接 copy 词的两层组合（`auth (1) copy.json`、`auth (1) - copy
+/// 2.json`，括号内的 `*` 吞掉多层括号标记）；`copy` 词后只认
+/// `.` 或空格编号，`auth copycat.json` 不误伤。词干
+/// （`credentials`、`id_rsa`）同理只认标记边界前缀，后缀只认
+/// 边界字符（SSH 词干另认数字，`id_ecdsa2`）；扩展名沿用 `*`
+/// 前缀（任意词干以 `.pem` 结尾 kernel 本就拦截），`.env`
+/// 前缀形态（`.env.local`、`.envrc`）只认标记边界前缀，避免
+/// `my.environment` 被吞。
+///
+/// 已知取舍：括号标记粘连在受保护名之前（` (1)auth.json`）或
+/// 插进词中（`au (1)th.json`）时 kernel 剥掉标记后仍命中，但
+/// Serena 侧没有边界字符可锚定，模式不覆盖——这不是真实副本
+/// 命名形态（真实形态是 `auth (1).json`），Serena 全树搜索可能
+/// 漏掉这类名字，kernel 的 read/grep/glob 防线仍拦截。
 pub(crate) fn protected_ignored_patterns() -> Vec<String> {
     // 边界后缀字符类：`-` 放末尾取字面量。
     const BOUNDARY: &str = "[.~: _#-]";
+    // 标记边界前缀：任意前缀以空格/`#`/`.` 结尾。
+    const PREFIX: &str = "*[ #.]";
     let mut patterns = Vec::new();
     let mut push = |pattern: String| {
         if !patterns.contains(&pattern) {
@@ -775,40 +803,58 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
     let copy = case_insensitive("copy");
     for name in PROTECTED_NAMES.iter().chain(HIDDEN_NAMES) {
         let base = case_insensitive(name);
-        push(format!("*{base}"));
-        push(format!("*{base}{BOUNDARY}*"));
-        // 扩展名前的空格副本，任意前缀组合由前导 `*` 覆盖。
+        push(base.clone());
+        push(format!("{base}{BOUNDARY}*"));
+        push(format!("{PREFIX}{base}"));
+        push(format!("{PREFIX}{base}{BOUNDARY}*"));
+        // 扩展名前的空格副本，含括号标记后接 copy 词的两层组合；
+        // 任意前缀组合由标记边界前缀覆盖。
         if let Some((stem, extension)) = name
             .rsplit_once('.')
             .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
         {
             let stem = case_insensitive(stem);
             let extension = case_insensitive(extension);
-            push(format!("*{stem} (*).{extension}*"));
-            push(format!("*{stem} - {copy}.{extension}*"));
-            push(format!("*{stem} - {copy} *.{extension}*"));
-            push(format!("*{stem} {copy}.{extension}*"));
-            push(format!("*{stem} {copy} *.{extension}*"));
+            for form in [
+                format!("{stem} (*).{extension}*"),
+                format!("{stem} - {copy}.{extension}*"),
+                format!("{stem} - {copy} *.{extension}*"),
+                format!("{stem} {copy}.{extension}*"),
+                format!("{stem} {copy} *.{extension}*"),
+                format!("{stem} (*) {copy}.{extension}*"),
+                format!("{stem} (*) {copy} *.{extension}*"),
+                format!("{stem} (*) - {copy}.{extension}*"),
+                format!("{stem} (*) - {copy} *.{extension}*"),
+            ] {
+                push(form.clone());
+                push(format!("{PREFIX}{form}"));
+            }
         }
     }
-    // `.env` 前缀形态：标记边界前缀 + `.env*`（`.envrc`、
+    // `.env` 前缀形态：行首或标记边界前缀 + `.env*`（`.envrc`、
     // `copy of .env.local`、`#.env.local#`、`..env.swp`）。
     let env = case_insensitive(".env");
     push(format!("{env}*"));
-    push(format!("* {env}*"));
-    push(format!("*#{env}*"));
-    push(format!("*.{env}*"));
+    push(format!("{PREFIX}{env}*"));
     for extension in PROTECTED_EXTENSIONS {
         let base = format!("*{}", case_insensitive(extension));
         push(base.clone());
         push(format!("{base}{BOUNDARY}*"));
     }
-    for stem in CREDENTIAL_STEMS.iter().chain(SSH_KEY_STEMS) {
-        let base = case_insensitive(stem);
-        push(format!("{base}*"));
-        push(format!("* {base}*"));
-        push(format!("*#{base}*"));
-        push(format!("*.{base}*"));
+    // 词干：行首或标记边界前缀，后缀只认边界字符；SSH 私钥词干
+    // 另认数字后缀（`id_ecdsa2`）。
+    for (stems, digit_suffix) in [(CREDENTIAL_STEMS, false), (SSH_KEY_STEMS, true)] {
+        for stem in stems {
+            let base = case_insensitive(stem);
+            push(base.clone());
+            push(format!("{base}{BOUNDARY}*"));
+            push(format!("{PREFIX}{base}"));
+            push(format!("{PREFIX}{base}{BOUNDARY}*"));
+            if digit_suffix {
+                push(format!("{base}[0-9]*"));
+                push(format!("{PREFIX}{base}[0-9]*"));
+            }
+        }
     }
     patterns
 }

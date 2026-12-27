@@ -2316,4 +2316,45 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(protected("prod.env.local"));
     assert!(!protected("auth copycat.json"));
     assert!(!protected(&"a (1)".repeat(40_000)));
+    // PR #432 审核第三轮：交替标记洪泛，一次剥完空格副本后还差
+    // 一层其他标记（副本前缀/Emacs/前导点 + 日期后缀）时，深度
+    // 优先展开一次剥完的候选，逐个剥的子集组合不再耗尽上限。
+    let brackets = |count: usize| {
+        (1..=count)
+            .map(|index| format!(" ({index})"))
+            .collect::<String>()
+    };
+    assert!(protected(&format!("copy of {}auth (99).json-2024", brackets(19))));
+    assert!(protected(&format!("#{}auth (99).json-2024#", brackets(20))));
+    assert!(protected(&format!(".{}auth (99).json-2024", brackets(19))));
+    // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
+    // （Serena 样本见 mcp.rs）。
+    for name in [
+        "auth (1) copy.json",
+        "auth (1) copy 2.json",
+        "auth (1) - copy.json",
+        "#auth (1) copy.json#",
+        "secrets (1) copy.yaml",
+    ] {
+        assert!(protected(name), "{name}");
+    }
+    // 标记边界之外的普通文件 kernel 不拦截（Serena 同步不忽略，
+    // 样本见 mcp.rs）。
+    for name in [
+        "oauth.json",
+        "foo.git",
+        "app.secrets",
+        "x.npmrc",
+        "my.vela.yaml",
+        "company-credentials",
+        "backup-auth.json",
+    ] {
+        assert!(!protected(name), "{name}");
+        assert!(!hidden_from_model(name), "{name}");
+    }
+    // 已知取舍：括号标记粘连名/插进词中 kernel 仍命中，Serena
+    // 模式无边界字符可锚定而不覆盖（见 protected_ignored_patterns
+    // 注释），非真实副本命名形态。
+    assert!(protected(" (1)auth.json"));
+    assert!(protected("au (1)th.json"));
 }
