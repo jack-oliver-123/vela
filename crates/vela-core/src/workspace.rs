@@ -2556,9 +2556,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
                     return false;
                 }
                 fs::symlink_metadata(path.join(entry_path)).is_ok_and(|meta| {
-                    mode == "160000"
-                        || meta.file_type().is_file()
-                        || meta.file_type().is_symlink()
+                    mode == "160000" || meta.file_type().is_file() || meta.file_type().is_symlink()
                 })
             })
             .collect();
