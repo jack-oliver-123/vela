@@ -2350,6 +2350,38 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     )));
     assert!(protected(&format!("copy of ....npmrc{}", brackets(20))));
     assert!(protected(&format!("#....npmrc{}#", brackets(20))));
+    // PR #432 审核第六轮：超过 1024 字节的段只做原名判定、不
+    // 展开变体，线性链不再把超长段放大成平方级克隆（只断言
+    // 结果，不断言耗时）；原名本身命中仍拦截，1024 字节边界
+    // 内仍正常展开。超限段不可能是已存在文件，不会漏放。
+    assert!(!protected(&format!("{}npmrc", ".".repeat(100_000))));
+    assert!(!protected(&format!(
+        "{}auth.json",
+        "copy of ".repeat(12_500)
+    )));
+    assert!(!protected(&format!(
+        "{}auth.json{}",
+        "#".repeat(50_000),
+        "#".repeat(50_000)
+    )));
+    assert!(!protected(&format!(
+        "auth.json{}",
+        "-2024".repeat(20_000)
+    )));
+    assert!(!hidden_from_model(&format!(
+        "{}vela.yaml",
+        ".".repeat(100_000)
+    )));
+    assert!(protected(&format!("{}.pem", "a".repeat(100_000))));
+    assert!(protected(&format!("{}.env.local", "a".repeat(100_000))));
+    assert!(protected(&format!(
+        "...auth.json{}",
+        ".bak".repeat(253)
+    )));
+    assert!(!protected(&format!(
+        "....auth.json{}",
+        ".bak".repeat(253)
+    )));
     // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
     // （Serena 样本见 mcp.rs）。
     for name in [

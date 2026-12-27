@@ -509,6 +509,14 @@ fn space_copy_spans(name: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// 变体展开的路径段长度上限（PR #432 审核第六轮）：真实文件
+/// 名段远低于此（NTFS/ext4 均 255 字节量级），超过的段只可能是
+/// 模型在长度校验前给出的病态输入。`variant_matches` 与
+/// `without_space_copy` 共用同一口径：超限段只做原名判定，
+/// 不展开变体，避免线性链每展开登记至多 64 个整段克隆把
+/// 100KB 段放大成平方级分配。
+const MAX_VARIANT_SEGMENT_BYTES: usize = 1024;
+
 /// 空格副本形态去掉副本标记后的名字（issue #291）：
 /// `auth.json (1)`、`credentials (1).json`（括号标记在后缀或扩展名
 /// 之前）、`auth - copy.json`、`auth copy 2.json`、`auth.json copy`。
@@ -522,9 +530,8 @@ fn space_copy_spans(name: &str) -> Vec<(usize, usize)> {
 /// 不会误判（PR #432 审核）。
 fn without_space_copy(name: &str) -> Vec<String> {
     const MAX_RESULTS: usize = 32;
-    const MAX_SEGMENT_BYTES: usize = 1024;
     let mut results = Vec::new();
-    if name.len() > MAX_SEGMENT_BYTES {
+    if name.len() > MAX_VARIANT_SEGMENT_BYTES {
         return results;
     }
     let spans = space_copy_spans(name);
@@ -633,9 +640,20 @@ fn strip_date_suffix(name: &str) -> Option<&str> {
 /// (1) (2) … (19)auth (99).json-2024`）的正确路径步数同样
 /// 为零，不会被逐个剥的子集组合填满上限。上限按已展开节点
 /// 数计，队列超长时只丢弃子集步数最高、深度最浅的候选。
+///
+/// 超过 `MAX_VARIANT_SEGMENT_BYTES` 的段只做原名判定、不展开
+/// 变体（PR #432 审核第六轮）：`safe_read_path` 在长度校验前
+/// 就对模型给的路径段判定，线性链每展开登记至多 64 个中间
+/// 候选且每个都整段克隆，100KB 前导点段会被放大成平方级
+/// 分配；超限段不可能是已存在文件（真实文件名段 255 字节
+/// 量级），不展开不会漏放，原名本身命中（如超长段以 `.pem`
+/// 结尾、含 `.env.`）仍拦截。
 fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
     if matches(name) {
         return true;
+    }
+    if name.len() > MAX_VARIANT_SEGMENT_BYTES {
+        return false;
     }
     // 候选条目：(子集步数, 深度, 生成序号, 名字)。`seen` 记录
     // 每个名字已知的最小子集步数：同一名字以更小步数再次生成
@@ -662,7 +680,14 @@ fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
         macro_rules! consider {
             ($candidate:expr, $subset:expr) => {{
                 let candidate = $candidate;
-                if !candidate.is_empty() {
+                // 克隆前先查 `seen`（PR #432 审核第六轮）：已以
+                // 不大于本次子集步数登记过的候选生成时已判定过
+                // `matches` 且未命中，重复克隆与扫描纯属浪费。
+                if !candidate.is_empty()
+                    && !seen
+                        .get(candidate)
+                        .is_some_and(|known| *known <= steps + $subset)
+                {
                     if matches(candidate) {
                         return true;
                     }
