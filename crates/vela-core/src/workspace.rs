@@ -1333,11 +1333,16 @@ fn git_raw(
     readonly: bool,
     neutralizers: &[String],
 ) -> Result<String> {
-    Ok(
-        String::from_utf8(git_raw_bytes(path, args, index, readonly, neutralizers, None)?)?
-            .trim_end_matches(['\n', '\r'])
-            .to_string(),
-    )
+    Ok(String::from_utf8(git_raw_bytes(
+        path,
+        args,
+        index,
+        readonly,
+        neutralizers,
+        None,
+    )?)?
+    .trim_end_matches(['\n', '\r'])
+    .to_string())
 }
 
 fn git_raw_bytes(
@@ -2529,9 +2534,9 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             path,
             args,
             Some(&temp),
-            objects
-                .as_ref()
-                .map(|(temp_objects, real_objects)| (temp_objects.as_path(), real_objects.as_path())),
+            objects.as_ref().map(|(temp_objects, real_objects)| {
+                (temp_objects.as_path(), real_objects.as_path())
+            }),
         )
     };
     run(&["read-tree", "HEAD"])?;
