@@ -425,20 +425,16 @@ fn strip_backup_suffixes(name: &str) -> &str {
             !stem.is_empty()
                 && !suffix.is_empty()
                 && (suffix.bytes().all(|byte| byte.is_ascii_digit())
-                    || suffix
-                        .strip_prefix('~')
-                        .is_some_and(|digits| {
-                            !digits.is_empty()
-                                && digits.bytes().all(|byte| byte.is_ascii_digit())
-                        })
+                    || suffix.strip_prefix('~').is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    })
                     || [
                         "bak", "backup", "old", "orig", "save", "rej", "tmp", "temp", "copy",
                     ]
                     .iter()
                     .any(|word| {
                         suffix.strip_prefix(word).is_some_and(|digits| {
-                            !digits.is_empty()
-                                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
                         })
                     }))
         });
