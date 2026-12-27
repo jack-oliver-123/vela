@@ -3295,6 +3295,7 @@ mod review_diff_tests {
             Ok(String::from_utf8(output.stdout)?)
         };
         run_git(&["init", "-b", "main"])?;
+        #[allow(unused_mut)] // the ADS sample is only pushed off Windows
         let mut samples = vec![
             ".env",
             ".env.bak",
