@@ -2582,6 +2582,9 @@ fn persist_checkpoint_objects<F: Fn(&[&str]) -> Result<String>>(
     Ok(())
 }
 
+// The Unix world-writable concern does not apply: the body is
+// Windows-only and the file is about to be deleted.
+#[allow(clippy::permissions_set_readonly_false)]
 fn make_writable(path: &Path) {
     // Only Windows needs this: a read-only file cannot be deleted
     // there, while on Unix deletion depends on the directory.
