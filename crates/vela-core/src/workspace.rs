@@ -1102,6 +1102,14 @@ fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     git_impl(path, args, index, false)
 }
 
+/// Byte-returning variant for blob content: a committed copy in a
+/// non-UTF-8 encoding (GBK/Latin-1 text with ASCII secret lines) must
+/// still be comparable, so `cat-file -p` cannot go through the UTF-8
+/// runner (PR #421 review).
+fn git_env_bytes(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
+    git_impl_bytes(path, args, index, false)
+}
+
 pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
     git_impl(path, args, None, true)
 }
@@ -1271,6 +1279,19 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
 }
 
 fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
+    Ok(
+        String::from_utf8(git_impl_bytes(path, args, index, readonly)?)?
+            .trim_end_matches(['\n', '\r'])
+            .to_string(),
+    )
+}
+
+fn git_impl_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+) -> Result<Vec<u8>> {
     // `config` only reads/writes config values and `init` may run before a
     // repository exists; neither executes configured commands. Every other
     // command first neutralizes the repository-local execution surface so
@@ -1281,7 +1302,7 @@ fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) ->
     } else {
         local_config_neutralizers(path)?
     };
-    git_raw(path, args, index, readonly, &neutralizers)
+    git_raw_bytes(path, args, index, readonly, &neutralizers)
 }
 
 fn git_raw(
@@ -1291,6 +1312,20 @@ fn git_raw(
     readonly: bool,
     neutralizers: &[String],
 ) -> Result<String> {
+    Ok(
+        String::from_utf8(git_raw_bytes(path, args, index, readonly, neutralizers)?)?
+            .trim_end_matches(['\n', '\r'])
+            .to_string(),
+    )
+}
+
+fn git_raw_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+) -> Result<Vec<u8>> {
     let mut child = job(path, "run")?;
     // job() already cleared the inherited environment; remove these again
     // explicitly so the git execution surface stays closed even if the
@@ -1397,9 +1432,7 @@ fn git_raw(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(String::from_utf8(output.stdout)?
-        .trim_end_matches(['\n', '\r'])
-        .to_string())
+    Ok(output.stdout)
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -1492,6 +1525,805 @@ fn protected_path(path: &str) -> bool {
 /// (issues #107/#120); used for model-facing diffs.
 fn hidden_path(path: &str) -> bool {
     path.split('/').any(crate::kernel::hidden_from_model)
+}
+
+/// Pathspecs approximating the protected/hidden segment names so git
+/// itself filters the (potentially huge) ignored tree down to possible
+/// secret sources; every hit is re-checked with the exact predicate.
+/// The `.git` segment is deliberately absent: repository internals are
+/// not worktree content a copy could be compared against.
+const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
+    ":(glob,icase)**/.env*",
+    ":(glob,icase)**/.env*/**",
+    ":(glob,icase)**/*.key",
+    ":(glob,icase)**/*.key.*",
+    ":(glob,icase)**/*.key~",
+    ":(glob,icase)**/*.key:*",
+    ":(glob,icase)**/*.pem",
+    ":(glob,icase)**/*.pem.*",
+    ":(glob,icase)**/*.pem~",
+    ":(glob,icase)**/*.pem:*",
+    ":(glob,icase)**/*.pfx",
+    ":(glob,icase)**/*.pfx.*",
+    ":(glob,icase)**/*.pfx~",
+    ":(glob,icase)**/*.pfx:*",
+    ":(glob,icase)**/*.p12",
+    ":(glob,icase)**/*.p12.*",
+    ":(glob,icase)**/*.p12~",
+    ":(glob,icase)**/*.p12:*",
+    ":(glob,icase)**/*.keystore",
+    ":(glob,icase)**/*.keystore.*",
+    ":(glob,icase)**/*.keystore~",
+    ":(glob,icase)**/*.keystore:*",
+    ":(glob,icase)**/credential*",
+    ":(glob,icase)**/credential*/**",
+    ":(glob,icase)**/credentials*",
+    ":(glob,icase)**/credentials*/**",
+    ":(glob,icase)**/id_rsa*",
+    ":(glob,icase)**/id_ed25519*",
+    ":(glob,icase)**/id_ecdsa*",
+    ":(glob,icase)**/id_dsa*",
+    ":(glob,icase)**/auth.json*",
+    ":(glob,icase)**/.npmrc*",
+    ":(glob,icase)**/.netrc*",
+    ":(glob,icase)**/.git-credentials*",
+    ":(glob,icase)**/.pypirc*",
+    ":(glob,icase)**/.pgpass*",
+    ":(glob,icase)**/.vela*",
+    ":(glob,icase)**/.vela*/**",
+    // Directory names with backup suffixes (`.ssh.bak/config`) strip to
+    // the protected directory in the exact predicate, so the glob must
+    // allow a suffix on the directory segment itself; `*` does not
+    // cross `/`, hence the separate `/**` forms.
+    ":(glob,icase)**/.ssh*",
+    ":(glob,icase)**/.ssh*/**",
+    ":(glob,icase)**/.aws*",
+    ":(glob,icase)**/.aws*/**",
+    ":(glob,icase)**/.codex*",
+    ":(glob,icase)**/.codex*/**",
+    ":(glob,icase)**/.kube*",
+    ":(glob,icase)**/.kube*/**",
+    ":(glob,icase)**/.gnupg*",
+    ":(glob,icase)**/.gnupg*/**",
+    ":(glob,icase)**/.docker*",
+    ":(glob,icase)**/.docker*/**",
+    ":(glob,icase)**/.azure*",
+    ":(glob,icase)**/.azure*/**",
+    ":(glob,icase)**/.claude*",
+    ":(glob,icase)**/.claude*/**",
+];
+
+/// Bounds for copy detection (issue #270): at most this many secret
+/// sources are fingerprinted and their significant lines are capped in
+/// total. Exceeding either bound fails closed with a loud error naming
+/// the excess instead of silently leaving sources unfingerprinted
+/// (PR #421 review). File size is not a bound: sources and candidates
+/// are scanned as a stream, so padding a copy past a size limit no
+/// longer evades the line-overlap check.
+const COPY_SOURCE_LIMIT: usize = 512;
+const COPY_SOURCE_LINE_LIMIT: usize = 100_000;
+/// Total bytes of stored significant lines across fingerprinted
+/// sources; exceeding it fails closed like the line-count bound, so
+/// many near-limit lines cannot grow memory without bound either.
+const COPY_SOURCE_LINE_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+/// A single line longer than this is compared by a streaming hash
+/// token instead of being buffered whole (PR #421 review): memory
+/// stays bounded and a copied over-long credential line (long JWT,
+/// one-line certificate) still matches its source.
+const COPY_LINE_LIMIT: usize = 256 * 1024;
+/// Base-side blobs larger than this are flagged without reading them:
+/// the git runner buffers output, and failing closed beats leaking a
+/// deleted secret line from a huge committed copy.
+const COPY_BASE_BLOB_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Normalize one raw line for copy comparison, or `None` when it is not
+/// significant. Assignment lines canonicalize to `KEY=value` (key
+/// uppercased, `export ` prefix, BOM, spacing around the separator,
+/// and surrounding quotes removed) so trivial respellings of a copied
+/// credential line still match. Bare tokens (PEM/base64 lines) compare
+/// as-is. Short or prose lines shared by coincidence must not hide
+/// ordinary files, so a line needs length and an assignment shape or
+/// no whitespace at all.
+fn significant_line(raw: &str) -> Option<String> {
+    let line = raw.trim().trim_start_matches('\u{feff}').trim();
+    let line = line
+        .strip_prefix("export ")
+        .or_else(|| line.strip_prefix("EXPORT "))
+        .unwrap_or(line)
+        .trim();
+    // PEM armor lines contain spaces, so neither the assignment shape
+    // nor the bare-token rule below would ever record them (PR #421
+    // review); keep them verbatim so a copied private-key block
+    // matches on its header alone.
+    if (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----") {
+        return Some(line.to_owned());
+    }
+    if let Some((key, value)) = line.split_once(['=', ':']) {
+        let key = key.trim().trim_matches(['"', '\'']);
+        let value = value.trim().trim_matches(['"', '\'', ',', ';']);
+        let key_shaped = !key.is_empty()
+            && key.len() <= 64
+            && key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+        if key_shaped && value.len() >= 4 {
+            let normalized = format!("{}={value}", key.to_ascii_uppercase());
+            return (normalized.len() >= 12).then_some(normalized);
+        }
+    }
+    (line.len() >= 12 && !line.contains(char::is_whitespace)).then(|| line.to_owned())
+}
+
+/// Comparison token for a line past `COPY_LINE_LIMIT`: the SHA-256 of
+/// its trimmed bytes plus its trimmed length. The control-character
+/// prefix cannot collide with a normalized assignment or bare token
+/// in practice, and `credential_line` treats a shared token as a
+/// credential line — an identical over-long line in a protected
+/// source and a candidate is a copy, not a coincidence.
+fn long_line_token(digest: &[u8], trimmed_len: usize) -> String {
+    format!("\u{1}long-line-sha256:{}:{trimmed_len}", hex(digest))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Significant lines of an in-memory blob (base-side content, tests).
+/// Decoding is lossy, matching the worktree stream: a non-UTF-8 blob
+/// (GBK/Latin-1 text) still exposes its ASCII secret lines to the
+/// comparison instead of being skipped (PR #421 review). Over-long
+/// lines become the same hash token the stream produces.
+fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
+    let mut lines = BTreeSet::new();
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        let trimmed = raw.trim_ascii();
+        if trimmed.len() > COPY_LINE_LIMIT {
+            lines.insert(long_line_token(&Sha256::digest(trimmed), trimmed.len()));
+        } else if let Some(line) = significant_line(&String::from_utf8_lossy(trimmed)) {
+            lines.insert(line);
+        }
+    }
+    lines
+}
+
+/// Incremental scanner for one line at a time, fed in bounded chunks.
+/// Only the first `COPY_LINE_LIMIT` bytes are buffered (enough to
+/// normalize any line whose trimmed length fits); the whole trimmed
+/// line is hashed as it passes, so an over-long line is compared by
+/// token without ever being held in memory (PR #421 review).
+struct LineScanner {
+    buffer: Vec<u8>,
+    hasher: Sha256,
+    /// Hasher state at the last non-whitespace byte, captured when a
+    /// trailing whitespace run starts on an already over-long line.
+    trimmed_snapshot: Option<Sha256>,
+    raw_len: usize,
+    trimmed_len: usize,
+    started: bool,
+}
+
+impl LineScanner {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            hasher: Sha256::new(),
+            trimmed_snapshot: None,
+            raw_len: 0,
+            trimmed_len: 0,
+            started: false,
+        }
+    }
+
+    /// Feed one newline-free segment of the current line.
+    fn feed(&mut self, segment: &[u8]) {
+        let whitespace = |byte: u8| matches!(byte, b' ' | b'\t' | b'\r' | 0x0c);
+        let mut start = 0;
+        while start < segment.len() {
+            let is_whitespace = whitespace(segment[start]);
+            let mut end = start + 1;
+            while end < segment.len() && whitespace(segment[end]) == is_whitespace {
+                end += 1;
+            }
+            let run = &segment[start..end];
+            start = end;
+            if !self.started {
+                if is_whitespace {
+                    continue;
+                }
+                self.started = true;
+            }
+            if is_whitespace
+                && self.raw_len == self.trimmed_len
+                && self.trimmed_len > COPY_LINE_LIMIT
+            {
+                self.trimmed_snapshot = Some(self.hasher.clone());
+            }
+            self.hasher.update(run);
+            if self.buffer.len() < COPY_LINE_LIMIT {
+                let take = (COPY_LINE_LIMIT - self.buffer.len()).min(run.len());
+                self.buffer.extend_from_slice(&run[..take]);
+            }
+            self.raw_len += run.len();
+            if !is_whitespace {
+                self.trimmed_len = self.raw_len;
+            }
+        }
+    }
+
+    /// Finish the current line and return its significant form.
+    fn finish(&mut self) -> Option<String> {
+        let line = if !self.started || self.trimmed_len == 0 {
+            None
+        } else if self.trimmed_len > COPY_LINE_LIMIT {
+            let hasher = if self.raw_len == self.trimmed_len {
+                std::mem::replace(&mut self.hasher, Sha256::new())
+            } else {
+                // A trailing whitespace run on an over-long line always
+                // captured the snapshot at its first run.
+                self.trimmed_snapshot
+                    .take()
+                    .expect("over-long line snapshot")
+            };
+            Some(long_line_token(&hasher.finalize(), self.trimmed_len))
+        } else {
+            significant_line(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
+        };
+        self.buffer.clear();
+        self.hasher = Sha256::new();
+        self.trimmed_snapshot = None;
+        self.raw_len = 0;
+        self.trimmed_len = 0;
+        self.started = false;
+        line
+    }
+}
+
+/// Stream a file's significant lines in bounded chunks without
+/// loading it whole — a newline-free multi-gigabyte candidate is
+/// scanned, not buffered (PR #421 review). `on_line` may return
+/// `false` to stop early (a match or a bound already decided).
+fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
+    let mut file = fs::File::open(path)?;
+    let mut scanner = LineScanner::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        let mut segment = &chunk[..read];
+        while let Some(newline) = segment.iter().position(|byte| *byte == b'\n') {
+            scanner.feed(&segment[..newline]);
+            if let Some(line) = scanner.finish() {
+                if !on_line(&line) {
+                    return Ok(());
+                }
+            }
+            segment = &segment[newline + 1..];
+        }
+        scanner.feed(segment);
+    }
+    if let Some(line) = scanner.finish() {
+        on_line(&line);
+    }
+    Ok(())
+}
+
+/// A bare base64 line (PEM armor body): at least 32 characters of the
+/// standard alphabet with only trailing padding. An assignment line
+/// never matches — its `=` is internal, not padding.
+fn base64_line(line: &str) -> bool {
+    if line.len() < 32 {
+        return false;
+    }
+    let body = line.trim_end_matches('=');
+    line.len() - body.len() <= 2
+        && body.len() >= 30
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+}
+
+/// A shared line that is itself a credential assignment: copying even
+/// one such line out of a protected file is the leak, whatever the
+/// overall overlap ratio. Markers match whole `_`-separated key
+/// segments (so `AUTHOR` does not trip `AUTH`) plus known compounds,
+/// and a value that embeds a password in a URL or carries a known
+/// token prefix counts whatever the key is called (PR #421 review:
+/// `DATABASE_URL=postgres://user:pass@host` slipped past name-only
+/// markers).
+fn credential_line(line: &str) -> bool {
+    // A shared over-long line token or a PEM base64 line is private
+    // material by itself: copying one to three base64 lines out of a
+    // long key block stays under the overlap ratios, so it must flag
+    // on its own (PR #421 review).
+    if line.starts_with("\u{1}long-line-sha256:") || base64_line(line) {
+        return true;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+        return (line.starts_with("-----BEGIN") || line.starts_with("-----END"))
+            && line.contains("PRIVATE KEY");
+    };
+    if value.len() < 8 {
+        return false;
+    }
+    let url_password = value.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('@')
+            .next()
+            .is_some_and(|authority| authority.contains(':') && !authority.ends_with(':'))
+            && rest.contains('@')
+    });
+    let token_prefix = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+        "-----BEGIN",
+    ]
+    .iter()
+    .any(|prefix| value.starts_with(prefix));
+    if url_password || token_prefix {
+        return true;
+    }
+    // Keys compare uppercased and split on every separator a config
+    // format uses, so `.npmrc`'s `//registry…/:_authToken=…` (a bare
+    // token whose key part carries slashes and a colon) still yields
+    // its AUTHTOKEN segment (PR #421 review).
+    let key = key.to_ascii_uppercase();
+    const COMPOUNDS: &[&str] = &[
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "DATABASE_URL",
+        "CONNECTION_STRING",
+    ];
+    if COMPOUNDS.iter().any(|marker| key.contains(marker)) {
+        return true;
+    }
+    const SEGMENTS: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "PASS",
+        "PWD",
+        "KEY",
+        "AUTH",
+        "AUTHORIZATION",
+        "AUTHTOKEN",
+        "PAT",
+        "BEARER",
+        "SESSION",
+        "COOKIE",
+        "JWT",
+        "DSN",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "SIGNING",
+        "ENCRYPTION",
+    ];
+    key.split(['_', '-', '.', '/', ':'])
+        .any(|segment| SEGMENTS.contains(&segment))
+}
+
+/// Whether shared-line counts show a candidate carries a protected
+/// source's content: every source line present (copy with additions),
+/// a credential line shared, at least 40% shared, or four lines shared
+/// outright (a few secret lines pasted into a larger file).
+fn overlap_decided(source_len: usize, shared: usize, credential_shared: bool) -> bool {
+    shared > 0
+        && (shared == source_len
+            || credential_shared
+            || (shared >= 2 && shared * 5 >= source_len * 2)
+            || shared >= 4)
+}
+
+fn lines_overlap(source: &BTreeSet<String>, candidate: &BTreeSet<String>) -> bool {
+    let shared: Vec<&String> = source.intersection(candidate).collect();
+    overlap_decided(
+        source.len(),
+        shared.len(),
+        shared.iter().any(|line| credential_line(line)),
+    )
+}
+
+fn regular_file_len(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// One fingerprinted protected source: size for exact-copy hashing and
+/// its significant lines for overlap checks. Base-side sources also
+/// carry their blob oid for exact-identity comparison.
+struct SourcePrint {
+    size: u64,
+    path: String,
+    lines: BTreeSet<String>,
+    oid: Option<String>,
+}
+
+/// Enumerate protected sources present in the worktree — tracked,
+/// untracked, or ignored — and fingerprint them. More sources (or
+/// significant lines) than the bounds allow is a loud failure, never a
+/// silent truncation. A source that is a symlink is followed: its
+/// target content is what a copy would carry.
+fn source_prints<F: Fn(&[&str]) -> Result<String>>(
+    root: &Path,
+    run: &F,
+    is_protected: fn(&str) -> bool,
+) -> Result<Vec<SourcePrint>> {
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    for mode in [
+        &["ls-files", "--cached", "-z", "--"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"][..],
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ][..],
+    ] {
+        let mut args: Vec<&str> = mode.to_vec();
+        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        let listing = run(&args)?;
+        sources.extend(
+            listing
+                .split_terminator('\0')
+                .filter(|path| is_protected(path))
+                .map(str::to_owned),
+        );
+    }
+    ensure!(
+        sources.len() <= COPY_SOURCE_LIMIT,
+        "受保护文件过多（{} 个，上限 {} 个），无法可靠核对副本，拒绝继续；未指纹的包括 {}。请先清理被忽略目录中的凭据文件（如 node_modules 里的 *.pem/*.key）",
+        sources.len(),
+        COPY_SOURCE_LIMIT,
+        sources
+            .iter()
+            .skip(COPY_SOURCE_LIMIT)
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、")
+    );
+    let mut prints = Vec::new();
+    let mut total_lines = 0usize;
+    let mut total_bytes = 0usize;
+    for source in sources {
+        // Follow symlinks for sources; a broken link has no content.
+        let Ok(meta) = fs::metadata(root.join(&source)) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mut lines = BTreeSet::new();
+        let mut over_limit = false;
+        // The bounds abort the stream from inside the callback, so an
+        // oversized source stops being read (and stored) at the limit
+        // instead of after the whole set is built (PR #421 review).
+        stream_significant_lines(&root.join(&source), |line| {
+            if lines.insert(line.to_owned()) {
+                total_lines += 1;
+                total_bytes += line.len();
+                if total_lines > COPY_SOURCE_LINE_LIMIT
+                    || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT
+                {
+                    over_limit = true;
+                    return false;
+                }
+            }
+            true
+        })
+        .with_context(|| format!("无法读取受保护文件 {source} 以核对副本，拒绝继续"))?;
+        ensure!(
+            !over_limit,
+            "受保护文件 {source} 的可比对行过多（累计超过 {} 行或 {} MiB），无法可靠核对副本，拒绝继续",
+            COPY_SOURCE_LINE_LIMIT,
+            COPY_SOURCE_LINE_BYTES_LIMIT / (1024 * 1024)
+        );
+        prints.push(SourcePrint {
+            size: meta.len(),
+            path: source,
+            lines,
+            oid: None,
+        });
+    }
+    Ok(prints)
+}
+
+/// Whether a worktree candidate file copies any fingerprinted source:
+/// exact hash at the same size, or significant-line overlap streamed
+/// at any size (padding past a size limit no longer evades it).
+fn candidate_file_is_copy(root: &Path, prints: &[SourcePrint], candidate: &str) -> Result<bool> {
+    let Some(size) = regular_file_len(&root.join(candidate)) else {
+        return Ok(false);
+    };
+    if size == 0 {
+        return Ok(false);
+    }
+    if prints.iter().any(|print| print.size == size) {
+        let hash = file_sha256(&root.join(candidate))
+            .with_context(|| format!("无法读取 {candidate} 以核对受保护文件副本"))?;
+        for print in prints.iter().filter(|print| print.size == size) {
+            if file_sha256(&root.join(&print.path))? == hash {
+                return Ok(true);
+            }
+        }
+    }
+    // Index source lines once; the candidate streams past it, so only
+    // shared lines (bounded by the source total) are ever stored.
+    let mut owners: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, print) in prints.iter().enumerate() {
+        for line in &print.lines {
+            owners.entry(line.as_str()).or_default().push(index);
+        }
+    }
+    if owners.is_empty() {
+        return Ok(false);
+    }
+    let mut shared = vec![0usize; prints.len()];
+    let mut credential = vec![false; prints.len()];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut matched = false;
+    stream_significant_lines(&root.join(candidate), |line| {
+        let Some(indexes) = owners.get(line) else {
+            return true;
+        };
+        if !seen.insert(line.to_owned()) {
+            return true;
+        }
+        for &index in indexes {
+            shared[index] += 1;
+            credential[index] |= credential_line(line);
+            if overlap_decided(prints[index].lines.len(), shared[index], credential[index]) {
+                matched = true;
+                return false;
+            }
+        }
+        true
+    })
+    .with_context(|| format!("无法读取 {candidate} 以核对受保护文件副本"))?;
+    Ok(matched)
+}
+
+/// Candidates whose content copies a protected file present in the
+/// worktree (issue #270). Rename/copy detection in git only sees
+/// sources in the base tree, so an untracked or ignored `.env` copied
+/// to `notes.txt` (or renamed and recreated) showed up as an ordinary
+/// added file and leaked through diff, model review, and checkpoints.
+/// Compare candidate content against every protected source currently
+/// in the worktree by exact hash and by significant-line overlap. A
+/// protected file renamed away with no copy left behind leaves no
+/// source to compare against and is indistinguishable from authoring
+/// the file; that residual is documented on the PR. Candidate
+/// symlinks are skipped: git stores the link target path, not the
+/// target content, on these routes.
+fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
+    root: &Path,
+    run: &F,
+    candidates: &[String],
+    is_protected: fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|path| !is_protected(path))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let prints = source_prints(root, run, is_protected)?;
+    let mut flagged = BTreeSet::new();
+    for candidate in candidates {
+        if candidate_file_is_copy(root, &prints, candidate)? {
+            flagged.insert(candidate.clone());
+        }
+    }
+    Ok(flagged)
+}
+
+/// Fingerprint the protected sources committed in the base tree
+/// itself. When source and copy are deleted together (or the source
+/// was rotated away) the worktree holds nothing to compare against,
+/// but the base still does (PR #421 review). The same bounds as the
+/// worktree side fail closed with a loud error: too many sources, a
+/// source blob too large to buffer, or too many significant lines.
+fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    run: &F,
+    run_bytes: &G,
+    base: &str,
+    is_protected: fn(&str) -> bool,
+) -> Result<Vec<SourcePrint>> {
+    let mut prints = Vec::new();
+    let mut seen_oids: BTreeSet<String> = BTreeSet::new();
+    let mut total_lines = 0usize;
+    let mut total_bytes = 0usize;
+    for (mode, oid, path) in tree_entries(run, base)? {
+        // Symlink blobs hold a target path, gitlinks a commit; neither
+        // carries secret content a copy could be compared against.
+        if !is_protected(&path) || mode == "120000" || mode == "160000" {
+            continue;
+        }
+        if !seen_oids.insert(oid.clone()) {
+            continue;
+        }
+        let size: u64 = run(&["cat-file", "-s", &oid])?
+            .parse()
+            .with_context(|| format!("无法读取基准中受保护文件 {path} 的大小"))?;
+        if size == 0 {
+            continue;
+        }
+        ensure!(
+            size <= COPY_BASE_BLOB_LIMIT,
+            "基准中受保护文件 {path} 过大（{size} 字节，上限 {} MiB），无法可靠核对副本，拒绝继续",
+            COPY_BASE_BLOB_LIMIT / (1024 * 1024)
+        );
+        ensure!(
+            prints.len() < COPY_SOURCE_LIMIT,
+            "基准中受保护文件过多（超过 {} 个），无法可靠核对副本，拒绝继续；未指纹的包括 {path}",
+            COPY_SOURCE_LIMIT
+        );
+        let content = run_bytes(&["cat-file", "-p", &oid])
+            .with_context(|| format!("无法读取基准中受保护文件 {path} 以核对副本，拒绝继续"))?;
+        let lines = significant_lines(&content);
+        total_lines += lines.len();
+        total_bytes += lines.iter().map(String::len).sum::<usize>();
+        ensure!(
+            total_lines <= COPY_SOURCE_LINE_LIMIT
+                && total_bytes <= COPY_SOURCE_LINE_BYTES_LIMIT,
+            "基准中受保护文件 {path} 的可比对行过多（累计超过 {} 行或 {} MiB），无法可靠核对副本，拒绝继续",
+            COPY_SOURCE_LINE_LIMIT,
+            COPY_SOURCE_LINE_BYTES_LIMIT / (1024 * 1024)
+        );
+        prints.push(SourcePrint {
+            size,
+            path,
+            lines,
+            oid: Some(oid),
+        });
+    }
+    Ok(prints)
+}
+
+/// Base-side counterparts of `protected_copy_paths` (PR #421 review):
+/// a copy already committed into the base leaks through the deletion
+/// lines of a `D` entry, or the removed lines of an `M` entry, even
+/// when the worktree side no longer contains the secret. Compare each
+/// base blob against the worktree sources and the base's own
+/// protected sources — exact blob identity, otherwise
+/// significant-line overlap over lossy-decoded bytes, so a non-UTF-8
+/// copy (GBK/Latin-1 text around ASCII secret lines, which git still
+/// diffs as text) is caught too. A candidate blob too large to
+/// buffer is flagged rather than read; any other `cat-file` failure
+/// fails closed instead of silently passing the candidate.
+fn protected_base_copy_paths<
+    F: Fn(&[&str]) -> Result<String>,
+    G: Fn(&[&str]) -> Result<Vec<u8>>,
+>(
+    root: &Path,
+    run: &F,
+    run_bytes: &G,
+    base: &str,
+    candidates: &[String],
+    is_protected: fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|path| !is_protected(path))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let prints = source_prints(root, run, is_protected)?;
+    let base_prints = base_source_prints(run, run_bytes, base, is_protected)?;
+    if prints.is_empty() && base_prints.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut flagged = BTreeSet::new();
+    for candidate in candidates {
+        let spec = format!("{base}:{candidate}");
+        let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) else {
+            continue;
+        };
+        let kind = run(&["cat-file", "-t", &oid])
+            .with_context(|| format!("无法核对 {candidate} 在基准中的类型，拒绝继续"))?;
+        if kind != "blob" {
+            continue;
+        }
+        let size: u64 = run(&["cat-file", "-s", &oid])?
+            .parse()
+            .with_context(|| format!("无法读取 {candidate} 在基准中的大小"))?;
+        if size == 0 {
+            continue;
+        }
+        if size > COPY_BASE_BLOB_LIMIT {
+            flagged.insert(candidate.clone());
+            continue;
+        }
+        // Exact copy: the base blob is byte-identical to a source, on
+        // either side of the diff.
+        let mut exact = base_prints
+            .iter()
+            .any(|print| print.oid.as_deref() == Some(oid.as_str()));
+        if !exact {
+            for print in prints.iter().filter(|print| print.size == size) {
+                if run(&["hash-object", "--", &print.path])? == oid {
+                    exact = true;
+                    break;
+                }
+            }
+        }
+        if exact {
+            flagged.insert(candidate.clone());
+            continue;
+        }
+        let content = run_bytes(&["cat-file", "-p", &oid])
+            .with_context(|| format!("无法读取 {candidate} 在基准中的内容以核对副本，拒绝继续"))?;
+        let lines = significant_lines(&content);
+        if prints
+            .iter()
+            .chain(base_prints.iter())
+            .any(|print| !print.lines.is_empty() && lines_overlap(&print.lines, &lines))
+        {
+            flagged.insert(candidate.clone());
+        }
+    }
+    Ok(flagged)
+}
+
+/// Candidate paths from `diff --name-status` entries whose worktree
+/// content would be exposed: added/modified/type-changed files and
+/// rename/copy targets.
+fn exposed_candidate_paths(entries: &[(String, Vec<String>)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|(code, paths)| {
+            if code.starts_with(['A', 'M', 'T']) {
+                paths.first().cloned()
+            } else if code.starts_with(['R', 'C']) {
+                paths.get(1).cloned()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Candidate paths whose base-side content a diff would expose as
+/// removed lines: deleted/modified/type-changed files and rename/copy
+/// sources.
+fn base_candidate_paths(entries: &[(String, Vec<String>)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|(code, paths)| {
+            if code.starts_with(['D', 'M', 'T', 'R', 'C']) {
+                paths.first().cloned()
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Run `prefix` plus literal pathspecs for `paths`, chunked so a long
@@ -1652,11 +2484,27 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // worktree's protected entries, so restore neither resurrects a
         // deleted secret from an old checkpoint nor deletes/overwrites
         // the current one.
-        let current_protected: Vec<_> = index_entries(&run)?
-            .into_iter()
-            .filter(|(_, _, path)| protected_path(path))
-            .collect();
+        let entries = index_entries(&run)?;
         let tree = checked_restore_tree(reference, run)?;
+        // Copies of protected files are preserved like the originals
+        // (issue #270): they were excluded from the checkpoint, so
+        // applying the checkpoint tree must not delete or overwrite
+        // the current copy either. Only entries that differ from the
+        // checkpoint tree need the content check.
+        let tree_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
+            .into_iter()
+            .map(|(_, oid, path)| (path, oid))
+            .collect();
+        let changed: Vec<String> = entries
+            .iter()
+            .filter(|(_, oid, path)| tree_oids.get(path) != Some(oid))
+            .map(|(_, _, path)| path.clone())
+            .collect();
+        let copies = protected_copy_paths(path, &run, &changed, protected_path)?;
+        let current_protected: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+            .collect();
         run(&["read-tree", &tree])?;
         set_protected_index_entries(&run, &current_protected)?;
         let effective = run(&["write-tree"])?;
@@ -1695,9 +2543,17 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             "--exclude-standard",
             "-z",
         ])?;
-        let specs: Vec<String> = candidates
+        let candidate_paths: Vec<String> = candidates
             .split_terminator('\0')
-            .filter(|path| protected_path(path))
+            .map(str::to_owned)
+            .collect();
+        // A copy of an untracked/ignored protected file under a
+        // harmless name is excluded the same way (issue #270), so
+        // its blob is never written into the checkpoint object store.
+        let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
+        let specs: Vec<String> = candidate_paths
+            .iter()
+            .filter(|path| protected_path(path) || copies.contains(*path))
             .map(|path| format!(":(exclude,literal){path}"))
             .collect();
         ensure!(
@@ -1819,6 +2675,27 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
             excluded.extend(paths.iter().cloned());
         }
     }
+    // Copies of protected files still present in the worktree (the
+    // untracked/ignored `.env` main case, issue #270) are hidden with
+    // both sides of their entry, like a detected rename.
+    let mut copies =
+        protected_copy_paths(path, &run, &exposed_candidate_paths(&entries), hidden_path)?;
+    // The base side leaks too: deleting a committed copy, or removing
+    // its secret lines, prints them as removed lines (PR #421 review).
+    let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+    copies.extend(protected_base_copy_paths(
+        path,
+        &run,
+        &run_bytes,
+        base,
+        &base_candidate_paths(&entries),
+        hidden_path,
+    )?);
+    for (_, paths) in &entries {
+        if paths.iter().any(|path| copies.contains(path)) {
+            excluded.extend(paths.iter().cloned());
+        }
+    }
     // 展示清单只列未被隐藏的文件；被隐藏者在下方注记里单独说明，
     // 截断标记复用同一清单，保证大 Diff 下文件全貌仍可见。
     let visible_files: Vec<String> = entries
@@ -1900,16 +2777,35 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     // both paths, so a protected file renamed to a harmless name is
     // still caught regardless of the user's diff.renames config.
     let status = run(&["diff", "--name-status", "-z", "--find-renames", base, "--"])?;
+    let entries = name_status_entries(&status)?;
+    // Copies of protected files still present in the worktree (the
+    // untracked/ignored `.env` main case, issue #270) refuse the
+    // review the same way the originals do.
+    let mut copies = protected_copy_paths(
+        path,
+        &run,
+        &exposed_candidate_paths(&entries),
+        protected_path,
+    )?;
+    let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+    copies.extend(protected_base_copy_paths(
+        path,
+        &run,
+        &run_bytes,
+        base,
+        &base_candidate_paths(&entries),
+        protected_path,
+    )?);
     let mut files = Vec::new();
     let mut protected_files = Vec::new();
-    for (_, paths) in name_status_entries(&status)? {
+    for (_, paths) in &entries {
         let display = paths
             .iter()
             .map(|path| display_path(path))
             .collect::<Vec<_>>()
             .join(" \u{2192} ");
-        for name in &paths {
-            if protected_path(name) {
+        for name in paths {
+            if protected_path(name) || copies.contains(name) {
                 protected_files.push(display_path(name));
             }
         }
@@ -1917,7 +2813,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     }
     ensure!(
         protected_files.is_empty(),
-        "待审查变更包含受保护文件，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
+        "待审查变更包含受保护文件或其疑似副本，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
         protected_files.join("、")
     );
     let diff = run(&[
@@ -2628,6 +3524,452 @@ mod review_diff_tests {
         assert!(!text.contains("new-secret"), "{text}");
         assert!(!text.contains("old-secret"), "{text}");
         assert!(text.contains("notes.txt"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_overlap_rules_flag_copies_not_coincidences() {
+        let source = significant_lines(
+            b"TOKEN=super-secret-value\nOTHER=another-secret-value\nplain prose line here\n",
+        );
+        // Exact copy with additions: every source line present.
+        let candidate =
+            significant_lines(b"# notes\nTOKEN=super-secret-value\nOTHER=another-secret-value\n");
+        assert!(lines_overlap(&source, &candidate));
+        // A single shared credential line is the leak by itself.
+        let candidate = significant_lines(b"header\nTOKEN=super-secret-value\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Ordinary files sharing no significant line stay visible.
+        let candidate = significant_lines(b"let answer = compute_value();\n");
+        assert!(!lines_overlap(&source, &candidate));
+        assert!(credential_line("API_KEY=abcdefgh12345678"));
+        assert!(!credential_line("NAME=vela-desktop-app"));
+        // A URL embedding a password is a credential whatever the key
+        // is called; a single copied line must flag (PR #421 review).
+        let source = significant_lines(
+            b"DATABASE_URL=postgres://app:s3cret-pass@db.internal/app\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate =
+            significant_lines(b"notes\nDATABASE_URL=postgres://app:s3cret-pass@db.internal/app\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Respellings normalize to the same line: export prefix,
+        // spacing, quotes, BOM, key case, YAML colon form.
+        let source = significant_lines(b"TOKEN=super-secret-value\nOTHER=another-secret-value\n");
+        for respelled in [
+            "export TOKEN=super-secret-value\n",
+            "token = \"super-secret-value\"\n",
+            "\u{feff}TOKEN=super-secret-value\n",
+            "token: super-secret-value\n",
+        ] {
+            let candidate = significant_lines(respelled.as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{respelled:?}");
+        }
+        // Whole-segment markers: AUTHOR does not trip AUTH.
+        assert!(!credential_line("AUTHOR_NAME=someone-long-name"));
+        assert!(credential_line("SESSION_ID=abcdefgh12345678"));
+    }
+
+    #[test]
+    fn credential_markers_cover_pat_authorization_npmrc_and_pem() {
+        // Each source carries extra lines so a single shared line only
+        // flags via the credential marker, not the overlap ratios
+        // (PR #421 review).
+        let filler = "OTHER=another-secret-value\nTHIRD=third-secret-value\nFOURTH=fourth-value\n";
+        for line in [
+            // PAT segment; the value carries no known token prefix.
+            "GITHUB_PAT=abcd1234efgh5678",
+            // Header form normalizes to AUTHORIZATION=Bearer …
+            "Authorization: Bearer abcdefgh12345678",
+            // .npmrc registry line: bare token, AUTHTOKEN segment.
+            "//registry.npmjs.org/:_authToken=abcdefgh12345678",
+        ] {
+            let source = significant_lines(format!("{line}\n{filler}").as_bytes());
+            let candidate = significant_lines(format!("{line}\n").as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{line}");
+        }
+        // PEM block: header and single base64 lines flag on their own
+        // even though the block has many lines.
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for marker in b"ABCDEFGH" {
+            pem.push_str(&(*marker as char).to_string().repeat(64));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        let source = significant_lines(pem.as_bytes());
+        for line in [
+            "-----BEGIN PRIVATE KEY-----".to_owned(),
+            "C".repeat(64),
+            "-----END PRIVATE KEY-----".to_owned(),
+        ] {
+            let candidate = significant_lines(format!("{line}\n").as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{line}");
+        }
+    }
+
+    #[test]
+    fn significant_lines_lossy_non_utf8_and_long_line_token() -> Result<()> {
+        // GBK/Latin-1 bytes around an ASCII secret line: lossy decode
+        // keeps the secret comparable (PR #421 review).
+        let mut blob = b"TOKEN=super-secret-value\n# comment ".to_vec();
+        blob.extend_from_slice(&[0x81, 0x40, 0xff, 0xfe]);
+        blob.push(b'\n');
+        let lines = significant_lines(&blob);
+        assert!(lines.contains("TOKEN=super-secret-value"), "{lines:?}");
+        // An over-long single line becomes a hash token, identical
+        // from the in-memory and streaming scanners, and counts as a
+        // credential line so one shared copy flags.
+        let long_line = format!("TOKEN={}", "a".repeat(COPY_LINE_LIMIT));
+        let source = significant_lines(
+            format!("{long_line}\nOTHER=another-secret-value\nTHIRD=third-secret-value\n")
+                .as_bytes(),
+        );
+        let candidate = significant_lines(format!("{long_line}\npadding\n").as_bytes());
+        assert!(lines_overlap(&source, &candidate));
+        let token = candidate
+            .iter()
+            .find(|line| line.starts_with("\u{1}long-line-sha256:"))
+            .expect("long line token")
+            .clone();
+        assert!(credential_line(&token));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("candidate.txt");
+        // Trailing whitespace and a missing final newline must not
+        // change the token.
+        fs::write(&path, format!("  {long_line}   \nnotes"))?;
+        let mut streamed = BTreeSet::new();
+        stream_significant_lines(&path, |line| {
+            streamed.insert(line.to_owned());
+            true
+        })?;
+        assert!(streamed.contains(&token), "{streamed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn source_prints_aborts_at_significant_line_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut content = String::new();
+        for index in 0..=COPY_SOURCE_LINE_LIMIT {
+            content.push_str(&format!("KEY{index}=value-{index}-xxxxxx\n"));
+        }
+        fs::write(dir.path().join(".env"), content)?;
+        let run = |args: &[&str]| -> Result<String> {
+            Ok(if args.contains(&"--cached") {
+                ".env\0".to_owned()
+            } else {
+                String::new()
+            })
+        };
+        let error = source_prints(dir.path(), &run, protected_path)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("可比对行过多"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn protected_source_pathspecs_cover_predicate_samples() -> Result<()> {
+        // Every sample the exact predicate calls protected/hidden must
+        // be enumerated by the pathspec pre-filter, backup suffixes and
+        // directory variants included (PR #421 review).
+        let dir = tempfile::tempdir()?;
+        // Direct git invocation: the workspace git() runner needs the
+        // native helper, which Linux CI does not provide.
+        let run_git = |args: &[&str]| -> Result<String> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        run_git(&["init", "-b", "main"])?;
+        #[allow(unused_mut)] // the ADS sample is only pushed off Windows
+        let mut samples = vec![
+            ".env",
+            ".env.bak",
+            "secret.key",
+            "secret.key~",
+            "secret.pem~",
+            "secret.key.bak",
+            "credentials.bak",
+            "id_rsa~",
+            "auth.json~",
+            ".ssh.bak/config",
+            ".aws.bak/config",
+            ".kube.bak/config",
+            ".vela.bak",
+            ".vela/hooks/run.sh",
+            ".npmrc.bak",
+        ];
+        #[cfg(not(windows))]
+        samples.push("foo.key:stream");
+        for sample in &samples {
+            let path = dir.path().join(sample);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, "x")?;
+            assert!(hidden_path(sample), "{sample} should be hidden");
+        }
+        let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        let listing = run_git(&args)?;
+        let listed: BTreeSet<&str> = listing.split_terminator('\0').collect();
+        for sample in &samples {
+            assert!(
+                listed.contains(sample),
+                "{sample} not enumerated: {listed:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_hides_untracked_protected_copy_and_recreated_rename() -> Result<()> {
+        let (dir, base) = repo()?;
+        // Ignored, untracked `.env`: not in the base tree, so git
+        // rename/copy detection has no source to match against.
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\nOTHER=another-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(text.contains("+changed"), "{text}");
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("notes.txt"), "{text}");
+        // Partial copy: one credential line pasted into a new file.
+        fs::write(
+            dir.path().join("partial.txt"),
+            "header\nTOKEN=super-secret-value\n",
+        )?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("partial.txt"), "{text}");
+        // Renamed away and recreated: the recreated source still
+        // fingerprints the renamed copy.
+        fs::rename(dir.path().join(".env"), dir.path().join("moved.txt"))?;
+        fs::write(dir.path().join(".env"), secret)?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("moved.txt"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_diff_refuses_untracked_protected_copy() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+        assert!(!error.contains("super-secret"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_hides_padded_copy_and_copy_of_large_source() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\nOTHER=another-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        // Copy padded past the old 4 MiB candidate limit: streaming
+        // overlap still catches it (PR #421 review).
+        let mut padded = secret.to_owned();
+        padded.push_str(&"padding line\n".repeat(400_000));
+        fs::write(dir.path().join("big.log"), padded)?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "padded copy leaked");
+        assert!(text.contains("big.log"), "{text}");
+        // Source past the old 1 MiB line limit, copy of just its
+        // secret lines: still caught.
+        let mut large_source = secret.to_owned();
+        large_source.push_str(&"FILLER=some filler value\n".repeat(60_000));
+        fs::write(dir.path().join(".env"), large_source)?;
+        fs::remove_file(dir.path().join("big.log"))?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "large-source copy leaked");
+        assert!(text.contains("notes.txt"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_and_review_hide_base_side_copy_removed_lines() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        // The copy is committed into the base; deleting it (or
+        // removing its secret line) must not print the secret as a
+        // removed line (PR #421 review).
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-m", "notes"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        fs::remove_file(dir.path().join("notes.txt"))?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(
+            !text.contains("super-secret"),
+            "deleted copy leaked: {text}"
+        );
+        assert!(text.contains("notes.txt"), "{text}");
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+        // Modified instead of deleted: secret line removed in the
+        // worktree still leaks via the base side without the check.
+        fs::write(dir.path().join("notes.txt"), "harmless\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(
+            !text.contains("super-secret"),
+            "modified copy leaked: {text}"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_and_review_hide_non_utf8_base_copy() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        fs::write(dir.path().join(".env"), "TOKEN=super-secret-value\n")?;
+        // Committed copy in a non-UTF-8 encoding: git still diffs it
+        // as text, so deleting it must not print the secret line
+        // (PR #421 review).
+        let mut copy = b"TOKEN=super-secret-value\n# comment ".to_vec();
+        copy.extend_from_slice(&[0x81, 0x40, 0xff, 0xfe]);
+        copy.push(b'\n');
+        fs::write(dir.path().join("notes.txt"), copy)?;
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-m", "notes"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        fs::remove_file(dir.path().join("notes.txt"))?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(
+            !text.contains("super-secret"),
+            "non-UTF-8 copy leaked: {text}"
+        );
+        assert!(text.contains("notes.txt"), "{text}");
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_and_review_hide_copy_deleted_with_its_source() -> Result<()> {
+        let (dir, _base) = repo()?;
+        // Source and copy both committed, both deleted: the worktree
+        // has no source left, so the base's own protected source must
+        // fingerprint the copy (PR #421 review).
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["add", "notes.txt"])?;
+        git(dir.path(), &["commit", "-m", "env and copy"])?;
+        let base = git(dir.path(), &["rev-parse", "HEAD"])?;
+        fs::remove_file(dir.path().join(".env"))?;
+        fs::remove_file(dir.path().join("notes.txt"))?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(text.contains("+changed"), "{text}");
+        assert!(
+            !text.contains("super-secret"),
+            "copy deleted with source leaked: {text}"
+        );
+        assert!(text.contains("notes.txt"), "{text}");
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+        assert!(!error.contains("super-secret"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_hides_over_long_single_line_copy() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        // One credential line past the old 256 KiB comparison limit,
+        // copied with padding so exact hashing cannot catch it; the
+        // streaming hash token must (PR #421 review).
+        let long_line = format!("TOKEN={}", "a".repeat(300_000));
+        let mut source = long_line.clone();
+        source.push('\n');
+        for index in 0..8 {
+            source.push_str(&format!("OTHER{index}=another-secret-value\n"));
+        }
+        fs::write(dir.path().join(".env"), source)?;
+        fs::write(
+            dir.path().join("notes.txt"),
+            format!("{long_line}\npadding\n"),
+        )?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(text.contains("+changed"), "{text}");
+        assert!(!text.contains(&"a".repeat(100)), "long-line copy leaked");
+        assert!(text.contains("notes.txt"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_fails_closed_when_protected_sources_exceed_limit() -> Result<()> {
+        let (dir, base) = repo()?;
+        for index in 0..=COPY_SOURCE_LIMIT {
+            fs::write(dir.path().join(format!("secret{index}.key")), "x")?;
+        }
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let error = diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("受保护文件过多"), "{error}");
+        assert!(error.contains("未指纹"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_excludes_untracked_protected_copy_and_restore_preserves_it() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        fs::write(dir.path().join("ordinary.txt"), "ordinary\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // The copy never enters the checkpoint tree; ordinary files do.
+        assert!(git(dir.path(), &["show", &format!("{reference}:notes.txt")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:ordinary.txt")])?,
+            "ordinary"
+        );
+        // Restore reverts ordinary files but preserves the copy, like
+        // the protected original it was excluded with.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("notes.txt"))?, secret);
+        assert_eq!(fs::read_to_string(dir.path().join(".env"))?, secret);
         Ok(())
     }
 
