@@ -1963,7 +1963,7 @@ fn protected_base_copy_paths<F: Fn(&[&str]) -> Result<String>>(
         let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) else {
             continue;
         };
-        if run(&["cat-file", "-t", &oid]).map(|kind| kind != "blob") != Ok(false) {
+        if !matches!(run(&["cat-file", "-t", &oid]), Ok(kind) if kind == "blob") {
             continue;
         }
         let size: u64 = run(&["cat-file", "-s", &oid])?
@@ -3281,7 +3281,8 @@ mod review_diff_tests {
         // Every sample the exact predicate calls protected/hidden must
         // be enumerated by the pathspec pre-filter, backup suffixes and
         // directory variants included (PR #421 review).
-        let (dir, _base) = repo()?;
+        let dir = tempfile::tempdir()?;
+        git(dir.path(), &["init", "-b", "main"])?;
         let mut samples = vec![
             ".env",
             ".env.bak",
