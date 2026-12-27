@@ -243,7 +243,9 @@ pub struct Core {
     active: Mutex<HashMap<String, Active>>,
     memory_candidates: Mutex<HashMap<(String, String), String>>,
     skill_headers: Mutex<skills::SkillHeaders>,
-    terminals: Mutex<HashMap<String, terminal::Terminal>>,
+    // 值带代次 id：stop 只关它捕获的那一代终端，teardown 窗口内
+    // 新开的终端代次不同，不会被误关（issue #271）。
+    terminals: Mutex<HashMap<String, (String, terminal::Terminal)>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,

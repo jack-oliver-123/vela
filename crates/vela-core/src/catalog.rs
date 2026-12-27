@@ -663,7 +663,7 @@ impl Core {
             let mut active = self.active()?;
             let entry = active
                 .get_mut(task)
-                .filter(|entry| entry.turn == turn)
+                .filter(|entry| entry.turn == turn && entry.is_live())
                 .context("MCP 轮次已结束")?;
             ensure!(entry.mcp.is_none(), "MCP 正在执行");
             let process = mcp::Process::spawn(&approved_server, &refreshed.path, &self.home)?;
@@ -674,7 +674,7 @@ impl Core {
         let mut active = self.active()?;
         let entry = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn)
+            .filter(|entry| entry.turn == turn && entry.is_live())
             .context("MCP 轮次已结束")?;
         entry.mcp = None;
         let result = result?;
