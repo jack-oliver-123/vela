@@ -1258,22 +1258,215 @@ fn check_verify_config_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The only step/job conditions allowed in the gated workflows: an
+/// evidence upload that must run even on failure, and the optional
+/// manual-dispatch-only WSL/browser smokes. Any other `if:` — above
+/// all `if: false` in any spelling — can silently skip a gate job or
+/// step while every textual check still passes (issue #293), so a new
+/// legitimate condition must be added here deliberately.
+const DISPATCH_ONLY_IF: &str =
+    "github.event_name == 'workflow_dispatch' && github.workflow == 'CI'";
+
+fn condition_text(value: Option<&YamlValue>) -> Option<String> {
+    match value? {
+        YamlValue::Bool(flag) => Some(flag.to_string()),
+        YamlValue::String(text) => {
+            let text = text.trim();
+            let text = text
+                .strip_prefix("${{")
+                .and_then(|rest| rest.strip_suffix("}}"))
+                .map(str::trim)
+                .unwrap_or(text);
+            Some(text.to_owned())
+        }
+        _ => Some(String::new()),
+    }
+}
+
+fn check_if_allowed(label: &str, job_name: &str, node: &YamlValue, what: &str) -> Result<()> {
+    if let Some(condition) = condition_text(yget(node, "if")) {
+        if condition != "always()" && condition != DISPATCH_ONLY_IF {
+            bail!(
+                "{label} job `{job_name}` {what} has a non-allowlisted if condition: {condition}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_continue_on_error_absent(
+    label: &str,
+    job_name: &str,
+    node: &YamlValue,
+    what: &str,
+) -> Result<()> {
+    if let Some(value) = yget(node, "continue-on-error") {
+        let disabled = value.as_bool() == Some(false)
+            || condition_text(Some(value)).as_deref() == Some("false");
+        if !disabled {
+            bail!("{label} job `{job_name}` {what} must not set continue-on-error");
+        }
+    }
+    Ok(())
+}
+
+fn check_job_execution_guards(label: &str, job_name: &str, job_val: &YamlValue) -> Result<()> {
+    check_if_allowed(label, job_name, job_val, "job")?;
+    check_continue_on_error_absent(label, job_name, job_val, "job")?;
+    if yget(job_val, "defaults").is_some() {
+        bail!("{label} job `{job_name}` must not set defaults (shell override bypass)");
+    }
+    // A matrix can exclude the only meaningful combination or fan a
+    // gate out into variants nobody required; gated jobs run as-is.
+    if yget(job_val, "strategy").is_some() {
+        bail!("{label} job `{job_name}` must not set strategy/matrix");
+    }
+    Ok(())
+}
+
+fn check_step_execution_guards(label: &str, job_name: &str, step: &YamlValue) -> Result<()> {
+    check_if_allowed(label, job_name, step, "step")?;
+    check_continue_on_error_absent(label, job_name, step, "step")?;
+    if let Some(shell) = yget(step, "shell").and_then(YamlValue::as_str) {
+        if shell != "pwsh" && shell != "bash" {
+            bail!("{label} job `{job_name}` step shell must be pwsh or bash, got {shell}");
+        }
+    }
+    // `cmd || true` is continue-on-error spelled in shell.
+    for line in step_run(step).lines() {
+        for swallow in [
+            "|| true",
+            "|| exit 0",
+            "|| :",
+            "set +e",
+            "$ErrorActionPreference = 'Continue'",
+            "$ErrorActionPreference = \"Continue\"",
+        ] {
+            if line.contains(swallow) {
+                bail!(
+                    "{label} job `{job_name}` step swallows command failures ({swallow}): {}",
+                    line.trim()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn job_needs(job_val: &YamlValue) -> Vec<String> {
+    match yget(job_val, "needs") {
+        Some(YamlValue::String(name)) => vec![name.clone()],
+        Some(YamlValue::Sequence(list)) => list
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn require_needs(doc: &YamlValue, label: &str, job_name: &str, required: &[&str]) -> Result<()> {
+    let needs = job_needs(job(doc, job_name, label)?);
+    for dependency in required {
+        if !needs.iter().any(|need| need == dependency) {
+            bail!("{label} job `{job_name}` must need `{dependency}` (needs: {needs:?})");
+        }
+    }
+    Ok(())
+}
+
+/// Whether one `run:` line actually executes `needle`, as opposed to
+/// merely mentioning it in an echo or comment. Command needles (with
+/// spaces) must start a shell segment or follow an env assignment;
+/// bare path/token needles may appear inside the segment that uses
+/// them (a foreach list, a test-name filter).
+fn run_line_executes(line: &str, needle: &str) -> bool {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return false;
+    }
+    for segment in line.split(|ch| ch == ';' || ch == '|') {
+        for segment in segment.split("&&").flat_map(|part| part.split("||")) {
+            let segment = segment.trim();
+            if segment.starts_with("echo ")
+                || segment.contains(" echo ")
+                || segment.contains("$(echo")
+                || segment.starts_with("printf ")
+                || segment.starts_with("Write-Host")
+            {
+                continue;
+            }
+            if needle.contains(' ') {
+                if segment == needle
+                    || segment
+                        .strip_prefix(needle)
+                        .is_some_and(|rest| rest.starts_with([' ', '\t']))
+                    || segment.contains(&format!(" {needle}"))
+                {
+                    return true;
+                }
+            } else if segment.contains(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Every required command must execute in an unconditional step of
+/// the named job itself — not in another job, not behind an `if:`,
+/// and not as an echoed string.
+fn require_job_commands(
+    doc: &YamlValue,
+    label: &str,
+    job_name: &str,
+    required: &[&str],
+) -> Result<()> {
+    let job_val = job(doc, job_name, label)?;
+    let unconditional_runs: Vec<&str> = steps(job_val, job_name)?
+        .into_iter()
+        .filter(|step| yget(step, "if").is_none())
+        .map(step_run)
+        .collect();
+    for needle in required {
+        let executed = unconditional_runs
+            .iter()
+            .any(|run| run.lines().any(|line| run_line_executes(line, needle)));
+        if !executed {
+            bail!("{label} job `{job_name}` must unconditionally run `{needle}`");
+        }
+    }
+    Ok(())
+}
+
 fn check_release_workflow() -> Result<()> {
     let root = workspace_root()?;
     let release_text = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .context("read release.yml")?;
     let ci_text =
         fs::read_to_string(root.join(".github/workflows/ci.yml")).context("read ci.yml")?;
-    check_release_workflow_docs(&release_text, &ci_text)?;
+    let acceptance_text = fs::read_to_string(
+        root.join(".github/workflows/windows-worktree-acceptance.yml"),
+    )
+    .context("read windows-worktree-acceptance.yml")?;
+    check_release_workflow_docs(&release_text, &ci_text, &acceptance_text)?;
     println!("release workflow structure check passed");
     Ok(())
 }
 
-fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> {
+fn check_release_workflow_docs(
+    release_text: &str,
+    ci_text: &str,
+    acceptance_text: &str,
+) -> Result<()> {
     let release = parse_yaml(release_text, "release.yml")?;
     let ci = parse_yaml(ci_text, "ci.yml")?;
+    let acceptance = parse_yaml(acceptance_text, "windows-worktree-acceptance.yml")?;
 
-    for (label, doc) in [("release.yml", &release), ("ci.yml", &ci)] {
+    for (label, doc) in [
+        ("release.yml", &release),
+        ("ci.yml", &ci),
+        ("windows-worktree-acceptance.yml", &acceptance),
+    ] {
         if !permissions_contents_read(doc) {
             bail!("{label} top-level permissions must be contents: read");
         }
@@ -1284,12 +1477,19 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
             }
         }
 
+        // A `defaults.run.shell` override can turn every `run:` in the
+        // workflow into a no-op while all textual checks still pass.
+        if yget(doc, "defaults").is_some() {
+            bail!("{label} must not set top-level defaults (shell override bypass)");
+        }
         let jobs_map = yget(doc, "jobs")
             .and_then(YamlValue::as_mapping)
             .with_context(|| format!("{label} jobs must be a mapping"))?;
         for (job_key, job_val) in jobs_map {
             let job_name = job_key.as_str().unwrap_or("<non-string>");
+            check_job_execution_guards(label, job_name, job_val)?;
             for step in steps(job_val, job_name)? {
+                check_step_execution_guards(label, job_name, step)?;
                 if is_checkout_step(step) && !step_persist_credentials_is_false(step) {
                     bail!("{label} job `{job_name}` checkout must set persist-credentials: false");
                 }
@@ -1307,11 +1507,24 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         }
     }
 
-    if yget(&ci, "on")
+    // CI itself is the release gate, so its structure is guarded as
+    // strictly as release.yml: every required job must exist, the
+    // aggregator must need all of them, and the commands that make
+    // each job meaningful must run inside that job (issue #293).
+    // Deleting a job, adding `continue-on-error` / `if: false`, or
+    // moving a required command into a job that does not gate the
+    // release must fail here instead of silently weakening the gate.
+    let ci_on = yget(&ci, "on").context("ci.yml missing on")?;
+    for trigger in ["workflow_call", "pull_request", "push"] {
+        if yget(ci_on, trigger).is_none() {
+            bail!("ci.yml must declare on.{trigger}");
+        }
+    }
+    if yget(&acceptance, "on")
         .and_then(|on| yget(on, "workflow_call"))
         .is_none()
     {
-        bail!("ci.yml must declare on.workflow_call so release.yml can reuse it");
+        bail!("windows-worktree-acceptance.yml must declare on.workflow_call");
     }
 
     // Security-relevant tooling must stay wired into CI: the bundle
@@ -1320,34 +1533,108 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     // acceptance day (issue #177). The WebView smoke CDP fallback tests
     // (issue #183), the Windows smoke checker tests (issue #184) and the
     // UIA fallback script syntax check (issue #185) are guarded the
-    // same way.
-    let ci_jobs = yget(&ci, "jobs")
-        .and_then(YamlValue::as_mapping)
-        .context("ci jobs mapping")?;
-    let mut ci_runs = String::new();
-    for (job_key, job_val) in ci_jobs {
-        let job_name = job_key.as_str().unwrap_or("<non-string>");
-        for step in steps(job_val, job_name)? {
-            ci_runs.push_str(step_run(step));
-            ci_runs.push('\n');
-        }
+    // same way, each inside the job that actually runs it.
+    let ci_required: &[(&str, &[&str])] = &[
+        (
+            "repo-checks",
+            &[
+                "cargo run --locked -p xtask -- check-release-workflow",
+                "cargo run --locked -p xtask -- check-versions",
+                "cargo run --locked -p xtask -- check-workflow-pins",
+                "cargo run --locked -p xtask -- check-ipc-contract",
+                "cargo run --locked -p xtask -- check-verify-config",
+                "cargo test --locked -p xtask",
+                "python3 tools/test-verify-codex-acp-bundle.py",
+                "python3 tools/test-check-windows-smoke.py",
+            ],
+        ),
+        ("native-linux", &["cargo test --locked -p vela-core"]),
+        (
+            "ade-headless",
+            &[
+                "node --test apps/web/tests/windows-webview.test.cjs",
+                "pnpm --dir apps/web install --frozen-lockfile",
+                "pnpm --dir apps/web build",
+                "cargo build --locked -p vela-core --example task_graph_headless",
+                "node apps/web/tests/ade-browser.cjs",
+            ],
+        ),
+        (
+            "native-windows",
+            &[
+                "tools/test-windows-live-acp.ps1",
+                "tools/test-webview-accessibility.ps1",
+                "System.Management.Automation.Language.Parser]::ParseFile",
+                "pnpm --dir apps/web install --frozen-lockfile",
+                "pnpm --dir apps/web typecheck",
+                "pnpm --dir apps/web test",
+                "pnpm --dir apps/web build",
+                "cargo fmt --all -- --check",
+                "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
+                "cargo build --release --locked -p vela-desktop -p vela-native",
+                "python tools/run-windows-release-tests.py",
+                "python tools/check-windows-smoke.py",
+                "node apps/web/tests/windows-webview.cjs",
+                "approval_controls_gate_builtin_tools_in_windows_desktop",
+                "mission_control_isolates_three_worktrees",
+            ],
+        ),
+        (
+            "wsl-smoke",
+            &["cargo test --locked -p vela-core --lib live_wsl"],
+        ),
+        (
+            "checks",
+            &[
+                "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"",
+                "if [ \"$WSL_SMOKE\" != \"success\" ] && [ \"$WSL_SMOKE\" != \"skipped\" ]; then",
+            ],
+        ),
+    ];
+    for (job_name, required) in ci_required {
+        require_job_commands(&ci, "ci.yml", job_name, required)?;
     }
-    if !ci_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
-        || !ci_runs.contains("tools/test-windows-live-acp.ps1")
-        || !ci_runs.contains("tools/test-webview-accessibility.ps1")
-        || !ci_runs.contains("System.Management.Automation.Language.Parser]::ParseFile")
-        || !ci_runs.contains("check-verify-config")
-        || !ci_runs.contains("node --test apps/web/tests/windows-webview.test.cjs")
-        || !ci_runs.contains("python3 tools/test-check-windows-smoke.py")
-        || !ci_runs.contains("python tools/run-windows-release-tests.py")
-        || !ci_runs.contains("python tools/check-windows-smoke.py")
+    // The reusable-workflow job has no steps of its own; pin where it
+    // points and guard the workflow it calls below.
+    let windows_worktrees = job(&ci, "windows-worktrees", "ci.yml")?;
+    if yget(windows_worktrees, "uses").and_then(YamlValue::as_str)
+        != Some("./.github/workflows/windows-worktree-acceptance.yml")
     {
-        bail!(
-            "ci.yml must run bundle verifier tests, syntax-check the live-ACP and \
-             UIA fallback scripts, check the local verify config coverage, run \
-             the WebView smoke CDP fallback tests and run the Windows smoke \
-             checker with its tests"
-        );
+        bail!("ci.yml windows-worktrees must call windows-worktree-acceptance.yml");
+    }
+    require_job_commands(
+        &acceptance,
+        "windows-worktree-acceptance.yml",
+        "isolated-backend",
+        &[
+            "cargo fetch --locked --target x86_64-pc-windows-msvc",
+            "test-windows-orchestration.ps1 -ConfirmIsolatedRunner",
+        ],
+    )?;
+    // The aggregator is what branch protection and the release gate
+    // ultimately observe; it must wait for every required job and
+    // must itself always run to report their results.
+    require_needs(
+        &ci,
+        "ci.yml",
+        "checks",
+        &[
+            "repo-checks",
+            "native-linux",
+            "native-windows",
+            "windows-worktrees",
+            "ade-headless",
+            "wsl-smoke",
+        ],
+    )?;
+    require_needs(&ci, "ci.yml", "wsl-smoke", &["native-linux"])?;
+    let checks_job = job(&ci, "checks", "ci.yml")?;
+    if condition_text(yget(checks_job, "if")).as_deref() != Some("always()") {
+        bail!("ci.yml checks job must run with if: always()");
+    }
+    let wsl_job = job(&ci, "wsl-smoke", "ci.yml")?;
+    if condition_text(yget(wsl_job, "if")).as_deref() != Some(DISPATCH_ONLY_IF) {
+        bail!("ci.yml wsl-smoke job must keep its workflow_dispatch-only condition");
     }
 
     let mut write_jobs = Vec::new();
@@ -1385,19 +1672,62 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
         bail!("prepare must verify commit on origin/main, versions, xtask tests, bundle verifier and resolve-release");
     }
 
+    require_job_commands(
+        &release,
+        "release.yml",
+        "prepare",
+        &[
+            "cargo run --quiet --locked -p xtask -- check-versions",
+            "cargo test --locked -p xtask",
+            "python3 tools/test-verify-codex-acp-bundle.py",
+        ],
+    )?;
+
+    // The full needs chain is the release gate: packaging must wait
+    // for the CI gates and the Linux core, and publishing must wait
+    // for packaging. Dropping any link lets a release ship without
+    // the stage it skipped (issue #293).
+    require_needs(&release, "release.yml", "ci-gates", &["prepare"])?;
+    require_needs(
+        &release,
+        "release.yml",
+        "linux-core",
+        &["prepare", "ci-gates"],
+    )?;
+    require_needs(
+        &release,
+        "release.yml",
+        "windows-portable",
+        &["prepare", "linux-core"],
+    )?;
+    require_needs(
+        &release,
+        "release.yml",
+        "publish",
+        &["prepare", "windows-portable"],
+    )?;
     let ci_gates = job(&release, "ci-gates", "release.yml")?;
     if yget(ci_gates, "uses").and_then(YamlValue::as_str) != Some("./.github/workflows/ci.yml") {
         bail!("ci-gates must call ./.github/workflows/ci.yml");
     }
 
     let windows = job(&release, "windows-portable", "release.yml")?;
-    if yget(windows, "needs")
-        .and_then(YamlValue::as_sequence)
-        .map(|list| !list.iter().any(|v| v.as_str() == Some("prepare")))
-        .unwrap_or(true)
-    {
-        bail!("windows-portable must directly need prepare to read its outputs");
-    }
+    require_job_commands(
+        &release,
+        "release.yml",
+        "windows-portable",
+        &[
+            "pnpm --dir apps/web install --frozen-lockfile",
+            "pnpm --dir apps/web build",
+            "cargo fmt --all -- --check",
+            "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
+            "cargo build --release --locked -p vela-desktop -p vela-native",
+            "python tools/run-windows-release-tests.py",
+            "python tools/check-windows-smoke.py",
+            "cargo run --locked -p xtask -- build-portable",
+            "cargo run --locked -p xtask -- verify-zip",
+        ],
+    )?;
     if job_mentions_secrets(windows)? {
         bail!("windows-portable build job must not reference secrets");
     }
@@ -1430,6 +1760,12 @@ fn check_release_workflow_docs(release_text: &str, ci_text: &str) -> Result<()> 
     if !linux_runs.contains("--version") || !linux_runs.contains("vela-wsl") {
         bail!("linux-core must execute `vela-wsl --version` smoke");
     }
+    require_job_commands(
+        &release,
+        "release.yml",
+        "linux-core",
+        &["cargo build --release --locked -p vela-core --bin vela-wsl"],
+    )?;
 
     let publish = job(&release, "publish", "release.yml")?;
     let publish_steps = steps(publish, "publish")?;
@@ -3178,6 +3514,8 @@ mod tests {
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
     const REAL_CI_YML: &str = include_str!("../../../.github/workflows/ci.yml");
+    const REAL_ACCEPTANCE_YML: &str =
+        include_str!("../../../.github/workflows/windows-worktree-acceptance.yml");
     const REAL_VELA_YAML: &str = include_str!("../../../.vela.yaml");
 
     #[test]
@@ -3201,7 +3539,8 @@ mod tests {
 
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
-        check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML).unwrap();
+        check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML)
+            .unwrap();
     }
 
     #[test]
@@ -3210,56 +3549,58 @@ mod tests {
         let ci_ok = REAL_CI_YML;
         assert!(check_release_workflow_docs(
             &ok.replace("contents: read", "contents: write"),
-            ci_ok
+            ci_ok,
+            REAL_ACCEPTANCE_YML
         )
         .is_err());
         assert!(check_release_workflow_docs(
             &ok.replace("persist-credentials: false", "persist-credentials: true"),
-            ci_ok
+            ci_ok,
+            REAL_ACCEPTANCE_YML
         )
         .is_err());
         assert!(
-            check_release_workflow_docs(&ok.replace("--latest=false", "--latest=true"), ci_ok)
+            check_release_workflow_docs(&ok.replace("--latest=false", "--latest=true"), ci_ok, REAL_ACCEPTANCE_YML)
                 .is_err()
         );
         assert!(
-            check_release_workflow_docs(&ok.replace("--prerelease", "--draft"), ci_ok).is_err()
+            check_release_workflow_docs(&ok.replace("--prerelease", "--draft"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
         );
         assert!(
-            check_release_workflow_docs(&ok.replace("vela-test-model", "vela-desktop"), ci_ok)
+            check_release_workflow_docs(&ok.replace("vela-test-model", "vela-desktop"), ci_ok, REAL_ACCEPTANCE_YML)
                 .is_err()
         );
         assert!(
-            check_release_workflow_docs(&ok.replace("verify-zip", "echo skip"), ci_ok).is_err()
+            check_release_workflow_docs(&ok.replace("verify-zip", "echo skip"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
         );
         assert!(
-            check_release_workflow_docs(&ok.replace("GH_REPO:", "OTHER_REPO:"), ci_ok).is_err()
+            check_release_workflow_docs(&ok.replace("GH_REPO:", "OTHER_REPO:"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
         );
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("persist-credentials: false", "persist-credentials: true")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
-        assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", "")).is_err());
+        assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", ""), REAL_ACCEPTANCE_YML).is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("python3 tools/test-verify-codex-acp-bundle.py", "")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("tools/test-webview-accessibility.ps1", "tools/removed.ps1")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("check-verify-config", "echo skip")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
@@ -3267,19 +3608,126 @@ mod tests {
                 "node --test apps/web/tests/windows-webview.test.cjs",
                 "echo skip"
             )
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace("python3 tools/test-check-windows-smoke.py", "echo skip")
-        )
+        , REAL_ACCEPTANCE_YML)
         .is_err());
         assert!(check_release_workflow_docs(
             &ok.replace("python tools/check-windows-smoke.py", "echo skip"),
-            ci_ok
+            ci_ok,
+            REAL_ACCEPTANCE_YML
         )
         .is_err());
     }
+    #[test]
+    fn release_gate_rejects_deleted_jobs_and_disabled_execution() {
+        let ok = REAL_RELEASE_YML;
+        let ci_ok = REAL_CI_YML;
+        let acc_ok = REAL_ACCEPTANCE_YML;
+        // Deleted / renamed required CI jobs.
+        for mutated_ci in [
+            ci_ok.replace("  ade-headless:", "  ade-headless-removed:"),
+            ci_ok.replace("  native-windows:", "  native-windows-removed:"),
+            ci_ok.replace("  repo-checks:", "  repo-checks-removed:"),
+            ci_ok.replace("  checks:", "  checks-removed:"),
+            // Aggregator no longer waits for a required job.
+            ci_ok.replace(
+                "needs: [repo-checks, native-linux, native-windows, windows-worktrees, ade-headless, wsl-smoke]",
+                "needs: [repo-checks, native-linux, windows-worktrees, ade-headless, wsl-smoke]",
+            ),
+            // continue-on-error / if: false on a gate job and step,
+            // in plain and expression spellings.
+            ci_ok.replace(
+                "  repo-checks:\n",
+                "  repo-checks:\n    continue-on-error: true\n",
+            ),
+            ci_ok.replace(
+                "  native-linux:\n",
+                "  native-linux:\n    if: false\n",
+            ),
+            ci_ok.replace(
+                "      - name: Check release workflow permissions and structure\n",
+                "      - name: Check release workflow permissions and structure\n        if: ${{ false }}\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo run --locked -p xtask -- check-release-workflow\n",
+                "        continue-on-error: ${{ true }}\n        run: cargo run --locked -p xtask -- check-release-workflow\n",
+            ),
+            // Required command echoed instead of executed, and
+            // failure swallowed in shell.
+            ci_ok.replace(
+                "pnpm --dir apps/web typecheck",
+                "echo pnpm --dir apps/web typecheck",
+            ),
+            ci_ok.replace(
+                "run: cargo test --locked -p vela-core\n",
+                "run: cargo test --locked -p vela-core || true\n",
+            ),
+            // Reusable-workflow job pointed elsewhere.
+            ci_ok.replace(
+                "uses: ./.github/workflows/windows-worktree-acceptance.yml",
+                "uses: ./.github/workflows/ci.yml",
+            ),
+        ] {
+            assert!(
+                check_release_workflow_docs(ok, &mutated_ci, acc_ok).is_err(),
+                "must reject weakened ci.yml"
+            );
+        }
+        // Broken release needs chain, link by link.
+        for mutated_release in [
+            ok.replace("  ci-gates:\n    needs: prepare\n", "  ci-gates:\n"),
+            ok.replace(
+                "    needs: [prepare, ci-gates]",
+                "    needs: [prepare]",
+            ),
+            ok.replace(
+                "    needs: [prepare, linux-core]",
+                "    needs: [prepare]",
+            ),
+            ok.replace(
+                "    needs: [prepare, windows-portable]",
+                "    needs: [prepare]",
+            ),
+            ok.replace(
+                "  ci-gates:\n",
+                "  ci-gates:\n    if: false\n",
+            ),
+            ok.replace(
+                "      - name: Verify target commit is on main\n",
+                "      - name: Verify target commit is on main\n        if: false\n",
+            ),
+            ok.replace(
+                "  publish:\n",
+                "  publish:\n    continue-on-error: true\n",
+            ),
+        ] {
+            assert!(
+                check_release_workflow_docs(&mutated_release, ci_ok, acc_ok).is_err(),
+                "must reject weakened release.yml"
+            );
+        }
+        // The called acceptance workflow cannot be gutted either.
+        for mutated_acc in [
+            acc_ok.replace(
+                "test-windows-orchestration.ps1 -ConfirmIsolatedRunner",
+                "echo skip",
+            ),
+            acc_ok.replace(
+                "  isolated-backend:\n",
+                "  isolated-backend:\n    if: false\n",
+            ),
+        ] {
+            assert!(
+                check_release_workflow_docs(ok, ci_ok, &mutated_acc).is_err(),
+                "must reject weakened acceptance workflow"
+            );
+        }
+    }
+}
 }
 
 #[cfg(test)]
