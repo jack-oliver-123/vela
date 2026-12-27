@@ -522,9 +522,7 @@ impl Core {
                 .as_ref()
                 .and_then(|candidate| candidate.landed)
                 .is_some_and(|landed| {
-                    landed.project == project
-                        && landed.text == content
-                        && landed.content == current
+                    landed.project == project && landed.text == content && landed.content == current
                 });
         if already_landed {
             let mut db = self.db()?;
