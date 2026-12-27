@@ -1,4 +1,10 @@
-use crate::{workspace, Core, Task};
+/// 取消通道工作端（回合状态机，issue #239）；旧名保留供既有测试构造。
+#[cfg(test)]
+pub(crate) use crate::turn_lifecycle::CancelWork as Cancel;
+use crate::{
+    turn_lifecycle::{cancel_channel, CancelSignal},
+    workspace, Core, Task,
+};
 use anyhow::{ensure, Context, Result};
 use globset::Glob;
 use serde_json::json;
@@ -68,6 +74,16 @@ const MAX_DRAIN_CHUNKS: usize = 64;
 /// Bounded channel between a pipe reader thread and its collector; a full
 /// channel back-pressures the reader instead of buffering output unbounded.
 const PIPE_CHANNEL_CAPACITY: usize = 64;
+/// Cap on each raw log file (`stdout.log` / `stderr.log`) one step may
+/// write. The in-memory tail was already bounded, but every chunk was
+/// appended to disk without limit, so a flooding verify/integration
+/// command (e.g. `yes`) could fill the disk inside its timeout
+/// (issue #167). 8 MiB matches the evidence read limit, so a capped log
+/// stays readable through the evidence API. Past the cap the pipe keeps
+/// draining (the child never blocks on a full pipe) and the tail keeps
+/// updating; only the on-disk copy stops growing, and the truncation is
+/// reported in the returned log.
+const MAX_RAW_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
 enum PipeChunk {
     Data(Vec<u8>),
@@ -82,6 +98,9 @@ enum PipeChunk {
 struct PipeCollector {
     receiver: Option<mpsc::Receiver<PipeChunk>>,
     raw: File,
+    raw_cap: u64,
+    raw_written: u64,
+    raw_truncated: bool,
     tail: VecDeque<u8>,
     closed: bool,
     error: Option<String>,
@@ -113,6 +132,9 @@ impl PipeCollector {
         Self {
             receiver: Some(receiver),
             raw,
+            raw_cap: MAX_RAW_LOG_BYTES,
+            raw_written: 0,
+            raw_truncated: false,
             tail: VecDeque::new(),
             closed: false,
             error: None,
@@ -135,8 +157,17 @@ impl PipeCollector {
             match receiver.try_recv() {
                 Ok(PipeChunk::Data(chunk)) => {
                     if self.error.is_none() {
-                        if let Err(error) = self.raw.write_all(&chunk) {
-                            self.error = Some(error.to_string());
+                        // Write only up to the raw-log cap; past it, keep
+                        // draining and updating the tail so the child
+                        // never blocks, but stop growing the file.
+                        let room = self.raw_cap.saturating_sub(self.raw_written);
+                        let kept = (chunk.len() as u64).min(room) as usize;
+                        if kept < chunk.len() {
+                            self.raw_truncated = true;
+                        }
+                        match self.raw.write_all(&chunk[..kept]) {
+                            Ok(()) => self.raw_written += kept as u64,
+                            Err(error) => self.error = Some(error.to_string()),
                         }
                     }
                     self.tail.extend(&chunk);
@@ -183,7 +214,7 @@ fn wait_bounded(
 pub(crate) fn run(
     command: &mut Command,
     timeout: Duration,
-    cancelled: &mpsc::Receiver<()>,
+    cancelled: &CancelSignal,
     directory: &Path,
 ) -> Result<(&'static str, String, Option<i32>)> {
     run_bounded(
@@ -199,7 +230,7 @@ pub(crate) fn run(
 fn run_bounded(
     command: &mut Command,
     timeout: Duration,
-    cancelled: &mpsc::Receiver<()>,
+    cancelled: &CancelSignal,
     directory: &Path,
     drain_grace: Duration,
     terminate_wait: Duration,
@@ -216,7 +247,7 @@ fn run_bounded(
     let stderr = child.stderr.take().context("缺少验收错误输出")?;
     let mut output = PipeCollector::spawn(stdout, out_file);
     let mut errors = PipeCollector::spawn(stderr, err_file);
-    let mut notes: Vec<&str> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let (status, code) = loop {
         // Each drain is capped, so these checks run every round even while
         // the process floods its pipes.
@@ -228,7 +259,7 @@ fn run_bounded(
                 exit.code(),
             );
         }
-        let stopped = cancelled.try_recv().is_ok();
+        let stopped = cancelled.is_cancelled();
         if stopped || started.elapsed() >= timeout {
             workspace::terminate(&mut child)?;
             // Termination itself must be bounded too: a process ignoring
@@ -239,7 +270,7 @@ fn run_bounded(
                 exit = wait_bounded(&mut child, terminate_wait)?;
             }
             if exit.is_none() {
-                notes.push("验收进程终止后仍未退出，已放弃等待");
+                notes.push("验收进程终止后仍未退出，已放弃等待".into());
             }
             break (
                 if stopped { "cancelled" } else { "timeout" },
@@ -261,7 +292,7 @@ fn run_bounded(
             break;
         }
         if Instant::now() >= deadline {
-            notes.push("输出管道未在宽限期内关闭（可能有后台后代持有），日志已截断");
+            notes.push("输出管道未在宽限期内关闭（可能有后台后代持有），日志已截断".into());
             break;
         }
         if !draining {
@@ -270,6 +301,12 @@ fn run_bounded(
     }
     output.detach();
     errors.detach();
+    if output.raw_truncated || errors.raw_truncated {
+        notes.push(format!(
+            "原始日志超过 {} MiB 上限，后续输出未落盘（尾部摘要仍保留）",
+            MAX_RAW_LOG_BYTES / (1024 * 1024)
+        ));
+    }
     if let Some(error) = output.error.take().or_else(|| errors.error.take()) {
         anyhow::bail!("验收输出读取失败：{error}");
     }
@@ -358,16 +395,15 @@ pub(crate) fn verify_attempt(
         steps.insert(0, pre);
     }
     steps.extend(post);
-    let (cancel, cancelled) = mpsc::channel();
-    let (_done, stopped) = mpsc::channel();
-    core.start_locked(&key, Box::new(Cancel(cancel, stopped)), run_id.clone())?;
+    let (work, cancelled, _ack) = cancel_channel();
+    core.begin_turn(&key, Box::new(work), run_id.clone())?;
     let result = (|| -> Result<bool> {
         core.state(&key, "VERIFYING", "开始验收")?;
         drop(guard);
         let mut passed = true;
         let mut checked = false;
         for (index, step) in steps.iter().enumerate() {
-            if cancelled.try_recv().is_ok() {
+            if cancelled.is_cancelled() {
                 return Ok(false);
             }
             if !passed && index < end {
@@ -407,9 +443,26 @@ pub(crate) fn verify_attempt(
             let started = Instant::now();
             let result = (|| {
                 if is_hook {
-                    let target = format!("hook:{}:{}", step.name, step.run);
-                    let reply =
-                        core.request_approval(&key, Some(&run_id), &crate::id(), &target)?;
+                    // 命令原文只走不落库的 detail.preview 给审批卡看；
+                    // target 只带哈希，否则 permission.request 事件落库后
+                    // 模型可经 vela_events 读回 hook 命令（含其中的
+                    // token/内网地址），绕过 #107 的隐藏边界（issue #251）。
+                    // 会话授权经 detail 哈希仍绑定这一份命令，换命令重新审批。
+                    let detail = crate::content_approval_detail("hook", &step.run, false);
+                    let target = format!(
+                        "hook:{}:sha256:{}",
+                        step.name,
+                        detail["sha256"].as_str().unwrap_or_default()
+                    );
+                    let reply = core.request_approval_inner(
+                        &key,
+                        Some(&run_id),
+                        &crate::id(),
+                        &target,
+                        None,
+                        Some(detail),
+                        true,
+                    )?;
                     let decision = reply.blocking_recv().context("钩子审批已取消")?;
                     ensure!(
                         matches!(decision.as_str(), "allow_once" | "allow_session"),
@@ -419,12 +472,7 @@ pub(crate) fn verify_attempt(
                 }
                 let latest = load_config()?;
                 ensure!(latest.hooks == config.hooks, "钩子已变更，停止本轮验收");
-                ensure!(
-                    core.active()?
-                        .get(&key)
-                        .is_some_and(|entry| entry.turn == run_id),
-                    "验收已停止"
-                );
+                ensure!(core.is_turn_current(&key, &run_id)?, "验收已停止");
                 fs::create_dir_all(&artifacts)?;
                 let mut command = step_command(&task, &config, step, &artifacts)?;
                 command.env(
@@ -474,15 +522,16 @@ pub(crate) fn verify_attempt(
         }
         Ok(passed)
     })();
-    let mut active = core.active()?;
-    if active.get(&key).is_some_and(|entry| entry.turn == run_id) {
-        active.remove(&key);
+    // 结算收尾走回合状态机（issue #239）：仅当前回合可结算，
+    // 已被取消/取代时不写状态，验收结果按未通过上报。
+    let settled = core.settle_turn(&key, &run_id, |core| {
         if matches!(result, Ok(true)) {
-            core.state(&key, "READY_FOR_REVIEW", "验收通过")?;
+            core.state(&key, "READY_FOR_REVIEW", "验收通过")
         } else {
-            core.state(&key, "NEEDS_YOU", "验收失败")?;
+            core.state(&key, "NEEDS_YOU", "验收失败")
         }
-    } else {
+    })?;
+    if !settled {
         return result.map(|_| false);
     }
     result
@@ -511,16 +560,6 @@ fn step_command(
         .env("VELA_ARTIFACTS_DIR", artifacts)
         .arg(script);
     Ok(command)
-}
-
-pub struct Cancel(pub mpsc::Sender<()>, pub mpsc::Receiver<()>);
-impl Work for Cancel {
-    fn cancel(&mut self) {
-        if self.0.send(()).is_ok() {
-            let _ = self.1.recv();
-        }
-    }
-    fn join(self) {}
 }
 
 #[cfg(test)]
@@ -552,7 +591,7 @@ mod tests {
         #[cfg(not(windows))]
         let script = "echo hello; sleep 5 &";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, log, code) = run_bounded(
             &mut shell(script),
@@ -577,7 +616,7 @@ mod tests {
     #[test]
     fn normal_run_collects_output_without_truncation_note() {
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let (status, log, code) = run_bounded(
             &mut shell("echo hello"),
             Duration::from_secs(30),
@@ -630,6 +669,37 @@ mod tests {
     }
 
     #[test]
+    fn raw_log_is_capped_but_tail_keeps_updating() {
+        // Issue #167: the tail was bounded but the raw log file grew
+        // without limit. Past the cap the file must stop growing while
+        // draining continues and the tail still reflects the latest
+        // output. A small cap keeps the test fast; production uses
+        // MAX_RAW_LOG_BYTES.
+        let directory = tempfile::tempdir().unwrap();
+        let raw_path = directory.path().join("stdout.log");
+        let mut input = vec![b'a'; 50_000];
+        input.extend(vec![b'b'; 50_000]);
+        let mut collector = PipeCollector::spawn(
+            std::io::Cursor::new(input),
+            File::create(&raw_path).unwrap(),
+        );
+        collector.raw_cap = 10_000;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !collector.closed {
+            collector.drain_available();
+            assert!(Instant::now() < deadline, "collector never closed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::metadata(&raw_path).unwrap().len(), 10_000);
+        assert!(collector.raw_truncated);
+        assert!(collector.error.is_none(), "{:?}", collector.error);
+        let tail = collector.text();
+        assert!(tail.len() <= 48_000);
+        assert!(tail.ends_with('b'), "tail lost latest output");
+        collector.detach();
+    }
+
+    #[test]
     fn descendant_flooding_pipe_still_settles_after_grace() {
         // The shell exits at once, but a background descendant keeps writing
         // to stdout. Draining must stay capped per round so the grace
@@ -642,7 +712,7 @@ mod tests {
         let script =
             "echo hello; sh -c 'i=0; while [ $i -lt 2000000 ]; do echo floodfloodflood; i=$((i+1)); done' &";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, log, code) = run_bounded(
             &mut shell(script),
@@ -674,7 +744,7 @@ mod tests {
         #[cfg(not(windows))]
         let script = "sleep 30";
         let directory = tempfile::tempdir().unwrap();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_work, cancelled, _ack) = cancel_channel();
         let started = Instant::now();
         let (status, _log, _code) = run_bounded(
             &mut shell(script),

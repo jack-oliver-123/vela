@@ -1,6 +1,6 @@
-use super::{git, port_open, transition, workspace, Core, Task};
+use super::{catalog::port_open, event_log, transition, workspace, Core, Task};
+use crate::workspace::git;
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path, time::Duration};
 
@@ -43,6 +43,119 @@ fn filter_ignored_entries(path: &Path, listed: &str) -> Result<Vec<String>> {
         entries.push(entry.to_owned());
     }
     Ok(entries)
+}
+
+/// Tracked files whose local modifications `git status` hides because
+/// they are marked skip-worktree (`S` in `ls-files -v`) or
+/// assume-unchanged (lowercase tag). `git worktree remove` would delete
+/// those modifications silently, like the ignored files above. Marked
+/// files that still match the index do not block archiving, and neither
+/// do absent ones: sparse-checkout leaves skip-worktree files out of the
+/// worktree, so there is no local content left to lose.
+fn hidden_tracked_changes(path: &Path) -> Result<Vec<String>> {
+    let listed = git(path, &["ls-files", "-v", "-z"])?;
+    let mut changed = Vec::new();
+    for entry in listed.split_terminator('\0') {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 3 || bytes[1] != b' ' {
+            continue;
+        }
+        let tag = bytes[0] as char;
+        if tag != 'S' && !tag.is_ascii_lowercase() {
+            continue;
+        }
+        let file = &entry[2..];
+        if tracked_file_differs(path, file)? && !changed.iter().any(|seen| seen == file) {
+            changed.push(file.to_owned());
+        }
+    }
+    Ok(changed)
+}
+
+fn tracked_file_differs(path: &Path, file: &str) -> Result<bool> {
+    let full = path.join(file);
+    let meta = match full.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let staged = git(path, &["ls-files", "-s", "-z", "--", file])?;
+    let mut entries = staged.split_terminator('\0');
+    let Some(entry) = entries.next() else {
+        return Ok(true);
+    };
+    if entries.next().is_some() {
+        // Unmerged stages: never treat the worktree copy as disposable.
+        return Ok(true);
+    }
+    let Some((mode, rest)) = entry.split_once(' ') else {
+        return Ok(true);
+    };
+    let Some((oid, _)) = rest.split_once(' ') else {
+        return Ok(true);
+    };
+    match mode {
+        "120000" => {
+            if !meta.file_type().is_symlink() {
+                return Ok(true);
+            }
+            let target = fs::read_link(&full)?;
+            let blob = git(path, &["cat-file", "blob", oid])?;
+            Ok(target.to_string_lossy() != blob)
+        }
+        "160000" => gitlink_differs(&full, oid),
+        "100644" | "100755" => {
+            if !meta.is_file() {
+                return Ok(true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = meta.permissions().mode() & 0o111 != 0;
+                if executable != (mode == "100755") {
+                    return Ok(true);
+                }
+            }
+            // --path applies the same clean filters and EOL conversion
+            // `git add` would, so an untouched file hashes to the index oid.
+            let path_arg = format!("--path={file}");
+            let hashed = git(path, &["hash-object", &path_arg, "--", file])?;
+            Ok(hashed != oid)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn gitlink_differs(full: &Path, oid: &str) -> Result<bool> {
+    if full.join(".git").symlink_metadata().is_err() {
+        // Deinitialized submodule: only an empty directory may remain.
+        // Anything else inside is local content removal would delete.
+        if !full.is_dir() {
+            return Ok(true);
+        }
+        return directory_has_local_content(full);
+    }
+    if git(full, &["rev-parse", "HEAD"])? != oid {
+        return Ok(true);
+    }
+    Ok(!git(full, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+}
+
+fn summarize_paths(paths: &[String]) -> String {
+    format!(
+        "{}{}",
+        paths
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("、"),
+        if paths.len() > 5 {
+            format!(" 等 {} 项", paths.len())
+        } else {
+            String::new()
+        }
+    )
 }
 
 fn directory_has_local_content(path: &Path) -> Result<bool> {
@@ -107,18 +220,14 @@ impl Core {
         let ignored = ignored_local_entries(&task.path)?;
         ensure!(
             ignored.is_empty(),
-            "存在被 Git 忽略的本地文件，归档会将其一并删除，保留工作树：{}{}。请先移走或备份后再归档",
-            ignored
-                .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("、"),
-            if ignored.len() > 5 {
-                format!(" 等 {} 项", ignored.len())
-            } else {
-                String::new()
-            }
+            "存在被 Git 忽略的本地文件，归档会将其一并删除，保留工作树：{}。请先移走或备份后再归档",
+            summarize_paths(&ignored)
+        );
+        let hidden = hidden_tracked_changes(&task.path)?;
+        ensure!(
+            hidden.is_empty(),
+            "存在被 skip-worktree/assume-unchanged 标记隐藏的本地修改，归档会将其一并删除，保留工作树：{}。请先备份，或清除标记后处理再归档",
+            summarize_paths(&hidden)
         );
         ensure!(
             !task.ports.values().any(port_open),
@@ -158,11 +267,7 @@ impl Core {
     }
 
     pub(super) fn recover_archives(&self) -> Result<()> {
-        let pending = self.db()?.prepare(
-            "SELECT id FROM tasks WHERE owns_worktree=1 AND worktree_path IS NOT NULL AND
-             (SELECT kind FROM events WHERE task_id=tasks.id AND kind IN
-              ('worktree.archive_started','worktree.archive_aborted') ORDER BY seq DESC LIMIT 1)='worktree.archive_started'"
-        )?.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let pending = event_log::archive_recovery_candidates(&*self.db()?)?;
         for key in pending {
             let task = self.task(&key)?;
             if let Err(error) = self.reconcile_archive(&task) {
@@ -254,47 +359,31 @@ impl Core {
     }
 
     fn has_archive_started(&self, key: &str) -> Result<bool> {
-        Ok(self.db()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?
-             AND kind='worktree.archive_started')",
-            [key],
-            |row| row.get(0),
-        )?)
+        event_log::exists(&*self.db()?, key, "worktree.archive_started")
     }
 
     /// 最近一条归档事件是否为「目录已消失但对账不符」的警告。
     fn archive_force_warned(&self, key: &str) -> Result<bool> {
-        let latest: Option<(String, Value)> = self
-            .db()?
-            .query_row(
-                "SELECT kind,payload_json FROM events WHERE task_id=? AND kind IN
-                 ('worktree.archive_started','worktree.archive_aborted')
-                 ORDER BY seq DESC LIMIT 1",
-                [key],
-                |row| Ok((row.get(0)?, super::json_column(row, 1)?)),
-            )
-            .optional()?;
+        let latest = event_log::latest(
+            &*self.db()?,
+            key,
+            &["worktree.archive_started", "worktree.archive_aborted"],
+        )?;
         Ok(matches!(
             latest,
-            Some((kind, payload))
-                if kind == "worktree.archive_aborted"
-                    && payload["worktreeMissing"] == json!(true)
+            Some(event)
+                if event.kind == "worktree.archive_aborted"
+                    && event.data["worktreeMissing"] == json!(true)
         ))
     }
 
     fn reconcile_archive(&self, task: &Task) -> Result<()> {
         // 证据只认最近一次 archive_started；archive_aborted 是失败/警告
         // 记录，不作证据，否则落了 aborted 后手动重试永远对不上账。
-        let evidence: Value = self
-            .db()?
-            .query_row(
-                "SELECT payload_json FROM events WHERE task_id=?
-                 AND kind='worktree.archive_started' ORDER BY seq DESC LIMIT 1",
-                [&task.id],
-                |row| super::json_column(row, 0),
-            )
-            .optional()?
-            .context("目录已丢失，缺少归档记录")?;
+        let evidence: Value =
+            event_log::latest(&*self.db()?, &task.id, &["worktree.archive_started"])?
+                .map(|event| event.data)
+                .context("目录已丢失，缺少归档记录")?;
         let root = self.repo(&task.repo)?.root;
         ensure!(
             task.path == self.home.join("wt").join(&task.id)

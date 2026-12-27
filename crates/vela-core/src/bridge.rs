@@ -17,6 +17,19 @@ use std::{
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(8);
+/// Handshake frames are tiny (`["connect", VERSION, PROTOCOL]`). Cap the
+/// pre-authentication allocation far below LIMIT so a local process that
+/// wins the first connection cannot make the core allocate (or wait for)
+/// a 32 MiB frame before proving it holds the key (issue #163).
+const HANDSHAKE_LIMIT: usize = 4 * 1024;
+/// Per-connection handshake budget inside the overall HANDSHAKE window: a
+/// peer that connects and then stays silent (or drip-feeds bytes to keep
+/// resetting a per-recv timeout) is dropped once this deadline passes, so
+/// the legitimate client queued behind it still gets accepted in time.
+const HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(2);
+/// Bound failed handshake attempts inside the window so a flood of garbage
+/// connections cannot spin the accept loop for the whole window.
+const HANDSHAKE_ATTEMPTS: usize = 128;
 /// Read budget for ordinary bridge calls.
 const CALL_TIMEOUT: Duration = Duration::from_secs(65);
 /// Wire protocol revision. Requests carry an id and replies may arrive out
@@ -52,14 +65,55 @@ fn send_frame(
 }
 
 fn read_frame(stream: &mut TcpStream, key: &[u8; 32], counter: &mut u64) -> Result<Value> {
+    read_frame_limited(stream, key, counter, LIMIT, None)
+}
+
+/// Read exactly `buf.len()` bytes before `deadline`. SO_RCVTIMEO is a
+/// per-recv timeout, so a peer drip-feeding one byte at a time would keep
+/// resetting it and hold the handshake far past its budget; recomputing
+/// the timeout from the remaining time before every chunk makes the
+/// deadline absolute (issue #163 review).
+fn read_exact_by(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "WSL 握手超时");
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => bail!("WSL 连接已断开"),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_frame_limited(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    counter: &mut u64,
+    max_len: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<Value> {
+    let read_exact = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<()> {
+        match deadline {
+            Some(deadline) => read_exact_by(stream, buf, deadline),
+            None => Ok(stream.read_exact(buf)?),
+        }
+    };
     let mut size = [0; 4];
-    stream.read_exact(&mut size)?;
+    read_exact(stream, &mut size)?;
     let len = u32::from_be_bytes(size) as usize;
-    ensure!(len <= LIMIT, "核心消息过大");
+    ensure!(len <= max_len, "核心消息过大");
     let mut tag = [0; 32];
-    stream.read_exact(&mut tag)?;
+    read_exact(stream, &mut tag)?;
     let mut data = vec![0; len];
-    stream.read_exact(&mut data)?;
+    read_exact(stream, &mut data)?;
     signature(key, *counter, &data)
         .verify_slice(&tag)
         .map_err(|_| anyhow::anyhow!("WSL 授权无效"))?;
@@ -99,6 +153,18 @@ impl Channel {
         read_frame(&mut self.stream, &self.key, &mut self.recv_counter)
     }
 
+    /// Read one handshake frame with the small pre-authentication cap,
+    /// completing before `deadline` even if the peer drip-feeds bytes.
+    fn read_handshake_by(&mut self, deadline: std::time::Instant) -> Result<Value> {
+        read_frame_limited(
+            &mut self.stream,
+            &self.key,
+            &mut self.recv_counter,
+            HANDSHAKE_LIMIT,
+            Some(deadline),
+        )
+    }
+
     fn split(self) -> Result<(ChannelWriter, ChannelReader)> {
         let reader_stream = self.stream.try_clone()?;
         Ok((
@@ -114,6 +180,21 @@ impl Channel {
             },
         ))
     }
+}
+
+/// Clear the handshake timeouts once the authenticated session starts.
+/// The read side was already cleared at every session entry point, but
+/// the 8-second write timeout leaked into the session (issue #182): a
+/// large events/diff reply whose write stalled past it failed mid-frame,
+/// desyncing the stream and killing the connection (and, through the
+/// reader loop, the WSL core). Session liveness is bounded elsewhere:
+/// the client enforces per-call budgets while waiting for replies and
+/// disconnects explicitly on expiry, and that shutdown unblocks any
+/// writer still parked in a stalled write.
+fn enter_session(stream: &TcpStream) -> Result<()> {
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    Ok(())
 }
 
 struct ChannelWriter {
@@ -149,6 +230,12 @@ type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
 
 struct RemoteInner {
     writer: Mutex<Option<ChannelWriter>>,
+    /// Lock-free clone of the session socket. A writer parked in a
+    /// stalled send holds the writer lock indefinitely now that the
+    /// session has no write timeout (issue #182), so disconnect must be
+    /// able to shut the socket down — unblocking that send — without
+    /// first acquiring the lock it is stuck behind.
+    socket: TcpStream,
     pending: Mutex<HashMap<u64, PendingReply>>,
     next_id: AtomicU64,
     disconnected: AtomicBool,
@@ -162,15 +249,21 @@ impl RemoteInner {
         if self.disconnected.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut writer) = self.writer.lock() {
-            if let Some(writer) = writer.take() {
-                let _ = writer.stream.shutdown(Shutdown::Both);
-            }
-        }
+        // Shut the socket down before touching the writer lock: this is
+        // what unblocks a send stalled on a peer that stopped reading,
+        // and that send is exactly what may be holding the lock.
+        let _ = self.socket.shutdown(Shutdown::Both);
         if let Ok(mut pending) = self.pending.lock() {
             for (_, sender) in pending.drain() {
                 let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
             }
+        }
+        // Best-effort cleanup only. If a stalled writer still holds the
+        // lock, the shutdown above makes its send fail and release it;
+        // the disconnected flag keeps later calls from reusing the
+        // writer that could not be taken here.
+        if let Ok(mut writer) = self.writer.try_lock() {
+            writer.take();
         }
     }
 }
@@ -233,9 +326,16 @@ impl Remote {
                 .writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
-            match writer.as_mut() {
-                Some(writer) => writer.send(&json!([id, method, args])),
-                None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
+            // A disconnect may have shut the socket down while this call
+            // waited for the lock behind a stalled writer, without being
+            // able to take the writer; never send on that socket.
+            if inner.disconnected.load(Ordering::SeqCst) {
+                Err(anyhow::anyhow!("WSL 已断开，请重新连接"))
+            } else {
+                match writer.as_mut() {
+                    Some(writer) => writer.send(&json!([id, method, args])),
+                    None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
+                }
             }
         };
         if let Err(error) = sent {
@@ -289,9 +389,13 @@ impl Drop for Remote {
 #[cfg(any(windows, test))]
 fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
     let (writer, mut reader) = channel.split()?;
-    reader.stream.set_read_timeout(None)?;
+    // The cloned halves share one socket, so this clears the handshake
+    // timeouts for both directions (issue #182).
+    enter_session(&writer.stream)?;
+    let socket = writer.stream.try_clone()?;
     let inner = Arc::new(RemoteInner {
         writer: Mutex::new(Some(writer)),
+        socket,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(0),
         disconnected: AtomicBool::new(false),
@@ -479,49 +583,64 @@ impl Endpoint {
 }
 
 fn accept_client(listener: TcpListener, key: [u8; 32]) -> Result<Channel> {
+    accept_client_within(listener, key, HANDSHAKE, HANDSHAKE_ATTEMPT)
+}
+
+/// Accept the one authenticated client inside the handshake window. The
+/// port is random but enumerable on loopback, so any local process can win
+/// the first connection: a failed handshake (disconnect, garbage frame,
+/// bad HMAC, wrong version, or a peer that stays silent past its
+/// per-attempt budget) drops only that connection and keeps accepting
+/// until the window or the attempt cap runs out, instead of killing the
+/// core before the legitimate client connects (issue #163). Authentication
+/// is unchanged: only a peer holding the key can produce the expected
+/// reply, and pre-auth frames are capped at HANDSHAKE_LIMIT.
+fn accept_client_within(
+    listener: TcpListener,
+    key: [u8; 32],
+    window: Duration,
+    attempt: Duration,
+) -> Result<Channel> {
     let start = std::time::Instant::now();
+    let mut failures = 0usize;
     loop {
-        ensure!(start.elapsed() < HANDSHAKE, "WSL 连接超时");
+        let remaining = window.saturating_sub(start.elapsed());
+        ensure!(!remaining.is_zero(), "WSL 连接超时");
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
         // Winsock inherits the listener's nonblocking mode. Framed reads
         // must wait for the peer, subject to the handshake timeout.
-        stream.set_nonblocking(false)?;
-        let mut channel = Channel::new(stream, key)?;
-        let remaining = HANDSHAKE.saturating_sub(start.elapsed());
-        ensure!(!remaining.is_zero(), "WSL 连接超时");
-        channel.stream.set_read_timeout(Some(remaining))?;
-        // A localhost forwarder can open and drop the first connection.
-        // Only retry a transport disconnect, never an authentication failure.
-        let reply = channel
-            .send(&json!(["hello", VERSION, PROTOCOL]))
-            .and_then(|_| channel.read());
-        match reply {
-            Err(error)
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    )
-                }) =>
-            {
-                continue
-            }
-            result => ensure!(
-                result? == json!(["connect", VERSION, PROTOCOL]),
+        let budget = remaining.min(attempt);
+        let deadline = std::time::Instant::now() + budget;
+        let handshake = (|| -> Result<Channel> {
+            stream.set_nonblocking(false)?;
+            let mut channel = Channel::new(stream, key)?;
+            channel.stream.set_write_timeout(Some(budget))?;
+            channel.send(&json!(["hello", VERSION, PROTOCOL]))?;
+            let reply = channel.read_handshake_by(deadline)?;
+            ensure!(
+                reply == json!(["connect", VERSION, PROTOCOL]),
                 "核心版本不一致"
-            ),
+            );
+            // Handshake done: the per-attempt budget must not leak into
+            // the session, or a slow large reply write dies at 8 seconds
+            // (issue #182).
+            enter_session(&channel.stream)?;
+            Ok(channel)
+        })();
+        match handshake {
+            Ok(channel) => return Ok(channel),
+            Err(_) => {
+                failures += 1;
+                ensure!(failures < HANDSHAKE_ATTEMPTS, "WSL 握手失败次数过多");
+            }
         }
-        return Ok(channel);
     }
 }
 
@@ -545,24 +664,29 @@ pub fn serve() -> Result<()> {
 }
 
 fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
-    let response = match result.as_ref() {
+    let response = match result {
         Ok(result) => json!({"id": id, "result": result}),
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
     };
-    // Oversize replies (#164): fail before writing any byte, then send a
-    // small recoverable error frame so the shared WSL channel stays alive
-    // and the caller can retry with a smaller page instead of re-launching
-    // the core on every attempt.
-    if serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT) {
-        let mut writer = match writer.lock() {
-            Ok(writer) => writer,
-            Err(_) => return,
-        };
-        let _ = writer.send(&json!({"id": id, "error": "核心消息过大：请缩小读取范围后重试"}));
-        return;
-    }
     if let Ok(mut writer) = writer.lock() {
-        let _ = writer.send(&response);
+        if writer.send(&response).is_err() {
+            // Oversize replies fail before any byte is written; answer
+            // with a small error frame instead of leaving the caller to
+            // hang until its budget expires and disconnects everything.
+            // Any other failure may have written a partial frame, so the
+            // stream (and its HMAC counters) is desynced for good: shut
+            // the socket down so the reader loop ends and the client
+            // reconnects, instead of queueing further replies onto a
+            // corrupt stream (issue #182).
+            let oversize = serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
+            if !oversize
+                || writer
+                    .send(&json!({"id": id, "error": "核心消息过大：请缩小读取范围后重试"}))
+                    .is_err()
+            {
+                let _ = writer.stream.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -590,7 +714,9 @@ where
     F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
 {
     let (writer, mut reader) = channel.split()?;
-    reader.stream.set_read_timeout(None)?;
+    // The cloned halves share one socket, so this clears the handshake
+    // timeouts for both directions (issue #182).
+    enter_session(&writer.stream)?;
     let writer = Arc::new(Mutex::new(writer));
     let dispatch = Arc::new(dispatch);
     let (queue_tx, queue_rx) = mpsc::sync_channel::<(u64, Value)>(DISPATCH_QUEUE);
@@ -804,6 +930,113 @@ mod tests {
     }
 
     #[test]
+    fn failed_handshakes_do_not_consume_the_bridge_listener() -> Result<()> {
+        // Issue #163: any local process can win the first connection to
+        // the enumerable loopback port. Garbage frames, a bad HMAC, an
+        // oversize pre-auth frame header and a wrong-version reply must
+        // drop only that connection; the legitimate client queued behind
+        // them still connects inside the window.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut attackers = Vec::new();
+        // Garbage frame: plausible header, zero tag, wrong HMAC.
+        let mut garbage = TcpStream::connect(address)?;
+        garbage.write_all(&2u32.to_be_bytes())?;
+        garbage.write_all(&[0; 32])?;
+        garbage.write_all(b"hi")?;
+        attackers.push(garbage);
+        // Oversize pre-auth header with no body: rejected from the header
+        // alone, without allocating or waiting for the declared frame.
+        let mut oversize = TcpStream::connect(address)?;
+        oversize.write_all(&((HANDSHAKE_LIMIT + 1) as u32).to_be_bytes())?;
+        attackers.push(oversize);
+        // Authenticated but wrong version/protocol.
+        let mut wrong_version = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(wrong_version.read()?, json!(["hello", VERSION, PROTOCOL]));
+        wrong_version.send(&json!(["connect", "0.0.0", 999]))?;
+        // Legitimate client behind the failed attempts.
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        drop(attackers);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_first_connection_is_dropped_for_the_legitimate_client() -> Result<()> {
+        // A peer that connects and never answers must not hold the whole
+        // handshake window: it is dropped after the per-attempt budget and
+        // the legitimate client queued behind it is accepted.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            accept_client_within(
+                listener,
+                [7; 32],
+                Duration::from_secs(5),
+                Duration::from_millis(100),
+            )
+        });
+        let _silent = TcpStream::connect(address)?;
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        Ok(())
+    }
+
+    #[test]
+    fn drip_feeding_first_connection_is_dropped_for_the_legitimate_client() -> Result<()> {
+        // SO_RCVTIMEO resets on every recv, so a peer sending one byte at
+        // a time inside the per-attempt budget would hold the accept loop
+        // far past it. The handshake read is deadline-based: the drip
+        // feeder is dropped when the budget expires and the legitimate
+        // client queued behind it is accepted promptly.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            accept_client_within(
+                listener,
+                [7; 32],
+                Duration::from_secs(10),
+                Duration::from_millis(400),
+            )
+        });
+        let mut drip = TcpStream::connect(address)?;
+        let drip_thread = std::thread::spawn(move || {
+            for _ in 0..80 {
+                if drip.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "legitimate client waited {:?} behind the drip feeder",
+            started.elapsed()
+        );
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+        let _ = drip_thread.join();
+        Ok(())
+    }
+
+    #[test]
     fn probe_budgets_cover_their_internal_deadlines() {
         // ACP probe: 10s initialize + 10s auth + 10s session/new + 90s write
         // probe. MCP probe: 120s initialize + 30s tools/list. The bridge
@@ -908,6 +1141,62 @@ mod tests {
         let Endpoint::Wsl(remote) = &endpoint else {
             bail!("应为 WSL endpoint")
         };
+        let error = remote
+            .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("已断开"), "{error:#}");
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn disconnect_unblocks_a_writer_stalled_on_a_peer_that_stopped_reading() -> Result<()> {
+        // The peer accepts but never reads, so a near-limit frame fills
+        // the socket buffers and parks the writer inside send, holding
+        // the writer lock with no session write timeout to rescue it
+        // (issue #182). disconnect must still return promptly and the
+        // stalled send must fail instead of hanging the endpoint.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _peer = listener.accept()?.0;
+        let remote = Arc::new(Remote::new(client)?);
+        let stalled_remote = remote.clone();
+        let stalled = std::thread::spawn(move || {
+            stalled_remote.call_with_timeout::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(60),
+            )
+        });
+        // Wait until the writer lock is actually held by the stalled
+        // send; if the frame fit in the buffers this never happens and
+        // the test fails loudly instead of passing vacuously.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let held_by_writer = remote.inner.writer.try_lock().is_err();
+            if held_by_writer {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never stalled; frame fit in socket buffers"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let disconnect_remote = remote.clone();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            disconnect_remote.inner.disconnect();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("disconnect blocked behind the stalled writer"))?;
+        assert!(remote.inner.disconnected.load(Ordering::SeqCst));
+        let error = stalled.join().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("连接中断"), "{error:#}");
+        // Later calls fail fast on the disconnected flag instead of
+        // queueing behind the writer lock or sending on the shut socket.
         let error = remote
             .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
             .unwrap_err();
@@ -1039,6 +1328,63 @@ mod tests {
         let reply = client.read()?;
         assert_eq!(reply["id"], 9);
         assert!(reply["error"].as_str().unwrap().contains("过大"), "{reply}");
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_session_clears_the_handshake_timeouts() -> Result<()> {
+        // Issue #182: only the read timeout was cleared after the
+        // handshake, so a large reply whose write stalled past the
+        // 8-second handshake budget failed mid-frame and took the
+        // connection (and the WSL core) down with it.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let server = worker.join().unwrap()?;
+        assert_eq!(server.stream.read_timeout()?, None);
+        assert_eq!(server.stream.write_timeout()?, None);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn remote_session_clears_the_handshake_timeouts() -> Result<()> {
+        // Client side of issue #182: entering the session through Remote
+        // must clear the write timeout as well as the read timeout.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let remote = Remote::new(client)?;
+        let writer = remote.inner.writer.lock().unwrap();
+        let writer = writer.as_ref().unwrap();
+        assert_eq!(writer.stream.read_timeout()?, None);
+        assert_eq!(writer.stream.write_timeout()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reply_write_shuts_the_connection_down() -> Result<()> {
+        // A reply write that fails mid-frame desyncs the stream and its
+        // HMAC counters; send_reply must close the socket so the reader
+        // loop ends and the client reconnects, instead of queueing more
+        // replies onto the corrupt stream (issue #182).
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, mut reader) = server.split()?;
+        writer.stream.shutdown(Shutdown::Write)?;
+        send_reply(&Mutex::new(writer), 9, Ok(json!("ok")));
+        let started = std::time::Instant::now();
+        assert!(reader.read().is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reader waited {:?} on a desynced stream",
+            started.elapsed()
+        );
         Ok(())
     }
 

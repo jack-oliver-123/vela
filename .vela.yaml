@@ -4,14 +4,44 @@ worktree:
   copyFiles:
     - .env.local
 
+# 本地验收门禁须与 AGENTS.md 前端检查要求和 CI repo-checks 口径一致：
+# 前端改动跑 typecheck（full 另加 test/build），工作流/文档/版本/IPC
+# 改动跑 xtask 仓库检查，不能只跑 cargo 后假绿（issue #179）。
+# 前端步骤先 install --frozen-lockfile：受管 worktree 没有 node_modules，
+# 不装依赖 typecheck 必然失败；与 CI 的安装方式一致。
+# 覆盖范围由 xtask check-verify-config 守护，删步骤或 when 会被 CI 拦下。
 verify:
   fast:
     - name: "Rust 工作区检查"
-      when: ["Cargo.toml", "Cargo.lock", "apps/**", "crates/**", "tools/**"]
+      when: ["Cargo.toml", "Cargo.lock", "apps/desktop/**", "crates/**", "tools/**"]
       run: "cargo +nightly check --workspace --all-targets --locked"
       timeoutSec: 300
+    - name: "前端类型检查"
+      when: ["apps/web/**", ".nvmrc"]
+      run: "pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck"
+      timeoutSec: 600
+    - name: "仓库与工作流检查"
+      when: [".github/**", ".vela.yaml", "*.md", "**/*.md", "docs/**", "apps/**", "crates/**", "Cargo.toml", ".nvmrc", ".gitattributes", ".gitignore", "LICENSE"]
+      run: "cargo +nightly run --locked -p xtask -- check-versions && cargo +nightly run --locked -p xtask -- check-ipc-contract && cargo +nightly run --locked -p xtask -- check-workflow-pins && cargo +nightly run --locked -p xtask -- check-release-workflow && cargo +nightly run --locked -p xtask -- check-verify-config"
+      timeoutSec: 600
+    - name: "xtask 检查器测试"
+      when: ["tools/xtask/**"]
+      run: "cargo +nightly test --locked -p xtask"
+      timeoutSec: 600
   full:
     - name: "Rust 全量测试与构建"
-      when: ["Cargo.toml", "Cargo.lock", "apps/**", "crates/**", "tools/**"]
+      when: ["Cargo.toml", "Cargo.lock", "apps/desktop/**", "crates/**", "tools/**"]
       run: "cargo +nightly build --release --locked -p vela-native && cargo +nightly test --release --workspace --locked -- --test-threads=1"
       timeoutSec: 900
+    - name: "前端全量检查"
+      when: ["apps/web/**", ".nvmrc"]
+      run: "pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck && pnpm --dir apps/web test && pnpm --dir apps/web build"
+      timeoutSec: 900
+    - name: "仓库与工作流检查"
+      when: [".github/**", ".vela.yaml", "*.md", "**/*.md", "docs/**", "apps/**", "crates/**", "Cargo.toml", ".nvmrc", ".gitattributes", ".gitignore", "LICENSE"]
+      run: "cargo +nightly run --locked -p xtask -- check-versions && cargo +nightly run --locked -p xtask -- check-ipc-contract && cargo +nightly run --locked -p xtask -- check-workflow-pins && cargo +nightly run --locked -p xtask -- check-release-workflow && cargo +nightly run --locked -p xtask -- check-verify-config"
+      timeoutSec: 600
+    - name: "xtask 检查器测试"
+      when: ["tools/xtask/**"]
+      run: "cargo +nightly test --locked -p xtask"
+      timeoutSec: 600

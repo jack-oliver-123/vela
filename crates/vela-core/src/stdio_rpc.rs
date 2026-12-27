@@ -15,6 +15,7 @@ use std::{
     io::{BufRead, Read},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 /// Largest single JSON-RPC line accepted from an MCP server or ACP
@@ -92,6 +93,34 @@ pub(crate) fn spawn_reader(
         }
     });
     (messages, reader)
+}
+
+/// How long process teardown waits for the stdout/stderr reader threads
+/// to reach EOF after the direct child is terminated. A descendant that
+/// escaped the job/process group and inherited the pipes can hold them
+/// open indefinitely, so past this grace the readers are detached
+/// instead of joined (issue #166, same caliber as the verify pipe
+/// drain grace in `jobs`).
+pub(crate) const READER_JOIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Join `readers`, but never wait past `grace` in total: a reader still
+/// blocked after the deadline (descendant holding its pipe, so no EOF)
+/// is detached by dropping its handle. The detached thread ends on its
+/// own when the pipe finally closes or errors; at most one such thread
+/// per pipe is left behind, and teardown itself always returns.
+pub(crate) fn join_readers_bounded(readers: Vec<thread::JoinHandle<()>>, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    for reader in readers {
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+        // Not finished: drop the handle and detach rather than hang
+        // teardown (and, for MCP, the task's `entry.mcp` bookkeeping)
+        // on a pipe a descendant may hold forever.
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +220,48 @@ mod tests {
             assert_eq!(messages.recv().unwrap().unwrap()["id"], id);
         }
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn join_readers_bounded_detaches_a_reader_that_never_ends() {
+        // A reader blocked forever (descendant holding the pipe, no EOF)
+        // must not hang teardown: it is detached once the grace expires.
+        let (release, released) = mpsc::channel::<()>();
+        let stuck = thread::spawn(move || {
+            let _ = released.recv();
+        });
+        let finished = thread::spawn(|| {});
+        let started = Instant::now();
+        join_readers_bounded(vec![finished, stuck], Duration::from_millis(200));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "join took {:?}",
+            started.elapsed()
+        );
+        // Let the detached thread end so the test process stays clean.
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn dropping_the_receiver_unblocks_a_reader_stuck_on_a_full_queue() {
+        // Teardown drops the message receiver before joining: a reader
+        // blocked sending into the full bounded queue then fails its
+        // send and exits, instead of waiting for a consumer that is
+        // already gone.
+        let mut input = Vec::new();
+        for id in 0..CHANNEL_CAPACITY + 8 {
+            input.extend(format!("{{\"id\":{id}}}\n").into_bytes());
+        }
+        let (messages, reader) = spawn_reader(Cursor::new(input), "测试对端");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!reader.is_finished(), "reader should be blocked on send");
+        drop(messages);
+        let started = Instant::now();
+        join_readers_bounded(vec![reader], Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reader did not unblock after receiver drop: {:?}",
+            started.elapsed()
+        );
     }
 }

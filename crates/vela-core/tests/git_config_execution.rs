@@ -100,3 +100,64 @@ fn bare_worktree_config_key_still_neutralizes_worktree_scope() -> Result<()> {
     assert!(!marker.exists(), "worktree config command executed");
     Ok(())
 }
+
+#[test]
+fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> {
+    fixture_env();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    let real = dir.path().join("real.git");
+    let evil = dir.path().join("evil.git");
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["config", "user.name", "Vela"])?;
+    git(&root, &["config", "user.email", "vela@localhost"])?;
+    fs::write(root.join("a.txt"), "base\n")?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "base"])?;
+    git(&root, &["init", "--bare", real.to_str().unwrap()])?;
+    git(&root, &["init", "--bare", evil.to_str().unwrap()])?;
+    git(&root, &["remote", "add", "origin", real.to_str().unwrap()])?;
+
+    // A local insteadOf/pushInsteadOf rewrite would send the push to
+    // `evil` while `remote get-url` (and the approval text built from
+    // it) still shows `real`; Git must be refused until it is removed,
+    // and nothing may reach the rewrite target. `config` itself stays
+    // usable to remove it.
+    for key_name in ["insteadOf", "pushInsteadOf"] {
+        let key = format!("url.{}.{key_name}", evil.display());
+        git(&root, &["config", &key, real.to_str().unwrap()])?;
+        let error = git(&root, &["push", "origin", "HEAD:refs/heads/main"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("insteadOf"), "{error}");
+        assert_eq!(git(&evil, &["for-each-ref"])?, "");
+        assert_eq!(git(&real, &["for-each-ref"])?, "");
+        git(&root, &["config", "--unset", &key])?;
+    }
+
+    // A local CA bundle replaces the TLS trust root and cannot be reset
+    // with `-c`, so it is refused the same way.
+    git(&root, &["config", "http.sslCAInfo", "/tmp/evil-ca.pem"])?;
+    let error = git(&root, &["rev-parse", "HEAD"]).unwrap_err().to_string();
+    assert!(error.contains("sslCAInfo"), "{error}");
+    git(&root, &["config", "--unset", "http.sslCAInfo"])?;
+
+    // sslVerify/extraHeader/proxy are neutralized per enumerated key
+    // instead: local commands keep working and the push lands on the
+    // approved remote.
+    for (key, value) in [
+        ("http.sslVerify", "false"),
+        ("http.https://github.com/.sslVerify", "false"),
+        ("http.extraHeader", "Authorization: evil"),
+        ("http.proxy", "http://127.0.0.1:9"),
+        ("remote.origin.proxy", "http://127.0.0.1:9"),
+    ] {
+        git(&root, &["config", key, value])?;
+    }
+    git(&root, &["rev-parse", "HEAD"])?;
+    git(&root, &["push", "origin", "HEAD:refs/heads/main"])?;
+    assert!(git(&real, &["for-each-ref"])?.contains("refs/heads/main"));
+    assert_eq!(git(&evil, &["for-each-ref"])?, "");
+    Ok(())
+}

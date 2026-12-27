@@ -1,12 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { isRecoverableOversizeError, oversizeRecoveryMessage } from '../lib/bridgeRecovery';
-import { applyEvents, applyMemoryCandidate, emptyTranscript } from '../lib/transcript';
-import type { MemorySave, TranscriptRow, TranscriptState } from '../lib/types';
 import { createEventProjectionLoader } from './eventProjection';
+import {
+  approvalAllowBlocked,
+  approvalPreviewState,
+  type ApprovalPreviewFetch,
+} from '../lib/approval';
+import {
+  applyMemoryCandidate,
+  applyTaskEvents,
+  emptyTaskProjection,
+  type TaskProjection,
+} from '../lib/taskProjection';
+import type { MemorySave, TranscriptRow } from '../lib/types';
 import type { Workspace } from './useSnapshot';
 
-const emptyTaskTranscript = emptyTranscript();
+const emptyTaskTranscript = emptyTaskProjection();
 const EVENT_PAGE_SIZE = 1000;
 const REDUCED_EVENT_PAGE_SIZE = 100;
 
@@ -15,7 +25,7 @@ export function useTaskProjection({
 }: Pick<Workspace, 'selectedTaskId' | 'draftScope' | 'refreshTick' | 'setError' | 'refreshAll'>) {
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
     taskKey: string;
-    state: TranscriptState;
+    state: TaskProjection;
   } | null>(null);
   const transcriptRef = useRef(transcriptSnapshot);
   const transcriptTaskKeyRef = useRef<string | null>(null);
@@ -74,12 +84,12 @@ export function useTaskProjection({
         setTranscriptSnapshot((current) => ({
           taskKey,
           state: {
-            ...applyEvents(
+            ...applyTaskEvents(
               current?.taskKey === taskKey && current.state.task === taskId
                 ? current.state
-                : { ...emptyTranscript(), task: taskId, cursor: startCursor },
+                : { ...emptyTaskProjection(), task: taskId, cursor: startCursor },
               taskId,
-              [...events],
+              events,
             ),
             complete,
           },
@@ -135,20 +145,25 @@ export function useTaskProjection({
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, transcriptTaskKey, refreshTick, memoryCandidateKey]);
+  }, [selectedTaskId, transcriptTaskKey, refreshTick, memoryCandidateKey, transcript.complete]);
 
-  // 审批内容预览只驻内存：卡片出现后单独取，取不到（旧 WSL 核心等）
-  // 就只显示事件里的哈希/大小元数据（issue #95）。
+  // 审批内容预览只驻内存：卡片出现后单独取（issue #95）。取数状态必须
+  // 显式区分加载中/失败/已取回：detail 存在但预览未就绪时禁止盲批
+  // allow，失败要给重试入口，不能静默只剩元数据（issue #227）。
   const [approvalPreview, setApprovalPreview] = useState<{ request: string; preview: string } | null>(null);
+  const [approvalPreviewFetch, setApprovalPreviewFetch] = useState<ApprovalPreviewFetch>('loading');
+  const [approvalPreviewRetry, setApprovalPreviewRetry] = useState(0);
   // 多条待审批时预览只属于 core 当前 pending 的那条，按 request 绑定到对应卡（issue #156）。
   const pendingApprovalRequests = transcript.approvals.map((approval) => approval.request).join('\n');
   useEffect(() => {
     if (!selectedTaskId || !pendingApprovalRequests) {
       setApprovalPreview(null);
+      setApprovalPreviewFetch('settled');
       return;
     }
     if (!transcript.complete) return;
     let cancelled = false;
+    setApprovalPreviewFetch('loading');
     api.pendingApproval(selectedTaskId)
       .then((pending) => {
         if (cancelled) return;
@@ -158,20 +173,23 @@ export function useTaskProjection({
             ? { request: pending.request, preview: pending.detail.preview }
             : null,
         );
+        setApprovalPreviewFetch('settled');
       })
       .catch(() => {
-        if (!cancelled) setApprovalPreview(null);
+        if (cancelled) return;
+        setApprovalPreview(null);
+        setApprovalPreviewFetch('failed');
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedTaskId, pendingApprovalRequests, refreshTick, transcript.complete]);
+  }, [selectedTaskId, pendingApprovalRequests, refreshTick, transcript.complete, approvalPreviewRetry]);
 
   function currentState() {
     const snapshot = transcriptRef.current;
     if (!transcriptTaskKey || transcriptTaskKeyRef.current !== transcriptTaskKey ||
         snapshot?.taskKey !== transcriptTaskKey || snapshot.state.task !== selectedTaskId) return null;
-    return snapshot.state;
+    return snapshot.state.complete ? snapshot.state : null;
   }
 
   function hasApproval(turn: string, request: string) {
@@ -179,6 +197,16 @@ export function useTaskProjection({
       (card) => card.task === selectedTaskId && card.turnId === turn &&
         card.request === request && !!card.callId,
     );
+  }
+
+  // 决定入口的二次门控（issue #227）：卡片按钮/快捷键/文字审批之外，
+  // 发出 allow 前再按当前卡片与预览状态核对一次，预览未就绪不放行。
+  function approvalAllowBlockedFor(request: string) {
+    const card = (currentState()?.approvals ?? []).find(
+      (approval) => approval.task === selectedTaskId && approval.request === request,
+    );
+    if (!card) return true;
+    return approvalAllowBlocked(approvalPreviewState(card, approvalPreview, approvalPreviewFetch));
   }
 
   function memoryTask(turnId: string) {
@@ -207,5 +235,14 @@ export function useTaskProjection({
     },
   };
 
-  return { transcript, loadedKey: transcriptSnapshot?.taskKey ?? null, approvalPreview, hasApproval, rows };
+  return {
+    transcript,
+    loadedKey: transcript.complete ? transcriptTaskKey : null,
+    approvalPreview,
+    approvalPreviewFetch,
+    onRetryApprovalPreview: () => setApprovalPreviewRetry((count) => count + 1),
+    approvalAllowBlockedFor,
+    hasApproval,
+    rows,
+  };
 }

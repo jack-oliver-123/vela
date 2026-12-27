@@ -1,16 +1,27 @@
+import {
+  applyTaskSummaryEvents,
+  inboxKind,
+  type InboxKind,
+  type TaskSummaryProjection,
+} from './taskProjection';
 import { taskState } from './taskState';
 import type { Event, Task } from './types';
 
-export type InboxKind = 'approval' | 'verifyFailed' | 'attention' | 'review';
+/**
+ * 收件箱的列表与详情加载。事件解析与类别判定在 taskProjection.ts
+ * （issue #241）；这里只做任务筛选排序、目的地映射与增量加载，
+ * 旧导出名保留兼容调用方。
+ */
+export type { InboxKind };
+export { inboxKind };
+
 export type InboxDestination = 'conversation' | 'verify' | 'review';
 
-export interface InboxEventState {
-  cursor: number;
-  state: string;
-  reason: string;
-  /** 待审批 reqId 队列（到达顺序）；同任务可多条（issue #156）。 */
-  requests: string[];
-}
+/** 收件箱详情即任务摘要投影（cursor/state/reason/reasonKind/requests）。 */
+export type InboxEventState = TaskSummaryProjection;
+
+/** 兼容旧名：摘要投影的增量更新。 */
+export const applyInboxEvents = applyTaskSummaryEvents;
 
 const REVIEW_SOFT_LIMIT = 3;
 
@@ -23,40 +34,6 @@ export function reviewBacklog(tasks: readonly Pick<Task, 'state'>[], available: 
 export function inboxTasks(tasks: readonly Task[]) {
   return tasks.filter(task => inboxKind(task) !== null)
     .sort((a, b) => Number(taskState(b.state).needsYou) - Number(taskState(a.state).needsYou) || b.updated - a.updated);
-}
-
-export function applyInboxEvents(
-  taskId: string,
-  events: readonly Event[],
-  previous: InboxEventState = { cursor: 0, state: '', reason: '', requests: [] },
-): InboxEventState {
-  const next = { ...previous, requests: [...previous.requests] };
-  for (const event of events) {
-    if (event.task !== taskId || event.seq <= next.cursor) continue;
-    next.cursor = event.seq;
-    const data = event.data ?? {};
-    if (event.kind === 'permission.request' && typeof data.reqId === 'string') {
-      if (data.reqId && !next.requests.includes(data.reqId)) next.requests.push(data.reqId);
-    } else if (event.kind === 'permission.decision') {
-      next.requests = next.requests.filter((request) => request !== data.reqId);
-    } else if (event.kind === 'task.state_changed') {
-      next.state = typeof data.nextState === 'string' ? data.nextState : '';
-      next.reason = typeof data.reason === 'string' ? data.reason : '';
-      if (!taskState(next.state).needsYou) next.requests = [];
-    }
-  }
-  return next;
-}
-
-export function inboxKind(task: Pick<Task, 'state'>, detail?: InboxEventState): InboxKind | null {
-  const meta = taskState(task.state);
-  if (meta.canReview) return 'review';
-  if (!meta.needsYou) return null;
-  if (detail && taskState(detail.state).needsYou) {
-    if (detail.reason === '验收失败') return 'verifyFailed';
-    if (detail.reason === '等待批准' && detail.requests.length > 0) return 'approval';
-  }
-  return 'attention';
 }
 
 export const inboxDestination: Record<InboxKind, InboxDestination> = {

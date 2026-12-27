@@ -175,6 +175,10 @@ fn v1011_install_preview_does_not_write_and_two_targets_copy_exact_manifest() ->
         ]
     );
     assert_eq!(agents.digest.len(), 64);
+    assert_eq!(
+        agents.total_bytes,
+        (REVIEW_SKILL.len() + CHECK_REF.len() + RUN_SCRIPT.len()) as u64
+    );
     let agents_dest = fixture.user.path().join(".agents/skills/review");
     assert_eq!(PathBuf::from(agents.destination.as_str()), agents_dest);
     assert!(!fixture.user.path().join(".agents").exists());

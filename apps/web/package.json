@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --exclude tests/windows-webview.test.cjs && node --test tests/windows-webview.test.cjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

@@ -1,12 +1,13 @@
-use crate::{git, jobs, kernel, workspace, Core, Task};
+use crate::workspace::git;
+use crate::{
+    jobs, kernel,
+    turn_lifecycle::{cancel_channel, CancelSignal},
+    workspace, Core, Task,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    fs,
-    sync::{mpsc, Arc},
-    time::Duration,
-};
+use std::{fs, sync::Arc, time::Duration};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,10 +152,9 @@ impl Core {
         );
         let _guard = self.workspace_lock()?;
         let task = self.commit_task(key)?;
-        let (cancel, cancelled) = mpsc::channel();
-        let (done, stopped) = mpsc::channel();
+        let (work, cancelled, done) = cancel_channel();
         let turn = crate::id();
-        self.start_locked(key, Box::new(jobs::Cancel(cancel, stopped)), turn.clone())?;
+        self.begin_turn(key, Box::new(work), turn.clone())?;
         let core = self.clone();
         let action = action.to_owned();
         std::thread::spawn(move || {
@@ -164,10 +164,10 @@ impl Core {
                 Ok(text) => text.clone(),
                 Err(error) => format!("操作失败，保留本地分支，可重试：{error:#}"),
             };
+            // 结算收尾走回合状态机（issue #239）：仅当前回合写结果
+            // 事件与状态，已被取消/取代时不做任何事。
             let finish = || -> Result<()> {
-                let mut active = core.active()?;
-                if active.get(&task.id).is_some_and(|entry| entry.turn == turn) {
-                    active.remove(&task.id);
+                core.settle_turn(&task.id, &turn, |core| {
                     core.event(
                         &task.id,
                         "review.result",
@@ -181,8 +181,8 @@ impl Core {
                             "NEEDS_YOU"
                         },
                         "审查操作结束",
-                    )?;
-                }
+                    )
+                })?;
                 Ok(())
             };
             if let Err(error) = finish() {
@@ -197,7 +197,7 @@ impl Core {
         task: &Task,
         action: &str,
         turn: &str,
-        cancel: &mpsc::Receiver<()>,
+        cancel: &CancelSignal,
     ) -> Result<String> {
         let key = &task.id;
         let approve = |target: &str| -> Result<()> {
@@ -209,7 +209,7 @@ impl Core {
                 matches!(decision.as_str(), "allow_once" | "allow_session"),
                 "操作未获批准"
             );
-            ensure!(cancel.try_recv().is_err(), "操作已取消");
+            ensure!(!cancel.is_cancelled(), "操作已取消");
             Ok(())
         };
         if action == "review" {
@@ -253,7 +253,7 @@ impl Core {
         let url = git(&root, &["remote", "get-url", "--push", "--all", "origin"])?;
         let (host, repo) = provider(&url)?;
         approve(&format!(
-            "delivery:Push {head} → {host}/{repo}:{}，创建指向 {base} 的草稿 PR/MR",
+            "delivery:Push {head} → {host}/{repo}:{}，创建指向 {base} 的草稿 PR/MR（已有则复用）",
             task.branch
         ))?;
         self.check_worktree(task)?;
@@ -270,77 +270,47 @@ impl Core {
             "git.pushed",
             json!({"branch":task.branch,"commit":head,"host":host,"repository":repo}),
         )?;
-        ensure!(cancel.try_recv().is_err(), "分支已推送，取消创建 PR/MR");
-        let mut command = workspace::job(&task.path, "run")?;
+        ensure!(!cancel.is_cancelled(), "分支已推送，取消创建 PR/MR");
         let reference = if host == "github.com" {
-            command
-                .args([
-                    "gh",
-                    "pr",
-                    "create",
-                    "--draft",
-                    "--repo",
-                    repo,
-                    "--base",
-                    &base,
-                    "--head",
-                    &task.branch,
-                    "--title",
-                    &task.title,
-                    "--body",
-                    "Created with Vela",
-                ])
-                .env("GH_HOST", host);
             format!("https://{host}/{repo}/pull/")
         } else {
-            command
-                .args([
-                    "glab",
-                    "mr",
-                    "create",
-                    "--draft",
-                    "--yes",
-                    "--repo",
-                    repo,
-                    "--target-branch",
-                    &base,
-                    "--source-branch",
-                    &task.branch,
-                    "--title",
-                    &task.title,
-                    "--description",
-                    "Created with Vela",
-                ])
-                .env("GITLAB_HOST", host);
             format!("https://{host}/{repo}/-/merge_requests/")
         };
-        command.env("GH_PROMPT_DISABLED", "1");
-        // Bounded run: gh/glab talks to the network and must not hang
-        // (holding `workspace_lock`) or buffer output without limit.
-        let output = workspace::run_bounded(
-            &mut command,
-            Duration::from_secs(180),
-            1024 * 1024,
-            256 * 1024,
-        )
-        .context("已推送，创建草稿失败")?;
-        ensure!(
-            output.status.success(),
-            "已推送，创建草稿失败：{}",
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        );
-        let stdout = String::from_utf8(output.stdout)?;
-        let link = stdout
-            .split_whitespace()
-            .find(|text| {
-                text.strip_prefix(&reference)
-                    .is_some_and(|id| id.parse::<u64>().is_ok())
-            })
-            .context("已推送，但未取得可验证的 PR/MR 链接，请检查远端")?;
-        Ok(format!("已推送 {} @ {head}\n{link}", task.branch))
+        // Issue #172: deliver must be idempotent. Reuse an already-open
+        // PR/MR for this head/base instead of failing on a duplicate
+        // create, and reconcile after a failed create in case it actually
+        // succeeded remotely but its response was lost or unparseable.
+        let reused = |link: &str| {
+            format!(
+                "已推送 {} @ {head}\n{link}（复用已有 PR/MR，未重复创建）",
+                task.branch
+            )
+        };
+        let mut lookup_error = None;
+        match find_existing_reference(task, host, repo, &base, &reference) {
+            Ok(Some(link)) => return Ok(reused(&link)),
+            Ok(None) => {}
+            // A failed lookup must not block delivery; remember it and
+            // fall through to the create path as before.
+            Err(error) => lookup_error = Some(error),
+        }
+        match create_draft(task, host, repo, &base, &reference) {
+            Ok(link) => Ok(format!("已推送 {} @ {head}\n{link}", task.branch)),
+            Err(create_error) => {
+                match find_existing_reference(task, host, repo, &base, &reference) {
+                    Ok(Some(link)) => Ok(reused(&link)),
+                    Ok(None) => Err(match lookup_error {
+                        Some(error) => {
+                            anyhow!("{create_error:#}（创建前查询已有 PR/MR 亦失败：{error:#}）")
+                        }
+                        None => create_error,
+                    }),
+                    Err(error) => Err(anyhow!(
+                        "{create_error:#}；复查已有 PR/MR 也失败：{error:#}"
+                    )),
+                }
+            }
+        }
     }
 
     fn integration(
@@ -348,7 +318,7 @@ impl Core {
         task: &Task,
         head: &str,
         target: &str,
-        cancel: &mpsc::Receiver<()>,
+        cancel: &CancelSignal,
     ) -> Result<String> {
         let config = self.trusted_config(&task.repo)?;
         let steps = integration_steps(&config)?;
@@ -363,7 +333,7 @@ impl Core {
         let result = (|| -> Result<String> {
             git(&path, &["rebase", target]).context("Git rebase 冲突或执行失败")?;
             for step in steps {
-                ensure!(cancel.try_recv().is_err(), "集成检查已停止");
+                ensure!(!cancel.is_cancelled(), "集成检查已停止");
                 let cwd = match step.cwd.as_deref() {
                     None | Some(".") => path.clone(),
                     Some(cwd) => workspace::safe_path(&path, cwd)?,
@@ -412,6 +382,219 @@ fn push(task: &Task, head: &str) -> Result<()> {
     )
     .context("Push 未通过，请检查权限或远端分支")?;
     Ok(())
+}
+
+/// Extract a verifiable PR/MR link (`<reference><digits>`) from free-form
+/// CLI output such as `gh pr create` / `glab mr create` stdout.
+fn extract_reference_link(text: &str, reference: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|token| {
+            token
+                .strip_prefix(reference)
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}
+
+/// Parse `gh pr list --json url,isCrossRepository` output. `--head` only
+/// filters by branch name, so a same-named branch from a fork can match;
+/// cross-repository entries are not the pushed branch and are skipped. An
+/// entry whose url does not match the expected repository reference makes
+/// the whole result untrustworthy, so it is an error and the caller falls
+/// back to creating.
+fn parse_gh_pr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(stdout).context("查询已有 PR 的输出无法解析")?;
+    for entry in &entries {
+        let cross = entry
+            .get("isCrossRepository")
+            .and_then(serde_json::Value::as_bool)
+            .context("查询已有 PR 的输出缺少 isCrossRepository")?;
+        if cross {
+            continue;
+        }
+        let url = entry
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .context("查询已有 PR 的输出缺少 url")?;
+        ensure!(
+            url.strip_prefix(reference).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+            "查询已有 PR 返回的链接不可信：{url}"
+        );
+        return Ok(Some(url.to_owned()));
+    }
+    Ok(None)
+}
+
+/// Parse `glab mr list --output json` output. The default text table does
+/// not contain the MR link, so the lookup must use JSON and read `web_url`.
+/// A link outside the expected repository reference is untrustworthy, so it
+/// is an error and the caller falls back to creating.
+fn parse_glab_mr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(stdout).context("查询已有 MR 的输出无法解析")?;
+    let Some(first) = entries.first() else {
+        return Ok(None);
+    };
+    let url = first
+        .get("web_url")
+        .and_then(serde_json::Value::as_str)
+        .context("查询已有 MR 的输出缺少 web_url")?;
+    ensure!(
+        url.strip_prefix(reference)
+            .is_some_and(|id| { !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) }),
+        "查询已有 MR 返回的链接不可信：{url}"
+    );
+    Ok(Some(url.to_owned()))
+}
+
+/// Look up an already-open PR/MR for this head branch and base, returning
+/// its verifiable link if one exists.
+fn find_existing_reference(
+    task: &Task,
+    host: &str,
+    repo: &str,
+    base: &str,
+    reference: &str,
+) -> Result<Option<String>> {
+    let mut command = workspace::job(&task.path, "run")?;
+    if host == "github.com" {
+        command
+            .args([
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--head",
+                task.branch.as_str(),
+                "--base",
+                base,
+                "--state",
+                "open",
+                "--limit",
+                "10",
+                "--json",
+                "url,isCrossRepository",
+            ])
+            .env("GH_HOST", host);
+    } else {
+        // `glab mr list` lists opened merge requests by default; its text
+        // table has no MR link, so request JSON for `web_url`.
+        command
+            .args([
+                "glab",
+                "mr",
+                "list",
+                "--repo",
+                repo,
+                "--source-branch",
+                task.branch.as_str(),
+                "--target-branch",
+                base,
+                "--output",
+                "json",
+            ])
+            .env("GITLAB_HOST", host);
+    }
+    command.env("GH_PROMPT_DISABLED", "1");
+    // Bounded run, same caps as create: gh/glab talks to the network and
+    // must not hang (holding `workspace_lock`) or buffer without limit.
+    let output = workspace::run_bounded(
+        &mut command,
+        Duration::from_secs(60),
+        1024 * 1024,
+        256 * 1024,
+    )
+    .context("查询已有 PR/MR 失败")?;
+    ensure!(
+        output.status.success(),
+        "查询已有 PR/MR 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(500)
+            .collect::<String>()
+    );
+    let stdout = String::from_utf8(output.stdout).context("查询已有 PR/MR 的输出不是 UTF-8")?;
+    if host == "github.com" {
+        parse_gh_pr_list(&stdout, reference)
+    } else {
+        parse_glab_mr_list(&stdout, reference)
+    }
+}
+
+/// Create the draft PR/MR and return its verifiable link.
+fn create_draft(
+    task: &Task,
+    host: &str,
+    repo: &str,
+    base: &str,
+    reference: &str,
+) -> Result<String> {
+    let mut command = workspace::job(&task.path, "run")?;
+    if host == "github.com" {
+        command
+            .args([
+                "gh",
+                "pr",
+                "create",
+                "--draft",
+                "--repo",
+                repo,
+                "--base",
+                base,
+                "--head",
+                task.branch.as_str(),
+                "--title",
+                task.title.as_str(),
+                "--body",
+                "Created with Vela",
+            ])
+            .env("GH_HOST", host);
+    } else {
+        command
+            .args([
+                "glab",
+                "mr",
+                "create",
+                "--draft",
+                "--yes",
+                "--repo",
+                repo,
+                "--target-branch",
+                base,
+                "--source-branch",
+                task.branch.as_str(),
+                "--title",
+                task.title.as_str(),
+                "--description",
+                "Created with Vela",
+            ])
+            .env("GITLAB_HOST", host);
+    }
+    command.env("GH_PROMPT_DISABLED", "1");
+    // Bounded run: gh/glab talks to the network and must not hang
+    // (holding `workspace_lock`) or buffer output without limit.
+    let output = workspace::run_bounded(
+        &mut command,
+        Duration::from_secs(180),
+        1024 * 1024,
+        256 * 1024,
+    )
+    .context("已推送，创建草稿失败")?;
+    ensure!(
+        output.status.success(),
+        "已推送，创建草稿失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(500)
+            .collect::<String>()
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    extract_reference_link(&stdout, reference)
+        .context("已推送，但未取得可验证的 PR/MR 链接，请检查远端")
 }
 
 #[cfg(all(test, windows))]
@@ -488,4 +671,90 @@ fn provider_rejects_ambiguous_or_credentialed_remotes() {
     ] {
         assert!(provider(url).is_err());
     }
+}
+
+#[test]
+fn existing_reference_lookup_parses_gh_and_glab_output() {
+    let reference = "https://github.com/team/project/pull/";
+    assert_eq!(parse_gh_pr_list("[]", reference).unwrap(), None);
+    assert_eq!(
+        parse_gh_pr_list(
+            r#"[{"url":"https://github.com/team/project/pull/42","isCrossRepository":false}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://github.com/team/project/pull/42")
+    );
+    // A url outside the expected repository, or with a non-numeric tail,
+    // is untrustworthy rather than silently reused.
+    assert!(parse_gh_pr_list(
+        r#"[{"url":"https://github.com/other/project/pull/42","isCrossRepository":false}]"#,
+        reference
+    )
+    .is_err());
+    assert!(parse_gh_pr_list(
+        r#"[{"url":"https://github.com/team/project/pull/42x","isCrossRepository":false}]"#,
+        reference
+    )
+    .is_err());
+    assert!(parse_gh_pr_list("not json", reference).is_err());
+    assert!(parse_gh_pr_list("[{}]", reference).is_err());
+    // A same-named branch from a fork is not the pushed branch: it must not
+    // be reused, and must not hide a later same-repository entry.
+    assert_eq!(
+        parse_gh_pr_list(
+            r#"[{"url":"https://github.com/team/project/pull/41","isCrossRepository":true}]"#,
+            reference
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_gh_pr_list(
+            r#"[{"url":"https://github.com/team/project/pull/41","isCrossRepository":true},{"url":"https://github.com/team/project/pull/42","isCrossRepository":false}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://github.com/team/project/pull/42")
+    );
+
+    let reference = "https://gitlab.com/team/sub/project/-/merge_requests/";
+    assert_eq!(parse_glab_mr_list("[]", reference).unwrap(), None);
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"iid":7,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
+    );
+    assert!(parse_glab_mr_list(
+        r#"[{"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
+        reference
+    )
+    .is_err());
+    assert!(parse_glab_mr_list("not json", reference).is_err());
+    assert!(parse_glab_mr_list("[{}]", reference).is_err());
+    assert_eq!(
+        extract_reference_link(
+            "!7  Created with Vela\nhttps://gitlab.com/team/sub/project/-/merge_requests/7\n",
+            reference
+        )
+        .as_deref(),
+        Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
+    );
+    assert_eq!(
+        extract_reference_link("No open merge requests.", reference),
+        None
+    );
+    assert_eq!(
+        extract_reference_link(
+            "https://gitlab.com/team/sub/project/-/merge_requests/7x",
+            reference
+        ),
+        None
+    );
 }
