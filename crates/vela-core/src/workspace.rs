@@ -4421,8 +4421,8 @@ mod review_diff_tests {
         // module paths, not the inherited (possibly user/custom)
         // PSModulePath and not the per-user Documents module dir.
         let path = default_ps_module_path(
-            Some(std::ffi::OsStr::new("C:\\Program Files")),
-            Some(std::ffi::OsStr::new("C:\\Windows")),
+            Some(std::ffi::OsStr::new("ProgramFilesRoot")),
+            Some(std::ffi::OsStr::new("WindowsRoot")),
         )
         .expect("both OS locations present");
         let parts: Vec<_> = std::env::split_paths(&path).collect();
