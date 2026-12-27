@@ -44,33 +44,37 @@ pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> 
     }
 }
 
+/// Wait up to `grace` for `child` to exit, returning its status if it was
+/// reaped in time. Never waits unboundedly: a process stuck in
+/// uninterruptible sleep (D state) must not hang the caller forever.
+fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Terminate `child`, wait up to `grace` for it to exit, then force-kill
 /// and wait up to `grace` again. Returns whether the child was reaped.
 /// Never waits unboundedly: a process ignoring SIGTERM must not be able to
 /// hang stop/cancel (and, through `workspace_lock`, every other workspace
 /// operation) forever.
 pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duration) -> bool {
-    fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> bool {
-        let deadline = Instant::now() + grace;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => return false,
-            }
-        }
-    }
     if matches!(child.try_wait(), Ok(Some(_))) {
         return true;
     }
     let _ = terminate(child);
-    if wait_bounded(child, grace) {
+    if wait_bounded(child, grace).is_some() {
         return true;
     }
     let _ = child.kill();
-    wait_bounded(child, grace)
+    wait_bounded(child, grace).is_some()
 }
 
 pub(crate) struct BoundedOutput {
@@ -81,12 +85,15 @@ pub(crate) struct BoundedOutput {
 
 /// Run `command` with a hard deadline and bounded captured output.
 ///
-/// stdout beyond `stdout_cap` kills the child and errors instead of
+/// stdout beyond `stdout_cap` terminates the child and errors instead of
 /// buffering without limit; stderr is truncated at `stderr_cap` and
 /// drained (progress output must not block or OOM the caller). On timeout
-/// the child is killed. Reader threads are only awaited for a short
-/// grace after exit, so a descendant holding a pipe cannot hang the
-/// caller; output collected by then is what is returned.
+/// or stdout overflow the child is first terminated (on Linux SIGTERM, so
+/// a supervisor child can clean up its descendants instead of orphaning
+/// them) and only force-killed if it still has not exited after a bounded
+/// grace. Reader threads are only awaited for a short grace after exit,
+/// so a descendant holding a pipe cannot hang the caller; output
+/// collected by then is what is returned.
 pub(crate) fn run_bounded(
     command: &mut Command,
     timeout: Duration,
@@ -146,18 +153,26 @@ pub(crate) fn run_bounded(
                     failure = Some(format!("执行超过 {} 秒未结束，已终止", timeout.as_secs()));
                 }
                 if failure.is_some() {
-                    let _ = child.kill();
-                    // Bounded reap: even SIGKILL delivery must not hang us.
-                    let reap_deadline = Instant::now() + Duration::from_secs(5);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(status)) => break 'wait Some(status),
-                            Ok(None) if Instant::now() < reap_deadline => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            _ => break 'wait None,
+                    // Terminate before force-killing: on Linux the direct
+                    // child is usually the `vela-wsl --job` supervisor, and
+                    // SIGKILLing it would bypass its descendant cleanup,
+                    // orphaning grandchildren (ssh, credential helpers)
+                    // that keep running and hold our pipes. SIGTERM lets
+                    // the supervisor run that cleanup, which may take up
+                    // to `CLEANUP_DEADLINE` (10s, linux.rs), so allow 15s
+                    // here before escalating. On Windows terminate is
+                    // already a kill and the wait returns at once. The
+                    // force-kill reap stays bounded at 5s so even a child
+                    // stuck in D state cannot hang us; the failure above
+                    // is reported either way, so the status is unused.
+                    let _ = terminate(&mut child);
+                    break 'wait match wait_bounded(&mut child, Duration::from_secs(15)) {
+                        Some(status) => Some(status),
+                        None => {
+                            let _ = child.kill();
+                            wait_bounded(&mut child, Duration::from_secs(5))
                         }
-                    }
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -3002,6 +3017,83 @@ mod bounded_run_tests {
         assert!(output.status.success());
         assert_eq!(output.stderr.len(), 4096);
         assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+    }
+
+    /// Simulate the Linux supervisor: the direct child traps SIGTERM,
+    /// kills its own child (the grandchild, which inherits and holds our
+    /// stdout pipe), writes a marker and exits. `run_bounded` must reach
+    /// that cleanup via terminate instead of SIGKILLing the supervisor
+    /// and orphaning the grandchild (issue #273).
+    #[cfg(target_os = "linux")]
+    fn assert_terminate_reaches_supervisor_cleanup(
+        grandchild: &str,
+        timeout: Duration,
+        stdout_cap: usize,
+        expected: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let marker = dir.path().join("cleaned");
+        let script = format!(
+            "trap 'kill $grandchild 2>/dev/null; echo cleaned > {}; exit 0' TERM; \
+             {grandchild} & grandchild=$!; echo $grandchild > {}; wait",
+            marker.display(),
+            pid_file.display()
+        );
+        let mut command = shell(&script);
+        let started = Instant::now();
+        let error = run_bounded(&mut command, timeout, stdout_cap, 1024)
+            .err()
+            .expect("bounded run must fail");
+        let grandchild_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written before the failure")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let cleaned = marker.exists();
+        // The trap only signals the grandchild; give it a moment to exit
+        // and be reaped before judging, and never leak it on failure.
+        let proc_entry = format!("/proc/{grandchild_pid}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&proc_entry).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_gone = !Path::new(&proc_entry).exists();
+        if !grandchild_gone {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(cleaned, "supervisor cleanup marker missing");
+        assert!(grandchild_gone, "grandchild {grandchild_pid} orphaned");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_terminates_supervisor_so_it_cleans_up_grandchild() {
+        assert_terminate_reaches_supervisor_cleanup(
+            "sleep 30",
+            Duration::from_secs(2),
+            1024 * 1024,
+            "已终止",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_overflow_terminates_supervisor_so_it_cleans_up_grandchild() {
+        // The grandchild waits a second so the supervisor has written the
+        // pid file and installed its trap before the output flood trips
+        // the cap; both failures share the same terminate-first branch.
+        assert_terminate_reaches_supervisor_cleanup(
+            "(sleep 1; while :; do echo \
+             0123456789012345678901234567890123456789012345678901234567890123; done)",
+            Duration::from_secs(30),
+            1024,
+            "超过上限",
+        );
     }
 
     #[test]
