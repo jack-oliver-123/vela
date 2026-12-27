@@ -533,6 +533,13 @@ mod tests {
             ".vela.yml~",
             ".vela.local.yaml.bak",
             "sub/.vela/hooks/run.sh",
+            "auth.json ",
+            ".npmrc ",
+            ".kube /config",
+            "server.pem ",
+            ".vela.yaml ",
+            "auth.json .",
+            "auth.json :stream",
             "node_modules/pkg/index.js",
             "target/debug/build.log",
         ] {

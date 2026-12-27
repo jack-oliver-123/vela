@@ -438,7 +438,10 @@ fn case_insensitive(literal: &str) -> String {
 /// 任意层级的路径段，目录命中即排除其内容（如 `.kube.bak/config`）。
 /// 精确名用 `.*` 覆盖任意备份后缀链与编号备份（`auth.json.bak`、
 /// `.netrc.bak.txt`、`auth.json.1`），用 `~*` 覆盖 `auth.json~`，
-/// 用 `:*` 覆盖 NTFS 备用数据流；`.*` 要求点分隔，不会误伤
+/// 用 `:*` 覆盖 NTFS 备用数据流，用 ` *` 覆盖 Windows 尾随空格/点
+/// 形态（`auth.json `、`.kube /config`，`normalize_segment` 会去掉
+/// 尾随点/空格，模式以 `*` 结尾不受 pathspec 去尾随空白影响）；
+/// `.*` 要求点分隔，不会误伤
 /// `.github` 这类仅前缀相同的名字。词干与 `.env` 前缀沿用原有的
 /// `*` 过近似（宁可误拦文档名，不漏放凭据变体）。
 pub(crate) fn protected_ignored_patterns() -> Vec<String> {
@@ -449,6 +452,7 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
         patterns.push(format!("{base}.*"));
         patterns.push(format!("{base}~*"));
         patterns.push(format!("{base}:*"));
+        patterns.push(format!("{base} *"));
     }
     patterns.push(format!("{}*", case_insensitive(".env")));
     for extension in PROTECTED_EXTENSIONS {
@@ -457,6 +461,7 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
         patterns.push(format!("{base}.*"));
         patterns.push(format!("{base}~*"));
         patterns.push(format!("{base}:*"));
+        patterns.push(format!("{base} *"));
     }
     for stem in CREDENTIAL_STEMS.iter().chain(SSH_KEY_STEMS) {
         patterns.push(format!("{}*", case_insensitive(stem)));
