@@ -2443,7 +2443,16 @@ fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
     let current: Vec<String> = index_entries(run)?
         .into_iter()
         .map(|(_, _, path)| path)
-        .filter(|path| protected_path(path) || preserved_copies.contains(path))
+        .filter(|path| {
+            protected_path(path)
+                || preserved_copies.contains(path)
+                // A preserved copy replaced by a directory: its inner
+                // files entered the index via add and must leave with
+                // it, or read-tree tries to replace the directory.
+                || preserved_copies
+                    .iter()
+                    .any(|copy| path.starts_with(&format!("{copy}/")))
+        })
         .collect();
     run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
     for chunk in keep.chunks(50) {
@@ -2516,29 +2525,28 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     // object. Run every restore command against a temporary object
     // directory with the real one as a read-only alternate, so
     // anything written (effective tree, ordinary blobs, a hashed
-    // secret) is discarded with the temp directory. Creation keeps
-    // the real object directory: the checkpoint commit must persist.
-    let objects = if restore {
-        let temp_objects = dir.path().join("objects");
-        fs::create_dir_all(&temp_objects)?;
-        let common = git(
-            path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        Some((temp_objects, Path::new(&common).join("objects")))
-    } else {
-        None
-    };
+    // secret) is discarded with the temp directory. Creation uses
+    // the same temporary directory for candidate enumeration and
+    // copy detection (the ls-files content check can hash a tracked
+    // protected file the same way); only the add that snapshots
+    // ordinary files and the checkpoint commit use the real object
+    // directory, since those objects must persist.
+    let temp_objects = dir.path().join("objects");
+    fs::create_dir_all(&temp_objects)?;
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let real_objects = Path::new(&common).join("objects");
     let run = |args: &[&str]| {
         git_env_objects(
             path,
             args,
             Some(&temp),
-            objects.as_ref().map(|(temp_objects, real_objects)| {
-                (temp_objects.as_path(), real_objects.as_path())
-            }),
+            Some((temp_objects.as_path(), real_objects.as_path())),
         )
     };
+    let run_real = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
         // Protected files are not checkpoint-managed (issue #120): build
@@ -2602,7 +2610,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             .collect();
         ensure!(
             specs.iter().map(String::len).sum::<usize>() <= 12000,
-            "受保护文件过多，拒绝回退 Checkpoint，请先把它们加入 .gitignore"
+            "受保护文件过多，拒绝回退 Checkpoint，请先减少受保护文件数量"
         );
         // Kept entries reference HEAD oids only. A protected path that
         // is gone (or replaced by a directory) is not kept, so the
@@ -2631,6 +2639,13 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
         args.extend(specs.iter().map(String::as_str));
         run(&args)?;
+        // The exclude specs keep HEAD's entry for a protected path
+        // that is gone or replaced by a directory, while the
+        // effective tree omits it; read-tree would then try to
+        // delete the path and fail on the non-empty directory.
+        // Align the temp index's protected/copy entries to keep
+        // exactly, so both sides match and stay untouched.
+        set_protected_index_entries(&run, &keep, &copies)?;
         run(&["read-tree", "-m", "-u", &effective])?;
         // Sync the real index to HEAD (issue #162): the restore above
         // only touches the temp index, so anything staged before the
@@ -2676,24 +2691,26 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             .collect();
         ensure!(
             specs.iter().map(String::len).sum::<usize>() <= 12000,
-            "受保护文件过多，拒绝创建 Checkpoint，请先把它们加入 .gitignore"
+            "受保护文件过多，拒绝创建 Checkpoint，请先减少受保护文件数量"
         );
+        // Enumeration above ran against the temporary object
+        // directory; from here the snapshot objects must persist.
         let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
         args.extend(specs.iter().map(String::as_str));
-        run(&args)?;
-        let head_protected: Vec<_> = tree_entries(&run, "HEAD")?
+        run_real(&args)?;
+        let head_protected: Vec<_> = tree_entries(&run_real, "HEAD")?
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
             .collect();
-        set_protected_index_entries(&run, &head_protected, &BTreeSet::new())?;
-        let tree = run(&["write-tree"])?;
-        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        set_protected_index_entries(&run_real, &head_protected, &BTreeSet::new())?;
+        let tree = run_real(&["write-tree"])?;
+        let commit = run_real(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
         // Old-value guard (issue #137): an all-zero old value requires the
         // ref to not exist yet, so creating a checkpoint can never
         // silently overwrite an earlier snapshot — e.g. an unregistered
         // orphan left by a failed DB insert.
         let absent = "0".repeat(40);
-        run(&["update-ref", reference, &commit, &absent])
+        run_real(&["update-ref", reference, &commit, &absent])
             .with_context(|| format!("创建检查点引用 {reference} 失败（已存在时拒绝覆盖）"))?;
     }
     Ok(())
@@ -4146,17 +4163,29 @@ mod review_diff_tests {
         git(dir.path(), &["add", "-f", ".env", "notes.txt"])?;
         git(dir.path(), &["commit", "-m", "env and notes"])?;
         fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        // Creation enumerates candidates with ls-files --modified on
+        // a stat-less temp index; that content check must not hash
+        // the modified tracked secret into the object store either.
+        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        let creation_oid = git(dir.path(), &["hash-object", ".env"])?;
         let reference = "refs/vela/checkpoints/test/1";
         checkpoint(dir.path(), reference, false)?;
+        assert!(git(dir.path(), &["cat-file", "-e", &creation_oid]).is_err());
         // Current secrets: tracked protected modified, tracked file
-        // turned into its copy, untracked protected plus its copy.
+        // turned into its copy (same credential line, different oid
+        // so the blob source is distinguishable), untracked
+        // protected plus its copy.
         fs::write(dir.path().join("main.txt"), "later\n")?;
         fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
-        fs::write(dir.path().join("notes.txt"), "TOKEN=<redacted>\n")?;
+        fs::write(
+            dir.path().join("notes.txt"),
+            "TOKEN=<redacted>\nextra line\n",
+        )?;
         fs::write(dir.path().join("credentials.json"), "untracked-secret-272")?;
         fs::write(dir.path().join("copy.txt"), "untracked-secret-272")?;
         // hash-object without -w computes the oid without writing it.
         let env_oid = git(dir.path(), &["hash-object", ".env"])?;
+        let notes_oid = git(dir.path(), &["hash-object", "notes.txt"])?;
         let credentials_oid = git(dir.path(), &["hash-object", "credentials.json"])?;
         checkpoint(dir.path(), reference, true)?;
         assert_eq!(
@@ -4169,7 +4198,7 @@ mod review_diff_tests {
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("notes.txt"))?,
-            "TOKEN=<redacted>\n"
+            "TOKEN=<redacted>\nextra line\n"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("credentials.json"))?,
@@ -4182,6 +4211,7 @@ mod review_diff_tests {
         // Neither secret (nor the copies carrying them) entered the
         // object store during restore.
         assert!(git(dir.path(), &["cat-file", "-e", &env_oid]).is_err());
+        assert!(git(dir.path(), &["cat-file", "-e", &notes_oid]).is_err());
         assert!(git(dir.path(), &["cat-file", "-e", &credentials_oid]).is_err());
         // A deleted tracked protected file stays deleted: the
         // checkpoint's pinned copy is not resurrected.
@@ -4193,6 +4223,21 @@ mod review_diff_tests {
             "checkpoint\n"
         );
         assert!(!dir.path().join(".env").exists());
+        // A protected file replaced by a non-empty directory: the
+        // directory stays, ordinary files still revert, and restore
+        // does not fail trying to delete the path.
+        fs::create_dir(dir.path().join(".env"))?;
+        fs::write(dir.path().join(".env").join("inner.txt"), "inner\n")?;
+        fs::write(dir.path().join("main.txt"), "later yet again\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env").join("inner.txt"))?,
+            "inner\n"
+        );
         Ok(())
     }
 
