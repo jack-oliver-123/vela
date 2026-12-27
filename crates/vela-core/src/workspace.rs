@@ -2400,16 +2400,18 @@ fn tree_entries<F: Fn(&[&str]) -> Result<String>>(
 }
 
 /// Replace the index's protected entries with exactly `keep`: remove every
-/// protected entry, then re-add the kept ones by oid. Worktree files are
-/// never touched (temp index only).
+/// protected entry (and every preserved copy entry, issue #272), then
+/// re-add the kept ones by oid. Worktree files are never touched (temp
+/// index only).
 fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     keep: &[(String, String, String)],
+    preserved_copies: &BTreeSet<String>,
 ) -> Result<()> {
     let current: Vec<String> = index_entries(run)?
         .into_iter()
         .map(|(_, _, path)| path)
-        .filter(|path| protected_path(path))
+        .filter(|path| protected_path(path) || preserved_copies.contains(path))
         .collect();
     run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
     for chunk in keep.chunks(50) {
@@ -2478,41 +2480,98 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
-        run(&["add", "-A"])?;
         // Protected files are not checkpoint-managed (issue #120): build
         // the effective tree from the checkpoint but with the current
         // worktree's protected entries, so restore neither resurrects a
         // deleted secret from an old checkpoint nor deletes/overwrites
-        // the current one.
-        let entries = index_entries(&run)?;
+        // the current one. The current entries are never hashed into the
+        // object store (issue #272): like checkpoint creation, the add
+        // that snapshots the current worktree excludes protected paths
+        // and their copies, so the temp index and the effective tree
+        // only reference oids already in HEAD (tracked files) or omit
+        // the path entirely (untracked files). Matching entries on both
+        // sides leave the worktree file untouched, whatever its current
+        // content; a deleted protected file is absent from both sides
+        // and stays deleted.
         let tree = checked_restore_tree(reference, run)?;
+        let candidates = run(&[
+            "ls-files",
+            "--modified",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        let candidate_paths: Vec<String> = candidates
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
         // Copies of protected files are preserved like the originals
         // (issue #270): they were excluded from the checkpoint, so
         // applying the checkpoint tree must not delete or overwrite
-        // the current copy either. Only entries that differ from the
-        // checkpoint tree need the content check.
-        let tree_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
+        // the current copy either. A copy committed since the
+        // checkpoint is not a modified/untracked candidate, so paths
+        // whose HEAD entry differs from the checkpoint tree are
+        // content-checked as well.
+        let head_entries = tree_entries(&run, "HEAD")?;
+        let head_oids: BTreeMap<&str, &str> = head_entries
+            .iter()
+            .map(|(_, oid, path)| (path.as_str(), oid.as_str()))
+            .collect();
+        let checkpoint_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
             .into_iter()
             .map(|(_, oid, path)| (path, oid))
             .collect();
-        let changed: Vec<String> = entries
+        let mut detection: BTreeSet<String> = candidate_paths.iter().cloned().collect();
+        for (path, oid) in &checkpoint_oids {
+            if head_oids.get(path.as_str()) != Some(&oid.as_str()) {
+                detection.insert(path.clone());
+            }
+        }
+        for (path, oid) in &head_oids {
+            if checkpoint_oids.get(*path).map(String::as_str) != Some(*oid) {
+                detection.insert((*path).to_owned());
+            }
+        }
+        let detection: Vec<String> = detection.into_iter().collect();
+        let copies = protected_copy_paths(path, &run, &detection, protected_path)?;
+        let specs: Vec<String> = candidate_paths
             .iter()
-            .filter(|(_, oid, path)| tree_oids.get(path) != Some(oid))
-            .map(|(_, _, path)| path.clone())
+            .filter(|path| protected_path(path) || copies.contains(*path))
+            .map(|path| format!(":(exclude,literal){path}"))
             .collect();
-        let copies = protected_copy_paths(path, &run, &changed, protected_path)?;
-        let current_protected: Vec<_> = entries
+        ensure!(
+            specs.iter().map(String::len).sum::<usize>() <= 12000,
+            "受保护文件过多，拒绝回退 Checkpoint，请先把它们加入 .gitignore"
+        );
+        // Kept entries reference HEAD oids only. A protected path that
+        // is gone (or replaced by a directory) is not kept, so the
+        // checkpoint's copy is not resurrected over the current state.
+        let keep: Vec<_> = head_entries
             .into_iter()
-            .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+            .filter(|(mode, _, entry_path)| {
+                if copies.contains(entry_path) {
+                    return true;
+                }
+                if !protected_path(entry_path) {
+                    return false;
+                }
+                fs::symlink_metadata(path.join(entry_path)).is_ok_and(|meta| {
+                    mode == "160000"
+                        || meta.file_type().is_file()
+                        || meta.file_type().is_symlink()
+                })
+            })
             .collect();
         run(&["read-tree", &tree])?;
-        set_protected_index_entries(&run, &current_protected)?;
+        set_protected_index_entries(&run, &keep, &copies)?;
         let effective = run(&["write-tree"])?;
         // Reset the temp index to the current worktree so read-tree -m -u
-        // computes the real update; protected entries match on both sides
-        // and stay untouched.
+        // computes the real update; protected and copy entries match on
+        // both sides (HEAD oid or absent) and stay untouched.
         run(&["read-tree", "HEAD"])?;
-        run(&["add", "-A"])?;
+        let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
+        args.extend(specs.iter().map(String::as_str));
+        run(&args)?;
         run(&["read-tree", "-m", "-u", &effective])?;
         // Sync the real index to HEAD (issue #162): the restore above
         // only touches the temp index, so anything staged before the
@@ -2567,7 +2626,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
             .collect();
-        set_protected_index_entries(&run, &head_protected)?;
+        set_protected_index_entries(&run, &head_protected, &BTreeSet::new())?;
         let tree = run(&["write-tree"])?;
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
         // Old-value guard (issue #137): an all-zero old value requires the
@@ -4012,6 +4071,69 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join("credentials.json"))?,
             "untracked-secret"
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_restore_does_not_write_protected_blobs() -> Result<()> {
+        // issue #272: restore used to `add -A` the current worktree
+        // twice with no exclusions, hashing current protected files
+        // (and their copies) into the object store as dangling blobs
+        // recoverable via fsck/cat-file until gc prune.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join("notes.txt"), "ordinary\n")?;
+        git(dir.path(), &["add", "-f", ".env", "notes.txt"])?;
+        git(dir.path(), &["commit", "-m", "env and notes"])?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // Current secrets: tracked protected modified, tracked file
+        // turned into its copy, untracked protected plus its copy.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join("notes.txt"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join("credentials.json"), "untracked-secret-272")?;
+        fs::write(dir.path().join("copy.txt"), "untracked-secret-272")?;
+        // hash-object without -w computes the oid without writing it.
+        let env_oid = git(dir.path(), &["hash-object", ".env"])?;
+        let credentials_oid = git(dir.path(), &["hash-object", "credentials.json"])?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env"))?,
+            "TOKEN=<redacted>\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt"))?,
+            "TOKEN=<redacted>\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("credentials.json"))?,
+            "untracked-secret-272"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("copy.txt"))?,
+            "untracked-secret-272"
+        );
+        // Neither secret (nor the copies carrying them) entered the
+        // object store during restore.
+        assert!(git(dir.path(), &["cat-file", "-e", &env_oid]).is_err());
+        assert!(git(dir.path(), &["cat-file", "-e", &credentials_oid]).is_err());
+        // A deleted tracked protected file stays deleted: the
+        // checkpoint's pinned copy is not resurrected.
+        fs::remove_file(dir.path().join(".env"))?;
+        fs::write(dir.path().join("main.txt"), "later again\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert!(!dir.path().join(".env").exists());
         Ok(())
     }
 
