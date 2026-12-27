@@ -19,6 +19,7 @@ export interface Task {
   engine: string;
   updated: number;
   accepting_prompts: boolean;
+  accepting_steers?: boolean;
   terminal_open: boolean;
 }
 

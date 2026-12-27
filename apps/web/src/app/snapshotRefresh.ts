@@ -1,6 +1,23 @@
 import type { RefreshOutcome } from '../lib/operationSync';
 import type { Snapshot } from '../lib/types';
 
+export class SnapshotRevision {
+  private revision = 0;
+  private listeners = new Set<(environment: Snapshot['environment']) => void>();
+
+  read = () => this.revision;
+
+  subscribe = (listener: (environment: Snapshot['environment']) => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  advance(environment: Snapshot['environment']) {
+    this.revision++;
+    for (const listener of this.listeners) listener(environment);
+  }
+}
+
 // Only the newest request can publish. A later connected snapshot also
 // confirms an earlier operation whose own refresh is still outstanding.
 export function createSnapshotRefresh(

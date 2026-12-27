@@ -13,7 +13,8 @@ import {
   type ApprovalPreviewFetch,
   type ApprovalPreviewState,
 } from '../lib/approval';
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { TaskStream } from '../app/taskStream';
 import {
   Archive,
   ArrowUp,
@@ -31,31 +32,28 @@ import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
-import type { HandoffPlacement } from '../lib/sessionHandoff';
+import type { HandoffPlacement, SessionDraft } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 import {
   TRANSCRIPT_RENDER_WINDOW,
   chatTaskView,
   transcriptRowKey,
   visibleTranscriptRows,
-  type TaskProjection,
 } from '../lib/taskProjection';
 
 interface ChatViewProps {
   task: Task;
-  transcript: TaskProjection;
+  stream: TaskStream;
+  approvals: Approval[] | null;
   busy: boolean;
   reviewOpen: boolean;
   onStop: () => void;
   onArchive: () => void;
   onToggleReview: () => void;
   draft: {
-    text: string;
+    subscribe: (listener: () => void) => () => void;
+    read: () => SessionDraft;
     draftAvailable: boolean;
-    undoHandoffAvailable: boolean;
-    undoReviewAvailable: boolean;
-    draftRevision: number;
-    approvalReply: boolean;
     onChangeText: (text: string, approvalReply: boolean) => number;
     onUndoHandoff: () => void;
     onUndoReview: () => void;
@@ -73,7 +71,7 @@ interface ChatViewProps {
     /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
     approvalPreviewFetch: ApprovalPreviewFetch;
     onRetryApprovalPreview: () => void;
-    onApprovalText: (turn: string, request: string, text: string) => void;
+    onApprovalText: (turn: string, request: string, text: string, revision: number) => void;
     onDecide: (request: string, choice: string) => void;
   };
   lifecycle: {
@@ -307,50 +305,15 @@ const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
   }
 });
 
-export function ChatView({
-  task,
-  transcript,
-  busy,
-  onStop,
-  onArchive,
-  draft: {
-    text,
-    draftAvailable,
-    undoHandoffAvailable,
-    undoReviewAvailable,
-    draftRevision,
-    approvalReply,
-    onChangeText,
-    onUndoHandoff,
-    onUndoReview,
-    handoffAvailable,
-    handoffTargets,
-    readHandoffTarget,
-    onApplyHandoff,
-    onSend,
-  },
-  approval: {
-    lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
-    onApprovalText, onDecide,
-  },
-  lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
-  rows: { onSkillFeedback, onReadMemory, onResolveMemory },
-}: ChatViewProps) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  // Only the latest window of rows is mounted; older rows expand on demand
-  // so a long session does not mount its whole history (issue #143).
-  const [renderWindow, setRenderWindow] = useState<{ task: string; limit: number } | null>(null);
-  const renderLimit =
-    renderWindow?.task === task.id ? renderWindow.limit : TRANSCRIPT_RENDER_WINDOW;
-  const { visible: visibleRows, hidden: hiddenRows } = visibleTranscriptRows(
-    transcript.rows,
-    renderLimit,
-  );
+function useComposer({
+  task, approvals, busy, draft, approval, stickRef,
+}: Pick<ChatViewProps, 'task' | 'approvals' | 'busy' | 'draft' | 'approval'> & { stickRef: React.RefObject<boolean> }) {
+  const { text, revision: draftRevision, approvalReply, beforeHandoff, beforeReview } =
+    useSyncExternalStore(draft.subscribe, draft.read);
+  const { draftAvailable, onSend } = draft;
+  const { approvalPreview, approvalPreviewFetch, onApprovalText } = approval;
   const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
-
-  // 运行/审批态只消费任务投影的派生字段（issue #241）。
-  const view = chatTaskView(task, transcript);
+  const view = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
   const eligible = view.eligibleApprovals;
   const card = eligible.length === 1 ? eligible[0] : null;
   const cardKey = approvalCardKey(card);
@@ -382,25 +345,19 @@ export function ChatView({
             ? '此操作不允许会话授权'
             : null;
 
-  const meta = view.meta;
   const running = view.running;
   const skillCommand = view.builtin && text.trim().startsWith('/skill:');
-  const steerAllowed = task.accepting_prompts && !skillCommand;
-
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (element && stickRef.current) {
-      element.scrollTop = element.scrollHeight;
-    }
-  }, [transcript.rows.length, transcript.cursor]);
+  const steerAllowed = task.accepting_steers === true && !skillCommand;
+  const canSend = !!approvals && (!running || steerAllowed || task.accepting_prompts);
 
   const submit = (mode?: 'prompt' | 'steer' | 'queue') => {
     const value = text.trim();
-    if (!value || busy || !draftAvailable) return;
+    if (!value || busy || !draftAvailable || !approvals) return;
     if (choice) {
-      if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text);
+      if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text, draftRevision);
       return;
     }
+    if (!canSend) return;
     const fallback: 'prompt' | 'steer' | 'queue' = running
       ? steerAllowed
         ? 'steer'
@@ -410,6 +367,18 @@ export function ChatView({
     stickRef.current = true;
     onSend(value, resolved);
   };
+  return {
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, canSend,
+    undoHandoffAvailable: beforeHandoff !== undefined, undoReviewAvailable: beforeReview !== undefined,
+  };
+}
+
+export function ChatView(props: ChatViewProps) {
+  const { task, approvals, busy, onArchive, draft, lifecycle } = props;
+  const { handoffAvailable, handoffTargets, readHandoffTarget, onApplyHandoff } = draft;
+  const { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake } = lifecycle;
+  const stickRef = useRef(true);
+  const { meta, running } = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -485,6 +454,27 @@ export function ChatView({
         </div>
       )}
 
+      <ChatTranscript {...props} stickRef={stickRef} />
+      <Composer {...props} stickRef={stickRef} />
+    </section>
+  );
+}
+
+type PanelProps = ChatViewProps & { stickRef: React.RefObject<boolean> };
+
+function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, rows }: PanelProps) {
+  const { lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onDecide } = approval;
+  const { onSkillFeedback, onReadMemory, onResolveMemory } = rows;
+  const transcript = useSyncExternalStore(stream.subscribe, stream.snapshot);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [renderLimit, setRenderLimit] = useState(TRANSCRIPT_RENDER_WINDOW);
+  const { visible: visibleRows, hidden: hiddenRows } = visibleTranscriptRows(transcript.rows, renderLimit);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element && stickRef.current) element.scrollTop = element.scrollHeight;
+  }, [stickRef, transcript.rows.length, transcript.cursor, approvals]);
+
+  return (
       <div
         ref={scrollRef}
         onScroll={(event) => {
@@ -502,18 +492,14 @@ export function ChatView({
           {hiddenRows > 0 && (
             <button
               type="button"
-              onClick={() =>
-                setRenderWindow({
-                  task: task.id,
-                  limit: renderLimit + TRANSCRIPT_RENDER_WINDOW,
-                })
-              }
+              onClick={() => setRenderLimit(limit => limit + TRANSCRIPT_RENDER_WINDOW)}
               className="self-center rounded-full px-3 py-1 text-[12px] text-faint transition-colors hover:text-muted-foreground"
             >
               显示更早的 {Math.min(hiddenRows, TRANSCRIPT_RENDER_WINDOW)} 条（还有 {hiddenRows} 条未显示）
             </button>
           )}
           {visibleRows.map((row) => {
+            if (!approvals && (row.kind === 'memory' || row.kind === 'skill')) return null;
             if (row.kind === 'skill') {
               return (
                 <SkillRow
@@ -524,7 +510,7 @@ export function ChatView({
               );
             }
             if (row.kind === 'memory') {
-              return view.builtin ? (
+              return task.engine === 'vela-builtin' ? (
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
@@ -535,7 +521,7 @@ export function ChatView({
             }
             return <RowView key={transcriptRowKey(row)} row={row} />;
           })}
-          {transcript.approvals.map((pending, index) => (
+          {approvals?.map((pending, index) => (
             <ApprovalCard
               key={pending.request || `approval-${index}`}
               approval={
@@ -555,7 +541,17 @@ export function ChatView({
         </div>
       </div>
 
-      {/* Soft scroll-edge fade + 25px unified liquid glass composer */}
+  );
+}
+
+function Composer(props: PanelProps) {
+  const { task, busy, onStop, draft } = props;
+  const { draftAvailable, onUndoReview, onUndoHandoff, onChangeText } = draft;
+  const {
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, canSend,
+    undoHandoffAvailable, undoReviewAvailable,
+  } = useComposer(props);
+  return (
       <div className="composer-dock px-5 pt-1 pb-4">
         <div className="mx-auto w-full max-w-[720px]">
           {undoReviewAvailable && (
@@ -620,7 +616,7 @@ export function ChatView({
               }}
               placeholder={
                 running
-                  ? skillCommand
+                  ? !steerAllowed && task.accepting_prompts
                     ? '排队发送…'
                     : '继续对话，Enter 发送…'
                   : '继续对话…'
@@ -656,15 +652,15 @@ export function ChatView({
                         插话
                       </Button>
                     )}
-                    <Button
+                    {task.accepting_prompts && <Button
                       size="sm"
                       variant="ghost"
                       onClick={() => submit('queue')}
-                      disabled={!text.trim() || busy || !draftAvailable}
+                      disabled={!text.trim() || busy || !draftAvailable || !canSend}
                       className="h-7 rounded-full px-2.5 text-[12px]"
                     >
                       排队
-                    </Button>
+                    </Button>}
                   </>
                 ) : (
                   <span className="text-[12px] text-faint">
@@ -705,7 +701,7 @@ export function ChatView({
                     <button
                       type="button"
                       onClick={() => submit()}
-                      disabled={!text.trim() || busy || !draftAvailable || Boolean(choice && approvalError)}
+                      disabled={!text.trim() || busy || !draftAvailable || (!choice && !canSend) || Boolean(choice && approvalError)}
                       aria-label="发送"
                       className="focus-fade inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                     >
@@ -718,6 +714,5 @@ export function ChatView({
           </div>
         </div>
       </div>
-    </section>
   );
 }

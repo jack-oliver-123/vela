@@ -167,12 +167,14 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
-      - name: Install and build web UI
-        run: |
-          pnpm --dir apps/web install --frozen-lockfile
-          pnpm --dir apps/web typecheck
-          pnpm --dir apps/web test
-          pnpm --dir apps/web build
+      - name: Install web dependencies
+        run: pnpm --dir apps/web install --frozen-lockfile
+      - name: Typecheck web UI
+        run: pnpm --dir apps/web typecheck
+      - name: Test web UI
+        run: pnpm --dir apps/web test
+      - name: Build web UI
+        run: pnpm --dir apps/web build
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

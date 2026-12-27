@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { memo, useId, useMemo, useState } from 'react';
 import { Archive, ChevronDown, Inbox, Settings, Star } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../lib/types';
 import { organizedTasks, organizerKey, readFavorites, toggleFavorite } from '../lib/sessionOrganizer';
@@ -139,10 +139,10 @@ function RepoSection({
   );
 }
 
-export function Sidebar(props: SidebarProps) {
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   const storageKey = organizerKey(props.env);
   return <ScopedSidebar key={storageKey} storageKey={storageKey} {...props} />;
-}
+});
 
 function ScopedSidebar({
   env,
@@ -179,10 +179,12 @@ function ScopedSidebar({
         }
       : undefined;
 
-  const navigation = taskNavigation(tasks, repos, '', '');
-  const byRepo = organizedTasks(navigation, repos, favoriteState.ids, true);
-  const byStatus = organizedTasks(navigation, repos, favoriteState.ids, false);
-  const sleepingCount = tasks.filter((task) => taskState(task.state).sleeping).length;
+  const navigation = useMemo(() => taskNavigation(tasks, repos, '', ''), [tasks, repos]);
+  const byRepo = useMemo(() => organizedTasks(navigation, repos, favoriteState.ids, true),
+    [navigation, repos, favoriteState.ids]);
+  const byStatus = useMemo(() => organizedTasks(navigation, repos, favoriteState.ids, false),
+    [navigation, repos, favoriteState.ids]);
+  const sleepingCount = useMemo(() => tasks.filter((task) => taskState(task.state).sleeping).length, [tasks]);
   const reviewHintId = useId();
   const waiting = reviewBacklog(tasks, !!env && !env.disconnected && inboxCount !== undefined);
   const reviewHint = waiting === null ? null : `有 ${waiting} 个会话待审查，可以先处理已有改动。`;
