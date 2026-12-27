@@ -1444,10 +1444,9 @@ fn check_release_workflow() -> Result<()> {
         .context("read release.yml")?;
     let ci_text =
         fs::read_to_string(root.join(".github/workflows/ci.yml")).context("read ci.yml")?;
-    let acceptance_text = fs::read_to_string(
-        root.join(".github/workflows/windows-worktree-acceptance.yml"),
-    )
-    .context("read windows-worktree-acceptance.yml")?;
+    let acceptance_text =
+        fs::read_to_string(root.join(".github/workflows/windows-worktree-acceptance.yml"))
+            .context("read windows-worktree-acceptance.yml")?;
     check_release_workflow_docs(&release_text, &ci_text, &acceptance_text)?;
     println!("release workflow structure check passed");
     Ok(())
@@ -1587,7 +1586,7 @@ fn check_release_workflow_docs(
             "checks",
             &[
                 "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"",
-                "if [ \"$WSL_SMOKE\" != \"success\" ] && [ \"$WSL_SMOKE\" != \"skipped\" ]; then",
+                "if [ \"$WSL_SMOKE\" != \"success\" ]",
             ],
         ),
     ];
@@ -3539,8 +3538,7 @@ mod tests {
 
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
-        check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML)
-            .unwrap();
+        check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML).unwrap();
     }
 
     #[test]
@@ -3559,61 +3557,86 @@ mod tests {
             REAL_ACCEPTANCE_YML
         )
         .is_err());
-        assert!(
-            check_release_workflow_docs(&ok.replace("--latest=false", "--latest=true"), ci_ok, REAL_ACCEPTANCE_YML)
-                .is_err()
-        );
-        assert!(
-            check_release_workflow_docs(&ok.replace("--prerelease", "--draft"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
-        );
-        assert!(
-            check_release_workflow_docs(&ok.replace("vela-test-model", "vela-desktop"), ci_ok, REAL_ACCEPTANCE_YML)
-                .is_err()
-        );
-        assert!(
-            check_release_workflow_docs(&ok.replace("verify-zip", "echo skip"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
-        );
-        assert!(
-            check_release_workflow_docs(&ok.replace("GH_REPO:", "OTHER_REPO:"), ci_ok, REAL_ACCEPTANCE_YML).is_err()
-        );
         assert!(check_release_workflow_docs(
-            ok,
-            &ci_ok.replace("persist-credentials: false", "persist-credentials: true")
-        , REAL_ACCEPTANCE_YML)
-        .is_err());
-        assert!(check_release_workflow_docs(ok, &ci_ok.replace("--ignore-scripts", ""), REAL_ACCEPTANCE_YML).is_err());
-        assert!(check_release_workflow_docs(
-            ok,
-            &ci_ok.replace("python3 tools/test-verify-codex-acp-bundle.py", "")
-        , REAL_ACCEPTANCE_YML)
+            &ok.replace("--latest=false", "--latest=true"),
+            ci_ok,
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
-            ok,
-            &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1")
-        , REAL_ACCEPTANCE_YML)
+            &ok.replace("--prerelease", "--draft"),
+            ci_ok,
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            &ok.replace("vela-test-model", "vela-desktop"),
+            ci_ok,
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            &ok.replace("verify-zip", "echo skip"),
+            ci_ok,
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            &ok.replace("GH_REPO:", "OTHER_REPO:"),
+            ci_ok,
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
-            &ci_ok.replace("tools/test-webview-accessibility.ps1", "tools/removed.ps1")
-        , REAL_ACCEPTANCE_YML)
+            &ci_ok.replace("persist-credentials: false", "persist-credentials: true"),
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
-            &ci_ok.replace("check-verify-config", "echo skip")
-        , REAL_ACCEPTANCE_YML)
+            &ci_ok.replace("--ignore-scripts", ""),
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("python3 tools/test-verify-codex-acp-bundle.py", ""),
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("tools/test-windows-live-acp.ps1", "tools/removed.ps1"),
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("tools/test-webview-accessibility.ps1", "tools/removed.ps1"),
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+        assert!(check_release_workflow_docs(
+            ok,
+            &ci_ok.replace("check-verify-config", "echo skip"),
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace(
                 "node --test apps/web/tests/windows-webview.test.cjs",
                 "echo skip"
-            )
-        , REAL_ACCEPTANCE_YML)
+            ),
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
             ok,
-            &ci_ok.replace("python3 tools/test-check-windows-smoke.py", "echo skip")
-        , REAL_ACCEPTANCE_YML)
+            &ci_ok.replace("python3 tools/test-check-windows-smoke.py", "echo skip"),
+            REAL_ACCEPTANCE_YML
+        )
         .is_err());
         assert!(check_release_workflow_docs(
             &ok.replace("python tools/check-windows-smoke.py", "echo skip"),
@@ -3680,30 +3703,18 @@ mod tests {
         // Broken release needs chain, link by link.
         for mutated_release in [
             ok.replace("  ci-gates:\n    needs: prepare\n", "  ci-gates:\n"),
-            ok.replace(
-                "    needs: [prepare, ci-gates]",
-                "    needs: [prepare]",
-            ),
-            ok.replace(
-                "    needs: [prepare, linux-core]",
-                "    needs: [prepare]",
-            ),
+            ok.replace("    needs: [prepare, ci-gates]", "    needs: [prepare]"),
+            ok.replace("    needs: [prepare, linux-core]", "    needs: [prepare]"),
             ok.replace(
                 "    needs: [prepare, windows-portable]",
                 "    needs: [prepare]",
             ),
-            ok.replace(
-                "  ci-gates:\n",
-                "  ci-gates:\n    if: false\n",
-            ),
+            ok.replace("  ci-gates:\n", "  ci-gates:\n    if: false\n"),
             ok.replace(
                 "      - name: Verify target commit is on main\n",
                 "      - name: Verify target commit is on main\n        if: false\n",
             ),
-            ok.replace(
-                "  publish:\n",
-                "  publish:\n    continue-on-error: true\n",
-            ),
+            ok.replace("  publish:\n", "  publish:\n    continue-on-error: true\n"),
         ] {
             assert!(
                 check_release_workflow_docs(&mutated_release, ci_ok, acc_ok).is_err(),
