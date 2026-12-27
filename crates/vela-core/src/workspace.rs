@@ -1098,10 +1098,13 @@ fn batch_arg(value: &str) -> Result<String> {
     }
 }
 
-/// (temporary object directory, real object directory exposed as a
-/// read-only alternate): every object a command writes lands in the
-/// temporary directory and is discarded with it.
-type ObjectDirs<'a> = Option<(&'a Path, &'a Path)>;
+/// Temporary object directory: every object a command writes lands
+/// there and is discarded with it. The real object directory is
+/// exposed read-only through the temporary directory's
+/// `info/alternates` file (not the `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// environment variable, whose `;`/`:` separator would split a
+/// repository path containing that character, PR #423 review).
+type ObjectDirs<'a> = Option<&'a Path>;
 
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     git_impl(path, args, index, false, None)
@@ -1438,10 +1441,8 @@ fn git_raw_bytes(
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
     }
-    if let Some((temp_objects, real_objects)) = objects {
-        child
-            .env("GIT_OBJECT_DIRECTORY", temp_objects)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects);
+    if let Some(temp_objects) = objects {
+        child.env("GIT_OBJECT_DIRECTORY", temp_objects);
     }
     // Bounded run: a hung git (network push, credential helper) or an
     // unbounded diff must not hold `workspace_lock` — and thereby starve
@@ -2432,29 +2433,45 @@ fn tree_entries<F: Fn(&[&str]) -> Result<String>>(
 }
 
 /// Replace the index's protected entries with exactly `keep`: remove every
-/// protected entry (and every preserved copy entry, issue #272), then
+/// protected entry (and every preserved entry, issue #272), then
 /// re-add the kept ones by oid. Worktree files are never touched (temp
-/// index only).
+/// index only). `preserved` holds the current protected/copy paths
+/// that must stay untouched: entries under one (a preserved path
+/// replaced by a directory, its inner files entered via add) and
+/// ancestors of one (a tracked file replaced by a directory holding
+/// a protected file or copy) leave with it, or read-tree tries to
+/// replace the directory (PR #423 review).
 fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     keep: &[(String, String, String)],
-    preserved_copies: &BTreeSet<String>,
+    preserved: &BTreeSet<String>,
 ) -> Result<()> {
     let current: Vec<String> = index_entries(run)?
         .into_iter()
         .map(|(_, _, path)| path)
         .filter(|path| {
             protected_path(path)
-                || preserved_copies.contains(path)
-                // A preserved copy replaced by a directory: its inner
-                // files entered the index via add and must leave with
-                // it, or read-tree tries to replace the directory.
-                || preserved_copies
+                || preserved.contains(path)
+                || preserved
                     .iter()
-                    .any(|copy| path.starts_with(&format!("{copy}/")))
+                    .any(|kept| path.starts_with(&format!("{kept}/")))
+                || preserved
+                    .iter()
+                    .any(|kept| kept.starts_with(&format!("{path}/")))
         })
         .collect();
     run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
+    // A kept entry that is now an ancestor of a preserved path (the
+    // tracked file became a directory) must not come back either.
+    let keep: Vec<(String, String, String)> = keep
+        .iter()
+        .filter(|(_, _, path)| {
+            !preserved
+                .iter()
+                .any(|kept| kept.starts_with(&format!("{path}/")))
+        })
+        .cloned()
+        .collect();
     for chunk in keep.chunks(50) {
         let mut args: Vec<&str> = vec!["update-index", "--add"];
         for (mode, oid, path) in chunk {
@@ -2511,40 +2528,137 @@ pub(crate) fn check_checkpoint_restore(path: &Path, reference: &str) -> Result<(
     Ok(())
 }
 
+/// Copy the objects reachable from a checkpoint commit created in
+/// the temporary object directory into the real one (issue #272).
+/// Only reachable objects move: a protected blob hashed as a side
+/// effect of index refresh or a recursive ancestor add stays in the
+/// temporary directory and is discarded with it. Objects already in
+/// the real directory (reachable from HEAD, or the pinned HEAD
+/// protected entries) are not in the temporary directory and are
+/// skipped. New objects are loose files; each is copied to a
+/// temporary name in its fan-out directory and renamed into place so
+/// a partial copy never appears as a corrupt object.
+fn persist_checkpoint_objects<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    temp_objects: &Path,
+    real_objects: &Path,
+    commit: &str,
+) -> Result<()> {
+    let listing = run(&["rev-list", "--objects", commit, "--not", "HEAD"])?;
+    for line in listing.lines() {
+        let oid = line.split_whitespace().next().unwrap_or_default();
+        ensure!(
+            oid.len() >= 4 && oid.chars().all(|ch| ch.is_ascii_hexdigit()),
+            "检查点对象清单不完整：{line}"
+        );
+        let (fanout, rest) = oid.split_at(2);
+        let source = temp_objects.join(fanout).join(rest);
+        if !source.is_file() {
+            continue;
+        }
+        let target_dir = real_objects.join(fanout);
+        let target = target_dir.join(rest);
+        if target.exists() {
+            continue;
+        }
+        fs::create_dir_all(&target_dir)
+            .with_context(|| format!("无法创建对象目录 {}", target_dir.display()))?;
+        let staging = target_dir.join(format!("tmp_obj_vela_{}_{oid}", std::process::id()));
+        if staging.exists() {
+            make_writable(&staging);
+            fs::remove_file(&staging).ok();
+        }
+        fs::copy(&source, &staging)
+            .with_context(|| format!("无法复制检查点对象 {oid} 到真实对象库"))?;
+        if let Err(error) = fs::rename(&staging, &target) {
+            make_writable(&staging);
+            fs::remove_file(&staging).ok();
+            if !target.exists() {
+                return Err(error).with_context(|| {
+                    format!("无法把检查点对象 {oid} 放入真实对象库")
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn make_writable(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).ok();
+        }
+    }
+}
+
+/// Remove the temporary index/object directory explicitly and
+/// loudly (PR #423 review): it can hold hashed secret blobs, and
+/// loose objects are read-only, which can make a silent drop leave
+/// them behind under `.git` on Windows.
+fn close_temp_index_dir(dir: tempfile::TempDir) -> Result<()> {
+    fn make_tree_writable(path: &Path) {
+        make_writable(path);
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    }
+    make_tree_writable(dir.path());
+    dir.close().context(
+        "无法删除 Checkpoint 临时目录，其中可能残留受保护文件内容，请手动清理 .git 下的 vela-index-* 目录",
+    )
+}
+
 pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     ensure!(
         reference.starts_with("refs/vela/checkpoints/"),
         "无效检查点"
     );
     let dir = index_directory(path)?;
+    let result = checkpoint_inner(path, reference, restore, &dir);
+    let cleanup = close_temp_index_dir(dir);
+    match (result, cleanup) {
+        (Ok(()), cleanup) => cleanup,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),
+    }
+}
+
+fn checkpoint_inner(
+    path: &Path,
+    reference: &str,
+    restore: bool,
+    dir: &tempfile::TempDir,
+) -> Result<()> {
     let temp = dir.path().join("index");
-    // Restore must not persist any object (issue #272): even with the
-    // protected paths excluded from the add below, git may still hash
-    // a tracked protected file while refreshing the temp index or
-    // verifying it is up to date, writing its blob as a dangling
-    // object. Run every restore command against a temporary object
-    // directory with the real one as a read-only alternate, so
-    // anything written (effective tree, ordinary blobs, a hashed
-    // secret) is discarded with the temp directory. Creation uses
-    // the same temporary directory for candidate enumeration and
-    // copy detection (the ls-files content check can hash a tracked
-    // protected file the same way); only the add that snapshots
-    // ordinary files and the checkpoint commit use the real object
-    // directory, since those objects must persist.
+    // Neither restore nor creation may persist a protected blob
+    // (issue #272): even with protected paths excluded from the add
+    // below, git may still hash a tracked protected file while
+    // refreshing the stat-less temp index, verifying it is up to
+    // date, or recursively adding an ancestor directory, writing
+    // its blob as a dangling object. Run every command against a
+    // temporary object directory with the real one as a read-only
+    // alternate, so anything written as a side effect is discarded
+    // with the temp directory. Creation then copies back only the
+    // objects reachable from the checkpoint commit
+    // (`persist_checkpoint_objects`), which by construction excludes
+    // protected paths and their copies.
     let temp_objects = dir.path().join("objects");
-    fs::create_dir_all(&temp_objects)?;
+    fs::create_dir_all(temp_objects.join("info"))?;
     let common = git(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let real_objects = Path::new(&common).join("objects");
+    fs::write(
+        temp_objects.join("info").join("alternates"),
+        format!("{}\n", real_objects.display().to_string().replace('\\', "/")),
+    )?;
     let run = |args: &[&str]| {
-        git_env_objects(
-            path,
-            args,
-            Some(&temp),
-            Some((temp_objects.as_path(), real_objects.as_path())),
-        )
+        git_env_objects(path, args, Some(&temp), Some(temp_objects.as_path()))
     };
     let run_real = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
@@ -2603,6 +2717,15 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         }
         let detection: Vec<String> = detection.into_iter().collect();
         let copies = protected_copy_paths(path, &run, &detection, protected_path)?;
+        // Current protected/copy paths stay untouched on both sides;
+        // their ancestors (tracked file replaced by a directory
+        // holding one) must leave both sides too.
+        let preserved: BTreeSet<String> = candidate_paths
+            .iter()
+            .filter(|path| protected_path(path) || copies.contains(*path))
+            .cloned()
+            .chain(copies.iter().cloned())
+            .collect();
         let specs: Vec<String> = candidate_paths
             .iter()
             .filter(|path| protected_path(path) || copies.contains(*path))
@@ -2630,7 +2753,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             })
             .collect();
         run(&["read-tree", &tree])?;
-        set_protected_index_entries(&run, &keep, &copies)?;
+        set_protected_index_entries(&run, &keep, &preserved)?;
         let effective = run(&["write-tree"])?;
         // Reset the temp index to the current worktree so read-tree -m -u
         // computes the real update; protected and copy entries match on
@@ -2645,7 +2768,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // delete the path and fail on the non-empty directory.
         // Align the temp index's protected/copy entries to keep
         // exactly, so both sides match and stay untouched.
-        set_protected_index_entries(&run, &keep, &copies)?;
+        set_protected_index_entries(&run, &keep, &preserved)?;
         run(&["read-tree", "-m", "-u", &effective])?;
         // Sync the real index to HEAD (issue #162): the restore above
         // only touches the temp index, so anything staged before the
@@ -2684,16 +2807,25 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // harmless name is excluded the same way (issue #270), so
         // its blob is never written into the checkpoint object store.
         let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
-        // Enumeration above ran against the temporary object
-        // directory; from here the snapshot objects must persist.
+        let preserved: BTreeSet<String> = candidate_paths
+            .iter()
+            .filter(|path| protected_path(path) || copies.contains(*path))
+            .cloned()
+            .chain(copies.iter().cloned())
+            .collect();
         // Add only the non-protected candidates by explicit literal
-        // path: `add -A -- .` with exclude specs still refreshes
-        // the stat-less temp index, and on Windows that content
-        // check hashes a modified tracked protected file into the
-        // real object store despite the exclusion (issue #272).
-        // The candidate list is exactly what add -A would stage
-        // relative to HEAD (modified tracked + untracked
-        // non-ignored), including deletions.
+        // path, still against the temporary object directory: an
+        // explicit-path add refreshes the stat-less temp index and
+        // on Windows hashes a modified tracked protected file, and
+        // an ancestor candidate (`foo` replaced by a directory)
+        // recursively adds the protected/copy files inside it
+        // (PR #423 review). Both write only into the temporary
+        // directory now; the final alignment below removes those
+        // entries from the index, and only objects reachable from
+        // the checkpoint commit are copied back. The candidate list
+        // is exactly what add -A would stage relative to HEAD
+        // (modified tracked + untracked non-ignored), including
+        // deletions.
         let add_paths: Vec<String> = candidate_paths
             .into_iter()
             .filter(|path| {
@@ -2704,20 +2836,16 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
                         .any(|copy| path.starts_with(&format!("{copy}/")))
             })
             .collect();
-        // Even an explicit-path add refreshes the stat-less temp
-        // index, hashing modified tracked protected/copy entries
-        // into the real object store. Drop those entries first
-        // (against the temporary object directory); the HEAD
-        // protected entries are re-added below.
-        set_protected_index_entries(&run, &[], &copies)?;
-        run_literal_paths(&run_real, &["add", "-A"], &add_paths)?;
-        let head_protected: Vec<_> = tree_entries(&run_real, "HEAD")?
+        set_protected_index_entries(&run, &[], &preserved)?;
+        run_literal_paths(&run, &["add", "-A"], &add_paths)?;
+        let head_protected: Vec<_> = tree_entries(&run, "HEAD")?
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
             .collect();
-        set_protected_index_entries(&run_real, &head_protected, &BTreeSet::new())?;
-        let tree = run_real(&["write-tree"])?;
-        let commit = run_real(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        set_protected_index_entries(&run, &head_protected, &preserved)?;
+        let tree = run(&["write-tree"])?;
+        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        persist_checkpoint_objects(&run, &temp_objects, &real_objects, &commit)?;
         // Old-value guard (issue #137): an all-zero old value requires the
         // ref to not exist yet, so creating a checkpoint can never
         // silently overwrite an earlier snapshot — e.g. an unregistered
@@ -4251,6 +4379,69 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join(".env").join("inner.txt"))?,
             "inner\n"
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_ancestor_directory_does_not_write_protected_blobs() -> Result<()> {
+        // PR #423 review: a tracked file replaced by a directory
+        // holding a protected file (or its copy) made the explicit
+        // ancestor add recurse into it and hash the secret into the
+        // real object store; a preserved copy replaced by a
+        // directory made restore fail on the ancestor entry.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join("foo"), "ordinary\n")?;
+        fs::write(dir.path().join("notes.txt"), "ordinary\n")?;
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-m", "foo and notes"])?;
+        // Creation: foo is now a directory with a secret and an
+        // ordinary file inside.
+        fs::remove_file(dir.path().join("foo"))?;
+        fs::create_dir(dir.path().join("foo"))?;
+        fs::write(dir.path().join("foo").join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join("foo").join("bar.txt"), "bar\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let secret_oid = git(dir.path(), &["hash-object", "foo/.env"])?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        assert!(git(dir.path(), &["cat-file", "-e", &secret_oid]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}:foo/.env")]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}:foo")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:foo/bar.txt")])?,
+            "bar"
+        );
+        // Restore with the tracked notes.txt replaced by a directory
+        // holding a copy of the secret: the directory stays,
+        // ordinary files revert, restore does not fail.
+        fs::remove_file(dir.path().join("notes.txt"))?;
+        fs::create_dir(dir.path().join("notes.txt"))?;
+        fs::write(
+            dir.path().join("notes.txt").join("copy.txt"),
+            "TOKEN=<redacted>\n",
+        )?;
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt").join("copy.txt"))?,
+            "TOKEN=<redacted>\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("foo").join(".env"))?,
+            "TOKEN=<redacted>\n"
+        );
+        // The temporary index/object directory (which held the
+        // hashed secret) is gone, not silently left under .git.
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".git"))?
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("vela-index-"))
+            .collect();
+        assert!(leftovers.is_empty(), "vela-index-* residue left behind");
         Ok(())
     }
 
