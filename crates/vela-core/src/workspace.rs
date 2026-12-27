@@ -926,8 +926,8 @@ pub fn helper() -> Result<PathBuf> {
 ///   or session handles.
 /// - `Trusted`: Vela's own git/gh/glab invocations and the user's
 ///   terminal shell — the only children that legitimately need the
-///   ssh-agent socket, the desktop display, PowerShell module paths and
-///   the gh/glab/XDG config locations.
+///   ssh-agent socket, the desktop display and the gh/glab/XDG config
+///   locations.
 ///
 /// Everything outside the tier's lists — API keys, tokens,
 /// `GIT_SSH_COMMAND`, `GIT_CONFIG_*` and other execution-surface
@@ -964,11 +964,12 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     // without these path-like variables. The inherited `PSModulePath`
     // is deliberately not here (see the trusted list): it is an
     // execution surface — PowerShell auto-loads modules from it even
-    // under `-NoProfile`. Restricted/Build children instead get a
-    // synthesized system-default value (see
-    // `sanitize_child_env_with_tier`), because Windows PowerShell does
-    // not reconstruct one when the variable is absent and core-module
-    // autoload (ConvertTo-Json, Get-Location, …) then fails.
+    // under `-NoProfile`. Restricted children instead get a synthesized
+    // system-default value (see `sanitize_child_env_with_tier`),
+    // because Windows PowerShell does not reconstruct one when the
+    // variable is absent and core-module autoload (ConvertTo-Json,
+    // Get-Location, …) then fails; Build/Trusted keep the inherited
+    // value via the build list below.
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
@@ -1029,8 +1030,15 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
 /// steps and the terminal find the same toolchains the user configured.
 /// Restricted children do not get them: e.g. `CARGO_HOME` holds registry
 /// credentials and installed binaries, and tools fall back to their
-/// HOME-relative defaults without it.
+/// HOME-relative defaults without it. `PSModulePath` is here too:
+/// verify scripts are the user's own configured commands (frozen for
+/// untrusted repositories) and legitimately use the user's PowerShell
+/// modules; changing it also invalidates PowerShell's module-analysis
+/// cache and stalls script startup. Restricted children instead get
+/// the synthesized system-default value (see
+/// `sanitize_child_env_with_tier`).
 const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
+    "PSModulePath",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "JAVA_HOME",
@@ -1044,11 +1052,10 @@ const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
 /// the user (git push, SSH login). `DISPLAY`/`WAYLAND_DISPLAY` expose
 /// the desktop session (X11 screenshot/key injection); the one
 /// restricted child that needs a display — the Playwright MCP preset —
-/// is handed them explicitly in `mcp.rs`. `PSModulePath` is a PowerShell
-/// module auto-load surface. `XDG_CONFIG_HOME`/`GH_CONFIG_DIR`/
-/// `GLAB_CONFIG_DIR` locate stored gh/glab and other tool credentials.
+/// is handed them explicitly in `mcp.rs`. `XDG_CONFIG_HOME`/
+/// `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR` locate stored gh/glab and other
+/// tool credentials.
 const CHILD_ENV_TRUSTED_WHITELIST: &[&str] = &[
-    "PSModulePath",
     "XDG_CONFIG_HOME",
     "GH_CONFIG_DIR",
     "GLAB_CONFIG_DIR",
@@ -1092,12 +1099,12 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
     command.env_clear();
     command.envs(kept);
     // Windows PowerShell does not reconstruct PSModulePath when it is
-    // absent, so Restricted/Build children get the synthesized
-    // system-default module paths instead of the inherited value
-    // (which may name user/custom directories — an auto-load execution
-    // surface). Trusted children keep the inherited value above.
+    // absent, so Restricted children get the synthesized system-default
+    // module paths instead of the inherited value (which may name
+    // user/custom directories — an auto-load execution surface).
+    // Build/Trusted children keep the inherited value above.
     #[cfg(windows)]
-    if tier != ChildEnvTier::Trusted {
+    if tier == ChildEnvTier::Restricted {
         if let Some(path) = default_ps_module_path(
             std::env::var_os("ProgramFiles").as_deref(),
             std::env::var_os("SystemRoot").as_deref(),
@@ -4369,7 +4376,6 @@ mod review_diff_tests {
             "SSH_AUTH_SOCK",
             "DISPLAY",
             "WAYLAND_DISPLAY",
-            "PSModulePath",
             "XDG_CONFIG_HOME",
             "GH_CONFIG_DIR",
             "GLAB_CONFIG_DIR",
@@ -4393,6 +4399,7 @@ mod review_diff_tests {
             );
         }
         for build_and_trusted in [
+            "PSModulePath",
             "CARGO_HOME",
             "RUSTUP_HOME",
             "JAVA_HOME",
@@ -4420,8 +4427,10 @@ mod review_diff_tests {
         .expect("both OS locations present");
         let parts: Vec<_> = std::env::split_paths(&path).collect();
         assert_eq!(parts.len(), 2);
-        assert!(parts[0].ends_with("WindowsPowerShell/Modules")
-            || parts[0].ends_with("WindowsPowerShell\\Modules"));
+        assert!(
+            parts[0].ends_with("WindowsPowerShell/Modules")
+                || parts[0].ends_with("WindowsPowerShell\\Modules")
+        );
         assert!(parts[1].ends_with("v1.0/Modules") || parts[1].ends_with("v1.0\\Modules"));
         assert!(!path.to_string_lossy().contains("Documents"));
         assert_eq!(default_ps_module_path(None, None), None);
