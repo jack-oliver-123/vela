@@ -320,7 +320,7 @@ fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::F
                         libc::AT_SYMLINK_NOFOLLOW,
                     )
                 };
-                if rc == 0 && libc::S_ISLNK(stat.st_mode) {
+                if rc == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
                     bail!("拒绝链接路径：{}", component.to_string_lossy());
                 }
                 bail!("不是目录，拒绝读取");
