@@ -1209,7 +1209,9 @@ fn open_session(
     };
     let active = core.active()?;
     ensure!(
-        active.get(task).is_some_and(|entry| entry.turn == turn),
+        active
+            .get(task)
+            .is_some_and(|entry| entry.turn == turn && !entry.cancelled),
         "ACP 轮次已结束"
     );
     let mut db = core.db()?;

@@ -1302,7 +1302,7 @@ impl Turn<'_> {
             let mut active = core.active()?;
             let entry = active
                 .get_mut(self.task)
-                .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
+                .filter(|entry| entry.turn == self.turn && entry.is_live())
                 .context("工具轮次已结束")?;
             ensure!(entry.kernel_tool.is_none(), "已有工具调用在执行");
             core.event(
@@ -1366,7 +1366,7 @@ impl Turn<'_> {
         let mut active = core.active()?;
         let Some(entry) = active
             .get_mut(self.task)
-            .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == self.turn && entry.is_live())
         else {
             return result;
         };
