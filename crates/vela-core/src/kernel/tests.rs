@@ -2344,7 +2344,10 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(protected(&format!("......npmrc{}", brackets(8))));
     assert!(protected(&format!(".....npmrc{}", brackets(11))));
     assert!(protected(&format!("....npmrc{}", brackets(21))));
-    assert!(hidden_from_model(&format!("......vela.yaml{}", brackets(8))));
+    assert!(hidden_from_model(&format!(
+        "......vela.yaml{}",
+        brackets(8)
+    )));
     assert!(protected(&format!("copy of ....npmrc{}", brackets(20))));
     assert!(protected(&format!("#....npmrc{}#", brackets(20))));
     // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
