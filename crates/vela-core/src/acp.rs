@@ -625,7 +625,7 @@ fn permission_detail(
     let mut read_bound = kind != "read";
     if kind == "read" {
         if let Ok(path) = workspace::safe_path(cwd, relative) {
-            if let Ok(bytes) = kernel::read_regular_bytes(&path, 1_048_576, "文件过大") {
+            if let Ok(bytes) = kernel::read_regular_bytes(cwd, &path, 1_048_576, "文件过大") {
                 if let Ok(text) = String::from_utf8(bytes) {
                     has_content = true;
                     read_bound = true;
