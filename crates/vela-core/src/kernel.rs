@@ -684,7 +684,9 @@ fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
                 // 不大于本次子集步数登记过的候选生成时已判定过
                 // `matches` 且未命中，重复克隆与扫描纯属浪费。
                 if !candidate.is_empty()
-                    && !seen.get(candidate).is_some_and(|known| *known <= steps + $subset)
+                    && !seen
+                        .get(candidate)
+                        .is_some_and(|known| *known <= steps + $subset)
                 {
                     if matches(candidate) {
                         return true;
