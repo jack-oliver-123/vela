@@ -1057,7 +1057,10 @@ const CHILD_ENV_TRUSTED_WHITELIST: &[&str] = &[
 fn child_env_allowed(name: &str, tier: ChildEnvTier) -> bool {
     // Windows environment names are case-insensitive, and proxy variables
     // are conventionally lowercase on Unix; compare case-insensitively.
-    let in_list = |list: &[&str]| list.iter().any(|allowed| allowed.eq_ignore_ascii_case(name));
+    let in_list = |list: &[&str]| {
+        list.iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    };
     name.to_ascii_uppercase().starts_with("LC_")
         || in_list(CHILD_ENV_WHITELIST)
         || (tier != ChildEnvTier::Restricted && in_list(CHILD_ENV_BUILD_WHITELIST))
@@ -1078,7 +1081,10 @@ pub(crate) fn sanitize_child_env(command: &mut Command) {
 /// may pass `Trusted`, and only verify/integration scripts `Build`.
 pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnvTier) {
     let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(|name| child_env_allowed(name, tier)))
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| child_env_allowed(name, tier))
+        })
         .collect();
     command.env_clear();
     command.envs(kept);
@@ -4322,10 +4328,7 @@ mod review_diff_tests {
             );
             // Windows env names are case-insensitive; the gate must be too.
             assert!(
-                !child_env_allowed(
-                    &trusted_only.to_ascii_lowercase(),
-                    ChildEnvTier::Restricted
-                ),
+                !child_env_allowed(&trusted_only.to_ascii_lowercase(), ChildEnvTier::Restricted),
                 "lowercase {trusted_only} must not reach restricted children"
             );
         }

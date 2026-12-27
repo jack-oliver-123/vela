@@ -550,8 +550,7 @@ fn step_command(
     ensure!(cwd.is_dir(), "验收目录不存在：{}", cwd.display());
     // Verify script: Build tier (toolchain homes, no
     // credential/session handles, issue #274).
-    let mut command =
-        workspace::job_with_tier(&cwd, "shell", workspace::ChildEnvTier::Build)?;
+    let mut command = workspace::job_with_tier(&cwd, "shell", workspace::ChildEnvTier::Build)?;
     let script = if cfg!(windows) {
         step.run
             .replace("${VELA_ARTIFACTS_DIR}", "%VELA_ARTIFACTS_DIR%")

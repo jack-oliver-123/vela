@@ -341,11 +341,8 @@ impl Core {
                 let logs = tempfile::tempdir()?;
                 // Verify/integration script: Build tier (toolchain
                 // homes, no credential/session handles, issue #274).
-                let mut command = workspace::job_with_tier(
-                    &cwd,
-                    "shell",
-                    workspace::ChildEnvTier::Build,
-                )?;
+                let mut command =
+                    workspace::job_with_tier(&cwd, "shell", workspace::ChildEnvTier::Build)?;
                 command.envs(config.environment(task)).arg(&step.run);
                 let (status, tail, code) = jobs::run(
                     &mut command,
