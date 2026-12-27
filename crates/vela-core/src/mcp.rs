@@ -44,6 +44,32 @@ pub(super) fn validate(
     Ok(())
 }
 
+/// An inherited directory-valued environment variable, accepted only
+/// when it is an absolute path to an existing directory outside the
+/// workspace `cwd` (issue #274). `UV_CACHE_DIR` and
+/// `PLAYWRIGHT_BROWSERS_PATH` name locations whose contents get
+/// executed (uvx tool environments, browser binaries); a relative path
+/// would resolve against the workspace, and an in-workspace path lets
+/// repository content plant what runs. Anything else returns `None` and
+/// the caller substitutes its own default. Comparison uses canonical
+/// paths (so symlinks/junctions cannot smuggle the workspace back in),
+/// but the original spelling is returned for the child.
+fn validated_inherited_dir(name: &str, cwd: &Path) -> Option<std::path::PathBuf> {
+    let value = std::path::PathBuf::from(std::env::var_os(name)?);
+    if !value.is_absolute() {
+        return None;
+    }
+    let canonical = value.canonicalize().ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    let cwd = cwd.canonicalize().ok()?;
+    if canonical.starts_with(&cwd) {
+        return None;
+    }
+    Some(value)
+}
+
 pub struct Probe {
     pub protocol: String,
     pub tools: usize,
@@ -85,8 +111,13 @@ impl Process {
                     .env("UV_NO_PROGRESS", "1");
                 // job() cleared the inherited environment, so a configured
                 // cache location must be passed explicitly or replaced
-                // with the Vela-local default.
-                match std::env::var_os("UV_CACHE_DIR") {
+                // with the Vela-local default. The inherited value is
+                // validated first (issue #274): uvx executes tool
+                // environments out of this cache, so a relative path or
+                // one inside the workspace — where repository content
+                // could plant a poisoned cache — falls back to the
+                // Vela-local default instead of being trusted as-is.
+                match validated_inherited_dir("UV_CACHE_DIR", cwd) {
                     Some(cache) => {
                         command.env("UV_CACHE_DIR", cache);
                     }
@@ -95,7 +126,11 @@ impl Process {
                     }
                 }
             } else {
-                match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+                // Same validation as UV_CACHE_DIR (issue #274): this
+                // path names browser executables Playwright launches,
+                // so a relative or in-workspace inherited value is not
+                // trusted; fall back to the standard per-user location.
+                match validated_inherited_dir("PLAYWRIGHT_BROWSERS_PATH", cwd) {
                     Some(browsers) => {
                         command.env("PLAYWRIGHT_BROWSERS_PATH", browsers);
                     }
@@ -106,6 +141,16 @@ impl Process {
                                 Path::new(&cache).join("ms-playwright"),
                             );
                         }
+                    }
+                }
+                // The one restricted child that legitimately needs the
+                // desktop session: a headed browser. Hand DISPLAY /
+                // WAYLAND_DISPLAY to this preset explicitly instead of
+                // whitelisting them for every third-party child
+                // (issue #274); SSH_AUTH_SOCK stays withheld.
+                for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        command.env(name, value);
                     }
                 }
                 command
@@ -371,6 +416,35 @@ pub fn run_fixture() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_inherited_dir_rejects_relative_and_in_workspace_paths() {
+        // Issue #274: inherited UV_CACHE_DIR / PLAYWRIGHT_BROWSERS_PATH
+        // values are execution surfaces and must not resolve into the
+        // workspace. (Env mutation is process-global; the suite runs
+        // single-threaded per AGENTS.md.)
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside = workspace.path().join("cache");
+        std::fs::create_dir(&inside).unwrap();
+        let name = "VELA_TEST_VALIDATED_DIR_274";
+
+        std::env::set_var(name, "relative/cache");
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, &inside);
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, workspace.path());
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, outside.path().join("missing"));
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, outside.path());
+        assert_eq!(
+            validated_inherited_dir(name, workspace.path()),
+            Some(outside.path().to_path_buf())
+        );
+        std::env::remove_var(name);
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+    }
 
     #[test]
     fn drop_detaches_readers_when_a_descendant_holds_the_pipes() {

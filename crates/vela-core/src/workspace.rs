@@ -914,17 +914,39 @@ pub fn helper() -> Result<PathBuf> {
     bail!("缺少同目录的 vela-native.exe，禁止在没有 Job Object 时运行")
 }
 
-/// Environment variables a child process may inherit from the desktop/core
-/// process. Everything else — API keys, tokens, `GIT_SSH_COMMAND`,
-/// `GIT_CONFIG_*` and other execution-surface variables that happen to sit
-/// in the parent environment — is dropped, so third-party adapters, MCP
-/// servers, verify scripts, git/gh and the terminal shell never receive
-/// desktop credentials by inheritance. Callers still pass the variables a
-/// child legitimately needs explicitly via `.env()`/`.envs()` (task
-/// environment, ACP/MCP profile values, `GIT_*` values Vela sets itself);
-/// those are applied after the clear and keep working. Auth that tools
-/// store on disk (git credential manager, gh/glab config under
-/// HOME/APPDATA) is unaffected; only env-carried tokens stop flowing.
+/// How much of the desktop/core environment a child process may inherit
+/// (issue #274). The whitelist is tiered by child type instead of being
+/// handed to every subprocess alike:
+///
+/// - `Restricted` (default): third-party ACP adapters, MCP servers, the
+///   kernel model command and other untrusted children. No credential or
+///   session handles and no toolchain homes.
+/// - `Build`: user-configured verify/integration scripts, which must find
+///   the same toolchains the user configured but still get no credential
+///   or session handles.
+/// - `Trusted`: Vela's own git/gh/glab invocations and the user's
+///   terminal shell — the only children that legitimately need the
+///   ssh-agent socket, the desktop display and the gh/glab/XDG config
+///   locations.
+///
+/// Everything outside the tier's lists — API keys, tokens,
+/// `GIT_SSH_COMMAND`, `GIT_CONFIG_*` and other execution-surface
+/// variables that happen to sit in the parent environment — is dropped,
+/// so no child receives desktop credentials by inheritance. Callers still
+/// pass the variables a child legitimately needs explicitly via
+/// `.env()`/`.envs()` (task environment, ACP/MCP profile values, `GIT_*`
+/// values Vela sets itself); those are applied after the clear and keep
+/// working. Auth that tools store on disk (git credential manager,
+/// gh/glab config under HOME/APPDATA) is unaffected; only env-carried
+/// tokens stop flowing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ChildEnvTier {
+    Restricted,
+    Build,
+    Trusted,
+}
+
+/// Base variables every child may inherit, whatever its tier.
 const CHILD_ENV_WHITELIST: &[&str] = &[
     // Executable lookup and OS basics.
     "PATH",
@@ -939,12 +961,19 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "PROCESSOR_REVISION",
     "NUMBER_OF_PROCESSORS",
     // Windows shell basics: cmd/PowerShell and .NET tools fail to start
-    // or load modules without these path-like variables.
+    // without these path-like variables. The inherited `PSModulePath`
+    // is deliberately not here (see the trusted list): it is an
+    // execution surface — PowerShell auto-loads modules from it even
+    // under `-NoProfile`. Restricted children instead get a synthesized
+    // system-default value (see `sanitize_child_env_with_tier`),
+    // because Windows PowerShell does not reconstruct one when the
+    // variable is absent and core-module autoload (ConvertTo-Json,
+    // Get-Location, …) then fails; Build/Trusted keep the inherited
+    // value via the build list below.
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
     "DriverData",
-    "PSModulePath",
     // Home/profile locations tools read their own config and stored
     // credentials from.
     "HOME",
@@ -960,11 +989,11 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "CommonProgramFiles",
     "CommonProgramFiles(x86)",
     "CommonProgramW6432",
-    "XDG_CONFIG_HOME",
+    // Cache/data locations only; `XDG_CONFIG_HOME` and the gh/glab
+    // config dirs point at stored credentials and live in the trusted
+    // list below.
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
-    "GH_CONFIG_DIR",
-    "GLAB_CONFIG_DIR",
     // Boolean only: lets the user (and test fixtures) switch off the
     // system gitconfig. Unlike GIT_CONFIG_GLOBAL/SYSTEM it names no file
     // and cannot pick a command, so it is not an execution surface.
@@ -984,10 +1013,6 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "TZ",
     "TERM",
     "SHELL",
-    // Display/session basics for tools that open a browser or agent.
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "SSH_AUTH_SOCK",
     // Network egress configuration. Proxy variables may embed proxy
     // credentials, but they are the configuration subprocesses need to
     // reach the network at all; dropping them would break git/gh/adapter
@@ -999,8 +1024,21 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
-    // Toolchain homes (paths only) so verify/build steps find the same
-    // toolchains the user configured.
+];
+
+/// Toolchain homes for `Build` and `Trusted` children, so verify/build
+/// steps and the terminal find the same toolchains the user configured.
+/// Restricted children do not get them: e.g. `CARGO_HOME` holds registry
+/// credentials and installed binaries, and tools fall back to their
+/// HOME-relative defaults without it. `PSModulePath` is here too:
+/// verify scripts are the user's own configured commands (frozen for
+/// untrusted repositories) and legitimately use the user's PowerShell
+/// modules; changing it also invalidates PowerShell's module-analysis
+/// cache and stalls script startup. Restricted children instead get
+/// the synthesized system-default value (see
+/// `sanitize_child_env_with_tier`).
+const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
+    "PSModulePath",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "JAVA_HOME",
@@ -1008,28 +1046,111 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "GOPATH",
 ];
 
-fn child_env_allowed(name: &str) -> bool {
+/// Credential/session variables for `Trusted` children only (Vela's own
+/// git/gh/glab calls and the user's terminal shell). `SSH_AUTH_SOCK` is
+/// not an ordinary path: whoever holds it can ask ssh-agent to sign as
+/// the user (git push, SSH login). `DISPLAY`/`WAYLAND_DISPLAY` expose
+/// the desktop session (X11 screenshot/key injection); the one
+/// restricted child that needs a display — the Playwright MCP preset —
+/// is handed them explicitly in `mcp.rs`. `XDG_CONFIG_HOME`/
+/// `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR` locate stored gh/glab and other
+/// tool credentials.
+const CHILD_ENV_TRUSTED_WHITELIST: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "SSH_AUTH_SOCK",
+];
+
+fn child_env_allowed(name: &str, tier: ChildEnvTier) -> bool {
     // Windows environment names are case-insensitive, and proxy variables
     // are conventionally lowercase on Unix; compare case-insensitively.
-    name.to_ascii_uppercase().starts_with("LC_")
-        || CHILD_ENV_WHITELIST
-            .iter()
+    let in_list = |list: &[&str]| {
+        list.iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    };
+    name.to_ascii_uppercase().starts_with("LC_")
+        || in_list(CHILD_ENV_WHITELIST)
+        || (tier != ChildEnvTier::Restricted && in_list(CHILD_ENV_BUILD_WHITELIST))
+        || (tier == ChildEnvTier::Trusted && in_list(CHILD_ENV_TRUSTED_WHITELIST))
 }
 
 /// Clear the inherited environment of `command`, keeping only the
-/// whitelist above. Explicit `.env()` values set by the caller before or
-/// after this call are preserved by `Command` semantics only when set
-/// after the clear, so call this first and layer explicit values on top.
+/// `Restricted` whitelist. Explicit `.env()` values set by the caller
+/// before or after this call are preserved by `Command` semantics only
+/// when set after the clear, so call this first and layer explicit
+/// values on top.
 pub(crate) fn sanitize_child_env(command: &mut Command) {
+    sanitize_child_env_with_tier(command, ChildEnvTier::Restricted);
+}
+
+/// [`sanitize_child_env`] with an explicit [`ChildEnvTier`]; only call
+/// sites that run Vela's own git/gh/glab or the user's terminal shell
+/// may pass `Trusted`, and only verify/integration scripts `Build`.
+pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnvTier) {
     let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(child_env_allowed))
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| child_env_allowed(name, tier))
+        })
         .collect();
     command.env_clear();
     command.envs(kept);
+    // Windows PowerShell does not reconstruct PSModulePath when it is
+    // absent, so Restricted children get the synthesized system-default
+    // module paths instead of the inherited value (which may name
+    // user/custom directories — an auto-load execution surface).
+    // Build/Trusted children keep the inherited value above.
+    #[cfg(windows)]
+    if tier == ChildEnvTier::Restricted {
+        if let Some(path) = default_ps_module_path(
+            std::env::var_os("ProgramFiles").as_deref(),
+            std::env::var_os("SystemRoot").as_deref(),
+        ) {
+            command.env("PSModulePath", path);
+        }
+    }
 }
 
+/// The system-default Windows PowerShell module paths, built only from
+/// the OS install locations — never the inherited `PSModulePath` and
+/// never the per-user `Documents\WindowsPowerShell\Modules` directory.
+#[cfg(any(windows, test))]
+fn default_ps_module_path(
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = program_files {
+        parts.push(Path::new(dir).join("WindowsPowerShell").join("Modules"));
+    }
+    if let Some(dir) = system_root {
+        parts.push(
+            Path::new(dir)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("Modules"),
+        );
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(std::env::join_paths(parts).ok()?)
+    }
+}
+
+/// A job child with the default `Restricted` environment tier: safe for
+/// third-party adapters, MCP servers and other untrusted children.
 pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
+    job_with_tier(cwd, mode, ChildEnvTier::Restricted)
+}
+
+/// [`job`] with an explicit [`ChildEnvTier`] (see
+/// [`sanitize_child_env_with_tier`] for who may claim which tier).
+pub(crate) fn job_with_tier(cwd: &Path, mode: &str, tier: ChildEnvTier) -> Result<Command> {
     #[cfg(windows)]
     let mut child = Command::new(helper()?);
     #[cfg(windows)]
@@ -1041,7 +1162,7 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
         command.arg("--job");
         command
     };
-    sanitize_child_env(&mut child);
+    sanitize_child_env_with_tier(&mut child, tier);
     if let Ok(vela_home) = crate::home() {
         child.env("VELA_HOME", vela_home);
     }
@@ -1341,7 +1462,10 @@ fn git_raw_bytes(
     readonly: bool,
     neutralizers: &[String],
 ) -> Result<Vec<u8>> {
-    let mut child = job(path, "run")?;
+    // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
+    // credential helpers find their config; the execution-surface
+    // variables below are still removed explicitly.
+    let mut child = job_with_tier(path, "run", ChildEnvTier::Trusted)?;
     // job() already cleared the inherited environment; remove these again
     // explicitly so the git execution surface stays closed even if the
     // whitelist grows: no inherited GIT_SSH_COMMAND/GIT_ASKPASS/
@@ -4171,9 +4295,11 @@ mod review_diff_tests {
             "LC_ALL",
             "http_proxy",
             "HTTPS_PROXY",
-            "SSH_AUTH_SOCK",
         ] {
-            assert!(child_env_allowed(allowed), "{allowed} should pass");
+            assert!(
+                child_env_allowed(allowed, ChildEnvTier::Restricted),
+                "{allowed} should pass"
+            );
         }
         for dropped in [
             "OPENAI_API_KEY",
@@ -4193,7 +4319,16 @@ mod review_diff_tests {
             "NODE_OPTIONS",
             "LD_PRELOAD",
         ] {
-            assert!(!child_env_allowed(dropped), "{dropped} must be dropped");
+            for tier in [
+                ChildEnvTier::Restricted,
+                ChildEnvTier::Build,
+                ChildEnvTier::Trusted,
+            ] {
+                assert!(
+                    !child_env_allowed(dropped, tier),
+                    "{dropped} must be dropped for {tier:?}"
+                );
+            }
         }
     }
 
@@ -4204,13 +4339,101 @@ mod review_diff_tests {
         for (name, value) in command.get_envs() {
             assert!(value.is_some(), "cleared entries must not linger");
             let name = name.to_str().expect("whitelist names are UTF-8");
-            assert!(child_env_allowed(name), "{name} leaked to child env");
+            // On Windows the synthesized system-default PSModulePath
+            // is set explicitly; it must be exactly that value, never
+            // the inherited one (issue #274).
+            if cfg!(windows) && name.eq_ignore_ascii_case("PSModulePath") {
+                assert_eq!(
+                    value,
+                    default_ps_module_path(
+                        std::env::var_os("ProgramFiles").as_deref(),
+                        std::env::var_os("SystemRoot").as_deref(),
+                    )
+                    .as_deref(),
+                    "PSModulePath must be the synthesized system default"
+                );
+                continue;
+            }
+            assert!(
+                child_env_allowed(name, ChildEnvTier::Restricted),
+                "{name} leaked to child env"
+            );
         }
         // Explicit caller values layered after the clear still apply.
         command.env("VELA_TASK_ID", "task-1");
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "VELA_TASK_ID" && value.is_some()));
+    }
+
+    #[test]
+    fn child_env_tiers_gate_credential_session_and_toolchain_vars() {
+        // Issue #274: credential/session handles reach only Trusted
+        // children (Vela's git/gh/glab, the user's terminal); toolchain
+        // homes reach Build (verify scripts) and Trusted, never the
+        // Restricted third-party children (ACP/MCP/model).
+        for trusted_only in [
+            "SSH_AUTH_SOCK",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_CONFIG_HOME",
+            "GH_CONFIG_DIR",
+            "GLAB_CONFIG_DIR",
+        ] {
+            assert!(
+                !child_env_allowed(trusted_only, ChildEnvTier::Restricted),
+                "{trusted_only} must not reach restricted children"
+            );
+            assert!(
+                !child_env_allowed(trusted_only, ChildEnvTier::Build),
+                "{trusted_only} must not reach build children"
+            );
+            assert!(
+                child_env_allowed(trusted_only, ChildEnvTier::Trusted),
+                "{trusted_only} should reach trusted children"
+            );
+            // Windows env names are case-insensitive; the gate must be too.
+            assert!(
+                !child_env_allowed(&trusted_only.to_ascii_lowercase(), ChildEnvTier::Restricted),
+                "lowercase {trusted_only} must not reach restricted children"
+            );
+        }
+        for build_and_trusted in [
+            "PSModulePath",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "JAVA_HOME",
+            "DOTNET_ROOT",
+            "GOPATH",
+        ] {
+            assert!(
+                !child_env_allowed(build_and_trusted, ChildEnvTier::Restricted),
+                "{build_and_trusted} must not reach restricted children"
+            );
+            assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Build));
+            assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Trusted));
+        }
+    }
+
+    #[test]
+    fn default_ps_module_path_uses_only_system_locations() {
+        // Issue #274: restricted/build children get system-default
+        // module paths, not the inherited (possibly user/custom)
+        // PSModulePath and not the per-user Documents module dir.
+        let path = default_ps_module_path(
+            Some(std::ffi::OsStr::new("ProgramFilesRoot")),
+            Some(std::ffi::OsStr::new("WindowsRoot")),
+        )
+        .expect("both OS locations present");
+        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts[0].ends_with("WindowsPowerShell/Modules")
+                || parts[0].ends_with("WindowsPowerShell\\Modules")
+        );
+        assert!(parts[1].ends_with("v1.0/Modules") || parts[1].ends_with("v1.0\\Modules"));
+        assert!(!path.to_string_lossy().contains("Documents"));
+        assert_eq!(default_ps_module_path(None, None), None);
     }
 
     #[test]

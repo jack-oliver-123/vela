@@ -40,7 +40,9 @@ impl Terminal {
         let mut command = Command::new(workspace::helper()?);
         // The terminal shell must not inherit desktop credentials; only
         // the whitelist plus the explicit task environment below pass.
-        workspace::sanitize_child_env(&mut command);
+        // It is the user's own shell, so it gets the Trusted tier
+        // (ssh-agent, display, PSModulePath, gh/glab config, issue #274).
+        workspace::sanitize_child_env_with_tier(&mut command, workspace::ChildEnvTier::Trusted);
         command
             .args([
                 "terminal",
