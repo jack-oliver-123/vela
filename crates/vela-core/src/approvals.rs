@@ -135,13 +135,19 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
     )?)
 }
 
-/// 策略 pattern 语法（pattern_syntax=1）：`*` 匹配任意长度字符，`?` 匹配单个字符，
-/// `\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）都是字面量，匹配大小写敏感。
-/// 不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与 ASCII 大小写不敏感会让 Allow 被意外放大，
-/// 而界面提示的 `*` 在 LIKE 里只是字面量、Deny 会静默失效（issue #96）。
+/// 策略 pattern 语法（pattern_syntax=3，新建规则）：`*` 匹配任意长度字符，
+/// `?` 匹配单个字符，`\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）
+/// 都是字面量，匹配大小写敏感。不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与
+/// ASCII 大小写不敏感会让 Allow 被意外放大，而界面提示的 `*` 在 LIKE 里
+/// 只是字面量、Deny 会静默失效（issue #96）。
 /// pattern_syntax=2 是从旧版 LIKE 迁移来的规则：语法同上，但字面量保留旧 LIKE 的
 /// ASCII 大小写不敏感（`ascii_case_insensitive`），否则含大写字母的旧 Deny/Ask
-/// 迁移后不再命中小写 target、静默失效（issue #226）。新建规则一律为 1、大小写敏感。
+/// 迁移后不再命中小写 target、静默失效（issue #226）。
+/// pattern_syntax=1 是 #409 修复前的存量规则：已发布的 v0.2.0-beta.1 把旧
+/// LIKE 规则迁移成 1（字面 `*` 被写成通配、大小写不敏感丢失），与当时
+/// 新建的规则不可区分。补救口径见 `migrate_legacy_policy_patterns` 与
+/// `evaluate`：Deny/Ask 升级为 2 恢复不敏感；含未转义 `*` 的 Allow 降级
+/// 为 Ask 待用户复核（删除后重新添加即按 3 生效）。
 pub(crate) fn policy_pattern_matches(
     pattern: &str,
     target: &str,
@@ -226,6 +232,28 @@ fn legacy_policy_pattern(pattern: &str, decision: &str) -> String {
     migrated
 }
 
+/// pattern 是否含未转义的 `*` 通配（`\\*` 是字面量，不算）。
+fn pattern_has_unescaped_star(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => return true,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 存量规则是否需要用户复核：pattern_syntax=1 的 Allow 含未转义 `*` 时，
+/// 该 `*` 可能是 beta.1 迁移把旧字面量放大成的通配（issue #409），
+/// 也可能是用户当时有意写的通配，两者不可区分，只能降级确认。
+fn policy_needs_legacy_review(pattern: &str, decision: &str, pattern_syntax: i64) -> bool {
+    pattern_syntax == 1 && decision == "Allow" && pattern_has_unescaped_star(pattern)
+}
+
 pub(crate) fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
     let legacy = {
         let mut stmt = db.prepare(
@@ -246,6 +274,16 @@ pub(crate) fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
             params![legacy_policy_pattern(&pattern, &decision), id],
         )?;
     }
+    // issue #409 补救：beta.1 已把旧 LIKE 规则迁移为 pattern_syntax=1 并
+    // 丢失大小写不敏感，含大写字母的旧 Deny/Ask 因此静默失效。存量 1 与
+    // 当时新建的规则不可区分，Deny/Ask 一律升级为 2 恢复 ASCII 不敏感：
+    // 这只会让拦截/确认更宽（失败关闭），新建规则改标 3 不受影响。
+    // 含未转义 `*` 的存量 Allow 不在此改写，由 evaluate 降级为 Ask 待复核。
+    db.execute(
+        "UPDATE operator_policies SET pattern_syntax=2
+         WHERE pattern_syntax=1 AND decision IN ('Deny','Ask')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -267,6 +305,18 @@ pub(crate) fn evaluate(db: &Connection, target: &str) -> Result<Option<(String, 
         let (id, pattern, decision, reason, pattern_syntax) = row?;
         // 只有从旧版 LIKE 迁移来的规则（pattern_syntax=2）保留 ASCII 大小写不敏感。
         if policy_pattern_matches(&pattern, target, pattern_syntax == 2) {
+            // issue #409：存量 Allow 的未转义 `*` 可能是 beta.1 迁移放大
+            // 的字面量，不再免审放行，降级为 Ask 并在原因里说明复核方式；
+            // 用户确认通配无误后删除重新添加，新规则标 3 恢复 Allow。
+            if policy_needs_legacy_review(&pattern, &decision, pattern_syntax) {
+                return Ok(Some((
+                    id,
+                    "Ask".into(),
+                    format!(
+                        "{reason}（旧版策略待复核：这条 Allow 的 * 可能来自旧版迁移放大，已暂时改为每次确认；确认无误后在设置中删除并重新添加即可恢复免审。）"
+                    ),
+                )));
+            }
             return Ok(Some((id, decision, reason)));
         }
     }
@@ -358,14 +408,20 @@ impl Core {
 
     pub fn policies(&self) -> Result<Vec<serde_json::Value>> {
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,scope,action_pattern,decision,reason FROM operator_policies ORDER BY created_at DESC")?;
+        let mut stmt = db.prepare("SELECT id,scope,action_pattern,decision,reason,pattern_syntax FROM operator_policies ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
+            let pattern = row.get::<_, String>(2)?;
+            let decision = row.get::<_, String>(3)?;
+            let pattern_syntax = row.get::<_, i64>(5)?;
             Ok(json!({
                 "id":row.get::<_,String>(0)?,
                 "scope":row.get::<_,String>(1)?,
-                "pattern":row.get::<_,String>(2)?,
-                "decision":row.get::<_,String>(3)?,
-                "reason":row.get::<_,String>(4)?
+                "pattern":pattern,
+                "decision":decision,
+                "reason":row.get::<_,String>(4)?,
+                // issue #409：存量 Allow 待复核标记，界面据此提示用户
+                // 删除重新添加以确认通配（evaluate 已降级为 Ask）。
+                "legacyReview":policy_needs_legacy_review(&pattern,&decision,pattern_syntax)
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -376,8 +432,10 @@ impl Core {
         ensure!(!pattern.trim().is_empty(), "策略目标不能为空");
         ensure!(!reason.trim().is_empty(), "策略原因不能为空");
         let id = id();
+        // 新建规则标 pattern_syntax=3，与 #409 修复前的存量 1 区分，
+        // 否则新写的 Allow 通配会被误判为待复核、Deny 会被改成不敏感。
         self.db()?.execute(
-            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,1)",
+            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,3)",
             params![id, pattern.trim(), decision, reason.trim(), now()],
         )?;
         self.changed();
