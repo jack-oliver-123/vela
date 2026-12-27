@@ -2655,11 +2655,13 @@ fn checkpoint_inner(
     let real_objects = Path::new(&common).join("objects");
     fs::write(
         temp_objects.join("info").join("alternates"),
-        format!("{}\n", real_objects.display().to_string().replace('\\', "/")),
+        format!(
+            "{}\n",
+            real_objects.display().to_string().replace('\\', "/")
+        ),
     )?;
-    let run = |args: &[&str]| {
-        git_env_objects(path, args, Some(&temp), Some(temp_objects.as_path()))
-    };
+    let run =
+        |args: &[&str]| git_env_objects(path, args, Some(&temp), Some(temp_objects.as_path()));
     let run_real = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
@@ -4439,7 +4441,12 @@ mod review_diff_tests {
         // hashed secret) is gone, not silently left under .git.
         let leftovers: Vec<_> = fs::read_dir(dir.path().join(".git"))?
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("vela-index-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("vela-index-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "vela-index-* residue left behind");
         Ok(())
