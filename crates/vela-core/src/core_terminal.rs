@@ -184,5 +184,4 @@ impl Core {
         let generation = self.terminal_generation(key)?;
         self.terminal_close_generation(key, generation.as_deref(), reason)
     }
-
 }

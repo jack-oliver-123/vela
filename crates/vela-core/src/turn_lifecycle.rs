@@ -278,14 +278,11 @@ impl Core {
         request: &str,
     ) -> Result<Option<String>> {
         let mut active = self.active()?;
-        let Some(entry) = active
-            .get(task)
-            .filter(|entry| {
-                entry.turn == request
-                    && !entry.cancelled
-                    && entry.phase() == TurnPhase::AwaitingDispatch
-            })
-        else {
+        let Some(entry) = active.get(task).filter(|entry| {
+            entry.turn == request
+                && !entry.cancelled
+                && entry.phase() == TurnPhase::AwaitingDispatch
+        }) else {
             return Ok(None);
         };
         let previous = entry.idle_state.clone().context("缺少审批前状态")?;
@@ -495,8 +492,7 @@ impl Core {
                 workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
             }
         }
-        let closed =
-            self.terminal_close_generation(task, terminal_generation.as_deref(), reason);
+        let closed = self.terminal_close_generation(task, terminal_generation.as_deref(), reason);
         // 无论关终端成败都移除占位，否则任务被永久挡住。
         {
             let mut active = self.active()?;

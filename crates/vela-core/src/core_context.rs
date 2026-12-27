@@ -310,7 +310,9 @@ impl Core {
             let snapshot = core.active().ok().and_then(|active| {
                 active
                     .get(&task)
-                    .filter(|entry| entry.turn == turn && !entry.cancelled && !entry.skills.is_empty())
+                    .filter(|entry| {
+                        entry.turn == turn && !entry.cancelled && !entry.skills.is_empty()
+                    })
                     .map(|entry| entry.skills.clone())
             });
             let Some(snapshot) = snapshot else { break };
