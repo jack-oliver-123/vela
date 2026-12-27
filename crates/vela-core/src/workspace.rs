@@ -2684,20 +2684,27 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // harmless name is excluded the same way (issue #270), so
         // its blob is never written into the checkpoint object store.
         let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
-        let specs: Vec<String> = candidate_paths
-            .iter()
-            .filter(|path| protected_path(path) || copies.contains(*path))
-            .map(|path| format!(":(exclude,literal){path}"))
-            .collect();
-        ensure!(
-            specs.iter().map(String::len).sum::<usize>() <= 12000,
-            "受保护文件过多，拒绝创建 Checkpoint，请先减少受保护文件数量"
-        );
         // Enumeration above ran against the temporary object
         // directory; from here the snapshot objects must persist.
-        let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
-        args.extend(specs.iter().map(String::as_str));
-        run_real(&args)?;
+        // Add only the non-protected candidates by explicit literal
+        // path: `add -A -- .` with exclude specs still refreshes
+        // the stat-less temp index, and on Windows that content
+        // check hashes a modified tracked protected file into the
+        // real object store despite the exclusion (issue #272).
+        // The candidate list is exactly what add -A would stage
+        // relative to HEAD (modified tracked + untracked
+        // non-ignored), including deletions.
+        let add_paths: Vec<String> = candidate_paths
+            .into_iter()
+            .filter(|path| {
+                !protected_path(path)
+                    && !copies.contains(path)
+                    && !copies
+                        .iter()
+                        .any(|copy| path.starts_with(&format!("{copy}/")))
+            })
+            .collect();
+        run_literal_paths(&run_real, &["add", "-A"], &add_paths)?;
         let head_protected: Vec<_> = tree_entries(&run_real, "HEAD")?
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
