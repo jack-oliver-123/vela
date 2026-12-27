@@ -391,12 +391,15 @@ fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::F
 }
 
 /// 其他平台（非 Linux/Windows 的受支持面之外）：逐级查
-/// `symlink_metadata` 拒绝链接后打开最终文件。仍有检查与打开
-/// 之间的竞态窗口，仅作兜底，不作为安全边界宣传。
+/// `symlink_metadata` 拒绝链接，最终级打开前先确认是普通文件，
+/// Unix 上再以 `O_NONBLOCK | O_NOFOLLOW` 打开——最终级被换成
+/// FIFO 时打开不阻塞、换成链接时当场失败，打开后仍由调用方
+/// 按句柄类型复核。父目录仍有检查与打开之间的竞态窗口，仅作
+/// 兜底，不作为安全边界宣传。
 #[cfg(not(any(target_os = "linux", windows)))]
 fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::File> {
     let mut current = root.to_path_buf();
-    for component in components {
+    for (index, component) in components.iter().enumerate() {
         current.push(component);
         let metadata = current.symlink_metadata()?;
         ensure!(
@@ -404,8 +407,25 @@ fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::F
             "拒绝链接路径：{}",
             component.to_string_lossy()
         );
+        if index + 1 == components.len() {
+            ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
+        } else {
+            ensure!(metadata.is_dir(), "不是目录，拒绝读取");
+        }
     }
-    Ok(fs::File::open(current)?)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        Ok(options.open(current)?)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::File::open(current)?)
+    }
 }
 
 #[cfg(all(test, unix))]
