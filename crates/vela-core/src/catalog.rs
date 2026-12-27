@@ -617,10 +617,10 @@ impl Core {
         );
         let answer = self.request_approval(task, Some(&turn), &request, &target)?;
         let decision = answer.blocking_recv().unwrap_or_else(|_| "deny".into());
-        ensure!(
-            matches!(decision.as_str(), "allow_once" | "allow_session"),
-            "MCP 工具调用被拒绝"
-        );
+        if !matches!(decision.as_str(), "allow_once" | "allow_session") {
+            let denied = crate::approvals::denied(self, task, &request)?;
+            return Err(anyhow::anyhow!(denied).context("MCP 工具调用被拒绝"));
+        }
         let (process, protocol) = {
             let _guard = self.workspace_lock()?;
             self.check_turn_skills(task, &turn, true)?;

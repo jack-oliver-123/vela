@@ -18,6 +18,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RuntimeState {
     pub accepting_prompts: Option<bool>,
+    pub accepting_steers: Option<bool>,
     pub terminal_open: Option<bool>,
 }
 
@@ -25,6 +26,7 @@ impl RuntimeState {
     pub(crate) fn live(accepting_prompts: bool, terminal_open: bool) -> Self {
         Self {
             accepting_prompts: Some(accepting_prompts),
+            accepting_steers: Some(false),
             terminal_open: Some(terminal_open),
         }
     }
@@ -102,6 +104,7 @@ impl TaskRow {
             "engine": self.engine,
             "updated": self.updated,
             "accepting_prompts": runtime.accepting_prompts,
+            "accepting_steers": runtime.accepting_steers,
             "terminal_open": runtime.terminal_open,
         });
         if include_paths {
@@ -126,6 +129,7 @@ impl TaskRow {
             engine: self.engine,
             updated: self.updated,
             accepting_prompts: runtime.accepting_prompts.unwrap_or(false),
+            accepting_steers: runtime.accepting_steers.unwrap_or(false),
             terminal_open: runtime.terminal_open.unwrap_or(false),
         })
     }

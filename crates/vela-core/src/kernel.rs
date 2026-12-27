@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod agent_loop;
 pub mod commands;
 mod model;
 mod observability;
@@ -546,6 +547,36 @@ pub fn run_model_fixture() -> Result<()> {
             .all(|message| !message.content.contains("[动态上下文]")),
         "动态上下文污染稳定前缀"
     );
+    let feedback: Value = if last.role == "tool" {
+        serde_json::from_str(&last.content)?
+    } else {
+        Value::Null
+    };
+    if let Some(error) = feedback.get("error") {
+        if current_prompt == "重复被拒写入"
+            && messages.iter().filter(|item| item.role == "tool").count() == 1
+        {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval-denied.txt","content":"不应写入"}})
+            );
+            println!(
+                "{}",
+                json!({"type":"done","usage":{"input_tokens":12,"output_tokens":2}})
+            );
+            return Ok(());
+        }
+        let reason = error["reason"].as_str().context("工具错误缺少原因")?;
+        println!(
+            "{}",
+            json!({"type":"chunk","text":format!("改用其他方式：{reason}")})
+        );
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"output_tokens":2}})
+        );
+        return Ok(());
+    }
     // One turn, ten vela_create calls: proves the per-turn bounded-call
     // limit (8) does not cap task creation. The count is derived from
     // the assistant tool calls already in the request, so each model
@@ -643,12 +674,18 @@ pub fn run_model_fixture() -> Result<()> {
         );
         return Ok(());
     }
-    if current_prompt.contains("v1011_八次技能") {
-        // The kernel's bounded-call limit is the subject under test: keep
-        // requesting the same tool until the ninth call is rejected.
+    if current_prompt.contains("v1011_八次技能") || current_prompt == "重复读技能" {
+        let mut args = json!({"name":"review"});
+        if current_prompt != "重复读技能"
+            && feedback["text"]
+                .as_str()
+                .is_some_and(|body| body.contains("BODY_ONLY"))
+        {
+            args["path"] = json!("references/check.md");
+        }
         println!(
             "{}",
-            json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
+            json!({"type":"tool_call","name":"skill_read","arguments":args})
         );
         println!(
             "{}",
@@ -657,6 +694,27 @@ pub fn run_model_fixture() -> Result<()> {
         return Ok(());
     }
     match base {
+        "流中插话" => {
+            println!("{}", json!({"type":"chunk","text":"第一段"}));
+            std::io::stdout().flush()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !Path::new("continue.fixture").exists() {
+                ensure!(Instant::now() < deadline, "等待插话超时");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        "读错文件" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"read_file","arguments":{"path":"not-here.txt"}})
+        ),
+        "未知工具" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"not_enabled","arguments":{}})
+        ),
+        "无效工具参数" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"write_file","arguments":"invalid"})
+        ),
         "异常" => {
             println!("invalid-json");
             return Ok(());
@@ -682,7 +740,7 @@ pub fn run_model_fixture() -> Result<()> {
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval.txt","content":"已批准"}})
         ),
-        "审批写入拒绝" => println!(
+        "审批写入拒绝" | "重复被拒写入" => println!(
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval-denied.txt","content":"不应写入"}})
         ),
@@ -845,12 +903,14 @@ impl crate::Work for KernelWork {
                 },
                 Ok(None) => break,
                 Err(error) => {
-                    let kind = if error.downcast_ref::<crate::SkillInvalidated>().is_some() {
+                    let kind = if let Some(stop) = error.downcast_ref::<agent_loop::Stop>() {
+                        stop.kind
+                    } else if error.downcast_ref::<crate::SkillInvalidated>().is_some() {
                         "skill_invalidated"
                     } else {
                         "model_error"
                     };
-                    let reason = if kind == "skill_invalidated" {
+                    let reason = if kind != "model_error" {
                         error.to_string()
                     } else {
                         format!("自研内核中断：{error}")
@@ -1138,17 +1198,21 @@ impl Turn<'_> {
         } else if let Some(model) = model {
             let limits = budget_config()?;
             let mut auto_compacted = false;
-            let mut bounded_calls = 0;
+            let mut guard = agent_loop::Guard::default();
             let mut memory_on = core.memory_enabled(task)?;
-            let mut current_pairs: Vec<Message> = Vec::new();
+            let mut tail_start = messages.len();
+            let mut steers = core.model_steers(task, turn, false)?;
             loop {
                 core.check_turn_skills(task, turn, true)?;
-                if core.memory_enabled(task)? != memory_on {
-                    memory_on = core.memory_enabled(task)?;
+                let enabled = core.memory_enabled(task)?;
+                if enabled != memory_on {
+                    memory_on = enabled;
                     dynamic = model_dynamic(core, task, turn, query, explicit_body.as_deref())?;
                     let (mut rebuilt, _, _) =
                         self.request_messages(&tools, text, Some(&dynamic))?;
-                    rebuilt.extend(current_pairs.clone());
+                    let tail = messages.drain(tail_start..);
+                    tail_start = rebuilt.len();
+                    rebuilt.extend(tail);
                     messages = rebuilt;
                 }
                 let request_bytes = serde_json::to_vec(&messages)?.len();
@@ -1164,16 +1228,32 @@ impl Turn<'_> {
                     self.auto_compact(base, text, model, control, &limits)?;
                     let (mut rebuilt, _, _) =
                         self.request_messages(&tools, text, Some(&dynamic))?;
-                    rebuilt.extend(current_pairs.clone());
+                    let tail = messages.drain(tail_start..);
+                    tail_start = rebuilt.len();
+                    rebuilt.extend(tail);
                     messages = rebuilt;
                     auto_compacted = true;
                     continue;
                 }
+                guard.begin_step()?;
+                let mut acknowledge = || -> Result<()> {
+                    for (request, _) in steers.drain(..) {
+                        core.agent_update(
+                            task,
+                            turn,
+                            &json!({"type":"steered","steerId":request}),
+                        )?;
+                    }
+                    Ok(())
+                };
                 let generated = control.generate_with_timeout(
                     model,
                     self.cwd,
                     &messages,
-                    |chunk| self.chunk(chunk),
+                    |chunk| {
+                        acknowledge()?;
+                        self.chunk(chunk)
+                    },
                     || core.flush_agent_chunks(task, turn),
                     Duration::from_secs(120),
                 );
@@ -1183,31 +1263,35 @@ impl Turn<'_> {
                     (Ok(_), Err(error)) => return Err(error),
                     (Ok(reply), Ok(())) => reply,
                 };
+                acknowledge()?;
                 core.record_usage(task, turn, &reply.usage)?;
-                let Some((name, args)) = reply.tool else {
-                    return Ok(());
-                };
-                // Exemption is registry metadata (`vela_create`: creation is
-                // governed by the user's request and available worktree slots).
-                if registry::counts_toward_call_limit(&name) {
-                    ensure!(bounded_calls < 8, "达到单轮工具调用上限");
-                    bounded_calls += 1;
+                let finishing = reply.tool.is_none();
+                if let Some((name, args)) = reply.tool {
+                    let result = guard.observe(self, &tools, &name, &args)?;
+                    messages.push(Message {
+                        role: "assistant".into(),
+                        content: json!({"text":reply.text,"name":name,"arguments":args})
+                            .to_string(),
+                    });
+                    messages.push(Message {
+                        role: "tool".into(),
+                        content: result.to_string(),
+                    });
                 }
-                ensure!(
-                    tools.iter().any(|tool| tool.name == name),
-                    "未知或未启用的内置工具：{name}"
-                );
-                let result = self.tool(&name, &args)?;
-                let assistant = Message {
-                    role: "assistant".into(),
-                    content: json!({"text":reply.text,"name":name,"arguments":args}).to_string(),
-                };
-                let tool = Message {
-                    role: "tool".into(),
-                    content: result.to_string(),
-                };
-                current_pairs.extend([assistant.clone(), tool.clone()]);
-                messages.extend([assistant, tool]);
+                steers = core.model_steers(task, turn, finishing)?;
+                if finishing {
+                    if steers.is_empty() {
+                        return Ok(());
+                    }
+                    messages.push(Message {
+                        role: "assistant".into(),
+                        content: reply.text,
+                    });
+                }
+                messages.extend(steers.iter().map(|(_, text)| Message {
+                    role: "user".into(),
+                    content: text.clone(),
+                }));
             }
         } else if let Some((name, args)) = plan_tool(self.cwd, text)? {
             let result = self.tool(&name, &args)?;
@@ -1279,6 +1363,10 @@ impl Turn<'_> {
     }
 
     fn tool_with_timeout(&self, name: &str, args: &Value, timeout: Duration) -> Result<Value> {
+        self.settled_tool(name, args, timeout)?
+    }
+
+    fn settled_tool(&self, name: &str, args: &Value, timeout: Duration) -> Result<Result<Value>> {
         let call = crate::id();
         let started = std::time::Instant::now();
         let core = self.core;
@@ -1368,7 +1456,7 @@ impl Turn<'_> {
             .get_mut(self.task)
             .filter(|entry| entry.turn == self.turn && entry.idle_state.is_none())
         else {
-            return result;
+            return result.map(Ok);
         };
         if entry
             .pending
@@ -1377,9 +1465,22 @@ impl Turn<'_> {
             == Some(call.as_str())
             || entry.kernel_tool.as_ref().is_none_or(|(id, _)| id != &call)
         {
-            return result;
+            return result.map(Ok);
         }
-        match core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated})) {
+        let mut event = json!({
+            "turnId":self.turn,"callId":call,
+            "status":if result.is_ok() {"completed"} else {"failed"},
+            "durationMs":started.elapsed().as_millis() as u64,
+            "outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated
+        });
+        if let Some(denied) = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<crate::approvals::Denied>())
+        {
+            event["denial"] = json!({"rule":denied.rule, "reason":denied.reason});
+        }
+        match core.event(self.task, "tool.result", event) {
             Ok(()) => entry.kernel_tool = None,
             Err(error) => {
                 return Err(match &result {
@@ -1392,7 +1493,7 @@ impl Turn<'_> {
                 });
             }
         }
-        result
+        Ok(result)
     }
 
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
@@ -1442,13 +1543,7 @@ impl Turn<'_> {
             }
         };
         if !matches!(decision.as_str(), "allow_once" | "allow_session") {
-            let (rule, reason) = crate::approvals::latest_decision_rule_reason(
-                &*self.core.db()?,
-                self.task,
-                &request,
-            )?
-            .context("审批裁决记录缺失")?;
-            bail!("审批拒绝：{rule} · {reason}");
+            bail!(crate::approvals::denied(self.core, self.task, &request)?);
         }
         ensure!(
             self.core.active_turn(self.task).as_deref() == Some(self.turn),

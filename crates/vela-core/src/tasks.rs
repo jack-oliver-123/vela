@@ -26,16 +26,20 @@ impl Core {
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
         let mut states: HashMap<String, projection::RuntimeState> = HashMap::new();
         for (key, entry) in active.iter() {
-            states.insert(
-                key.clone(),
-                projection::RuntimeState::live(
-                    entry
-                        .work
-                        .as_ref()
-                        .is_some_and(|work| work.accepts_follow_up()),
-                    terminals.contains_key(key),
-                ),
+            let mut state = projection::RuntimeState::live(
+                entry
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| work.accepts_follow_up()),
+                terminals.contains_key(key),
             );
+            state.accepting_steers = Some(
+                entry
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| entry.step_steering || work.accepts_steer()),
+            );
+            states.insert(key.clone(), state);
         }
         for key in terminals.keys() {
             states
