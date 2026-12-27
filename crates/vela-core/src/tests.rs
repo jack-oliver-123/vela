@@ -2893,10 +2893,7 @@ fn beta1_migrated_policies_are_remediated_on_open() {
     // 策略列表只给待复核的存量 Allow 打标记
     let policies = core.policies().unwrap();
     let review = |id: &str| {
-        policies
-            .iter()
-            .find(|policy| policy["id"] == id)
-            .unwrap()["legacyReview"]
+        policies.iter().find(|policy| policy["id"] == id).unwrap()["legacyReview"]
             .as_bool()
             .unwrap()
     };
