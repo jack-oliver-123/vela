@@ -615,11 +615,14 @@ fn strip_date_suffix(name: &str) -> Option<&str> {
 /// 绕过（PR #432 审核）；普通文件名剥完仍不命中名单，不受影响
 /// （`copy of notes.md`、`#notes.md#`）。
 ///
-/// 展开顺序按子集步数优先（PR #432 审核第四轮）：一次剥完的
-/// 变换（备份后缀链、组合前缀、嵌套 Emacs、全部前导点、空格
-/// 副本一次剥完、日期链）不增加子集步数；剥一层/逐个剥一个
-/// 标记的候选子集步数加一。候选按子集步数升序展开，同级深度
-/// 优先（每步变换都使名字变短，沿一次剥完的候选走下去几步就
+/// 展开顺序按子集步数优先（PR #432 审核第四、五轮）：一次剥
+/// 完的变换（备份后缀链、空格副本一次剥完）与线性剥离链
+/// （副本前缀、嵌套 Emacs、前导点、日期链）的每个中间候选都
+/// 不增加子集步数——一次剥完对以点开头的受保护名过剥时
+/// （`......npmrc` → `npmrc`），逐层剥到 `.npmrc` 的正确路
+/// 径全程零步，不会被空格副本子集组合的低步数死节点饿死；
+/// 只有逐个剥空格副本标记的子集候选子集步数加一。候选按子
+/// 集步数升序展开，同级深度优先（每步变换都使名字变短，沿一次剥完的候选走下去几步就
 /// 到原名）。这样一次剥完的候选永远排在子集子树之前展开，
 /// 子集组合再多也饿不死它：`..npmrc (1) … (8)` 前导点一次
 /// 剥完过剥成 `npmrc (1) … (8)` 的死分支，其空格副本子集
@@ -668,50 +671,63 @@ fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
             }};
         }
         consider!(strip_backup_suffixes(&current), 0);
-        // 副本前缀：连续组合标记一次剥完，剥一层为子集步
-        // （`.#copy of .#auth.json`、多层 `copy of`）。
-        if let Some(rest) = strip_copy_prefix(&current) {
-            let mut stripped = rest;
-            while let Some(next) = strip_copy_prefix(stripped) {
-                stripped = next;
-            }
-            consider!(stripped, 0);
-            consider!(rest, 1);
-        }
-        // Emacs 自动保存 `#auth.json#`：剥完嵌套 `##...##`，
-        // 剥一层为子集步（`#auth.json.bak#` 剥一层后靠备份
-        // 后缀判定）。
-        if current.len() > 2 && current.starts_with('#') && current.ends_with('#') {
+        // 线性剥离链（副本前缀、Emacs、前导点、日期后缀）的
+        // 每个中间候选都按零子集步登记（PR #432 审核第五轮）：
+        // 一次剥完可能过剥（`......npmrc` → `npmrc`），正确
+        // 路径要逐层剥到 `.npmrc`，若逐层候选每层加一子集步，
+        // 空格副本子集组合生成的低步数死节点会先耗完展开上限
+        // 把它饿死。中间候选数与层数成正比（每链至多登记 64
+        // 个，超长段靠链式展开继续剥），不会像空格副本子集那
+        // 样组合爆炸。
+        // 副本前缀：`.#copy of .#auth.json`、多层 `copy of`。
+        {
             let mut stripped = current.as_str();
-            while stripped.len() > 2 && stripped.starts_with('#') && stripped.ends_with('#') {
-                stripped = &stripped[1..stripped.len() - 1];
+            for _ in 0..64 {
+                let Some(rest) = strip_copy_prefix(stripped) else {
+                    break;
+                };
+                stripped = rest;
+                consider!(stripped, 0);
             }
-            consider!(stripped, 0);
-            consider!(&current[1..current.len() - 1], 1);
         }
-        // Vim swap 的前导点：一次剥完多层（`...auth.json` →
-        // `auth.json`），剥一层（`..npmrc` → `.npmrc`）为子集
-        // 步。一次剥完对以点开头的受保护名过剥（`..npmrc` →
-        // `npmrc`）时，剥一层候选子集步数为一，不会被过剥
-        // 死分支的空格副本子集饿死（见函数注释）。
-        if let Some(rest) = current.strip_prefix('.') {
-            consider!(current.trim_start_matches('.'), 0);
-            consider!(rest, 1);
+        // Emacs 自动保存 `#auth.json#`：嵌套 `##...##` 逐层剥
+        // （`#auth.json.bak#` 剥一层后靠备份后缀判定）。
+        {
+            let mut stripped = current.as_str();
+            for _ in 0..64 {
+                if stripped.len() <= 2 || !stripped.starts_with('#') || !stripped.ends_with('#') {
+                    break;
+                }
+                stripped = &stripped[1..stripped.len() - 1];
+                consider!(stripped, 0);
+            }
+        }
+        // Vim swap 的前导点：逐个点数登记（`...auth.json` →
+        // `..auth.json` → `.auth.json` → `auth.json`），以点
+        // 开头的受保护名在中间点数命中，不被过剥死分支的空
+        // 格副本子集饿死（见函数注释）。
+        {
+            let dots = current.bytes().take_while(|byte| *byte == b'.').count();
+            for stripped_dots in 1..=dots.min(64) {
+                consider!(&current[stripped_dots..], 0);
+            }
         }
         // 空格副本：`without_space_copy` 第一个结果是一次剥完
         // 全部标记，其余是逐个剥一个标记的子集候选。
         for (index, candidate) in without_space_copy(&current).iter().enumerate() {
             consider!(candidate, u32::from(index > 0));
         }
-        // 日期/编号与备份词后缀：一次剥完连字符日期链
-        // （`auth.json-2024-01-01`），剥一层为子集步。
-        if let Some(stem) = strip_date_suffix(&current) {
-            let mut stripped = stem;
-            while let Some(next) = strip_date_suffix(stripped) {
-                stripped = next;
+        // 日期/编号与备份词后缀：连字符日期链逐层剥
+        // （`auth.json-2024-01-01`），中间候选同为零子集步。
+        {
+            let mut stripped = current.as_str();
+            for _ in 0..64 {
+                let Some(stem) = strip_date_suffix(stripped) else {
+                    break;
+                };
+                stripped = stem;
+                consider!(stripped, 0);
             }
-            consider!(stripped, 0);
-            consider!(stem, 1);
         }
         for (candidate_steps, candidate) in generated {
             if seen

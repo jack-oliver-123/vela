@@ -651,6 +651,10 @@ mod tests {
             // kernel 与 Serena 同步命中
             "..npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
             "..vela.yaml (1) (2) (3) (4) (5) (6) (7) (8)",
+            // PR #432 审核第五轮：多前导点 + 空格副本洪泛，
+            // kernel 与 Serena 同步命中
+            "......npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
+            "copy of ....npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
             "copy of auth (1) copy.json",
             ".auth (1) copy.json",
             "auth (1) copy (2).json",

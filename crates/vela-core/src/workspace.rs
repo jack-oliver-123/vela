@@ -1834,6 +1834,20 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/*.keystore-*",
     ":(glob,icase)**/*.keystore_*",
     ":(glob,icase)**/*.keystore *",
+    // Any number of leading dots (PR #432 review, fifth round):
+    // the exact predicate strips them unconditionally, so
+    // `...npmrc`/`...ssh/config` must enumerate; `..*` covers
+    // every count >= 2 in one pattern instead of enumerating dot
+    // counts, and a single dot before a copy prefix
+    // (`.copy of auth.json`) needs its own forms. The exact
+    // predicate re-checks every hit, so this only costs
+    // enumeration of dot-prefixed names.
+    ":(glob,icase)**/..*",
+    ":(glob,icase)**/..*/**",
+    ":(glob,icase)**/.copy of *",
+    ":(glob,icase)**/.copy of */**",
+    ":(glob,icase)**/.copy (*) of *",
+    ":(glob,icase)**/.copy (*) of */**",
 ];
 
 /// Bounds for copy detection (issue #270): at most this many secret
@@ -4072,6 +4086,16 @@ mod review_diff_tests {
             "Copy (2) of auth.json",
             "#auth.json.bak#",
             "#.env.local#",
+            // PR #432 review, fifth round: >= 3 leading dots and
+            // dot + copy prefix must enumerate too.
+            "...npmrc",
+            "...auth.json",
+            "...id_rsa",
+            "...vela.yaml",
+            "...ssh/config",
+            ".copy of auth.json",
+            "..copy of auth.json",
+            ".copy (2) of auth.json",
         ];
         #[cfg(not(windows))]
         samples.push("foo.key:stream");

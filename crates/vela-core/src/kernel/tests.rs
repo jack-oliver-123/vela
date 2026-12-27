@@ -2337,6 +2337,16 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(hidden_from_model(&format!("..vela.yaml{}", brackets(8))));
     assert!(protected(&format!("copy of ..npmrc{}", brackets(20))));
     assert!(protected(&format!("#..npmrc{}#", brackets(20))));
+    // PR #432 审核第五轮：前导点子集步数 >= 3 时，逐层剥的正
+    // 确路径全程零子集步（线性链中间候选零步登记），空格副本
+    // 子集组合的低步数死节点不再饿死它；Emacs/副本前缀/日期
+    // 链的中间候选同理。
+    assert!(protected(&format!("......npmrc{}", brackets(8))));
+    assert!(protected(&format!(".....npmrc{}", brackets(11))));
+    assert!(protected(&format!("....npmrc{}", brackets(21))));
+    assert!(hidden_from_model(&format!("......vela.yaml{}", brackets(8))));
+    assert!(protected(&format!("copy of ....npmrc{}", brackets(20))));
+    assert!(protected(&format!("#....npmrc{}#", brackets(20))));
     // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
     // （Serena 样本见 mcp.rs）。
     for name in [
