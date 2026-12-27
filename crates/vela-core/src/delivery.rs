@@ -339,7 +339,13 @@ impl Core {
                     Some(cwd) => workspace::safe_path(&path, cwd)?,
                 };
                 let logs = tempfile::tempdir()?;
-                let mut command = workspace::job(&cwd, "shell")?;
+                // Verify/integration script: Build tier (toolchain
+                // homes, no credential/session handles, issue #274).
+                let mut command = workspace::job_with_tier(
+                    &cwd,
+                    "shell",
+                    workspace::ChildEnvTier::Build,
+                )?;
                 command.envs(config.environment(task)).arg(&step.run);
                 let (status, tail, code) = jobs::run(
                     &mut command,
@@ -459,7 +465,10 @@ fn find_existing_reference(
     base: &str,
     reference: &str,
 ) -> Result<Option<String>> {
-    let mut command = workspace::job(&task.path, "run")?;
+    // Vela's own gh/glab: Trusted so it finds the user's stored
+    // gh/glab config (issue #274).
+    let mut command =
+        workspace::job_with_tier(&task.path, "run", workspace::ChildEnvTier::Trusted)?;
     if host == "github.com" {
         command
             .args([
@@ -533,7 +542,10 @@ fn create_draft(
     base: &str,
     reference: &str,
 ) -> Result<String> {
-    let mut command = workspace::job(&task.path, "run")?;
+    // Vela's own gh/glab: Trusted so it finds the user's stored
+    // gh/glab config (issue #274).
+    let mut command =
+        workspace::job_with_tier(&task.path, "run", workspace::ChildEnvTier::Trusted)?;
     if host == "github.com" {
         command
             .args([
