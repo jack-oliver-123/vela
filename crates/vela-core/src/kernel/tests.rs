@@ -2324,7 +2324,10 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
             .map(|index| format!(" ({index})"))
             .collect::<String>()
     };
-    assert!(protected(&format!("copy of {}auth (99).json-2024", brackets(19))));
+    assert!(protected(&format!(
+        "copy of {}auth (99).json-2024",
+        brackets(19)
+    )));
     assert!(protected(&format!("#{}auth (99).json-2024#", brackets(20))));
     assert!(protected(&format!(".{}auth (99).json-2024", brackets(19))));
     // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中

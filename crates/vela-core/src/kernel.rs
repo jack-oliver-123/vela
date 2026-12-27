@@ -851,8 +851,8 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
             push(format!("{PREFIX}{base}"));
             push(format!("{PREFIX}{base}{BOUNDARY}*"));
             if digit_suffix {
-                push(format!("{base}[0-9]*"));
-                push(format!("{PREFIX}{base}[0-9]*"));
+                push(format!("{base}[0123456789]*"));
+                push(format!("{PREFIX}{base}[0123456789]*"));
             }
         }
     }
