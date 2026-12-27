@@ -615,91 +615,124 @@ fn strip_date_suffix(name: &str) -> Option<&str> {
 /// 绕过（PR #432 审核）；普通文件名剥完仍不命中名单，不受影响
 /// （`copy of notes.md`、`#notes.md#`）。
 ///
-/// 展开顺序是深度优先且一次剥完的候选优先（PR #432 审核第三轮）：
-/// 每步变换都使名字变短，沿一次剥完的候选走下去几步就到原名；
-/// 若按广度展开，交替标记洪泛（`copy of  (1) (2) … (19)auth
-/// (99).json-2024`）逐个剥的子集组合会先把候选队列填满，使还差
-/// 一层其他标记的一次剥完候选（`copy of auth.json-2024`）永远
-/// 排不到展开。上限按已展开节点数计而非队列长度，队列只截断
-/// 低优先级的队尾子集候选，不截断队首的一次剥完候选。
+/// 展开顺序按子集步数优先（PR #432 审核第四轮）：一次剥完的
+/// 变换（备份后缀链、组合前缀、嵌套 Emacs、全部前导点、空格
+/// 副本一次剥完、日期链）不增加子集步数；剥一层/逐个剥一个
+/// 标记的候选子集步数加一。候选按子集步数升序展开，同级深度
+/// 优先（每步变换都使名字变短，沿一次剥完的候选走下去几步就
+/// 到原名）。这样一次剥完的候选永远排在子集子树之前展开，
+/// 子集组合再多也饿不死它：`..npmrc (1) … (8)` 前导点一次
+/// 剥完过剥成 `npmrc (1) … (8)` 的死分支，其空格副本子集
+/// 步数均为一，而根节点空格副本一次剥完的 `..npmrc` 步数
+/// 为零，先展开并生成剥一层的 `.npmrc` 命中；`copy of
+/// ..npmrc (1) … (20)`、`#..npmrc (1) … (20)#` 同理经步数
+/// 为零的空格副本一次剥完候选到达。交替标记洪泛（`copy of
+/// (1) (2) … (19)auth (99).json-2024`）的正确路径步数同样
+/// 为零，不会被逐个剥的子集组合填满上限。上限按已展开节点
+/// 数计，队列超长时只丢弃子集步数最高、深度最浅的候选。
 fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
     if matches(name) {
         return true;
     }
-    // 已展开的候选留在队首之前作去重记录；新候选插到队首
-    // （index 处）实现深度优先，生成顺序即优先级：一次剥完的
-    // 候选在前、剥一层/逐个剥的子集候选在后。
-    let mut candidates = vec![name.to_owned()];
-    let mut index = 0;
+    // 候选条目：(子集步数, 深度, 生成序号, 名字)。`seen` 记录
+    // 每个名字已知的最小子集步数：同一名字以更小步数再次生成
+    // 时重新入队（其子候选步数随之更小），以不小于已知步数
+    // 生成时去重，避免子集子树重复展开同一名字。
+    let mut queue: Vec<(u32, u32, u64, String)> = vec![(0, 0, 0, name.to_owned())];
+    let mut seen: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::from([(name.to_owned(), 0)]);
+    let mut sequence = 0u64;
     let mut expanded = 0;
-    while index < candidates.len() && expanded < 256 {
-        let current = candidates[index].clone();
-        index += 1;
+    while expanded < 256 {
+        // 取子集步数最小、同级深度最深、生成最早的候选展开。
+        let Some(position) = queue
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (steps, depth, order, _))| (*steps, std::cmp::Reverse(*depth), *order))
+            .map(|(position, _)| position)
+        else {
+            break;
+        };
+        let (steps, depth, _, current) = queue.swap_remove(position);
         expanded += 1;
-        let mut generated: Vec<String> = Vec::new();
+        let mut generated: Vec<(u32, String)> = Vec::new();
         macro_rules! consider {
-            ($candidate:expr) => {{
+            ($candidate:expr, $subset:expr) => {{
                 let candidate = $candidate;
                 if !candidate.is_empty() {
                     if matches(candidate) {
                         return true;
                     }
-                    if !candidates.iter().any(|existing| existing == candidate)
-                        && !generated.iter().any(|existing| existing == candidate)
-                    {
-                        generated.push(candidate.to_owned());
-                    }
+                    generated.push((steps + $subset, candidate.to_owned()));
                 }
             }};
         }
-        consider!(strip_backup_suffixes(&current));
-        // 副本前缀：连续组合标记一次剥完优先，剥一层的结果随后
+        consider!(strip_backup_suffixes(&current), 0);
+        // 副本前缀：连续组合标记一次剥完，剥一层为子集步
         // （`.#copy of .#auth.json`、多层 `copy of`）。
         if let Some(rest) = strip_copy_prefix(&current) {
             let mut stripped = rest;
             while let Some(next) = strip_copy_prefix(stripped) {
                 stripped = next;
             }
-            consider!(stripped);
-            consider!(rest);
+            consider!(stripped, 0);
+            consider!(rest, 1);
         }
-        // Emacs 自动保存 `#auth.json#`：剥完嵌套 `##...##` 优先，
-        // 剥一层随后（`#auth.json.bak#` 剥一层后靠备份后缀判定）。
+        // Emacs 自动保存 `#auth.json#`：剥完嵌套 `##...##`，
+        // 剥一层为子集步（`#auth.json.bak#` 剥一层后靠备份
+        // 后缀判定）。
         if current.len() > 2 && current.starts_with('#') && current.ends_with('#') {
             let mut stripped = current.as_str();
             while stripped.len() > 2 && stripped.starts_with('#') && stripped.ends_with('#') {
                 stripped = &stripped[1..stripped.len() - 1];
             }
-            consider!(stripped);
-            consider!(&current[1..current.len() - 1]);
+            consider!(stripped, 0);
+            consider!(&current[1..current.len() - 1], 1);
         }
         // Vim swap 的前导点：一次剥完多层（`...auth.json` →
-        // `auth.json`）优先，剥一层（`..npmrc` → `.npmrc`）随后；
-        // 一次剥完过头（`..npmrc` → `npmrc`）不命中时深度优先
-        // 会回溯到剥一层的候选，原名本身已判定，`.npmrc` 不受影响。
+        // `auth.json`），剥一层（`..npmrc` → `.npmrc`）为子集
+        // 步。一次剥完对以点开头的受保护名过剥（`..npmrc` →
+        // `npmrc`）时，剥一层候选子集步数为一，不会被过剥
+        // 死分支的空格副本子集饿死（见函数注释）。
         if let Some(rest) = current.strip_prefix('.') {
-            consider!(current.trim_start_matches('.'));
-            consider!(rest);
+            consider!(current.trim_start_matches('.'), 0);
+            consider!(rest, 1);
         }
-        // 空格副本：`without_space_copy` 已把一次剥完的候选排在
-        // 逐个剥的子集候选之前。
-        for candidate in without_space_copy(&current) {
-            consider!(&candidate);
+        // 空格副本：`without_space_copy` 第一个结果是一次剥完
+        // 全部标记，其余是逐个剥一个标记的子集候选。
+        for (index, candidate) in without_space_copy(&current).iter().enumerate() {
+            consider!(candidate, u32::from(index > 0));
         }
         // 日期/编号与备份词后缀：一次剥完连字符日期链
-        // （`auth.json-2024-01-01`）优先，剥一层随后。
+        // （`auth.json-2024-01-01`），剥一层为子集步。
         if let Some(stem) = strip_date_suffix(&current) {
             let mut stripped = stem;
             while let Some(next) = strip_date_suffix(stripped) {
                 stripped = next;
             }
-            consider!(stripped);
-            consider!(stem);
+            consider!(stripped, 0);
+            consider!(stem, 1);
         }
-        candidates.splice(index..index, generated);
-        // 只截断低优先级的队尾（逐个剥的子集组合），队首的
-        // 一次剥完候选不受队列长度影响。
-        candidates.truncate(1024);
+        for (candidate_steps, candidate) in generated {
+            if seen
+                .get(&candidate)
+                .is_some_and(|known| *known <= candidate_steps)
+            {
+                continue;
+            }
+            seen.insert(candidate.clone(), candidate_steps);
+            sequence += 1;
+            queue.push((candidate_steps, depth + 1, sequence, candidate));
+        }
+        // 队列只保留优先级最高的 1024 个候选，丢弃子集步数
+        // 最高、深度最浅的子集组合；被丢弃名字留在 `seen`
+        // 里，之后以更小步数生成时仍可重新入队。
+        if queue.len() > 1024 {
+            queue.sort_by_key(|(steps, depth, order, _)| {
+                (*steps, std::cmp::Reverse(*depth), *order)
+            });
+            queue.truncate(1024);
+        }
     }
     false
 }
@@ -788,7 +821,11 @@ fn case_insensitive(literal: &str) -> String {
 /// 插进词中（`au (1)th.json`）时 kernel 剥掉标记后仍命中，但
 /// Serena 侧没有边界字符可锚定，模式不覆盖——这不是真实副本
 /// 命名形态（真实形态是 `auth (1).json`），Serena 全树搜索可能
-/// 漏掉这类名字，kernel 的 read/grep/glob 防线仍拦截。
+/// 漏掉这类名字，kernel 的 read/grep/glob 防线仍拦截。反过来，
+/// 前缀侧边界闭包也有过近似：`my auth.json`、`backup.auth.json`、
+/// `config.secrets.yaml`、`kubeconfig.yaml` 等 kernel 不拦截，
+/// 但 Serena 会忽略——安全方向无害，只是全树搜索的盲区
+/// （PR #432 审核第四轮 P3）。
 pub(crate) fn protected_ignored_patterns() -> Vec<String> {
     // 边界后缀字符类：`-` 放末尾取字面量。
     const BOUNDARY: &str = "[.~: _#-]";

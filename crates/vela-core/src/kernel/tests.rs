@@ -2330,6 +2330,13 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     )));
     assert!(protected(&format!("#{}auth (99).json-2024#", brackets(20))));
     assert!(protected(&format!(".{}auth (99).json-2024", brackets(19))));
+    // PR #432 审核第四轮：前导点一次剥完对以点开头的受保护名
+    // 过剥时，死分支的空格副本子集子树不得饿死正确候选；候选
+    // 按子集步数优先展开，一次剥完空格副本的候选先到达。
+    assert!(protected(&format!("..npmrc{}", brackets(8))));
+    assert!(hidden_from_model(&format!("..vela.yaml{}", brackets(8))));
+    assert!(protected(&format!("copy of ..npmrc{}", brackets(20))));
+    assert!(protected(&format!("#..npmrc{}#", brackets(20))));
     // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
     // （Serena 样本见 mcp.rs）。
     for name in [
