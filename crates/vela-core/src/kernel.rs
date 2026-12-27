@@ -342,15 +342,13 @@ const SSH_KEY_STEMS: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
 const HIDDEN_NAMES: &[&str] = &[".vela.yaml", ".vela.yml", ".vela"];
 /// 备份/副本后缀（issue #123），判定前反复剥掉。
 const BACKUP_SUFFIXES: &[&str] = &[
-    ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp", ".txt",
-    ".copy",
+    ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp", ".txt", ".copy",
 ];
 
 /// 对模型隐藏的单个路径段：受保护文件，以及 `.vela.yaml`/`.vela.yml`
 /// 配置与 `.vela/` 目录（含钩子命令与隔离环境声明，备份后缀变体同样隐藏）。
 pub(crate) fn hidden_from_model(name: &str) -> bool {
-    protected(name)
-        || HIDDEN_NAMES.contains(&strip_backup_suffixes(&normalize_segment(name)))
+    protected(name) || HIDDEN_NAMES.contains(&strip_backup_suffixes(&normalize_segment(name)))
 }
 
 /// 路径段归一化：大小写不敏感，Windows 尾随点/空格与 NTFS 备用数据流
