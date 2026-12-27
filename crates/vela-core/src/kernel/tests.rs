@@ -2208,6 +2208,47 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "Credentials.JSON.BAK",
         "credentials.json.",
         "credentials.json:stream",
+        // issue #291 变体：Vim swap 前导点、Emacs 自动保存/锁文件、
+        // 空格副本、编号备份词、.rej 与日期后缀
+        ".credentials.json.swp",
+        ".auth.json.swp",
+        ".id_rsa.swp",
+        "#auth.json#",
+        ".#auth.json",
+        "auth.json.bak1",
+        "auth.json (1)",
+        "id_rsa (1)",
+        "credentials (1).json",
+        "auth (1).json",
+        "copy of credentials.json",
+        "Copy of AUTH.JSON",
+        "auth.json-2024",
+        "auth.json.rej",
+        "server.pem.rej",
+        "auth - copy.json",
+        "auth copy 2.json",
+        "auth.json.~1~",
+        // issue #291 标准凭据名与扩展名
+        "application_default_credentials.json",
+        "service-account.json",
+        "service_account_key.json",
+        "prod.env",
+        "production.env",
+        "prod.env.bak",
+        "kubeconfig",
+        ".kubeconfig",
+        "kubeconfig.bak",
+        "cert.ppk",
+        "keystore.jks",
+        "krb5.keytab",
+        "vault.kdbx",
+        "terraform.tfstate",
+        "terraform.tfstate.backup",
+        "prod.tfvars",
+        "prod.tfvars.json",
+        "secrets.yaml",
+        "secrets.yml",
+        ".secrets",
     ] {
         assert!(protected(name), "{name}");
     }
@@ -2218,6 +2259,13 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "claude.md",
         "notes.txt",
         "version.1",
+        // issue #291 变体变换不误伤普通文件
+        "copy of notes.md",
+        "#notes.md#",
+        ".notes.md.swp",
+        "notes (1).md",
+        "my.environment",
+        "secrets-guide.md",
     ] {
         assert!(!protected(name), "{name}");
     }
@@ -2229,4 +2277,15 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(hidden_from_model(".vela.yaml.bak"));
     assert!(hidden_from_model(".vela"));
     assert!(!protected(".vela.yaml"));
+    // issue #291：配置的 swap/Emacs/副本变体同样隐藏。
+    for name in [
+        "..vela.yaml.swp",
+        "#.vela.yaml#",
+        ".#.vela.yaml",
+        "copy of .vela.yaml",
+        ".vela.yaml (1)",
+        ".vela (1)",
+    ] {
+        assert!(hidden_from_model(name), "{name}");
+    }
 }

@@ -458,34 +458,70 @@ mod tests {
     }
 
     /// 单段 gitignore 风格匹配（`*` 与 `[ab]` 字符类），仅供下面的
-    /// 覆盖断言：模式不含 `/`，按任意层级路径段逐段判定。
+    /// 覆盖断言：模式不含 `/`，按任意层级路径段逐段判定。模式
+    /// 数量随名单增长，用动态规划避免多 `*` 模式递归回溯爆炸。
     fn glob_segment_matches(pattern: &[char], text: &[char]) -> bool {
-        if pattern.is_empty() {
-            return text.is_empty();
+        enum Token {
+            Star,
+            Class(Vec<char>),
+            Literal(char),
         }
-        match pattern[0] {
-            '*' => (0..=text.len()).any(|skip| glob_segment_matches(&pattern[1..], &text[skip..])),
-            '[' => {
-                let Some(end) = pattern.iter().position(|ch| *ch == ']') else {
-                    return false;
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < pattern.len() {
+            match pattern[index] {
+                '*' => {
+                    tokens.push(Token::Star);
+                    index += 1;
+                }
+                '[' => match pattern[index..].iter().position(|ch| *ch == ']') {
+                    Some(end) if end > 1 => {
+                        tokens.push(Token::Class(pattern[index + 1..index + end].to_vec()));
+                        index += end + 1;
+                    }
+                    _ => {
+                        tokens.push(Token::Literal('['));
+                        index += 1;
+                    }
+                },
+                literal => {
+                    tokens.push(Token::Literal(literal));
+                    index += 1;
+                }
+            }
+        }
+        // dp[token][text]：从该位置起模式与文本后缀是否匹配。
+        let mut dp = vec![vec![false; text.len() + 1]; tokens.len() + 1];
+        dp[tokens.len()][text.len()] = true;
+        for token_index in (0..tokens.len()).rev() {
+            for text_index in (0..=text.len()).rev() {
+                dp[token_index][text_index] = match &tokens[token_index] {
+                    Token::Star => {
+                        dp[token_index + 1][text_index]
+                            || (text_index < text.len() && dp[token_index][text_index + 1])
+                    }
+                    Token::Class(chars) => {
+                        text_index < text.len()
+                            && chars.contains(&text[text_index])
+                            && dp[token_index + 1][text_index + 1]
+                    }
+                    Token::Literal(literal) => {
+                        text_index < text.len()
+                            && text[text_index] == *literal
+                            && dp[token_index + 1][text_index + 1]
+                    }
                 };
-                !text.is_empty()
-                    && pattern[1..end].contains(&text[0])
-                    && glob_segment_matches(&pattern[end + 1..], &text[1..])
-            }
-            literal => {
-                !text.is_empty()
-                    && text[0] == literal
-                    && glob_segment_matches(&pattern[1..], &text[1..])
             }
         }
+        dp[0][0]
     }
 
     #[test]
     fn serena_ignored_paths_cover_protected_and_backup_variants() {
-        // Issue #290：Serena 全树搜索只靠 ignored_paths，必须与
+        // Issue #290/#291：Serena 全树搜索只靠 ignored_paths，必须与
         // kernel 的 protected/hidden_from_model 覆盖一致，含 #123
-        // 备份变体、嵌套层级与大小写变体。
+        // 备份变体、#291 swap/副本变体与标准凭据名、嵌套层级与
+        // 大小写变体。
         let patterns: Vec<Vec<char>> = serena_ignored_paths()
             .iter()
             .map(|pattern| pattern.chars().collect())
@@ -540,6 +576,53 @@ mod tests {
             ".vela.yaml ",
             "auth.json .",
             "auth.json :stream",
+            // issue #291 变体：swap 前导点、Emacs、空格副本、
+            // 编号备份词、.rej 与日期后缀，与 kernel 同步命中
+            ".credentials.json.swp",
+            ".auth.json.swp",
+            "..vela.yaml.swp",
+            "#auth.json#",
+            "#.vela.yaml#",
+            ".#auth.json",
+            "auth.json.bak1",
+            "auth.json (1)",
+            "id_rsa (1)",
+            "credentials (1).json",
+            "auth (1).json",
+            "copy of credentials.json",
+            "Copy of AUTH.JSON",
+            "copy of .vela.yaml",
+            "auth.json-2024",
+            "server.pem-2024",
+            "auth.json.rej",
+            "server.pem.rej",
+            "auth - copy.json",
+            "auth copy 2.json",
+            ".vela (1)/hooks/run.sh",
+            // issue #291 标准凭据名与扩展名
+            "application_default_credentials.json",
+            "nested/application_default_credentials.json.bak",
+            "service-account.json",
+            "service_account_key.json",
+            "prod.env",
+            "production.env.bak",
+            "copy of prod.env",
+            "#prod.env#",
+            "kubeconfig",
+            ".kubeconfig",
+            "kubeconfig.bak",
+            "copy of kubeconfig",
+            "cert.ppk",
+            "keystore.jks",
+            "krb5.keytab",
+            "vault.kdbx",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "prod.tfvars",
+            "prod.tfvars.json",
+            "secrets.yaml",
+            "secrets.yml",
+            ".secrets/config",
             "node_modules/pkg/index.js",
             "target/debug/build.log",
         ] {
@@ -561,6 +644,13 @@ mod tests {
             "version.1",
             ".github/workflows/ci.yml",
             "src/key.rs",
+            // issue #291 变体模式不误伤普通文件
+            "copy of notes.md",
+            "#notes.md#",
+            ".notes.md.swp",
+            "notes (1).md",
+            "my.environment",
+            "secrets-guide.md",
         ] {
             assert!(!ignored(path), "{path}");
         }
