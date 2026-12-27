@@ -909,11 +909,8 @@ fn memory_save_retry_after_landed_write_does_not_duplicate() -> Result<()> {
         fx.core.memory_candidate(&fx.task, "t2")?,
         Some("记录二".into())
     );
-    fx.core.resolve_memory_candidate(
-        &fx.task,
-        "t2",
-        save("旧记录\n记录一\n记录二", "记录二"),
-    )?;
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t2", save("旧记录\n记录一\n记录二", "记录二"))?;
     assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
     assert_eq!(resolved_saved(&fx)?, 2);
 
