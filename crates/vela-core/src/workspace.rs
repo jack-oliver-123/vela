@@ -1098,8 +1098,22 @@ fn batch_arg(value: &str) -> Result<String> {
     }
 }
 
+/// (temporary object directory, real object directory exposed as a
+/// read-only alternate): every object a command writes lands in the
+/// temporary directory and is discarded with it.
+type ObjectDirs<'a> = Option<(&'a Path, &'a Path)>;
+
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    git_impl(path, args, index, false)
+    git_impl(path, args, index, false, None)
+}
+
+fn git_env_objects(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    objects: ObjectDirs<'_>,
+) -> Result<String> {
+    git_impl(path, args, index, false, objects)
 }
 
 /// Byte-returning variant for blob content: a committed copy in a
@@ -1107,11 +1121,11 @@ fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
 /// still be comparable, so `cat-file -p` cannot go through the UTF-8
 /// runner (PR #421 review).
 fn git_env_bytes(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
-    git_impl_bytes(path, args, index, false)
+    git_impl_bytes(path, args, index, false, None)
 }
 
 pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
-    git_impl(path, args, None, true)
+    git_impl(path, args, None, true, None)
 }
 
 /// Neutralizing `-c` value for a repository-local config key that names a
@@ -1278,9 +1292,15 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     Ok(overrides)
 }
 
-fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
+fn git_impl(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    objects: ObjectDirs<'_>,
+) -> Result<String> {
     Ok(
-        String::from_utf8(git_impl_bytes(path, args, index, readonly)?)?
+        String::from_utf8(git_impl_bytes(path, args, index, readonly, objects)?)?
             .trim_end_matches(['\n', '\r'])
             .to_string(),
     )
@@ -1291,6 +1311,7 @@ fn git_impl_bytes(
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
+    objects: ObjectDirs<'_>,
 ) -> Result<Vec<u8>> {
     // `config` only reads/writes config values and `init` may run before a
     // repository exists; neither executes configured commands. Every other
@@ -1302,7 +1323,7 @@ fn git_impl_bytes(
     } else {
         local_config_neutralizers(path)?
     };
-    git_raw_bytes(path, args, index, readonly, &neutralizers)
+    git_raw_bytes(path, args, index, readonly, &neutralizers, objects)
 }
 
 fn git_raw(
@@ -1313,7 +1334,7 @@ fn git_raw(
     neutralizers: &[String],
 ) -> Result<String> {
     Ok(
-        String::from_utf8(git_raw_bytes(path, args, index, readonly, neutralizers)?)?
+        String::from_utf8(git_raw_bytes(path, args, index, readonly, neutralizers, None)?)?
             .trim_end_matches(['\n', '\r'])
             .to_string(),
     )
@@ -1325,6 +1346,7 @@ fn git_raw_bytes(
     index: Option<&Path>,
     readonly: bool,
     neutralizers: &[String],
+    objects: ObjectDirs<'_>,
 ) -> Result<Vec<u8>> {
     let mut child = job(path, "run")?;
     // job() already cleared the inherited environment; remove these again
@@ -1410,6 +1432,11 @@ fn git_raw_bytes(
             .env("GIT_AUTHOR_EMAIL", "vela@localhost")
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
+    }
+    if let Some((temp_objects, real_objects)) = objects {
+        child
+            .env("GIT_OBJECT_DIRECTORY", temp_objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects);
     }
     // Bounded run: a hung git (network push, credential helper) or an
     // unbounded diff must not hold `workspace_lock` — and thereby starve
@@ -2477,7 +2504,36 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     );
     let dir = index_directory(path)?;
     let temp = dir.path().join("index");
-    let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    // Restore must not persist any object (issue #272): even with the
+    // protected paths excluded from the add below, git may still hash
+    // a tracked protected file while refreshing the temp index or
+    // verifying it is up to date, writing its blob as a dangling
+    // object. Run every restore command against a temporary object
+    // directory with the real one as a read-only alternate, so
+    // anything written (effective tree, ordinary blobs, a hashed
+    // secret) is discarded with the temp directory. Creation keeps
+    // the real object directory: the checkpoint commit must persist.
+    let objects = if restore {
+        let temp_objects = dir.path().join("objects");
+        fs::create_dir_all(&temp_objects)?;
+        let common = git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        Some((temp_objects, Path::new(&common).join("objects")))
+    } else {
+        None
+    };
+    let run = |args: &[&str]| {
+        git_env_objects(
+            path,
+            args,
+            Some(&temp),
+            objects
+                .as_ref()
+                .map(|(temp_objects, real_objects)| (temp_objects.as_path(), real_objects.as_path())),
+        )
+    };
     run(&["read-tree", "HEAD"])?;
     if restore {
         // Protected files are not checkpoint-managed (issue #120): build
