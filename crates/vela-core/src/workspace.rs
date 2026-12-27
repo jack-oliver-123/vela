@@ -1619,10 +1619,7 @@ fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
 /// Stream a file's significant lines without loading it whole. Lines
 /// past `COPY_LINE_LIMIT` are skipped for comparison. `on_line` may
 /// return `false` to stop early (a match already decided).
-fn stream_significant_lines(
-    path: &Path,
-    mut on_line: impl FnMut(&str) -> bool,
-) -> Result<()> {
+fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
     use std::io::BufRead;
     let file = fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
@@ -1661,9 +1658,10 @@ fn credential_line(line: &str) -> bool {
         return false;
     }
     let url_password = value.split_once("://").is_some_and(|(_, rest)| {
-        rest.split('@').next().is_some_and(|authority| {
-            authority.contains(':') && !authority.ends_with(':')
-        }) && rest.contains('@')
+        rest.split('@')
+            .next()
+            .is_some_and(|authority| authority.contains(':') && !authority.ends_with(':'))
+            && rest.contains('@')
     });
     let token_prefix = [
         "sk-",
@@ -3255,9 +3253,8 @@ mod review_diff_tests {
         let source = significant_lines(
             b"DATABASE_URL=postgres://app:s3cret-pass@db.internal/app\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
         );
-        let candidate = significant_lines(
-            b"notes\nDATABASE_URL=postgres://app:s3cret-pass@db.internal/app\n",
-        );
+        let candidate =
+            significant_lines(b"notes\nDATABASE_URL=postgres://app:s3cret-pass@db.internal/app\n");
         assert!(lines_overlap(&source, &candidate));
         // Respellings normalize to the same line: export prefix,
         // spacing, quotes, BOM, key case, YAML colon form.
@@ -3282,7 +3279,22 @@ mod review_diff_tests {
         // be enumerated by the pathspec pre-filter, backup suffixes and
         // directory variants included (PR #421 review).
         let dir = tempfile::tempdir()?;
-        git(dir.path(), &["init", "-b", "main"])?;
+        // Direct git invocation: the workspace git() runner needs the
+        // native helper, which Linux CI does not provide.
+        let run_git = |args: &[&str]| -> Result<String> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        run_git(&["init", "-b", "main"])?;
         let mut samples = vec![
             ".env",
             ".env.bak",
@@ -3312,10 +3324,13 @@ mod review_diff_tests {
         }
         let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
         args.extend(PROTECTED_SOURCE_PATHSPECS);
-        let listing = git(dir.path(), &args)?;
+        let listing = run_git(&args)?;
         let listed: BTreeSet<&str> = listing.split_terminator('\0').collect();
         for sample in &samples {
-            assert!(listed.contains(sample), "{sample} not enumerated: {listed:?}");
+            assert!(
+                listed.contains(sample),
+                "{sample} not enumerated: {listed:?}"
+            );
         }
         Ok(())
     }
@@ -3413,7 +3428,10 @@ mod review_diff_tests {
         fs::remove_file(dir.path().join("notes.txt"))?;
         fs::write(dir.path().join("main.txt"), "changed\n")?;
         let text = diff(dir.path(), &base)?;
-        assert!(!text.contains("super-secret"), "deleted copy leaked: {text}");
+        assert!(
+            !text.contains("super-secret"),
+            "deleted copy leaked: {text}"
+        );
         assert!(text.contains("notes.txt"), "{text}");
         let error = review_diff(dir.path(), &base).err().unwrap().to_string();
         assert!(error.contains("notes.txt"), "{error}");
@@ -3421,7 +3439,10 @@ mod review_diff_tests {
         // worktree still leaks via the base side without the check.
         fs::write(dir.path().join("notes.txt"), "harmless\n")?;
         let text = diff(dir.path(), &base)?;
-        assert!(!text.contains("super-secret"), "modified copy leaked: {text}");
+        assert!(
+            !text.contains("super-secret"),
+            "modified copy leaked: {text}"
+        );
         Ok(())
     }
 
