@@ -2583,6 +2583,9 @@ fn persist_checkpoint_objects<F: Fn(&[&str]) -> Result<String>>(
 }
 
 fn make_writable(path: &Path) {
+    // Only Windows needs this: a read-only file cannot be deleted
+    // there, while on Unix deletion depends on the directory.
+    #[cfg(windows)]
     if let Ok(metadata) = fs::metadata(path) {
         let mut permissions = metadata.permissions();
         if permissions.readonly() {
@@ -2590,6 +2593,8 @@ fn make_writable(path: &Path) {
             fs::set_permissions(path, permissions).ok();
         }
     }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Remove the temporary index/object directory explicitly and
