@@ -39,6 +39,14 @@ struct LandedMemory {
     content: String,
 }
 
+/// Candidate append context for `save_memory_locked`: `landed` is the marker
+/// of an earlier append whose file write succeeded but whose event commit
+/// failed.
+struct CandidateSave<'a> {
+    turn: &'a str,
+    landed: Option<&'a LandedMemory>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MemoryCandidate {
     created: u128,
@@ -479,21 +487,19 @@ impl Core {
         content: &str,
     ) -> Result<()> {
         let _guard = self.workspace_lock()?;
-        self.save_memory_locked(task, project, expected, content, None, None, &mut None)
+        self.save_memory_locked(task, project, expected, content, None, &mut None)
     }
 
-    /// `landed` is the marker of an earlier candidate append whose file write
-    /// succeeded but whose event commit failed; `landed_out` receives that
-    /// marker when this attempt lands the file but fails to commit, so the
-    /// caller can keep it on the candidate for an idempotent retry.
+    /// `landed_out` receives the landed marker when this attempt lands the
+    /// file but fails to commit its events, so the caller can keep it on the
+    /// candidate for an idempotent retry.
     fn save_memory_locked(
         &self,
         task: &str,
         project: bool,
         expected: &str,
         content: &str,
-        candidate: Option<&str>,
-        landed: Option<&LandedMemory>,
+        candidate: Option<CandidateSave<'_>>,
         landed_out: &mut Option<LandedMemory>,
     ) -> Result<()> {
         ensure!(self.memory_enabled(task)?, "当前会话记忆已关闭");
@@ -512,19 +518,24 @@ impl Core {
         // with the landed content as the baseline, which the marker covers).
         // Only record the missing events; never append the text again.
         let already_landed = (current == intended && current != expected)
-            || landed.is_some_and(|landed| {
-                landed.project == project && landed.text == content && landed.content == current
-            });
+            || candidate
+                .as_ref()
+                .and_then(|candidate| candidate.landed)
+                .is_some_and(|landed| {
+                    landed.project == project
+                        && landed.text == content
+                        && landed.content == current
+                });
         if already_landed {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             append(&tx, task, "memory.saved", json!({"project":project}))?;
-            if let Some(turn) = candidate {
+            if let Some(candidate) = &candidate {
                 append(
                     &tx,
                     task,
                     "memory.resolved",
-                    json!({"turnId":turn,"saved":true}),
+                    json!({"turnId":candidate.turn,"saved":true}),
                 )?;
             }
             tx.commit()
@@ -541,12 +552,12 @@ impl Core {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         append(&tx, task, "memory.saved", json!({"project":project}))?;
-        if let Some(turn) = candidate {
+        if let Some(candidate) = &candidate {
             append(
                 &tx,
                 task,
                 "memory.resolved",
-                json!({"turnId":turn,"saved":true}),
+                json!({"turnId":candidate.turn,"saved":true}),
             )?;
         }
         // An external editor may have changed the file while the transaction
@@ -663,8 +674,10 @@ impl Core {
                 save.project,
                 &save.expected,
                 &save.text,
-                Some(turn),
-                candidate.landed.as_ref(),
+                Some(CandidateSave {
+                    turn,
+                    landed: candidate.landed.as_ref(),
+                }),
                 &mut landed_out,
             ) {
                 // The append reached the file but its events did not commit:
