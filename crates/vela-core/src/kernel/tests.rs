@@ -2228,6 +2228,20 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "auth - copy.json",
         "auth copy 2.json",
         "auth.json.~1~",
+        // PR #432 审核：Emacs 组合形态、副本前缀组合、GNOME
+        // `(copy)` 形态与前导点形态
+        "#auth.json.bak#",
+        "#kubeconfig.bak#",
+        "#auth.json-2024#",
+        "#.env.local#",
+        "copy of auth (1).json",
+        "Copy (2) of auth.json",
+        "auth (copy).json",
+        "auth.json (copy)",
+        "auth (another copy).json",
+        "auth (copy 2).json",
+        "..npmrc",
+        ".service-account.json",
         // issue #291 标准凭据名与扩展名
         "application_default_credentials.json",
         "service-account.json",
@@ -2264,6 +2278,8 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "#notes.md#",
         ".notes.md.swp",
         "notes (1).md",
+        "notes (copy).md",
+        "copy (2) of notes.md",
         "my.environment",
         "secrets-guide.md",
     ] {
@@ -2288,4 +2304,10 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     ] {
         assert!(hidden_from_model(name), "{name}");
     }
+    // PR #432 审核：多层同类标记单步剥完，不被候选上限绕过；
+    // 超长段不展开空格副本、不误判（只断言结果，不断言耗时）。
+    assert!(protected(&format!("{}auth.json", ".".repeat(70))));
+    assert!(protected(&format!("{}auth.json", ".#".repeat(35))));
+    assert!(protected(&format!("{}auth.json", "copy of ".repeat(20))));
+    assert!(!protected(&"a (1)".repeat(40_000)));
 }

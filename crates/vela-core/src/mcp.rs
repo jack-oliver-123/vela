@@ -457,10 +457,15 @@ mod tests {
         assert_eq!(validated_inherited_dir(name, workspace.path()), None);
     }
 
-    /// 单段 gitignore 风格匹配（`*` 与 `[ab]` 字符类），仅供下面的
-    /// 覆盖断言：模式不含 `/`，按任意层级路径段逐段判定。模式
-    /// 数量随名单增长，用动态规划避免多 `*` 模式递归回溯爆炸。
+    /// 单段 gitignore 风格匹配（`*`、`[ab]` 字符类与 `\#` 转义），
+    /// 仅供下面的覆盖断言：模式不含 `/`，按任意层级路径段逐段
+    /// 判定。行首未转义的 `#` 按 gitignore 语义是注释、永不匹配，
+    /// `\#` 才是字面量 `#`（PR #432 审核 P1）。模式数量随名单
+    /// 增长，用动态规划避免多 `*` 模式递归回溯爆炸。
     fn glob_segment_matches(pattern: &[char], text: &[char]) -> bool {
+        if pattern.first() == Some(&'#') {
+            return false;
+        }
         enum Token {
             Star,
             Class(Vec<char>),
@@ -473,6 +478,10 @@ mod tests {
                 '*' => {
                     tokens.push(Token::Star);
                     index += 1;
+                }
+                '\\' if index + 1 < pattern.len() => {
+                    tokens.push(Token::Literal(pattern[index + 1]));
+                    index += 2;
                 }
                 '[' => match pattern[index..].iter().position(|ch| *ch == ']') {
                     Some(end) if end > 1 => {
@@ -599,6 +608,18 @@ mod tests {
             "auth - copy.json",
             "auth copy 2.json",
             ".vela (1)/hooks/run.sh",
+            // PR #432 审核：Emacs 组合形态（`\#` 转义后仍命中）、
+            // `copy of`+空格副本、旧 Windows 编号副本与 GNOME
+            // `(copy)` 形态，逐样本与 hidden_from_model 一致
+            "#auth.json.bak#",
+            "#kubeconfig.bak#",
+            "#auth.json-2024#",
+            "#.env.local#",
+            "copy of auth (1).json",
+            "Copy (2) of auth.json",
+            "auth (copy).json",
+            "auth.json (copy)",
+            "auth (another copy).json",
             // issue #291 标准凭据名与扩展名
             "application_default_credentials.json",
             "nested/application_default_credentials.json.bak",
@@ -649,6 +670,8 @@ mod tests {
             "#notes.md#",
             ".notes.md.swp",
             "notes (1).md",
+            "notes (copy).md",
+            "copy (2) of notes.md",
             "my.environment",
             "secrets-guide.md",
         ] {
