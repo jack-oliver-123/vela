@@ -2574,9 +2574,8 @@ fn persist_checkpoint_objects<F: Fn(&[&str]) -> Result<String>>(
             make_writable(&staging);
             fs::remove_file(&staging).ok();
             if !target.exists() {
-                return Err(error).with_context(|| {
-                    format!("无法把检查点对象 {oid} 放入真实对象库")
-                });
+                return Err(error)
+                    .with_context(|| format!("无法把检查点对象 {oid} 放入真实对象库"));
             }
         }
     }
