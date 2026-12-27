@@ -14,7 +14,7 @@
 - 静态检查：`cargo +nightly clippy --release --locked --workspace --all-targets -- -D warnings`
 - 前端检查：`pnpm --dir apps/web typecheck && pnpm --dir apps/web test && pnpm --dir apps/web build`
 - 单元测试：先 `cargo +nightly build --release --locked -p vela-native` 和 `cargo +nightly build --release --locked -p vela-core --features test-fixture --bin vela-test-model`，再 `cargo +nightly test --release --locked -p vela-desktop -p vela-core -p vela-native -- --test-threads=1`
-- 仓库自检：`cargo run --locked -p xtask -- check-versions`、`check-ipc-contract`、`check-workflow-pins`、`check-release-workflow`
+- 仓库自检：`cargo run --locked -p xtask -- check-versions`、`check-ipc-contract`、`check-workflow-pins`、`check-release-workflow`、`check-verify-config`
 - 本地打便携包：`cargo run --locked -p xtask -- build-portable --label 0.2.0-beta.1`
 
 ## 3. 版本与双轨发版规则

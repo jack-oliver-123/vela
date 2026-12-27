@@ -1,5 +1,18 @@
-import { taskCapabilities } from '../lib/taskState';
-import { approvalDetailMeta, approvalShortcut, approvalTarget, approvalTextChoice } from '../lib/approval';
+import {
+  approvalAllowBlocked,
+  approvalCardKey,
+  approvalDetailMeta,
+  approvalDraftBound,
+  approvalDraftCardChanged,
+  approvalPreviewState,
+  approvalShortcut,
+  approvalTarget,
+  approvalTextChoice,
+  editApprovalDraftBinding,
+  type ApprovalDraftBinding,
+  type ApprovalPreviewFetch,
+  type ApprovalPreviewState,
+} from '../lib/approval';
 import { memo, useEffect, useRef, useState } from 'react';
 import {
   Archive,
@@ -12,7 +25,7 @@ import {
   Sun,
   XCircle,
 } from 'lucide-react';
-import type { Approval, MemorySave, Task, TranscriptRow, TranscriptState } from '../lib/types';
+import type { Approval, MemorySave, Task, TranscriptRow } from '../lib/types';
 import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
@@ -23,13 +36,15 @@ import type { HandoffPlacement } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 import {
   TRANSCRIPT_RENDER_WINDOW,
+  chatTaskView,
   transcriptRowKey,
   visibleTranscriptRows,
-} from '../lib/transcript';
+  type TaskProjection,
+} from '../lib/taskProjection';
 
 interface ChatViewProps {
   task: Task;
-  transcript: TranscriptState;
+  transcript: TaskProjection;
   busy: boolean;
   reviewOpen: boolean;
   onStop: () => void;
@@ -56,6 +71,9 @@ interface ChatViewProps {
     lockedApprovals: ReadonlySet<string>;
     /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
     approvalPreview?: { request: string; preview: string } | null;
+    /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
+    approvalPreviewFetch: ApprovalPreviewFetch;
+    onRetryApprovalPreview: () => void;
     onApprovalText: (turn: string, request: string, text: string) => void;
     onDecide: (request: string, choice: string) => void;
   };
@@ -126,17 +144,24 @@ const VerifyInlineRow = memo(function VerifyInlineRow({
 function ApprovalCard({
   approval,
   disabled,
+  previewState,
+  onRetryPreview,
   onDecide,
 }: {
   approval: Approval;
   disabled: boolean;
+  previewState: ApprovalPreviewState;
+  onRetryPreview: () => void;
   onDecide: (request: string, choice: string) => void;
 }) {
+  // 预览未就绪时允许类决定不可用（按钮与 Enter 快捷键同口径），拒绝保留（issue #227）。
+  const allowBlocked = approvalAllowBlocked(previewState);
   const handleKey = (event: React.KeyboardEvent) => {
     if (disabled) return;
     const choice = approvalShortcut(event);
     if (!choice) return;
     event.preventDefault();
+    if (choice !== 'deny' && allowBlocked) return;
     onDecide(approval.request, choice);
   };
   return (
@@ -173,6 +198,22 @@ function ApprovalCard({
         </pre>
       )}
 
+      {previewState === 'loading' && (
+        <div role="status" className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
+          <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+          <span>正在加载内容预览，加载好之前不能允许。</span>
+        </div>
+      )}
+
+      {previewState === 'unavailable' && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-danger">
+          <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
+          <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
+            重试加载预览
+          </Button>
+        </div>
+      )}
+
       {approvalDetailMeta(approval.detail, approval.session) && (
         <div className="text-[11px] text-muted-foreground">
           {approvalDetailMeta(approval.detail, approval.session)}
@@ -193,7 +234,7 @@ function ApprovalCard({
           <Button
             size="sm"
             variant="secondary"
-            disabled={disabled}
+            disabled={disabled || allowBlocked}
             onClick={() => onDecide(approval.request, 'allow_session')}
             className="h-8 px-3"
           >
@@ -202,7 +243,7 @@ function ApprovalCard({
         )}
         <Button
           size="sm"
-          disabled={disabled}
+          disabled={disabled || allowBlocked}
           onClick={() => onDecide(approval.request, 'allow_once')}
           className="h-8 px-3.5"
         >
@@ -305,7 +346,10 @@ export function ChatView({
     onApplyHandoff,
     onSend,
   },
-  approval: { lockedApprovals, approvalPreview, onApprovalText, onDecide },
+  approval: {
+    lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
+    onApprovalText, onDecide,
+  },
   lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
   rows: { onSkillFeedback, onReadMemory, onResolveMemory },
 }: ChatViewProps) {
@@ -320,36 +364,44 @@ export function ChatView({
     transcript.rows,
     renderLimit,
   );
-  const [binding, setBinding] = useState<{ card: Approval; revision: number; text: string } | null>(null);
+  const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
 
-  // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
-  // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
-  const eligible =
-    task.engine === 'vela-builtin' && transcript.task === task.id
-      ? transcript.approvals.filter(
-          (pending) =>
-            pending.task === task.id && pending.turnId && pending.callId && pending.request,
-        )
-      : [];
+  // 运行/审批态只消费任务投影的派生字段（issue #241）。
+  const view = chatTaskView(task, transcript);
+  const eligible = view.eligibleApprovals;
   const card = eligible.length === 1 ? eligible[0] : null;
+  const cardKey = approvalCardKey(card);
   const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
-  const bound =
-    card && binding?.card === card && binding.revision === draftRevision && binding.text === text;
+  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡后，
+  // 继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
+  const bound = approvalDraftBound(binding, {
+    task: task.id,
+    card: cardKey,
+    revision: draftRevision,
+    text,
+  });
+  // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
+  const cardPreviewState = card
+    ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
+    : null;
   const approvalError =
     eligible.length > 1
       ? '多个待审批，请在卡片上逐条处理'
       : !bound
-        ? '审批已失效'
-        : choice === 'allow_session' && !card?.session
-          ? '此操作不允许会话授权'
-          : null;
+        ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
+          ? '审批已变更，请清空后重新输入'
+          : '审批已失效'
+        : choice && choice !== 'deny' && cardPreviewState && approvalAllowBlocked(cardPreviewState)
+          ? cardPreviewState === 'loading'
+            ? '内容预览还在加载，加载好之前不能允许'
+            : '内容预览没取到，暂时不能允许；请在卡片上重试预览，或先拒绝'
+          : choice === 'allow_session' && !card?.session
+            ? '此操作不允许会话授权'
+            : null;
 
-  const meta = taskCapabilities(
-    task,
-    transcript.task === task.id && transcript.approvals.length > 0,
-  );
-  const running = meta.running;
-  const skillCommand = task.engine === 'vela-builtin' && text.trim().startsWith('/skill:');
+  const meta = view.meta;
+  const running = view.running;
+  const skillCommand = view.builtin && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_prompts && !skillCommand;
 
   useEffect(() => {
@@ -489,7 +541,7 @@ export function ChatView({
               );
             }
             if (row.kind === 'memory') {
-              return task.engine === 'vela-builtin' ? (
+              return view.builtin ? (
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
@@ -512,6 +564,8 @@ export function ChatView({
                   : pending
               }
               disabled={busy || lockedApprovals.has(pending.request)}
+              previewState={approvalPreviewState(pending, approvalPreview, approvalPreviewFetch)}
+              onRetryPreview={onRetryApprovalPreview}
               onDecide={onDecide}
             />
           ))}
@@ -560,7 +614,15 @@ export function ChatView({
                 const next = event.currentTarget.value;
                 const reply = card && approvalTextChoice(next);
                 const revision = onChangeText(next, !!reply);
-                setBinding(card && reply ? { card, revision, text: next } : null);
+                setBinding((previous) =>
+                  editApprovalDraftBinding(previous, {
+                    task: task.id,
+                    card: cardKey,
+                    before: text,
+                    next,
+                    revision,
+                  }),
+                );
               }}
               onKeyDown={(event) => {
                 if (

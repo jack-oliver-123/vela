@@ -513,6 +513,9 @@ fn agent_turn_converses_through_http_provider_end_to_end() {
             Some(crate::kernel::ENGINE_ID),
         )
         .unwrap();
+    let projected = core.task(&task).unwrap();
+    assert_eq!(projected.provider_id.as_deref(), Some(provider.id.as_str()));
+    assert_eq!(projected.model_id.as_deref(), Some("e2e-model"));
     assert_eq!(
         core.task_model(&task).unwrap(),
         Some(ModelSelection {

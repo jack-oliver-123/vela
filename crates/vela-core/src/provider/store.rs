@@ -167,7 +167,10 @@ impl Core {
     }
 
     pub fn default_model(&self) -> Result<Option<ModelSelection>> {
-        let db = self.db()?;
+        Self::default_model_in(&*self.db()?)
+    }
+
+    pub(crate) fn default_model_in(db: &rusqlite::Connection) -> Result<Option<ModelSelection>> {
         let raw: Option<String> = db
             .query_row(
                 "SELECT value FROM app_settings WHERE key='default_model'",

@@ -95,7 +95,7 @@ fn pending_call(
 }
 
 fn assert_settled(turn: &Turn<'_>) -> Result<()> {
-    assert!(crate::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+    assert!(crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
     assert!(turn
         .core
         .active()?

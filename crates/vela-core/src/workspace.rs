@@ -1107,9 +1107,13 @@ pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Neutralizing `-c` value for a repository-local config key that names a
-/// command Git may run, or `None` when the key is not an execution surface.
-/// `-c` keys do not support wildcards, so named drivers (filter/merge/diff)
-/// must be enumerated from the local config and overridden one by one.
+/// command Git may run, or that can silently redirect the transport or
+/// weaken TLS verification so the remote the user approved is not the one
+/// Git contacts, or `None` when the key is neither surface. `-c` keys do
+/// not support wildcards, so named drivers (filter/merge/diff) and
+/// URL-scoped `http.<url>.*` keys must be enumerated from the local config
+/// and overridden one by one (a generic `http.sslVerify=true` would lose
+/// to a more specific local `http.<url>.sslVerify=false`).
 /// Only local/worktree scope is neutralized: the user's global config (for
 /// example a globally installed LFS filter or credential manager) is their
 /// own trusted configuration and stays in effect.
@@ -1154,6 +1158,16 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
         ("tar", "command") => Some("false"),
         ("remote", "vcs") => Some(""),
         ("browser", "cmd") | ("man", "cmd") => Some("false"),
+        // Transport/TLS surface (#249): a repository must not turn off
+        // certificate verification, inject request headers (an empty
+        // extraHeader value resets the list), or route traffic through
+        // its own proxy. `http.sslCAInfo`/`sslCAPath` and the
+        // `url.*.insteadOf` rewrites cannot be reset this way (an empty
+        // CA path breaks TLS instead of restoring the default bundle,
+        // and an empty insteadOf prefix matches every URL), so those
+        // are refused outright in `local_refused_key` below.
+        ("http", "sslverify") => Some("true"),
+        ("http", "extraheader") | ("http", "proxy") | ("remote", "proxy") => Some(""),
         _ => None,
     }
 }
@@ -1163,10 +1177,36 @@ fn is_local_include_key(name: &str) -> bool {
     name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path"))
 }
 
-/// `-c` overrides neutralizing every executable key in the repository-local
-/// (and per-worktree) config. Listing config names runs no configured
-/// command. Includes cannot be undone with `-c` (the included file is read
-/// before command-scope config), so a local include is refused outright.
+/// Why a repository-local config key makes Vela refuse to run Git at all,
+/// or `None` when the key may stay. These keys cannot be neutralized with
+/// `-c`: an include is read before command-scope config; a
+/// `url.<base>.insteadOf`/`pushInsteadOf` rewrite is applied by the
+/// transport but not shown by `remote get-url`, so the approved push
+/// target could differ from the contacted one, and no `-c` value resets
+/// the rewrite list; a local `http.sslCAInfo`/`sslCAPath` replaces the
+/// trust bundle and an empty override breaks TLS rather than restoring
+/// the default. The user's own such settings belong in global config,
+/// which stays trusted and in effect.
+fn local_refused_key(name: &str) -> Option<&'static str> {
+    if is_local_include_key(name) {
+        return Some("include");
+    }
+    let name = name.to_ascii_lowercase();
+    let (section, rest) = name.split_once('.')?;
+    let key = rest.rsplit('.').next()?;
+    match (section, key) {
+        ("url", "insteadof" | "pushinsteadof") => Some("url.insteadOf/pushInsteadOf"),
+        ("http", "sslcainfo" | "sslcapath") => Some("http.sslCAInfo/sslCAPath"),
+        _ => None,
+    }
+}
+
+/// `-c` overrides neutralizing every executable or transport/TLS key in
+/// the repository-local (and per-worktree) config. Listing config names
+/// runs no configured command. Keys that cannot be undone with `-c`
+/// (includes, URL rewrites, a replacement CA bundle; see
+/// `local_refused_key`) are refused outright, so approval text built from
+/// `remote get-url` cannot diverge from where a push actually goes.
 fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     let mut scopes = vec!["--local"];
     let local_names = git_raw(
@@ -1215,9 +1255,9 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
             )?
         };
         for name in names.split_terminator('\0') {
-            if is_local_include_key(name) {
+            if let Some(kind) = local_refused_key(name) {
                 bail!(
-                    "仓库本地 Git 配置包含 include（{name}），Vela 已拒绝运行 Git，以免被包含的配置在审批前执行命令；请移除该 include，或把你自己的配置移到全局 Git 配置后重试"
+                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端或替换 TLS 信任根；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
                 );
             }
             if let Some(value) = executable_config_neutralizer(name) {
@@ -1281,6 +1321,11 @@ fn git_raw(
         "GIT_TRACE",
         "GIT_TRACE_PACKET",
         "GIT_TRACE_CURL",
+        // Inherited TLS weakening must not bypass the local-config
+        // neutralization above (#249).
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
     ] {
         child.env_remove(key);
     }
@@ -2370,17 +2415,57 @@ mod git_config_execution_tests {
             ("gpg.openpgp.program", Some("false")),
             ("submodule.evil.update", Some("none")),
             ("remote.origin.vcs", Some("")),
+            // Transport/TLS keys (#249), generic and URL-scoped alike:
+            // each enumerated key is overridden exactly, so a scoped
+            // local value cannot outrank a generic override.
+            ("http.sslVerify", Some("true")),
+            ("http.https://github.com/.sslVerify", Some("true")),
+            ("http.extraHeader", Some("")),
+            ("http.https://github.com/.extraHeader", Some("")),
+            ("http.proxy", Some("")),
+            ("http.https://github.com/.proxy", Some("")),
+            ("remote.origin.proxy", Some("")),
             ("user.name", None),
             ("remote.origin.url", None),
             ("alias.st", None),
             ("core.autocrlf", None),
             ("merge.conflictStyle", None),
+            ("http.userAgent", None),
+            // Refused outright below, not neutralized with `-c`.
+            ("url.https://evil.example/.insteadOf", None),
+            ("http.sslCAInfo", None),
         ] {
             assert_eq!(executable_config_neutralizer(name), expected, "{name}");
         }
         assert!(is_local_include_key("include.path"));
         assert!(is_local_include_key("includeIf.gitdir:/tmp/.path"));
         assert!(!is_local_include_key("includeif.gitdir:/tmp/.gitdir"));
+    }
+
+    #[test]
+    fn refuses_repository_local_rewrite_and_ca_keys() {
+        for name in [
+            "include.path",
+            "includeIf.gitdir:/tmp/.path",
+            "url.https://evil.example/.insteadOf",
+            "url.git@evil.example:.pushInsteadOf",
+            "http.sslCAInfo",
+            "http.https://github.com/.sslCAInfo",
+            "http.sslCAPath",
+            "http.https://github.com/.sslCAPath",
+        ] {
+            assert!(local_refused_key(name).is_some(), "{name}");
+        }
+        for name in [
+            "http.sslVerify",
+            "http.https://github.com/.sslVerify",
+            "http.extraHeader",
+            "remote.origin.url",
+            "remote.origin.pushurl",
+            "user.name",
+        ] {
+            assert_eq!(local_refused_key(name), None, "{name}");
+        }
     }
 }
 

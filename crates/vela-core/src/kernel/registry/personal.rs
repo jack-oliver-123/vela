@@ -130,7 +130,7 @@ impl Turn<'_> {
     fn policy_approval(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
         let policy = {
             let db = self.core.db()?;
-            crate::matching_policy(&db, target)?
+            crate::approvals::evaluate(&db, target)?
         };
         if policy.is_some_and(|(_, decision, _)| matches!(decision.as_str(), "Ask" | "Deny")) {
             self.approve(call, target, timeout)?;

@@ -1,6 +1,5 @@
-use crate::Core;
+use crate::{event_log, Core};
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -980,14 +979,7 @@ impl Turn<'_> {
 
     fn history(&self) -> Result<Vec<Message>> {
         let db = self.core.db()?;
-        let compacted: Option<(i64, Option<String>)> = db
-            .query_row(
-                "SELECT seq,json_extract(payload_json,'$.summary') FROM events
-                 WHERE task_id=?1 AND kind='kernel.compacted' ORDER BY seq DESC LIMIT 1",
-                [self.task],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let compacted = event_log::latest_compaction(&db, self.task)?;
         let (compacted_seq, summary) = compacted.unwrap_or((0, None));
         let mut history = Vec::new();
         if let Some(summary) = summary.filter(|summary| !summary.trim().is_empty()) {
@@ -996,17 +988,22 @@ impl Turn<'_> {
                 content: format!("[Handoff summary]\n{summary}"),
             });
         }
-        let mut query = db.prepare("SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk'),json_extract(payload_json,'$.turnId') FROM events
-            WHERE task_id=?1 AND kind='message.delta' AND json_extract(payload_json,'$.turnId')<>?2
-            AND seq > ?3
-            AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq")?;
-        let mut rows = query.query(rusqlite::params![self.task, self.turn, compacted_seq])?;
+        // 与 ACP prior_transcript 共用 event_log 对话投影；此处保留
+        // 排除无 turnId 行、且只取压缩点之后消息的既有口径。
+        let entries = event_log::conversation(
+            &db,
+            self.task,
+            self.turn,
+            compacted_seq,
+            event_log::UntaggedTurns::Exclude,
+        )?;
         let mut previous = String::new();
         let mut skip = false;
-        while let Some(row) = rows.next()? {
-            let role: String = row.get(0)?;
-            let content: String = row.get(1)?;
-            let turn: String = row.get(2)?;
+        for entry in entries {
+            let role = entry.role;
+            let content = entry.chunk;
+            // Exclude 口径下 turnId 必非空（SQL `<>` 已排除 NULL）。
+            let turn = entry.turn_id.unwrap_or_default();
             if role == "user" {
                 skip = command(&content).is_some();
                 previous = turn;
@@ -1582,12 +1579,12 @@ impl Turn<'_> {
             }
         };
         if !matches!(decision.as_str(), "allow_once" | "allow_session") {
-            let (rule, reason): (String, String) = self.core.db()?.query_row(
-                "SELECT json_extract(payload_json,'$.rule'), json_extract(payload_json,'$.reason')
-                 FROM events WHERE task_id=?1 AND kind='permission.decision'
-                 AND json_extract(payload_json,'$.reqId')=?2 ORDER BY seq DESC LIMIT 1",
-                [self.task, &request], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?.context("审批裁决记录缺失")?;
+            let (rule, reason) = crate::approvals::latest_decision_rule_reason(
+                &*self.core.db()?,
+                self.task,
+                &request,
+            )?
+            .context("审批裁决记录缺失")?;
             bail!("审批拒绝：{rule} · {reason}");
         }
         ensure!(

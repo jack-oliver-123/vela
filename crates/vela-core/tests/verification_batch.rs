@@ -147,17 +147,113 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     let left = pending(&ids[0])?;
     let other = pending(&ids[2])?;
     assert_ne!(left, other);
+    // Hook command text must not land in persisted events (the model can
+    // read them back via vela_events); only its hash is in the target and
+    // the raw command is exposed via the in-memory approval preview
+    // (issue #251).
+    let request = core
+        .events(&ids[0], 0)?
+        .into_iter()
+        .find(|event| event.kind == "permission.request")
+        .unwrap();
+    let target = request.data["target"].as_str().unwrap();
+    assert!(
+        target.starts_with("hook:PreTaskExec:sha256:"),
+        "unexpected hook target: {target}"
+    );
+    assert!(request.data["detail"].get("preview").is_none());
+    assert_eq!(
+        core.pending_approval(&ids[0])?.unwrap().detail.unwrap()["preview"],
+        "echo approved"
+    );
     assert!(core.run_verification_batch(graph(&ids), 2).is_err());
     assert_eq!(core.verification_batch()?.unwrap().phase, "running");
-    core.decide(&other, "allow_once")?;
+    core.decide(&other, "allow_session")?;
     core.decide(&left, "deny")?;
     let result = batch.join().unwrap()?;
     assert_eq!(result.steps[0].1, Status::Failed);
     assert_eq!(result.steps[1].1, Status::Blocked);
     assert_eq!(result.steps[2].1, Status::Succeeded);
     assert_eq!(count(&core, &ids[1]), 1);
+    // Neither the permission request nor the session grant event may carry
+    // the hook command text.
+    for id in [&ids[0], &ids[2]] {
+        for event in core.events(id, 0)? {
+            assert!(
+                !event.data.to_string().contains("echo approved"),
+                "hook command leaked into {} event: {}",
+                event.kind,
+                event.data
+            );
+        }
+    }
     for id in &ids {
         core.archive(id)?;
     }
+    Ok(())
+}
+
+#[test]
+fn retry_ignores_archived_succeeded_node() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    std::env::set_var("VELA_NATIVE_HELPER", env!("CARGO_BIN_EXE_vela-wsl"));
+    #[cfg(windows)]
+    std::env::set_var(
+        "VELA_NATIVE_HELPER",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            })
+            .join("vela-native.exe"),
+    );
+    let home = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    git(root, &["init", "-b", "main"])?;
+    git(root, &["config", "user.name", "Vela"])?;
+    git(root, &["config", "user.email", "vela@localhost"])?;
+    let command = if cfg!(windows) {
+        "if exist fail.txt (exit /b 1) else (echo success)"
+    } else {
+        "test ! -f fail.txt"
+    };
+    fs::write(
+        root.join(".vela.yaml"),
+        format!("version: 1\nverify:\n  fast:\n    - name: smoke\n      run: '{command}'\n"),
+    )?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-m", "base"])?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(root)?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let ids = (0..2)
+        .map(|i| core.create(&repo_id, &format!("work {i}"), true))
+        .collect::<Result<Vec<_>>>()?;
+    let plan: Vec<TaskGraphNode> = serde_json::from_value(json!([
+        {"id":ids[0],"title":"first","role":"","dependsOn":[]},
+        {"id":ids[1],"title":"separate","role":"","dependsOn":[]}
+    ]))
+    .unwrap();
+    let marker = core.task(&ids[0])?.path.join("fail.txt");
+    fs::write(&marker, "fail")?;
+    let first = core.run_verification_batch(plan, 2)?;
+    assert_eq!(first.steps[0].1, Status::Failed);
+    assert_eq!(first.steps[1].1, Status::Succeeded);
+    // Archiving the already-succeeded task must not block retrying the
+    // failed one: the succeeded node never re-runs.
+    core.archive(&ids[1])?;
+    fs::remove_file(marker)?;
+    let done = core.retry_verification_batch(&first.run_id, first.revision, ids[0].clone())?;
+    assert!(done
+        .steps
+        .iter()
+        .all(|(_, status)| *status == Status::Succeeded));
+    assert_eq!(
+        ids.iter().map(|id| count(&core, id)).collect::<Vec<_>>(),
+        [2, 1]
+    );
     Ok(())
 }

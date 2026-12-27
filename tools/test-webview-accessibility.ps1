@@ -25,14 +25,67 @@ function Get-VelaElements {
         [System.Windows.Automation.Condition]::TrueCondition)
 }
 
+# An absent-text assertion must never be satisfied by the app dying:
+# every wait/invoke first proves the process and its main window live.
+function Assert-VelaAlive([string]$Context) {
+    $process.Refresh()
+    if ($process.HasExited) {
+        throw "Vela exited (code $($process.ExitCode)) while $Context"
+    }
+    if (!$process.MainWindowHandle) {
+        throw "Vela main window disappeared while $Context"
+    }
+}
+
+# Offscreen elements (hidden, scrolled away, sr-only) must not satisfy
+# visibility waits or receive clicks meant for the visible control.
+function Get-VelaVisibleElements {
+    foreach ($item in Get-VelaElements) {
+        try {
+            if (!$item.Current.IsOffscreen) { $item }
+        } catch {
+            continue
+        }
+    }
+}
+
+function Test-VelaAncestorType($Item, $ControlType) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $parent = $walker.GetParent($Item)
+    while ($parent) {
+        try {
+            if ($parent.Current.ControlType.Id -eq $ControlType.Id) { return $true }
+        } catch {
+            return $false
+        }
+        if ([System.Windows.Automation.Automation]::Compare($parent, $window)) { break }
+        $parent = $walker.GetParent($parent)
+    }
+    return $false
+}
+
+# Only genuinely interactive control types may be invoked by label.
+# Matching on Name alone across the whole tree can land on a text node,
+# a container, or (in a zh locale) the native caption close button.
+$script:VelaInteractiveTypeIds = @(
+    [System.Windows.Automation.ControlType]::Button,
+    [System.Windows.Automation.ControlType]::TabItem,
+    [System.Windows.Automation.ControlType]::CheckBox,
+    [System.Windows.Automation.ControlType]::RadioButton,
+    [System.Windows.Automation.ControlType]::ListItem,
+    [System.Windows.Automation.ControlType]::MenuItem
+) | ForEach-Object { $_.Id }
+
 function Invoke-VelaControl([string]$Label) {
     Write-Host "Looking for control: $Label"
     $deadline = [datetime]::UtcNow.AddSeconds(15)
     do {
-        foreach ($item in Get-VelaElements) {
+        Assert-VelaAlive "looking for control $Label"
+        foreach ($item in Get-VelaVisibleElements) {
             if (!$item.Current.IsEnabled -or $item.Current.Name -ne $Label) { continue }
+            if ($script:VelaInteractiveTypeIds -notcontains $item.Current.ControlType.Id) { continue }
+            if (Test-VelaAncestorType $item ([System.Windows.Automation.ControlType]::TitleBar)) { continue }
             $pattern = $null
-            if ($item.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { continue }
             if ($Label -eq '工作树' -and $item.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
                 if ($pattern.Current.ToggleState -eq 'Off') { $pattern.Toggle() }
                 return
@@ -60,11 +113,44 @@ function Invoke-VelaControl([string]$Label) {
 function Wait-VelaText([string]$Text, [bool]$Present) {
     $deadline = [datetime]::UtcNow.AddSeconds(10)
     do {
-        $names = ((Get-VelaElements).Current.Name -join '')
+        Assert-VelaAlive "waiting for text $Text (present=$Present)"
+        # Visible elements only, names newline-separated so a match can
+        # never be glued together across two neighbouring elements.
+        $names = @((Get-VelaVisibleElements) | ForEach-Object {
+            try { $_.Current.Name } catch { '' }
+        }) -join "`n"
         if ($names.Contains($Text) -eq $Present) { return $names }
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $deadline)
     throw "Unexpected visibility of $Text"
+}
+
+# Close the open dialog via its own button inside the web content.
+# A same-named native caption button (zh locale) lives in the title
+# bar, outside the document, and must never be the click target:
+# hitting it would hide/close the app and fake a dialog close.
+function Invoke-VelaDialogClose {
+    $deadline = [datetime]::UtcNow.AddSeconds(15)
+    do {
+        Assert-VelaAlive 'looking for the dialog close button'
+        foreach ($item in Get-VelaVisibleElements) {
+            if (!$item.Current.IsEnabled -or $item.Current.Name -ne '关闭') { continue }
+            if ($item.Current.ControlType.Id -ne [System.Windows.Automation.ControlType]::Button.Id) { continue }
+            if (Test-VelaAncestorType $item ([System.Windows.Automation.ControlType]::TitleBar)) { continue }
+            if (!(Test-VelaAncestorType $item ([System.Windows.Automation.ControlType]::Document))) { continue }
+            $pattern = $null
+            if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                try {
+                    $pattern.Invoke()
+                } catch {
+                    Write-Warning "UIA lost dialog close during invoke: $_"
+                }
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    } while ([datetime]::UtcNow -lt $deadline)
+    throw 'Missing dialog close button inside the web content'
 }
 
 if ($ApprovalTask) {
@@ -80,7 +166,7 @@ public static class VelaWindowCapture {
 }
 "@
     function Get-VelaButtonControls {
-        Get-VelaElements | Where-Object {
+        Get-VelaVisibleElements | Where-Object {
             $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button
         }
     }
@@ -115,7 +201,7 @@ public static class VelaWindowCapture {
     function Set-VelaValue([string]$Label, [string]$Value) {
         $deadline = [datetime]::UtcNow.AddSeconds(15)
         do {
-            $item = Get-VelaElements | Where-Object { $_.Current.Name -eq $Label } | Select-Object -First 1
+            $item = Get-VelaVisibleElements | Where-Object { $_.Current.Name -eq $Label -and $_.Current.ControlType.Id -in @([System.Windows.Automation.ControlType]::Edit.Id, [System.Windows.Automation.ControlType]::Document.Id) } | Select-Object -First 1
             if ($item) {
                 $pattern = $null
                 if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
@@ -237,7 +323,7 @@ if ($Mission) {
         $null = Wait-VelaText '显示已分配的端口' $true
         $deadline = [datetime]::UtcNow.AddSeconds(12)
         do {
-            foreach ($item in Get-VelaElements) {
+            foreach ($item in Get-VelaVisibleElements) {
                 $name = $item.Current.Name
                 if ($item.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
                     $name.StartsWith($Task.title) -and $name.Contains($Task.path) -and
@@ -254,7 +340,7 @@ if ($Mission) {
     foreach ($task in $tasks) {
         Open-Worktree $task
         $null = Wait-VelaText '消息草稿' $true
-        $edit = Get-VelaElements | Where-Object { $_.Current.Name -eq '消息草稿' } | Select-Object -First 1
+        $edit = Get-VelaVisibleElements | Where-Object { $_.Current.Name -eq '消息草稿' } | Select-Object -First 1
         $edit.SetFocus()
         $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue("写文件 $($task.title)")
         Invoke-VelaControl '发送'
@@ -286,5 +372,12 @@ foreach ($key in 'acp', 'mcp') {
         throw "Unexpected $key configuration"
     }
 }
-Invoke-VelaControl '关闭'
+Assert-VelaAlive 'before closing the settings dialog'
+Invoke-VelaDialogClose
 $null = Wait-VelaText '运行环境体检' $false
+# The dialog text disappearing also happens when the app exits, so
+# prove the main window survived and its own UI is back in view.
+Assert-VelaAlive 'after closing the settings dialog'
+$null = Wait-VelaText '设置' $true
+Assert-VelaAlive 'after closing the settings dialog'
+Write-Host 'PASS: settings dialog closed and the main window is still alive'

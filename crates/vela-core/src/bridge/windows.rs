@@ -250,7 +250,8 @@ fn handshake(child: &mut Child) -> Result<Channel> {
     );
     // Per-call budgets are enforced by Remote while waiting for the reply
     // matched by request id; the socket itself stays open for other calls.
-    channel.stream.set_read_timeout(None)?;
+    // Clear the write timeout too, not just the read side (issue #182).
+    enter_session(&channel.stream)?;
     Ok(channel)
 }
 
