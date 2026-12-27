@@ -2704,6 +2704,12 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
                         .any(|copy| path.starts_with(&format!("{copy}/")))
             })
             .collect();
+        // Even an explicit-path add refreshes the stat-less temp
+        // index, hashing modified tracked protected/copy entries
+        // into the real object store. Drop those entries first
+        // (against the temporary object directory); the HEAD
+        // protected entries are re-added below.
+        set_protected_index_entries(&run, &[], &copies)?;
         run_literal_paths(&run_real, &["add", "-A"], &add_paths)?;
         let head_protected: Vec<_> = tree_entries(&run_real, "HEAD")?
             .into_iter()
