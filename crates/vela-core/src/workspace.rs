@@ -961,11 +961,14 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "PROCESSOR_REVISION",
     "NUMBER_OF_PROCESSORS",
     // Windows shell basics: cmd/PowerShell and .NET tools fail to start
-    // without these path-like variables. `PSModulePath` is deliberately
-    // not here (see the trusted list): it is an execution surface —
-    // PowerShell auto-loads modules from it even under `-NoProfile` —
-    // and PowerShell reconstructs its standard module paths when the
-    // variable is absent.
+    // without these path-like variables. The inherited `PSModulePath`
+    // is deliberately not here (see the trusted list): it is an
+    // execution surface — PowerShell auto-loads modules from it even
+    // under `-NoProfile`. Restricted/Build children instead get a
+    // synthesized system-default value (see
+    // `sanitize_child_env_with_tier`), because Windows PowerShell does
+    // not reconstruct one when the variable is absent and core-module
+    // autoload (ConvertTo-Json, Get-Location, …) then fails.
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
@@ -1088,6 +1091,48 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
         .collect();
     command.env_clear();
     command.envs(kept);
+    // Windows PowerShell does not reconstruct PSModulePath when it is
+    // absent, so Restricted/Build children get the synthesized
+    // system-default module paths instead of the inherited value
+    // (which may name user/custom directories — an auto-load execution
+    // surface). Trusted children keep the inherited value above.
+    #[cfg(windows)]
+    if tier != ChildEnvTier::Trusted {
+        if let Some(path) = default_ps_module_path(
+            std::env::var_os("ProgramFiles").as_deref(),
+            std::env::var_os("SystemRoot").as_deref(),
+        ) {
+            command.env("PSModulePath", path);
+        }
+    }
+}
+
+/// The system-default Windows PowerShell module paths, built only from
+/// the OS install locations — never the inherited `PSModulePath` and
+/// never the per-user `Documents\WindowsPowerShell\Modules` directory.
+#[cfg(any(windows, test))]
+fn default_ps_module_path(
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = program_files {
+        parts.push(Path::new(dir).join("WindowsPowerShell").join("Modules"));
+    }
+    if let Some(dir) = system_root {
+        parts.push(
+            Path::new(dir)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("Modules"),
+        );
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(std::env::join_paths(parts).ok()?)
+    }
 }
 
 /// A job child with the default `Restricted` environment tier: safe for
@@ -4287,6 +4332,21 @@ mod review_diff_tests {
         for (name, value) in command.get_envs() {
             assert!(value.is_some(), "cleared entries must not linger");
             let name = name.to_str().expect("whitelist names are UTF-8");
+            // On Windows the synthesized system-default PSModulePath
+            // is set explicitly; it must be exactly that value, never
+            // the inherited one (issue #274).
+            if cfg!(windows) && name.eq_ignore_ascii_case("PSModulePath") {
+                assert_eq!(
+                    value,
+                    default_ps_module_path(
+                        std::env::var_os("ProgramFiles").as_deref(),
+                        std::env::var_os("SystemRoot").as_deref(),
+                    )
+                    .as_deref(),
+                    "PSModulePath must be the synthesized system default"
+                );
+                continue;
+            }
             assert!(
                 child_env_allowed(name, ChildEnvTier::Restricted),
                 "{name} leaked to child env"
@@ -4346,6 +4406,25 @@ mod review_diff_tests {
             assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Build));
             assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Trusted));
         }
+    }
+
+    #[test]
+    fn default_ps_module_path_uses_only_system_locations() {
+        // Issue #274: restricted/build children get system-default
+        // module paths, not the inherited (possibly user/custom)
+        // PSModulePath and not the per-user Documents module dir.
+        let path = default_ps_module_path(
+            Some(std::ffi::OsStr::new("C:\\Program Files")),
+            Some(std::ffi::OsStr::new("C:\\Windows")),
+        )
+        .expect("both OS locations present");
+        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].ends_with("WindowsPowerShell/Modules")
+            || parts[0].ends_with("WindowsPowerShell\\Modules"));
+        assert!(parts[1].ends_with("v1.0/Modules") || parts[1].ends_with("v1.0\\Modules"));
+        assert!(!path.to_string_lossy().contains("Documents"));
+        assert_eq!(default_ps_module_path(None, None), None);
     }
 
     #[test]
