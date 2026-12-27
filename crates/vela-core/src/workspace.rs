@@ -1494,6 +1494,275 @@ fn hidden_path(path: &str) -> bool {
     path.split('/').any(crate::kernel::hidden_from_model)
 }
 
+/// Pathspecs approximating the protected/hidden segment names so git
+/// itself filters the (potentially huge) ignored tree down to possible
+/// secret sources; every hit is re-checked with the exact predicate.
+/// The `.git` segment is deliberately absent: repository internals are
+/// not worktree content a copy could be compared against.
+const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
+    ":(glob,icase)**/.env*",
+    ":(glob,icase)**/.env*/**",
+    ":(glob,icase)**/*.key",
+    ":(glob,icase)**/*.key.*",
+    ":(glob,icase)**/*.pem",
+    ":(glob,icase)**/*.pem.*",
+    ":(glob,icase)**/*.pfx",
+    ":(glob,icase)**/*.pfx.*",
+    ":(glob,icase)**/*.p12",
+    ":(glob,icase)**/*.p12.*",
+    ":(glob,icase)**/*.keystore",
+    ":(glob,icase)**/*.keystore.*",
+    ":(glob,icase)**/credential*",
+    ":(glob,icase)**/credential*/**",
+    ":(glob,icase)**/credentials*",
+    ":(glob,icase)**/credentials*/**",
+    ":(glob,icase)**/id_rsa*",
+    ":(glob,icase)**/id_ed25519*",
+    ":(glob,icase)**/id_ecdsa*",
+    ":(glob,icase)**/id_dsa*",
+    ":(glob,icase)**/auth.json*",
+    ":(glob,icase)**/.npmrc*",
+    ":(glob,icase)**/.netrc*",
+    ":(glob,icase)**/.git-credentials*",
+    ":(glob,icase)**/.pypirc*",
+    ":(glob,icase)**/.pgpass*",
+    ":(glob,icase)**/.vela.local.yaml*",
+    ":(glob,icase)**/.vela.yaml*",
+    ":(glob,icase)**/.vela.yml*",
+    ":(glob,icase)**/.vela/**",
+    ":(glob,icase)**/.ssh*",
+    ":(glob,icase)**/.ssh/**",
+    ":(glob,icase)**/.aws*",
+    ":(glob,icase)**/.aws/**",
+    ":(glob,icase)**/.codex*",
+    ":(glob,icase)**/.codex/**",
+    ":(glob,icase)**/.kube*",
+    ":(glob,icase)**/.kube/**",
+    ":(glob,icase)**/.gnupg*",
+    ":(glob,icase)**/.gnupg/**",
+    ":(glob,icase)**/.docker*",
+    ":(glob,icase)**/.docker/**",
+    ":(glob,icase)**/.azure*",
+    ":(glob,icase)**/.azure/**",
+    ":(glob,icase)**/.claude*",
+    ":(glob,icase)**/.claude/**",
+];
+
+/// Bounds for copy detection (issue #270): at most this many secret
+/// sources are fingerprinted, line overlap only reads sources up to
+/// 1 MiB and candidates up to 4 MiB. Exact copies are caught by hash
+/// at any size (only same-size files are hashed).
+const COPY_SOURCE_LIMIT: usize = 512;
+const COPY_LINE_SOURCE_LIMIT: u64 = 1024 * 1024;
+const COPY_LINE_CANDIDATE_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Lines worth comparing between a secret source and a candidate:
+/// long enough to be identifying and shaped like an assignment, a
+/// key/value pair, or a bare token (PEM/base64 lines). Short or
+/// prose lines shared by coincidence must not hide ordinary files.
+fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.len() >= 12
+                && (line.contains('=')
+                    || line.contains(':')
+                    || !line.contains(char::is_whitespace))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A shared line that is itself a credential assignment: copying even
+/// one such line out of a protected file is the leak, whatever the
+/// overall overlap ratio.
+fn credential_line(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(['=', ':']) else {
+        return false;
+    };
+    let key = key
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_uppercase();
+    let value = value.trim().trim_matches(['"', '\'', ',']);
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|marker| key.contains(marker))
+        && value.len() >= 8
+}
+
+/// Whether a candidate's significant lines show it carries a protected
+/// source's content: every source line present (copy with additions),
+/// a credential line shared, at least 40% shared, or four lines shared
+/// outright (a few secret lines pasted into a larger file).
+fn lines_overlap(source: &BTreeSet<String>, candidate: &BTreeSet<String>) -> bool {
+    let shared: Vec<&String> = source.intersection(candidate).collect();
+    !shared.is_empty()
+        && (shared.len() == source.len()
+            || shared.iter().any(|line| credential_line(line))
+            || (shared.len() >= 2 && shared.len() * 5 >= source.len() * 2)
+            || shared.len() >= 4)
+}
+
+fn regular_file_len(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Candidates whose content copies a protected file present in the
+/// worktree (issue #270). Rename/copy detection in git only sees
+/// sources in the base tree, so an untracked or ignored `.env` copied
+/// to `notes.txt` (or renamed and recreated) showed up as an ordinary
+/// added file and leaked through diff, model review, and checkpoints.
+/// Compare candidate content against every protected source currently
+/// in the worktree — tracked, untracked, or ignored — by exact hash
+/// and by significant-line overlap. A protected file renamed away
+/// with no copy left behind leaves no source to compare against and
+/// is indistinguishable from authoring the file; that residual is
+/// documented on the PR. Symlinks are skipped: git stores the link
+/// target path, not the target content, on these routes.
+fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
+    root: &Path,
+    run: &F,
+    candidates: &[String],
+    is_protected: fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|path| !is_protected(path))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    for mode in [
+        &["ls-files", "--cached", "-z", "--"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"][..],
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ][..],
+    ] {
+        let mut args: Vec<&str> = mode.to_vec();
+        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        let listing = run(&args)?;
+        sources.extend(
+            listing
+                .split_terminator('\0')
+                .filter(|path| is_protected(path))
+                .map(str::to_owned),
+        );
+    }
+    // Fingerprint sources: size plus significant lines when small.
+    let mut prints: Vec<(u64, String, BTreeSet<String>)> = Vec::new();
+    for source in sources.iter().take(COPY_SOURCE_LIMIT) {
+        let Some(size) = regular_file_len(&root.join(source)) else {
+            continue;
+        };
+        if size == 0 {
+            continue;
+        }
+        let lines = if size <= COPY_LINE_SOURCE_LIMIT {
+            let bytes = fs::read(root.join(source)).with_context(|| {
+                format!("无法读取受保护文件 {source} 以核对副本，拒绝继续")
+            })?;
+            significant_lines(&bytes)
+        } else {
+            BTreeSet::new()
+        };
+        prints.push((size, source.clone(), lines));
+    }
+    if prints.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // Exact-copy hashes, only for sizes a candidate actually has.
+    let candidate_sizes: BTreeSet<u64> = candidates
+        .iter()
+        .filter_map(|path| regular_file_len(&root.join(path)))
+        .collect();
+    let mut source_hashes: BTreeSet<(u64, String)> = BTreeSet::new();
+    for (size, source, _) in &prints {
+        if candidate_sizes.contains(size) {
+            source_hashes.insert((*size, file_sha256(&root.join(source))?));
+        }
+    }
+    let source_sizes: BTreeSet<u64> = prints.iter().map(|(size, _, _)| *size).collect();
+    let mut flagged = BTreeSet::new();
+    for candidate in candidates {
+        let Some(size) = regular_file_len(&root.join(candidate)) else {
+            continue;
+        };
+        if size == 0 {
+            continue;
+        }
+        if source_sizes.contains(&size)
+            && source_hashes.contains(&(size, file_sha256(&root.join(candidate))?))
+        {
+            flagged.insert(candidate.clone());
+            continue;
+        }
+        if size <= COPY_LINE_CANDIDATE_LIMIT {
+            let bytes = fs::read(root.join(candidate))
+                .with_context(|| format!("无法读取 {candidate} 以核对受保护文件副本"))?;
+            let lines = significant_lines(&bytes);
+            if prints
+                .iter()
+                .any(|(_, _, source)| !source.is_empty() && lines_overlap(source, &lines))
+            {
+                flagged.insert(candidate.clone());
+            }
+        }
+    }
+    Ok(flagged)
+}
+
+/// Candidate paths from `diff --name-status` entries whose worktree
+/// content would be exposed: added/modified/type-changed files and
+/// rename/copy targets.
+fn exposed_candidate_paths(entries: &[(String, Vec<String>)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|(code, paths)| {
+            if code.starts_with(['A', 'M', 'T']) {
+                paths.first().cloned()
+            } else if code.starts_with(['R', 'C']) {
+                paths.get(1).cloned()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Run `prefix` plus literal pathspecs for `paths`, chunked so a long
 /// file list cannot exceed the Windows command-line limit.
 fn run_literal_paths<F: Fn(&[&str]) -> Result<String>>(
@@ -1652,11 +1921,27 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // worktree's protected entries, so restore neither resurrects a
         // deleted secret from an old checkpoint nor deletes/overwrites
         // the current one.
-        let current_protected: Vec<_> = index_entries(&run)?
-            .into_iter()
-            .filter(|(_, _, path)| protected_path(path))
-            .collect();
+        let entries = index_entries(&run)?;
         let tree = checked_restore_tree(reference, run)?;
+        // Copies of protected files are preserved like the originals
+        // (issue #270): they were excluded from the checkpoint, so
+        // applying the checkpoint tree must not delete or overwrite
+        // the current copy either. Only entries that differ from the
+        // checkpoint tree need the content check.
+        let tree_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
+            .into_iter()
+            .map(|(_, oid, path)| (path, oid))
+            .collect();
+        let changed: Vec<String> = entries
+            .iter()
+            .filter(|(_, oid, path)| tree_oids.get(path) != Some(oid))
+            .map(|(_, _, path)| path.clone())
+            .collect();
+        let copies = protected_copy_paths(path, &run, &changed, protected_path)?;
+        let current_protected: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+            .collect();
         run(&["read-tree", &tree])?;
         set_protected_index_entries(&run, &current_protected)?;
         let effective = run(&["write-tree"])?;
@@ -1695,9 +1980,15 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             "--exclude-standard",
             "-z",
         ])?;
-        let specs: Vec<String> = candidates
-            .split_terminator('\0')
-            .filter(|path| protected_path(path))
+        let candidate_paths: Vec<String> =
+            candidates.split_terminator('\0').map(str::to_owned).collect();
+        // A copy of an untracked/ignored protected file under a
+        // harmless name is excluded the same way (issue #270), so
+        // its blob is never written into the checkpoint object store.
+        let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
+        let specs: Vec<String> = candidate_paths
+            .iter()
+            .filter(|path| protected_path(path) || copies.contains(*path))
             .map(|path| format!(":(exclude,literal){path}"))
             .collect();
         ensure!(
@@ -1819,6 +2110,20 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
             excluded.extend(paths.iter().cloned());
         }
     }
+    // Copies of protected files still present in the worktree (the
+    // untracked/ignored `.env` main case, issue #270) are hidden with
+    // both sides of their entry, like a detected rename.
+    let copies = protected_copy_paths(
+        path,
+        &run,
+        &exposed_candidate_paths(&entries),
+        hidden_path,
+    )?;
+    for (_, paths) in &entries {
+        if paths.iter().any(|path| copies.contains(path)) {
+            excluded.extend(paths.iter().cloned());
+        }
+    }
     // 展示清单只列未被隐藏的文件；被隐藏者在下方注记里单独说明，
     // 截断标记复用同一清单，保证大 Diff 下文件全貌仍可见。
     let visible_files: Vec<String> = entries
@@ -1900,16 +2205,26 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     // both paths, so a protected file renamed to a harmless name is
     // still caught regardless of the user's diff.renames config.
     let status = run(&["diff", "--name-status", "-z", "--find-renames", base, "--"])?;
+    let entries = name_status_entries(&status)?;
+    // Copies of protected files still present in the worktree (the
+    // untracked/ignored `.env` main case, issue #270) refuse the
+    // review the same way the originals do.
+    let copies = protected_copy_paths(
+        path,
+        &run,
+        &exposed_candidate_paths(&entries),
+        protected_path,
+    )?;
     let mut files = Vec::new();
     let mut protected_files = Vec::new();
-    for (_, paths) in name_status_entries(&status)? {
+    for (_, paths) in &entries {
         let display = paths
             .iter()
             .map(|path| display_path(path))
             .collect::<Vec<_>>()
             .join(" \u{2192} ");
-        for name in &paths {
-            if protected_path(name) {
+        for name in paths {
+            if protected_path(name) || copies.contains(name) {
                 protected_files.push(display_path(name));
             }
         }
@@ -1917,7 +2232,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
     }
     ensure!(
         protected_files.is_empty(),
-        "待审查变更包含受保护文件，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
+        "待审查变更包含受保护文件或其疑似副本，拒绝发送给模型：{}。请先把这些文件移出变更（加入 .gitignore、还原或单独处理）再预审",
         protected_files.join("、")
     );
     let diff = run(&[
@@ -2628,6 +2943,104 @@ mod review_diff_tests {
         assert!(!text.contains("new-secret"), "{text}");
         assert!(!text.contains("old-secret"), "{text}");
         assert!(text.contains("notes.txt"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_overlap_rules_flag_copies_not_coincidences() {
+        let source = significant_lines(
+            b"TOKEN=super-secret-value\nOTHER=another-secret-value\nplain prose line here\n",
+        );
+        // Exact copy with additions: every source line present.
+        let candidate = significant_lines(
+            b"# notes\nTOKEN=super-secret-value\nOTHER=another-secret-value\n",
+        );
+        assert!(lines_overlap(&source, &candidate));
+        // A single shared credential line is the leak by itself.
+        let candidate = significant_lines(b"header\nTOKEN=super-secret-value\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Ordinary files sharing no significant line stay visible.
+        let candidate = significant_lines(b"let answer = compute_value();\n");
+        assert!(!lines_overlap(&source, &candidate));
+        assert!(credential_line("api_key: \"abcdefgh12345678\""));
+        assert!(!credential_line("name = \"vela-desktop-app\""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diff_hides_untracked_protected_copy_and_recreated_rename() -> Result<()> {
+        let (dir, base) = repo()?;
+        // Ignored, untracked `.env`: not in the base tree, so git
+        // rename/copy detection has no source to match against.
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\nOTHER=another-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        fs::write(dir.path().join("main.txt"), "changed\n")?;
+        let text = diff(dir.path(), &base)?;
+        assert!(text.contains("+changed"), "{text}");
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("notes.txt"), "{text}");
+        // Partial copy: one credential line pasted into a new file.
+        fs::write(
+            dir.path().join("partial.txt"),
+            "header\nTOKEN=super-secret-value\n",
+        )?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("partial.txt"), "{text}");
+        // Renamed away and recreated: the recreated source still
+        // fingerprints the renamed copy.
+        fs::rename(dir.path().join(".env"), dir.path().join("moved.txt"))?;
+        fs::write(dir.path().join(".env"), secret)?;
+        let text = diff(dir.path(), &base)?;
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(text.contains("moved.txt"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_diff_refuses_untracked_protected_copy() -> Result<()> {
+        let (dir, base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        let error = review_diff(dir.path(), &base).err().unwrap().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+        assert!(!error.contains("super-secret"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_excludes_untracked_protected_copy_and_restore_preserves_it() -> Result<()> {
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".gitignore"), ".env\n")?;
+        let secret = "TOKEN=super-secret-value\n";
+        fs::write(dir.path().join(".env"), secret)?;
+        fs::write(dir.path().join("notes.txt"), secret)?;
+        fs::write(dir.path().join("ordinary.txt"), "ordinary\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // The copy never enters the checkpoint tree; ordinary files do.
+        assert!(git(dir.path(), &["show", &format!("{reference}:notes.txt")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:ordinary.txt")])?,
+            "ordinary"
+        );
+        // Restore reverts ordinary files but preserves the copy, like
+        // the protected original it was excluded with.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("notes.txt"))?, secret);
+        assert_eq!(fs::read_to_string(dir.path().join(".env"))?, secret);
         Ok(())
     }
 
