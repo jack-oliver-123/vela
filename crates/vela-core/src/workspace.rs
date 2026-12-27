@@ -1566,9 +1566,7 @@ fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
         .map(str::trim)
         .filter(|line| {
             line.len() >= 12
-                && (line.contains('=')
-                    || line.contains(':')
-                    || !line.contains(char::is_whitespace))
+                && (line.contains('=') || line.contains(':') || !line.contains(char::is_whitespace))
         })
         .map(str::to_owned)
         .collect()
@@ -1581,10 +1579,7 @@ fn credential_line(line: &str) -> bool {
     let Some((key, value)) = line.split_once(['=', ':']) else {
         return false;
     };
-    let key = key
-        .trim()
-        .trim_matches(['"', '\''])
-        .to_ascii_uppercase();
+    let key = key.trim().trim_matches(['"', '\'']).to_ascii_uppercase();
     let value = value.trim().trim_matches(['"', '\'', ',']);
     [
         "TOKEN",
@@ -1692,9 +1687,8 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
             continue;
         }
         let lines = if size <= COPY_LINE_SOURCE_LIMIT {
-            let bytes = fs::read(root.join(source)).with_context(|| {
-                format!("无法读取受保护文件 {source} 以核对副本，拒绝继续")
-            })?;
+            let bytes = fs::read(root.join(source))
+                .with_context(|| format!("无法读取受保护文件 {source} 以核对副本，拒绝继续"))?;
             significant_lines(&bytes)
         } else {
             BTreeSet::new()
@@ -1980,8 +1974,10 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             "--exclude-standard",
             "-z",
         ])?;
-        let candidate_paths: Vec<String> =
-            candidates.split_terminator('\0').map(str::to_owned).collect();
+        let candidate_paths: Vec<String> = candidates
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
         // A copy of an untracked/ignored protected file under a
         // harmless name is excluded the same way (issue #270), so
         // its blob is never written into the checkpoint object store.
@@ -2113,12 +2109,7 @@ pub fn diff(path: &Path, base: &str) -> Result<String> {
     // Copies of protected files still present in the worktree (the
     // untracked/ignored `.env` main case, issue #270) are hidden with
     // both sides of their entry, like a detected rename.
-    let copies = protected_copy_paths(
-        path,
-        &run,
-        &exposed_candidate_paths(&entries),
-        hidden_path,
-    )?;
+    let copies = protected_copy_paths(path, &run, &exposed_candidate_paths(&entries), hidden_path)?;
     for (_, paths) in &entries {
         if paths.iter().any(|path| copies.contains(path)) {
             excluded.extend(paths.iter().cloned());
@@ -2952,9 +2943,8 @@ mod review_diff_tests {
             b"TOKEN=super-secret-value\nOTHER=another-secret-value\nplain prose line here\n",
         );
         // Exact copy with additions: every source line present.
-        let candidate = significant_lines(
-            b"# notes\nTOKEN=super-secret-value\nOTHER=another-secret-value\n",
-        );
+        let candidate =
+            significant_lines(b"# notes\nTOKEN=super-secret-value\nOTHER=another-secret-value\n");
         assert!(lines_overlap(&source, &candidate));
         // A single shared credential line is the leak by itself.
         let candidate = significant_lines(b"header\nTOKEN=super-secret-value\n");
