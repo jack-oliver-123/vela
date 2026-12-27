@@ -1279,9 +1279,11 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
 }
 
 fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
-    Ok(String::from_utf8(git_impl_bytes(path, args, index, readonly)?)?
-        .trim_end_matches(['\n', '\r'])
-        .to_string())
+    Ok(
+        String::from_utf8(git_impl_bytes(path, args, index, readonly)?)?
+            .trim_end_matches(['\n', '\r'])
+            .to_string(),
+    )
 }
 
 fn git_impl_bytes(
@@ -1633,9 +1635,7 @@ fn significant_line(raw: &str) -> Option<String> {
     // nor the bare-token rule below would ever record them (PR #421
     // review); keep them verbatim so a copied private-key block
     // matches on its header alone.
-    if (line.starts_with("-----BEGIN") || line.starts_with("-----END"))
-        && line.ends_with("-----")
-    {
+    if (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----") {
         return Some(line.to_owned());
     }
     if let Some((key, value)) = line.split_once(['=', ':']) {
@@ -3660,7 +3660,10 @@ mod review_diff_tests {
                 String::new()
             })
         };
-        let error = source_prints(dir.path(), &run, protected_path).err().unwrap().to_string();
+        let error = source_prints(dir.path(), &run, protected_path)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("可比对行过多"), "{error}");
         Ok(())
     }
@@ -3913,7 +3916,10 @@ mod review_diff_tests {
             source.push_str(&format!("OTHER{index}=another-secret-value\n"));
         }
         fs::write(dir.path().join(".env"), source)?;
-        fs::write(dir.path().join("notes.txt"), format!("{long_line}\npadding\n"))?;
+        fs::write(
+            dir.path().join("notes.txt"),
+            format!("{long_line}\npadding\n"),
+        )?;
         fs::write(dir.path().join("main.txt"), "changed\n")?;
         let text = diff(dir.path(), &base)?;
         assert!(text.contains("+changed"), "{text}");
