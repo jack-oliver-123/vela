@@ -620,6 +620,24 @@ mod tests {
             "auth (copy).json",
             "auth.json (copy)",
             "auth (another copy).json",
+            // PR #432 审核第二轮：两层组合（前缀+前缀、前缀+
+            // Emacs/点、Emacs/锁/点+空格副本、`copy (*) of`+
+            // copy 词）由边界闭包模式覆盖，逐样本与
+            // hidden_from_model 一致
+            "copy of copy of auth.json",
+            "copy of copy of .vela.yaml",
+            "copy (2) of copy of auth.json",
+            "Copy (2) of auth copy.json",
+            "Copy (2) of auth - copy.json",
+            "copy of #auth.json#",
+            "copy of .auth.json",
+            "#copy of auth.json#",
+            "#auth (1).json#",
+            ".#auth (1).json",
+            ".auth (1).json",
+            ".auth (1).json.swp",
+            "...npmrc",
+            "prod.env.local",
             // issue #291 标准凭据名与扩展名
             "application_default_credentials.json",
             "nested/application_default_credentials.json.bak",
@@ -674,6 +692,7 @@ mod tests {
             "copy (2) of notes.md",
             "my.environment",
             "secrets-guide.md",
+            "auth copycat.json",
         ] {
             assert!(!ignored(path), "{path}");
         }

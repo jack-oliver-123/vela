@@ -463,49 +463,29 @@ fn is_copy_bracket(content: &str) -> bool {
     })
 }
 
-/// 空格副本形态去掉副本标记后的名字（issue #291）：
-/// `auth.json (1)`、`credentials (1).json`（括号标记在后缀或扩展名
-/// 之前，括号内认编号与 `copy`/`another copy`，见 `is_copy_bracket`）、
-/// `auth - copy.json`、`auth copy 2.json`、`auth.json copy`。
-/// 结果数封顶且超长段不展开：`safe_read_path` 在长度校验前就对模型
-/// 给的路径段判定，一段 200KB 的 `a (1)` 重复串若逐个标记整段复制
-/// 是平方级分配；超过真实文件名长度量级的段不可能是已存在文件，
-/// 不展开也不会误判（PR #432 审核）。
-fn without_space_copy(name: &str) -> Vec<String> {
-    const MAX_RESULTS: usize = 32;
-    const MAX_SEGMENT_BYTES: usize = 1024;
-    let mut results = Vec::new();
-    if name.len() > MAX_SEGMENT_BYTES {
-        return results;
-    }
-    // 括号标记：` (1)`/` (copy)` 出现在任意位置都去掉这一段。
+/// 空格副本标记在名字中的区间（issue #291）：括号标记
+/// ` (1)`/` (copy)`（括号内认编号与 `copy`/`another copy`，见
+/// `is_copy_bracket`）出现在任意位置都算；` copy` / ` - copy`
+/// 标记（可后接空格编号）之后只能是结尾、扩展名或括号标记，
+/// 避免误剥普通文件名里的 copy 一词。区间可能重叠（` - copy`
+/// 同时含 ` copy`），删除时按起点、长优先贪心取不重叠子集。
+fn space_copy_spans(name: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     let mut search_from = 0;
-    while results.len() < MAX_RESULTS {
-        let Some(offset) = name[search_from..].find(" (") else {
-            break;
-        };
+    while let Some(offset) = name[search_from..].find(" (") {
         let start = search_from + offset;
         let content_start = start + 2;
         if let Some(close) = name[content_start..].find(')') {
             let content = &name[content_start..content_start + close];
             if is_copy_bracket(content) {
-                results.push(format!(
-                    "{}{}",
-                    &name[..start],
-                    &name[content_start + close + 1..]
-                ));
+                spans.push((start, content_start + close + 1));
             }
         }
         search_from = start + 1;
     }
-    // ` copy` / ` - copy` 标记（可后接空格编号）：标记之后只能是
-    // 结尾、扩展名或括号标记，避免误剥普通文件名里的 copy 一词。
     for marker in [" - copy", " copy"] {
         let mut search_from = 0;
-        while results.len() < MAX_RESULTS {
-            let Some(offset) = name[search_from..].find(marker) else {
-                break;
-            };
+        while let Some(offset) = name[search_from..].find(marker) {
             let start = search_from + offset;
             let mut end = start + marker.len();
             // `auth copy 2.json`：标记后的空格编号一并去掉。
@@ -521,9 +501,66 @@ fn without_space_copy(name: &str) -> Vec<String> {
             }
             let rest = &name[end..];
             if rest.is_empty() || rest.starts_with('.') || rest.starts_with(" (") {
-                results.push(format!("{}{}", &name[..start], rest));
+                spans.push((start, end));
             }
             search_from = start + 1;
+        }
+    }
+    spans
+}
+
+/// 空格副本形态去掉副本标记后的名字（issue #291）：
+/// `auth.json (1)`、`credentials (1).json`（括号标记在后缀或扩展名
+/// 之前）、`auth - copy.json`、`auth copy 2.json`、`auth.json copy`。
+/// 先登记一次剥完所有标记的结果，再登记逐个剥一个标记的结果：
+/// 互异标记洪泛（` (1) (2) … (8)auth (99).json`）时逐个剥的
+/// 子集组合会耗尽 `variant_matches` 的候选上限，一次剥完的候选
+/// 不受子集爆炸影响（PR #432 审核）。结果数封顶且超长段不展开：
+/// `safe_read_path` 在长度校验前就对模型给的路径段判定，一段
+/// 200KB 的 `a (1)` 重复串若逐个标记整段复制是平方级分配；
+/// 超过真实文件名长度量级的段不可能是已存在文件，不展开也
+/// 不会误判（PR #432 审核）。
+fn without_space_copy(name: &str) -> Vec<String> {
+    const MAX_RESULTS: usize = 32;
+    const MAX_SEGMENT_BYTES: usize = 1024;
+    let mut results = Vec::new();
+    if name.len() > MAX_SEGMENT_BYTES {
+        return results;
+    }
+    let spans = space_copy_spans(name);
+    if spans.is_empty() {
+        return results;
+    }
+    // 一次剥完：反复删除当前全部不重叠标记，直到没有标记为止
+    // （删除一层后可能露出新的 copy 标记，如
+    // `auth (1) copy.json` 先删括号、再删 ` copy`）。
+    let mut stripped = name.to_owned();
+    loop {
+        let mut current_spans = space_copy_spans(&stripped);
+        if current_spans.is_empty() {
+            break;
+        }
+        current_spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut next = String::with_capacity(stripped.len());
+        let mut cursor = 0;
+        for (start, end) in current_spans {
+            if start < cursor {
+                continue;
+            }
+            next.push_str(&stripped[cursor..start]);
+            cursor = end;
+        }
+        next.push_str(&stripped[cursor..]);
+        stripped = next;
+    }
+    results.push(stripped);
+    for (start, end) in spans {
+        if results.len() >= MAX_RESULTS {
+            break;
+        }
+        let candidate = format!("{}{}", &name[..start], &name[end..]);
+        if !results.contains(&candidate) {
+            results.push(candidate);
         }
     }
     results
@@ -660,6 +697,9 @@ fn variant_matches(name: &str, matches: impl Fn(&str) -> bool) -> bool {
 fn protected_base(name: &str) -> bool {
     PROTECTED_NAMES.contains(&name)
         || name.starts_with(".env")
+        // `prod.env.local`：`.env` 段后接环境后缀同样是凭据文件
+        // （`my.environment` 的 `.env` 后是字母，不命中）。
+        || name.contains(".env.")
         || PROTECTED_EXTENSIONS
             .iter()
             .any(|suffix| name.ends_with(suffix))
@@ -705,91 +745,70 @@ fn case_insensitive(literal: &str) -> String {
 /// `relative_path` 时不走 `safe_read_path`，这份名单是唯一防线，
 /// 必须覆盖 #123 的备份变体与 #291 的 swap/副本变体、标准凭据名。
 /// 模式不含 `/`，按 gitignore 语义匹配任意层级的路径段，目录
-/// 命中即排除其内容（如 `.kube.bak/config`）。精确名用 `.*` 覆盖
-/// 任意备份后缀链与编号备份（`auth.json.bak`、`.netrc.bak.txt`、
-/// `auth.json.1`、`auth.json.bak1`、`auth.json.rej`），用 `~*`
-/// 覆盖 `auth.json~`，用 `:*` 覆盖 NTFS 备用数据流，用 ` *`
-/// 覆盖 Windows 尾随空格/点与空格副本后缀（`auth.json `、
-/// `.kube /config`、`auth.json (1)`，`normalize_segment` 会去掉
-/// 尾随点/空格，模式以 `*` 结尾不受 pathspec 去尾随空白影响），
-/// 用 `-*`/`_*` 覆盖日期后缀（`auth.json-2024`）；`.*` 要求点
-/// 分隔，不会误伤 `.github` 这类仅前缀相同的名字。前缀变体各
-/// 一条 `*` 结尾的过近似模式：前导点 swap（`.auth.json.swp`、
-/// `..vela.yaml.swp`）、Emacs 自动保存/锁文件（`#auth.json#`、
-/// `.#auth.json`；行首 `#` 在 gitignore 语义下是注释，模式必须
-/// 转义为 `\#` 才生效，且放宽为 `\#{base}*` 覆盖组合形态
-/// `#auth.json.bak#`、`#auth.json-2024#`，PR #432 审核）、副本
-/// 前缀（`copy of `、`copy (2) of `）；带扩展名的精确名再补扩展
-/// 名前的空格副本（`auth (1).json`、`auth - copy.json`、
-/// `auth copy 2.json`）及其与副本前缀的组合（`copy of auth (1).json`）。
-/// 词干、扩展名与 `.env` 前缀沿用 `*` 过近似（宁可误拦文档名，
-/// 不漏放凭据变体），扩展名另补 `#*` 覆盖 Emacs 形态
-/// （`#server.pem#`、`#prod.env#`），`.env` 另补 `\#.env*`/
-/// `.#.env*` 覆盖 `#.env.local#`，`*.env` 同时覆盖 `prod.env`
-/// 后缀形态。
+/// 命中即排除其内容（如 `.kube.bak/config`）。
+///
+/// 生成口径是边界闭包而非逐层枚举组合（PR #432 审核：两层组合
+/// 矩阵逐条补永远补不全）：kernel 的变体是「任意层副本标记 +
+/// 受保护名 + 边界后缀」，glob 侧等价地写成 `*{base}` 与
+/// `*{base}[.~: _#-]*`——前导 `*` 吞掉任意前缀组合（`copy of
+/// copy of `、`copy (2) of copy of `、`copy of #`、`#copy of `、
+/// `.#`、多层前导点），后缀字符类只认边界字符（备份后缀的
+/// `.`、Emacs 的 `#` 与 `~`、ADS 的 `:`、空格副本与尾随空格的
+/// ` `、日期后缀的 `-`/`_`），所以 `.github`（`.git` 后是字母）
+/// 与 `my.environment`（`.env` 后是字母）不误伤。空格副本插入
+/// 在词干与扩展名之间（`auth (1).json`），单独用前导 `*` 的
+/// 词干形态覆盖任意前缀组合（`#auth (1).json#`、
+/// `Copy (2) of auth - copy.json`）；`copy` 词后只认 `.` 或
+/// 空格编号，`auth copycat.json` 不误伤。词干（`credentials`、
+/// `id_rsa`）只认标记边界前缀（行首、空格、`#`、`.`），扩展名
+/// 沿用 `*` 前缀，`.env` 前缀形态（`.env.local`、`.envrc`）
+/// 只认标记边界前缀，避免 `my.environment` 被吞。
 pub(crate) fn protected_ignored_patterns() -> Vec<String> {
+    // 边界后缀字符类：`-` 放末尾取字面量。
+    const BOUNDARY: &str = "[.~: _#-]";
     let mut patterns = Vec::new();
     let mut push = |pattern: String| {
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
         }
     };
-    let copy_of = case_insensitive("copy of");
     let copy = case_insensitive("copy");
-    let of = case_insensitive("of");
     for name in PROTECTED_NAMES.iter().chain(HIDDEN_NAMES) {
         let base = case_insensitive(name);
-        push(base.clone());
-        for suffix in [".*", "~*", ":*", " *", "-*", "_*"] {
-            push(format!("{base}{suffix}"));
-        }
-        push(format!(".{base}*"));
-        // Emacs 自动保存：行首 `#` 转义为 `\#`，尾部 `*` 放宽覆盖
-        // `#auth.json.bak#` 等组合形态（PR #432 审核）。
-        push(format!("\\#{base}*"));
-        push(format!(".#{base}*"));
-        push(format!("{copy_of} {base}*"));
-        push(format!("{copy} (*) {of} {base}*"));
-        // 扩展名前的空格副本：`auth (1).json`、`auth - copy.json`，
-        // 以及与副本前缀的组合：`copy of auth (1).json`、
-        // `copy (2) of auth (1).json`。
+        push(format!("*{base}"));
+        push(format!("*{base}{BOUNDARY}*"));
+        // 扩展名前的空格副本，任意前缀组合由前导 `*` 覆盖。
         if let Some((stem, extension)) = name
             .rsplit_once('.')
             .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
         {
             let stem = case_insensitive(stem);
             let extension = case_insensitive(extension);
-            push(format!("{stem} (*).{extension}*"));
-            push(format!("{stem} - {copy}*.{extension}*"));
-            push(format!("{stem} {copy}*.{extension}*"));
-            push(format!("{copy_of} {stem} (*).{extension}*"));
-            push(format!("{copy_of} {stem} - {copy}*.{extension}*"));
-            push(format!("{copy_of} {stem} {copy}*.{extension}*"));
-            push(format!("{copy} (*) {of} {stem} (*).{extension}*"));
+            push(format!("*{stem} (*).{extension}*"));
+            push(format!("*{stem} - {copy}.{extension}*"));
+            push(format!("*{stem} - {copy} *.{extension}*"));
+            push(format!("*{stem} {copy}.{extension}*"));
+            push(format!("*{stem} {copy} *.{extension}*"));
         }
     }
-    push(format!("{}*", case_insensitive(".env")));
-    push(format!("{copy_of} {}*", case_insensitive(".env")));
-    push(format!("{copy} (*) {of} {}*", case_insensitive(".env")));
-    // Emacs 形态 `#.env.local#` 与锁文件 `.#.env.local`，行首
-    // `#` 同样转义。
-    push(format!("\\#{}*", case_insensitive(".env")));
-    push(format!(".#{}*", case_insensitive(".env")));
+    // `.env` 前缀形态：标记边界前缀 + `.env*`（`.envrc`、
+    // `copy of .env.local`、`#.env.local#`、`..env.swp`）。
+    let env = case_insensitive(".env");
+    push(format!("{env}*"));
+    push(format!("* {env}*"));
+    push(format!("*#{env}*"));
+    push(format!("*.{env}*"));
     for extension in PROTECTED_EXTENSIONS {
         let base = format!("*{}", case_insensitive(extension));
         push(base.clone());
-        for suffix in [".*", "~*", ":*", " *", "-*", "_*", "#*"] {
-            push(format!("{base}{suffix}"));
-        }
+        push(format!("{base}{BOUNDARY}*"));
     }
     for stem in CREDENTIAL_STEMS.iter().chain(SSH_KEY_STEMS) {
         let base = case_insensitive(stem);
         push(format!("{base}*"));
-        push(format!(".{base}*"));
-        push(format!("\\#{base}*"));
-        push(format!(".#{base}*"));
-        push(format!("{copy_of} {base}*"));
-        push(format!("{copy} (*) {of} {base}*"));
+        push(format!("* {base}*"));
+        push(format!("*#{base}*"));
+        push(format!("*.{base}*"));
     }
     patterns
 }

@@ -2309,5 +2309,15 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(protected(&format!("{}auth.json", ".".repeat(70))));
     assert!(protected(&format!("{}auth.json", ".#".repeat(35))));
     assert!(protected(&format!("{}auth.json", "copy of ".repeat(20))));
+    // PR #432 审核第二轮：互异空格副本标记洪泛，逐个剥的子集
+    // 组合会耗尽候选上限，一次剥完的候选不受影响。
+    assert!(protected(
+        " (1) (2) (3) (4) (5) (6) (7) (8)auth (99).json"
+    ));
+    assert!(protected(
+        "auth (1) (2) (3) (4) (5) (6) (7) (8) copy.json"
+    ));
+    assert!(protected("prod.env.local"));
+    assert!(!protected("auth copycat.json"));
     assert!(!protected(&"a (1)".repeat(40_000)));
 }
