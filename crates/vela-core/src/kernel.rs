@@ -290,8 +290,8 @@ fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::F
     ensure!(dir.metadata()?.is_dir(), "工作区根不是目录，拒绝读取");
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
-        let name = std::ffi::CString::new(component.as_bytes())
-            .context("读取路径无效，拒绝读取")?;
+        let name =
+            std::ffi::CString::new(component.as_bytes()).context("读取路径无效，拒绝读取")?;
         let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         if !last {
             flags |= libc::O_DIRECTORY;
@@ -305,6 +305,24 @@ fn open_no_links(root: &Path, components: &[std::ffi::OsString]) -> Result<fs::F
                 bail!("拒绝链接路径：{}", component.to_string_lossy());
             }
             if !last && error.raw_os_error() == Some(libc::ENOTDIR) {
+                // 中间级是符号链接时 O_NOFOLLOW|O_DIRECTORY 在
+                // Linux 上报 ENOTDIR 而非 ELOOP；用 fstatat 不跟随
+                // 地确认类型，只为把错误说准（拒绝本身已由 openat
+                // 完成，不依赖这次检查）。
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: dir 是已打开的目录句柄，name 是单级组件
+                // 名，stat 是可写的出参。
+                let rc = unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        &mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 && libc::S_ISLNK(stat.st_mode) {
+                    bail!("拒绝链接路径：{}", component.to_string_lossy());
+                }
                 bail!("不是目录，拒绝读取");
             }
             return Err(error.into());
@@ -456,13 +474,8 @@ fn read_regular_bytes_rejects_final_and_parent_symlinks() -> Result<()> {
         outside.path().join("secret.txt"),
         root.path().join("link.txt"),
     )?;
-    let error = read_regular_bytes(
-        root.path(),
-        &root.path().join("link.txt"),
-        1024,
-        "文件过大",
-    )
-    .unwrap_err();
+    let error = read_regular_bytes(root.path(), &root.path().join("link.txt"), 1024, "文件过大")
+        .unwrap_err();
     assert!(error.to_string().contains("链接"), "{error}");
     // 父目录是链接。
     std::os::unix::fs::symlink(outside.path(), root.path().join("linkdir"))?;
@@ -491,7 +504,9 @@ fn read_regular_bytes_rejects_final_and_parent_symlinks() -> Result<()> {
     std::os::unix::fs::symlink(root.path(), &root_link)?;
     let bytes = read_regular_bytes(&root_link, &root_link.join("real.txt"), 1024, "文件过大")?;
     assert_eq!(bytes, b"inside");
-    assert!(read_regular_bytes(&root_link, &root_link.join("alias.txt"), 1024, "文件过大").is_err());
+    assert!(
+        read_regular_bytes(&root_link, &root_link.join("alias.txt"), 1024, "文件过大").is_err()
+    );
     Ok(())
 }
 
@@ -513,13 +528,8 @@ fn read_regular_bytes_rejects_parent_and_final_junctions() -> Result<()> {
     )
     .unwrap_err();
     assert!(error.to_string().contains("链接"), "{error}");
-    let error = read_regular_bytes(
-        root.path(),
-        &root.path().join("linkdir"),
-        1024,
-        "文件过大",
-    )
-    .unwrap_err();
+    let error = read_regular_bytes(root.path(), &root.path().join("linkdir"), 1024, "文件过大")
+        .unwrap_err();
     assert!(error.to_string().contains("链接"), "{error}");
     Ok(())
 }
