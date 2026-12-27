@@ -70,6 +70,17 @@ fn validated_inherited_dir(name: &str, cwd: &Path) -> Option<std::path::PathBuf>
     Some(value)
 }
 
+/// Serena `ignored_paths`：凭据/配置名单由 kernel 的
+/// `protected_ignored_patterns` 同源生成（issue #290，含 #123 备份
+/// 变体），此处只补与凭据无关的构建目录。全树搜索不带路径时不走
+/// `validate` 的 `safe_read_path`，这份名单是唯一防线。
+fn serena_ignored_paths() -> Vec<String> {
+    let mut paths = crate::kernel::protected_ignored_patterns();
+    paths.push("node_modules".into());
+    paths.push("target".into());
+    paths
+}
+
 pub struct Probe {
     pub protocol: String,
     pub tools: usize,
@@ -98,7 +109,7 @@ impl Process {
                     "projects":[],
                     "project_serena_folder_location":dir.join("project"),
                     "trusted_project_path_patterns":[],
-                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".kube", ".gnupg", ".docker", ".azure", ".claude", ".npmrc", ".netrc", ".git-credentials", ".pypirc", ".pgpass", ".vela.local.yaml", ".vela.yaml", ".vela.yml", ".vela", "*.key", "*.pem", "*.pfx", "*.p12", "*.keystore", "auth.json", "credential*", "credentials*", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "node_modules", "target"]
+                    "ignored_paths":serena_ignored_paths()
                 });
                 std::fs::write(
                     dir.join("serena_config.yml"),
@@ -444,6 +455,115 @@ mod tests {
         );
         std::env::remove_var(name);
         assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+    }
+
+    /// 单段 gitignore 风格匹配（`*` 与 `[ab]` 字符类），仅供下面的
+    /// 覆盖断言：模式不含 `/`，按任意层级路径段逐段判定。
+    fn glob_segment_matches(pattern: &[char], text: &[char]) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        match pattern[0] {
+            '*' => (0..=text.len()).any(|skip| glob_segment_matches(&pattern[1..], &text[skip..])),
+            '[' => {
+                let Some(end) = pattern.iter().position(|ch| *ch == ']') else {
+                    return false;
+                };
+                !text.is_empty()
+                    && pattern[1..end].contains(&text[0])
+                    && glob_segment_matches(&pattern[end + 1..], &text[1..])
+            }
+            literal => {
+                !text.is_empty()
+                    && text[0] == literal
+                    && glob_segment_matches(&pattern[1..], &text[1..])
+            }
+        }
+    }
+
+    #[test]
+    fn serena_ignored_paths_cover_protected_and_backup_variants() {
+        // Issue #290：Serena 全树搜索只靠 ignored_paths，必须与
+        // kernel 的 protected/hidden_from_model 覆盖一致，含 #123
+        // 备份变体、嵌套层级与大小写变体。
+        let patterns: Vec<Vec<char>> = serena_ignored_paths()
+            .iter()
+            .map(|pattern| pattern.chars().collect())
+            .collect();
+        let ignored = |path: &str| {
+            path.split('/').any(|segment| {
+                let segment: Vec<char> = segment.chars().collect();
+                patterns
+                    .iter()
+                    .any(|pattern| glob_segment_matches(pattern, &segment))
+            })
+        };
+        for path in [
+            "auth.json",
+            "auth.json.bak",
+            "nested/auth.json.1",
+            "auth.json~",
+            "auth.json:stream",
+            "AUTH.JSON.BAK",
+            ".npmrc.old",
+            ".netrc.bak.txt",
+            ".pgpass.bak",
+            ".pypirc.txt",
+            ".git-credentials.bak",
+            "server.pem.bak",
+            "a/b/server.PEM.BAK",
+            "cert.pfx.bak",
+            "release.p12.old",
+            "release.keystore.bak",
+            "signing.key~",
+            ".kube.bak/config",
+            ".ssh.bak/id_rsa",
+            ".aws.old/credentials",
+            ".claude.bak/settings.json",
+            ".git.bak/config",
+            ".env.bak",
+            ".env.production",
+            "credentials.json.bak",
+            "credentials.yaml",
+            "Credentials.JSON.BAK",
+            "id_rsa.txt",
+            "id_ed25519-old",
+            "id_ecdsa2",
+            ".vela.yaml.bak",
+            ".vela.yml~",
+            ".vela.local.yaml.bak",
+            "sub/.vela/hooks/run.sh",
+            "auth.json ",
+            ".npmrc ",
+            ".kube /config",
+            "server.pem ",
+            ".vela.yaml ",
+            "auth.json .",
+            "auth.json :stream",
+            "node_modules/pkg/index.js",
+            "target/debug/build.log",
+        ] {
+            assert!(ignored(path), "{path}");
+            if !path.starts_with("node_modules") && !path.starts_with("target") {
+                assert!(
+                    path.split('/').any(crate::kernel::hidden_from_model),
+                    "{path}"
+                );
+            }
+        }
+        for path in [
+            "README.md",
+            "src/auth.ts",
+            "src/main.rs",
+            "dockerfile",
+            "claude.md",
+            "notes.txt",
+            "version.1",
+            ".github/workflows/ci.yml",
+            "src/key.rs",
+        ] {
+            assert!(!ignored(path), "{path}");
+        }
     }
 
     #[test]
