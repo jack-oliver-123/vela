@@ -3728,7 +3728,6 @@ mod tests {
         }
     }
 }
-}
 
 #[cfg(test)]
 mod portable_promotion_tests {
