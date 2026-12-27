@@ -21,8 +21,6 @@ const OVERSIZED: &str = "记忆超过 16 KiB，请在文件中整理后重新加
 const EXPIRED: &str = "记忆建议已失效";
 const MEMORY_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_MEMORY_CANDIDATES: usize = 64;
-const MEMORY_CANDIDATE_SEPARATOR: char = '\u{1f}';
-
 fn candidate_now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -30,20 +28,46 @@ fn candidate_now() -> u128 {
         .as_millis()
 }
 
-fn encode_candidate(text: &str) -> String {
-    format!("{}{}{}", candidate_now(), MEMORY_CANDIDATE_SEPARATOR, text)
+/// A candidate append that reached the memory file but whose events did not
+/// commit. Retrying the same save must only record the events, never append
+/// the text a second time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LandedMemory {
+    project: bool,
+    text: String,
+    /// Full memory file content right after the append landed.
+    content: String,
 }
 
-fn decode_candidate(stored: &str) -> Option<(u128, &str)> {
-    let (stamp, text) = stored.split_once(MEMORY_CANDIDATE_SEPARATOR)?;
-    Some((stamp.parse().ok()?, text))
+/// Candidate append context for `save_memory_locked`: `landed` is the marker
+/// of an earlier append whose file write succeeded but whose event commit
+/// failed.
+struct CandidateSave<'a> {
+    turn: &'a str,
+    landed: Option<&'a LandedMemory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MemoryCandidate {
+    created: u128,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landed: Option<LandedMemory>,
+}
+
+fn encode_candidate(candidate: &MemoryCandidate) -> String {
+    serde_json::to_string(candidate).unwrap_or_default()
+}
+
+fn decode_candidate(stored: &str) -> Option<MemoryCandidate> {
+    serde_json::from_str(stored).ok()
 }
 
 fn prune_candidates(candidates: &mut HashMap<(String, String), String>) {
     let now = candidate_now();
     let ttl = MEMORY_CANDIDATE_TTL.as_millis();
     candidates.retain(|_, stored| match decode_candidate(stored) {
-        Some((created, _)) => now.saturating_sub(created) <= ttl,
+        Some(candidate) => now.saturating_sub(candidate.created) <= ttl,
         None => false,
     });
     let excess = candidates.len().saturating_sub(MAX_MEMORY_CANDIDATES);
@@ -53,7 +77,7 @@ fn prune_candidates(candidates: &mut HashMap<(String, String), String>) {
     let mut oldest: Vec<_> = candidates
         .iter()
         .filter_map(|(key, stored)| {
-            decode_candidate(stored).map(|(created, _)| (created, key.clone()))
+            decode_candidate(stored).map(|candidate| (candidate.created, key.clone()))
         })
         .collect();
     oldest.sort_unstable();
@@ -463,16 +487,20 @@ impl Core {
         content: &str,
     ) -> Result<()> {
         let _guard = self.workspace_lock()?;
-        self.save_memory_locked(task, project, expected, content, None)
+        self.save_memory_locked(task, project, expected, content, None, &mut None)
     }
 
+    /// `landed_out` receives the landed marker when this attempt lands the
+    /// file but fails to commit its events, so the caller can keep it on the
+    /// candidate for an idempotent retry.
     fn save_memory_locked(
         &self,
         task: &str,
         project: bool,
         expected: &str,
         content: &str,
-        candidate: Option<&str>,
+        candidate: Option<CandidateSave<'_>>,
+        landed_out: &mut Option<LandedMemory>,
     ) -> Result<()> {
         ensure!(self.memory_enabled(task)?, "当前会话记忆已关闭");
         let prefix = if candidate.is_some() { expected } else { "" };
@@ -481,41 +509,75 @@ impl Core {
         } else {
             "\n"
         };
-        ensure!(
-            prefix.len() + separator.len() + content.len() <= MEMORY_LIMIT,
-            "记忆索引不能超过 16 KiB"
-        );
+        let intended = format!("{prefix}{separator}{content}");
         let path = safe_path(&self.home, &self.memory_location(task, project)?)?;
-        ensure!(
-            read_index(&path)?.1.context(OVERSIZED)? == expected,
-            "记忆已在别处修改，请重新加载"
-        );
+        let current = read_index(&path)?.1.context(OVERSIZED)?;
+        // The file already holds exactly what this save would write: an
+        // earlier attempt persisted it but its event commit failed (the
+        // caller may retry with the old baseline, or reload first and retry
+        // with the landed content as the baseline, which the marker covers).
+        // Only record the missing events; never append the text again.
+        let already_landed = (current == intended && current != expected)
+            || candidate
+                .as_ref()
+                .and_then(|candidate| candidate.landed)
+                .is_some_and(|landed| {
+                    landed.project == project && landed.text == content && landed.content == current
+                });
+        if already_landed {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            append(&tx, task, "memory.saved", json!({"project":project}))?;
+            if let Some(candidate) = &candidate {
+                append(
+                    &tx,
+                    task,
+                    "memory.resolved",
+                    json!({"turnId":candidate.turn,"saved":true}),
+                )?;
+            }
+            tx.commit()
+                .context("记忆文件已写入，但事件未记录，请直接重试保存，不要重新加载")?;
+            self.changed();
+            return Ok(());
+        }
+        ensure!(intended.len() <= MEMORY_LIMIT, "记忆索引不能超过 16 KiB");
+        ensure!(current == expected, "记忆已在别处修改，请重新加载");
         let parent = path.parent().context("记忆目录无效")?;
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(prefix.as_bytes())?;
-        file.write_all(separator.as_bytes())?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(intended.as_bytes())?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         append(&tx, task, "memory.saved", json!({"project":project}))?;
-        if let Some(turn) = candidate {
+        if let Some(candidate) = &candidate {
             append(
                 &tx,
                 task,
                 "memory.resolved",
-                json!({"turnId":turn,"saved":true}),
+                json!({"turnId":candidate.turn,"saved":true}),
             )?;
         }
         // An external editor may have changed the file while the transaction
-        // was being written; never overwrite that change silently.
+        // was being written; never overwrite that change silently. A tiny
+        // window remains between this recheck and the atomic rename: an
+        // external edit landing exactly there is still overwritten, because
+        // external editors do not take our lock and the rename cannot be
+        // made conditional portably.
         ensure!(
             read_index(&path)?.1.context(OVERSIZED)? == expected,
             "记忆已在别处修改，请重新加载"
         );
         file.persist(path)?;
+        if candidate.is_some() {
+            *landed_out = Some(LandedMemory {
+                project,
+                text: content.into(),
+                content: intended,
+            });
+        }
         tx.commit()
-            .context("记忆文件已写入，但事件未记录，请重新加载后重试")?;
+            .context("记忆文件已写入，但事件未记录，请直接重试保存，不要重新加载")?;
         self.changed();
         Ok(())
     }
@@ -567,7 +629,14 @@ impl Core {
         let suggested = event_log::memory_suggested_for_turn(&db, task, turn)?;
         ensure!(!suggested, "每轮只能提议一条记忆");
         append(&db, task, "memory.suggested", json!({"turnId":turn}))?;
-        candidates.insert((task.into(), turn.into()), encode_candidate(text));
+        candidates.insert(
+            (task.into(), turn.into()),
+            encode_candidate(&MemoryCandidate {
+                created: candidate_now(),
+                text: text.into(),
+                landed: None,
+            }),
+        );
         self.changed();
         Ok(())
     }
@@ -577,7 +646,7 @@ impl Core {
         prune_candidates(&mut candidates);
         Ok(candidates
             .get(&(task.into(), turn.into()))
-            .and_then(|stored| decode_candidate(stored).map(|(_, text)| text.to_owned())))
+            .and_then(|stored| decode_candidate(stored).map(|candidate| candidate.text)))
     }
 
     pub fn resolve_memory_candidate(
@@ -590,12 +659,38 @@ impl Core {
         let mut candidates = self.candidates()?;
         prune_candidates(&mut candidates);
         let key = (task.into(), turn.into());
-        ensure!(candidates.contains_key(&key), EXPIRED);
+        let mut candidate = candidates
+            .get(&key)
+            .and_then(|stored| decode_candidate(stored))
+            .context(EXPIRED)?;
         if let Some(save) = save {
             ensure!(!save.text.trim().is_empty(), "记忆建议不能为空");
             self.check_turn_skills(task, turn, true)?;
-            self.save_memory_locked(task, save.project, &save.expected, &save.text, Some(turn))?;
+            let mut landed_out = None;
+            if let Err(err) = self.save_memory_locked(
+                task,
+                save.project,
+                &save.expected,
+                &save.text,
+                Some(CandidateSave {
+                    turn,
+                    landed: candidate.landed.as_ref(),
+                }),
+                &mut landed_out,
+            ) {
+                // The append reached the file but its events did not commit:
+                // keep the marker so a retry only records the events.
+                if let Some(landed) = landed_out {
+                    candidate.landed = Some(landed);
+                    candidates.insert(key, encode_candidate(&candidate));
+                }
+                return Err(err);
+            }
         } else {
+            ensure!(
+                candidate.landed.is_none(),
+                "这条记忆已写入文件，无法忽略，请重新加载后确认"
+            );
             self.event(
                 task,
                 "memory.resolved",

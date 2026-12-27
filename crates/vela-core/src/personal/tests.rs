@@ -849,3 +849,74 @@ fn budget_with_known_cost_still_triggers() -> Result<()> {
     check_budget_with(&db, &fixture.task, Some("2.0"), Some("[3,0.3,15]"))?;
     Ok(())
 }
+
+#[test]
+fn memory_save_retry_after_landed_write_does_not_duplicate() -> Result<()> {
+    // Simulates persist succeeding but the event commit failing: the file
+    // already holds the appended candidate, no memory.saved/resolved event
+    // exists, and the candidate is still open.
+    let fx = Fixture::new()?;
+    let save = |expected: &str, text: &str| {
+        Some(MemorySave {
+            project: true,
+            expected: expected.into(),
+            text: text.into(),
+        })
+    };
+    let resolved_saved = |fx: &Fixture| -> Result<usize> {
+        Ok(fx
+            .core
+            .events(&fx.task, 0)?
+            .iter()
+            .filter(|event| event.kind == "memory.resolved" && event.data["saved"] == true)
+            .count())
+    };
+
+    // Retry with the original baseline: only the events are recorded.
+    fx.activate(&fx.task, "t1");
+    fx.core.suggest_memory(&fx.task, "t1", "记录一")?;
+    fx.write(&fx.project_location(), "旧记录\n记录一")?;
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t1", save("旧记录", "记录一"))?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一");
+    assert_eq!(fx.core.memory_candidate(&fx.task, "t1")?, None);
+    assert_eq!(resolved_saved(&fx)?, 1);
+
+    // Reload first, then retry with the landed content as the baseline: the
+    // landed marker keeps the retry from appending the text again.
+    fx.activate(&fx.task, "t2");
+    fx.core.suggest_memory(&fx.task, "t2", "记录二")?;
+    fx.write(&fx.project_location(), "旧记录\n记录一\n记录二")?;
+    {
+        let mut candidates = fx.core.candidates()?;
+        let key = (fx.task.clone(), "t2".to_owned());
+        let mut candidate = decode_candidate(candidates.get(&key).unwrap()).unwrap();
+        candidate.landed = Some(LandedMemory {
+            project: true,
+            text: "记录二".into(),
+            content: "旧记录\n记录一\n记录二".into(),
+        });
+        candidates.insert(key, encode_candidate(&candidate));
+    }
+    // A landed candidate can no longer be ignored away.
+    let error = fx
+        .core
+        .resolve_memory_candidate(&fx.task, "t2", None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("已写入文件"), "{error}");
+    assert_eq!(
+        fx.core.memory_candidate(&fx.task, "t2")?,
+        Some("记录二".into())
+    );
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t2", save("旧记录\n记录一\n记录二", "记录二"))?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
+    assert_eq!(resolved_saved(&fx)?, 2);
+
+    // Whole-file save retry with the old baseline is likewise idempotent.
+    fx.core
+        .save_memory(&fx.task, true, "旧记录", "旧记录\n记录一\n记录二")?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
+    Ok(())
+}
