@@ -142,6 +142,8 @@ pub struct Repository {
     pub name: String,
     pub root: PathBuf,
     pub trusted: Option<String>,
+    #[serde(rename = "isGit")]
+    pub is_git: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -302,6 +304,16 @@ impl Core {
         }
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operator_policies') WHERE name='pattern_syntax')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE operator_policies ADD COLUMN pattern_syntax INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('repositories') WHERE name='is_git')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute(
+                "ALTER TABLE repositories ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
         }
         approvals::migrate_legacy_policy_patterns(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;

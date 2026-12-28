@@ -25,6 +25,7 @@ export const api = {
   engines: () => invoke<Engine[]>('vela_engines'),
   revision: () => invoke<number>('vela_revision'),
   register: (path: string) => invoke<string>('vela_register', { path }),
+  sessionWorkspace: (hint: string) => invoke<string>('vela_session_workspace', { hint }),
   preview: (repo: string) => invoke<[string, string]>('vela_preview', { repo }),
   trust: (repo: string, hash: string) => invoke<void>('vela_trust', { repo, hash }),
   localBranchRefs: (repo: string) => invoke<string[]>('vela_local_branch_refs', { repo }),

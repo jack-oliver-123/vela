@@ -14,7 +14,6 @@ import { api } from '../lib/api';
 import { canOfferSessionLaunch, homepageShowsAddRepoCard } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
-import { VelaHeroLogo } from './VelaLogo';
 import { WorktreePopover } from './home/WorktreePopover';
 import { TaskPlanDialog } from './TaskPlanDialog';
 import { TeamTaskGraphDialog } from './TeamTaskGraphDialog';
@@ -82,10 +81,12 @@ export function HomeView({
   const registering = useRef(false);
 
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
-  const trusted = !!selectedRepo && !!preview && selectedRepo.trusted === preview.hash;
+  // 普通文件夹没有仓库配置与钩子，不需要信任预览；Git 仓库沿用原信任门禁。
+  const trusted = !!selectedRepo && (!selectedRepo.isGit || (!!preview && selectedRepo.trusted === preview.hash));
+  const effectiveManaged = managed && selectedRepo?.isGit !== false;
 
   useEffect(() => {
-    if (!managed || !trusted || !selectedRepoId) return;
+    if (!effectiveManaged || !trusted || !selectedRepoId || !selectedRepo?.isGit) return;
     const repo = selectedRepoId;
     let active = true;
     api.localBranchRefs(repo).then(
@@ -99,10 +100,10 @@ export function HomeView({
     return () => {
       active = false;
     };
-  }, [managed, trusted, selectedRepoId]);
+  }, [effectiveManaged, trusted, selectedRepoId, selectedRepo?.isGit]);
 
   const localBranches = branchList?.repo === selectedRepoId ? branchList : null;
-  const baseRef = managed && localBranches?.refs.includes(branch) ? branch : undefined;
+  const baseRef = effectiveManaged && localBranches?.refs.includes(branch) ? branch : undefined;
   const branchShort = baseRef
     ? baseRef.startsWith('refs/heads/')
       ? baseRef.slice('refs/heads/'.length)
@@ -145,7 +146,7 @@ export function HomeView({
     if (!canSubmit || submitting.current) return;
     submitting.current = true;
     try {
-      if (await onCreate(outgoing.trim(), managed, baseRef)) {
+      if (await onCreate(outgoing.trim(), effectiveManaged, baseRef)) {
         setDraft('');
         setAppliedPlan(null);
       }
@@ -169,10 +170,7 @@ export function HomeView({
 
   return (
     <section className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-16 pt-8">
-      <div className="flex w-full max-w-[680px] -translate-y-4 flex-col items-center">
-        <VelaHeroLogo className="mb-4" />
-        <h1 className="text-hero mb-7 text-center text-foreground">今天推进什么？</h1>
-
+      <div className="flex w-full max-w-[680px] flex-col items-center">
         {error && (
           <div
             role="alert"
@@ -186,11 +184,11 @@ export function HomeView({
           <div className="glass-composer w-full p-5">
             <div className="flex items-center gap-2 text-sm font-medium text-foreground">
               <FolderGit2 size={16} />
-              <span>添加本地 Git 仓库</span>
+              <span>打开本地文件夹</span>
             </div>
             <div className="mt-3.5 flex gap-2">
               <Input
-                aria-label="Git 仓库路径"
+                aria-label="文件夹路径"
                 value={path}
                 readOnly={busy}
                 onChange={(event) => setPath(event.target.value)}
@@ -206,6 +204,9 @@ export function HomeView({
                 取消
               </Button>
             </div>
+            <p className="mt-2.5 text-[12px] leading-relaxed text-muted-foreground">
+              普通文件夹也能直接开始；Git 仓库会额外启用隔离工作树与提交记录。
+            </p>
           </div>
         )}
 
@@ -231,7 +232,7 @@ export function HomeView({
               </div>
             )}
 
-            {selectedRepo && preview && !trusted && (
+            {selectedRepo?.isGit && preview && !trusted && (
               <div className="glass-approval mb-4 p-4">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
@@ -381,7 +382,7 @@ export function HomeView({
                           className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
                         >
                           <Folder size={14} className="text-muted-foreground" />
-                          <span>添加仓库</span>
+                          <span>打开文件夹 / Git 仓库</span>
                         </button>
                       </PopoverPanel>
                     </div>
@@ -416,15 +417,16 @@ export function HomeView({
                         open={wtOpen}
                         onOpenChange={setWtOpen}
                         triggerRef={wtBtnRef}
-                        managed={managed}
+                        managed={effectiveManaged}
                         onChangeManaged={(next) => {
-                          if (next === managed) return;
+                          if (next === effectiveManaged) return;
                           setManaged(next);
                           setBranch('');
                           setBranchList(null);
                         }}
                         repos={repos}
                         selectedRepoId={selectedRepoId}
+                        selectedIsGit={selectedRepo?.isGit ?? true}
                         onSelectRepo={(id) => {
                           if (id === selectedRepoId) return;
                           setBranch('');

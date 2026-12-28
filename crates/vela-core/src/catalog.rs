@@ -19,13 +19,14 @@ use workspace::{git, Config};
 impl Core {
     pub fn repositories(&self) -> Result<Vec<Repository>> {
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,name,root_path,trusted_config_hash FROM repositories ORDER BY created_at DESC")?;
+        let mut stmt = db.prepare("SELECT id,name,root_path,trusted_config_hash,is_git FROM repositories ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok(Repository {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 root: PathBuf::from(row.get::<_, String>(2)?),
                 trusted: row.get(3)?,
+                is_git: row.get::<_, i64>(4)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -693,10 +694,20 @@ impl Core {
             .context("仓库不存在")
     }
 
+    /// 注册一个工作目录：Git 仓库走原有根目录识别，普通文件夹也允许接入（is_git=0）。
     pub fn register(&self, path: &Path) -> Result<String> {
-        let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?);
+        ensure!(path.is_dir(), "目录不存在或不是文件夹：{}", path.display());
+        // 探测不到 Git 仓库不是错误：工作目录与 Git 解耦，Git 能力按需启用。
+        let (root, is_git) = match git(path, &["rev-parse", "--show-toplevel"]) {
+            Ok(top) => (PathBuf::from(top), true),
+            Err(_) => (
+                canonical_root(path)
+                    .with_context(|| format!("无法访问目录：{}", path.display()))?,
+                false,
+            ),
+        };
         #[cfg(target_os = "linux")]
-        {
+        if is_git {
             crate::linux::native_path(&root)?;
             crate::linux::native_path(Path::new(&git(
                 &root,
@@ -704,10 +715,33 @@ impl Core {
             )?))?;
         }
         let environment = if cfg!(windows) { "windows" } else { "wsl" };
-        let name = root.file_name().context("无效 Git 目录")?.to_string_lossy();
-        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id",params![id(),name,root.to_string_lossy(),environment,now()],|row|row.get(0))?;
+        let name = root.file_name().context("无效目录")?.to_string_lossy();
+        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,is_git=excluded.is_git RETURNING id",params![id(),name,root.to_string_lossy(),environment,i64::from(is_git),now()],|row|row.get(0))?;
         self.changed();
         Ok(repo)
+    }
+
+    /// 无仓库时按首条任务懒建会话工作区（普通文件夹，不依赖 Git）。
+    pub fn session_workspace(&self, hint: &str) -> Result<String> {
+        let slug: String = hint
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+            .take(24)
+            .collect::<String>()
+            .trim()
+            .replace(' ', "-");
+        let slug = if slug.is_empty() {
+            "session".into()
+        } else {
+            slug
+        };
+        let dir = workspace::safe_path(&self.home, &format!("sessions/{slug}-{}", &id()[..6]))?;
+        fs::create_dir_all(&dir)?;
+        for sub in ["outputs", "work", "tmp"] {
+            fs::create_dir_all(dir.join(sub))?;
+        }
+        self.register(&dir)
     }
 
     pub fn trust(&self, repo: &str, hash: &str) -> Result<()> {
@@ -740,6 +774,18 @@ impl Core {
         let (_, hash) = workspace::load(&entry.root)?;
         Ok((hash, entry.trusted.unwrap_or_default()))
     }
+}
+
+/// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致，统一剥掉。
+pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(text) = canonical.to_str() {
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(canonical)
 }
 
 pub(crate) fn port_open(port: &u16) -> bool {
