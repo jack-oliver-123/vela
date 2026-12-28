@@ -1651,7 +1651,7 @@ fn effective_tokens(lower: &str) -> Vec<String> {
     // the value contains a path (`folder="release/vela-..."`):
     // reducing it to the basename would make it look like a
     // dynamic command name.
-    let first = if is_assignment_prefix(&joined)
+    let first = if is_assignment_prefix(joined)
         || (KNOWN_COMMANDS.contains(&joined) && !KNOWN_COMMANDS.contains(&basename))
     {
         joined
