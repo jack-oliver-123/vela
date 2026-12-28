@@ -169,7 +169,7 @@ fn product_tools_reject_malformed_arguments_without_requesting_approval() -> Res
                 "{name} 参数无效却进入了审批：{error}"
             );
         }
-        assert!(crate::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+        assert!(crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
         Ok(())
     })
 }
@@ -206,7 +206,7 @@ fn self_targeting_is_rejected_without_prompting_the_user() -> Result<()> {
             let error = call_now(turn, name, &args).unwrap_err().to_string();
             assert!(error.contains("当前正在执行的任务"), "{name}: {error}");
         }
-        assert!(crate::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+        assert!(crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
         Ok(())
     })
 }

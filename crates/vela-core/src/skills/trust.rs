@@ -6,7 +6,7 @@ use super::{
     },
     valid_name,
 };
-use crate::{append, mcp_server, workspace, Core};
+use crate::{append, event_log, mcp_server, workspace, Core};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub struct SkillPreview {
     pub name: String,
     pub digest: String,
     pub files: Vec<String>,
+    /// Sum of the manifest file sizes, shown before trust/install (issue #254).
+    #[serde(default)]
+    pub total_bytes: u64,
     pub version: String,
     pub source: String,
 }
@@ -64,6 +67,10 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.files.values().map(|stamp| stamp.bytes).sum()
+    }
+
     pub(super) fn digest(&self) -> Result<String> {
         let entries = self
             .files
@@ -312,19 +319,7 @@ impl Core {
             .optional()?
             .context("任务不存在或已归档")?;
         let db = self.db()?;
-        let mut stmt = db.prepare(
-            "SELECT e.seq,e.task_id,e.kind,e.payload_json FROM events e
-             JOIN tasks t ON t.id=e.task_id
-             WHERE t.repo_id=?1 AND e.kind IN ('skill.activated','skill.feedback') ORDER BY e.seq",
-        )?;
-        let rows = stmt.query_map([repo], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
+        let rows = event_log::skill_activity(&db, &repo)?;
         struct Activation {
             task: String,
             name: String,
@@ -334,11 +329,8 @@ impl Core {
         let mut seen = BTreeSet::new();
         let mut canonical = BTreeSet::new();
         let mut feedbacks = Vec::new();
-        for row in rows {
-            let (seq, task, kind, payload) = row?;
-            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) else {
-                continue;
-            };
+        for event in rows {
+            let (seq, task, kind, payload) = (event.seq, event.task, event.kind, event.data);
             if kind == "skill.activated" {
                 let (Some(turn), Some(name), Some(digest)) = (
                     payload.get("turnId").and_then(|v| v.as_str()),
@@ -601,6 +593,7 @@ impl Core {
             name: name.to_owned(),
             digest,
             files: manifest.files.keys().cloned().collect(),
+            total_bytes: manifest.total_bytes(),
             version: header.version,
             source: header.source,
         })
@@ -772,16 +765,8 @@ impl Core {
     pub fn skill_feedback(&self, task: &str, activation: i64, useful: bool) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let payload: Option<String> = tx
-            .query_row(
-                "SELECT payload_json FROM events WHERE task_id=?1 AND seq=?2 AND kind='skill.activated'",
-                params![task, activation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let payload = payload.context("技能激活记录不存在")?;
-        let payload: serde_json::Value =
-            serde_json::from_str(&payload).context("技能激活记录损坏")?;
+        let payload =
+            event_log::skill_activation(&tx, task, activation)?.context("技能激活记录不存在")?;
         ensure!(
             payload
                 .get("name")
@@ -790,11 +775,7 @@ impl Core {
                 && payload.get("digest").and_then(|v| v.as_str()).is_some(),
             "技能激活记录损坏"
         );
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='skill.feedback' AND json_extract(payload_json,'$.activation')=?2)",
-            params![task, activation],
-            |row| row.get(0),
-        )?;
+        let exists = event_log::skill_feedback_recorded(&tx, task, activation)?;
         ensure!(!exists, "该技能反馈已提交");
         append(
             &tx,
@@ -875,6 +856,7 @@ impl Core {
                 name: name.to_owned(),
                 digest,
                 files: manifest.files.keys().cloned().collect(),
+                total_bytes: manifest.total_bytes(),
                 version: crate::VERSION.to_owned(),
                 source: "generated".into(),
             };
@@ -889,6 +871,7 @@ impl Core {
             name: name.to_owned(),
             digest,
             files: manifest.files.keys().cloned().collect(),
+            total_bytes: manifest.total_bytes(),
             version: header.version,
             source: header.source,
         };

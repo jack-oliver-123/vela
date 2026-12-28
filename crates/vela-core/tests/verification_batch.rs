@@ -147,15 +147,46 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     let left = pending(&ids[0])?;
     let other = pending(&ids[2])?;
     assert_ne!(left, other);
+    // Hook command text must not land in persisted events (the model can
+    // read them back via vela_events); only its hash is in the target and
+    // the raw command is exposed via the in-memory approval preview
+    // (issue #251).
+    let request = core
+        .events(&ids[0], 0)?
+        .into_iter()
+        .find(|event| event.kind == "permission.request")
+        .unwrap();
+    let target = request.data["target"].as_str().unwrap();
+    assert!(
+        target.starts_with("hook:PreTaskExec:sha256:"),
+        "unexpected hook target: {target}"
+    );
+    assert!(request.data["detail"].get("preview").is_none());
+    assert_eq!(
+        core.pending_approval(&ids[0])?.unwrap().detail.unwrap()["preview"],
+        "echo approved"
+    );
     assert!(core.run_verification_batch(graph(&ids), 2).is_err());
     assert_eq!(core.verification_batch()?.unwrap().phase, "running");
-    core.decide(&other, "allow_once")?;
+    core.decide(&other, "allow_session")?;
     core.decide(&left, "deny")?;
     let result = batch.join().unwrap()?;
     assert_eq!(result.steps[0].1, Status::Failed);
     assert_eq!(result.steps[1].1, Status::Blocked);
     assert_eq!(result.steps[2].1, Status::Succeeded);
     assert_eq!(count(&core, &ids[1]), 1);
+    // Neither the permission request nor the session grant event may carry
+    // the hook command text.
+    for id in [&ids[0], &ids[2]] {
+        for event in core.events(id, 0)? {
+            assert!(
+                !event.data.to_string().contains("echo approved"),
+                "hook command leaked into {} event: {}",
+                event.kind,
+                event.data
+            );
+        }
+    }
     for id in &ids {
         core.archive(id)?;
     }

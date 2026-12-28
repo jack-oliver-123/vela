@@ -95,7 +95,7 @@ fn pending_call(
 }
 
 fn assert_settled(turn: &Turn<'_>) -> Result<()> {
-    assert!(crate::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+    assert!(crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
     assert!(turn
         .core
         .active()?
@@ -2208,6 +2208,61 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "Credentials.JSON.BAK",
         "credentials.json.",
         "credentials.json:stream",
+        // issue #291 变体：Vim swap 前导点、Emacs 自动保存/锁文件、
+        // 空格副本、编号备份词、.rej 与日期后缀
+        ".credentials.json.swp",
+        ".auth.json.swp",
+        ".id_rsa.swp",
+        "#auth.json#",
+        ".#auth.json",
+        "auth.json.bak1",
+        "auth.json (1)",
+        "id_rsa (1)",
+        "credentials (1).json",
+        "auth (1).json",
+        "copy of credentials.json",
+        "Copy of AUTH.JSON",
+        "auth.json-2024",
+        "auth.json.rej",
+        "server.pem.rej",
+        "auth - copy.json",
+        "auth copy 2.json",
+        "auth.json.~1~",
+        // PR #432 审核：Emacs 组合形态、副本前缀组合、GNOME
+        // `(copy)` 形态与前导点形态
+        "#auth.json.bak#",
+        "#kubeconfig.bak#",
+        "#auth.json-2024#",
+        "#.env.local#",
+        "copy of auth (1).json",
+        "Copy (2) of auth.json",
+        "auth (copy).json",
+        "auth.json (copy)",
+        "auth (another copy).json",
+        "auth (copy 2).json",
+        "..npmrc",
+        ".service-account.json",
+        // issue #291 标准凭据名与扩展名
+        "application_default_credentials.json",
+        "service-account.json",
+        "service_account_key.json",
+        "prod.env",
+        "production.env",
+        "prod.env.bak",
+        "kubeconfig",
+        ".kubeconfig",
+        "kubeconfig.bak",
+        "cert.ppk",
+        "keystore.jks",
+        "krb5.keytab",
+        "vault.kdbx",
+        "terraform.tfstate",
+        "terraform.tfstate.backup",
+        "prod.tfvars",
+        "prod.tfvars.json",
+        "secrets.yaml",
+        "secrets.yml",
+        ".secrets",
     ] {
         assert!(protected(name), "{name}");
     }
@@ -2218,6 +2273,15 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "claude.md",
         "notes.txt",
         "version.1",
+        // issue #291 变体变换不误伤普通文件
+        "copy of notes.md",
+        "#notes.md#",
+        ".notes.md.swp",
+        "notes (1).md",
+        "notes (copy).md",
+        "copy (2) of notes.md",
+        "my.environment",
+        "secrets-guide.md",
     ] {
         assert!(!protected(name), "{name}");
     }
@@ -2229,4 +2293,114 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(hidden_from_model(".vela.yaml.bak"));
     assert!(hidden_from_model(".vela"));
     assert!(!protected(".vela.yaml"));
+    // issue #291：配置的 swap/Emacs/副本变体同样隐藏。
+    for name in [
+        "..vela.yaml.swp",
+        "#.vela.yaml#",
+        ".#.vela.yaml",
+        "copy of .vela.yaml",
+        ".vela.yaml (1)",
+        ".vela (1)",
+    ] {
+        assert!(hidden_from_model(name), "{name}");
+    }
+    // PR #432 审核：多层同类标记单步剥完，不被候选上限绕过；
+    // 超长段不展开空格副本、不误判（只断言结果，不断言耗时）。
+    assert!(protected(&format!("{}auth.json", ".".repeat(70))));
+    assert!(protected(&format!("{}auth.json", ".#".repeat(35))));
+    assert!(protected(&format!("{}auth.json", "copy of ".repeat(20))));
+    // PR #432 审核第二轮：互异空格副本标记洪泛，逐个剥的子集
+    // 组合会耗尽候选上限，一次剥完的候选不受影响。
+    assert!(protected(" (1) (2) (3) (4) (5) (6) (7) (8)auth (99).json"));
+    assert!(protected("auth (1) (2) (3) (4) (5) (6) (7) (8) copy.json"));
+    assert!(protected("prod.env.local"));
+    assert!(!protected("auth copycat.json"));
+    assert!(!protected(&"a (1)".repeat(40_000)));
+    // PR #432 审核第三轮：交替标记洪泛，一次剥完空格副本后还差
+    // 一层其他标记（副本前缀/Emacs/前导点 + 日期后缀）时，深度
+    // 优先展开一次剥完的候选，逐个剥的子集组合不再耗尽上限。
+    let brackets = |count: usize| {
+        (1..=count)
+            .map(|index| format!(" ({index})"))
+            .collect::<String>()
+    };
+    assert!(protected(&format!(
+        "copy of {}auth (99).json-2024",
+        brackets(19)
+    )));
+    assert!(protected(&format!("#{}auth (99).json-2024#", brackets(20))));
+    assert!(protected(&format!(".{}auth (99).json-2024", brackets(19))));
+    // PR #432 审核第四轮：前导点一次剥完对以点开头的受保护名
+    // 过剥时，死分支的空格副本子集子树不得饿死正确候选；候选
+    // 按子集步数优先展开，一次剥完空格副本的候选先到达。
+    assert!(protected(&format!("..npmrc{}", brackets(8))));
+    assert!(hidden_from_model(&format!("..vela.yaml{}", brackets(8))));
+    assert!(protected(&format!("copy of ..npmrc{}", brackets(20))));
+    assert!(protected(&format!("#..npmrc{}#", brackets(20))));
+    // PR #432 审核第五轮：前导点子集步数 >= 3 时，逐层剥的正
+    // 确路径全程零子集步（线性链中间候选零步登记），空格副本
+    // 子集组合的低步数死节点不再饿死它；Emacs/副本前缀/日期
+    // 链的中间候选同理。
+    assert!(protected(&format!("......npmrc{}", brackets(8))));
+    assert!(protected(&format!(".....npmrc{}", brackets(11))));
+    assert!(protected(&format!("....npmrc{}", brackets(21))));
+    assert!(hidden_from_model(&format!(
+        "......vela.yaml{}",
+        brackets(8)
+    )));
+    assert!(protected(&format!("copy of ....npmrc{}", brackets(20))));
+    assert!(protected(&format!("#....npmrc{}#", brackets(20))));
+    // PR #432 审核第六轮：超过 1024 字节的段只做原名判定、不
+    // 展开变体，线性链不再把超长段放大成平方级克隆（只断言
+    // 结果，不断言耗时）；原名本身命中仍拦截，1024 字节边界
+    // 内仍正常展开。超限段不可能是已存在文件，不会漏放。
+    assert!(!protected(&format!("{}npmrc", ".".repeat(100_000))));
+    assert!(!protected(&format!(
+        "{}auth.json",
+        "copy of ".repeat(12_500)
+    )));
+    assert!(!protected(&format!(
+        "{}auth.json{}",
+        "#".repeat(50_000),
+        "#".repeat(50_000)
+    )));
+    assert!(!protected(&format!("auth.json{}", "-2024".repeat(20_000))));
+    assert!(!hidden_from_model(&format!(
+        "{}vela.yaml",
+        ".".repeat(100_000)
+    )));
+    assert!(protected(&format!("{}.pem", "a".repeat(100_000))));
+    assert!(protected(&format!("{}.env.local", "a".repeat(100_000))));
+    assert!(protected(&format!("...auth.json{}", ".bak".repeat(253))));
+    assert!(!protected(&format!("....auth.json{}", ".bak".repeat(253))));
+    // 括号标记后接 copy 词的两层组合，kernel 与 Serena 同步命中
+    // （Serena 样本见 mcp.rs）。
+    for name in [
+        "auth (1) copy.json",
+        "auth (1) copy 2.json",
+        "auth (1) - copy.json",
+        "#auth (1) copy.json#",
+        "secrets (1) copy.yaml",
+    ] {
+        assert!(protected(name), "{name}");
+    }
+    // 标记边界之外的普通文件 kernel 不拦截（Serena 同步不忽略，
+    // 样本见 mcp.rs）。
+    for name in [
+        "oauth.json",
+        "foo.git",
+        "app.secrets",
+        "x.npmrc",
+        "my.vela.yaml",
+        "company-credentials",
+        "backup-auth.json",
+    ] {
+        assert!(!protected(name), "{name}");
+        assert!(!hidden_from_model(name), "{name}");
+    }
+    // 已知取舍：括号标记粘连名/插进词中 kernel 仍命中，Serena
+    // 模式无边界字符可锚定而不覆盖（见 protected_ignored_patterns
+    // 注释），非真实副本命名形态。
+    assert!(protected(" (1)auth.json"));
+    assert!(protected("au (1)th.json"));
 }

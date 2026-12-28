@@ -10,6 +10,10 @@ use std::{
 };
 
 pub(super) const HEADER_LIMIT: usize = 16 * 1024;
+/// Hard cap on entries enumerated under `skills/` per refresh (issue #254).
+/// Refresh errors out as soon as the cap is exceeded instead of reading a
+/// header for every entry in an unbounded directory.
+pub(super) const MAX_CATALOG_ENTRIES: usize = 1024;
 pub(super) const UNVERSIONED: &str = "未标版本";
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -145,7 +149,13 @@ impl SkillHeaders {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err).context("无法读取技能目录"),
         };
+        let mut seen = 0usize;
         for entry in entries {
+            seen += 1;
+            ensure!(
+                seen <= MAX_CATALOG_ENTRIES,
+                "技能目录条目超过 {MAX_CATALOG_ENTRIES} 个，请清理 skills 目录后重试"
+            );
             let entry = entry.context("无法枚举技能目录")?;
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();

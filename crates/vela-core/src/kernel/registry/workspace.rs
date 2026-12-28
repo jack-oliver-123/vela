@@ -36,7 +36,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
             let path = safe_read_path(root, path)?;
             // 只读普通文件：FIFO 长度为 0、设备文件长度不可信，
             // 只查长度会让 read 永久阻塞（issue #124）。
-            let bytes = read_regular_bytes(&path, MAX_FILE_BYTES, "文件过大")?;
+            let bytes = read_regular_bytes(root, &path, MAX_FILE_BYTES, "文件过大")?;
             let text = String::from_utf8(bytes).context("文件不是 UTF-8 文本")?;
             // Result-level truncation is reported by the tool itself;
             // exactly 100_000 chars is complete, not truncated.
@@ -217,7 +217,7 @@ fn grep(
         }
         // 单个文件读失败（权限、扫描中被删、被换成特殊文件等）
         // 只跳过该文件，不让整次搜索失败。
-        let Ok(bytes) = read_regular_bytes(path, MAX_FILE_BYTES, "文件过大") else {
+        let Ok(bytes) = read_regular_bytes(root, path, MAX_FILE_BYTES, "文件过大") else {
             skipped += 1;
             return Ok(ControlFlow::Continue(()));
         };

@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, Metadata},
+    fs::{self, DirEntry, File, Metadata},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
@@ -12,6 +12,13 @@ pub(super) const SKILL_FILE: &str = "SKILL.md";
 pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_FILE_COUNT: usize = 64;
+/// Hard cap on directory entries visited while enumerating one skill's
+/// resource trees, counted across all resource dirs and nesting levels.
+/// Enumeration stops as soon as the cap is exceeded instead of collecting
+/// and sorting an unbounded directory listing first (issue #254). The cap
+/// is well above MAX_FILE_COUNT so legitimate empty subdirectories and
+/// intermediate dirs never trip it before the file budget does.
+pub(super) const MAX_ENUMERATED_ENTRIES: usize = 512;
 const MAX_RELATIVE_DEPTH: usize = 8;
 const RESOURCE_DIRS: [&str; 3] = ["scripts", "references", "assets"];
 
@@ -99,6 +106,24 @@ pub(crate) fn safe_file(root: &Path, relative: &str) -> Result<PathBuf> {
     file_path(root, relative)
 }
 
+/// Read one directory with a shared entry budget: counting happens while
+/// iterating, so an oversized directory errors out after at most
+/// MAX_ENUMERATED_ENTRIES + 1 entries instead of being collected and
+/// sorted in full first (issue #254).
+fn read_dir_bounded(path: &Path, relative: &str, seen: &mut usize) -> Result<Vec<DirEntry>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        *seen += 1;
+        ensure!(
+            *seen <= MAX_ENUMERATED_ENTRIES,
+            "技能资源目录条目超过 {MAX_ENUMERATED_ENTRIES} 个：{relative}"
+        );
+        entries.push(entry?);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    Ok(entries)
+}
+
 /// Enumerate authorized paths without opening any file contents.
 pub(super) fn list_files(root: &Path) -> Result<BTreeSet<String>> {
     let meta = root.symlink_metadata()?;
@@ -107,6 +132,7 @@ pub(super) fn list_files(root: &Path) -> Result<BTreeSet<String>> {
     let (_, meta) = entry(root, SKILL_FILE)?;
     ensure!(meta.is_file(), "技能缺少 SKILL.md");
     let mut total = file_budget(0, 0, &meta, SKILL_FILE)?;
+    let mut seen = 0usize;
     for name in RESOURCE_DIRS {
         let path = safe_path(root, name)?;
         match path.symlink_metadata() {
@@ -117,7 +143,7 @@ pub(super) fn list_files(root: &Path) -> Result<BTreeSet<String>> {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).context("无法读取技能资源目录"),
         }
-        list_collect(root, name, &mut files, &mut total)?;
+        list_collect(root, name, &mut files, &mut total, &mut seen)?;
     }
     Ok(files)
 }
@@ -127,10 +153,10 @@ fn list_collect(
     relative: &str,
     files: &mut BTreeSet<String>,
     total: &mut u64,
+    seen: &mut usize,
 ) -> Result<()> {
     let (path, _) = entry(root, relative)?;
-    let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
+    let entries = read_dir_bounded(&path, relative, seen)?;
     for entry in entries {
         let name = entry
             .file_name()
@@ -139,7 +165,7 @@ fn list_collect(
         let next = format!("{relative}/{name}");
         let (_, meta) = self::entry(root, &next)?;
         if meta.is_dir() {
-            list_collect(root, &next, files, total)?;
+            list_collect(root, &next, files, total, seen)?;
         } else {
             ensure!(meta.is_file(), "技能资源只能包含普通文件：{next}");
             *total = file_budget(files.len(), *total, &meta, &next)?;
@@ -156,6 +182,7 @@ pub(super) fn manifest_files(root: &Path) -> Result<BTreeMap<String, String>> {
     ensure!(meta.is_file(), "技能缺少 SKILL.md");
     let mut total = file_budget(0, 0, &meta, SKILL_FILE)?;
     let mut files = BTreeMap::from([(SKILL_FILE.into(), file_digest(&path)?)]);
+    let mut seen = 0usize;
     for name in RESOURCE_DIRS {
         let path = safe_path(root, name)?;
         match path.symlink_metadata() {
@@ -166,7 +193,7 @@ pub(super) fn manifest_files(root: &Path) -> Result<BTreeMap<String, String>> {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).context("无法读取技能资源目录"),
         }
-        collect(root, name, &mut files, &mut total)?;
+        collect(root, name, &mut files, &mut total, &mut seen)?;
     }
     Ok(files)
 }
@@ -176,10 +203,10 @@ fn collect(
     relative: &str,
     files: &mut BTreeMap<String, String>,
     total: &mut u64,
+    seen: &mut usize,
 ) -> Result<()> {
     let (path, _) = entry(root, relative)?;
-    let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
+    let entries = read_dir_bounded(&path, relative, seen)?;
     for entry in entries {
         let name = entry
             .file_name()
@@ -188,7 +215,7 @@ fn collect(
         let next = format!("{relative}/{name}");
         let (path, meta) = self::entry(root, &next)?;
         if meta.is_dir() {
-            collect(root, &next, files, total)?;
+            collect(root, &next, files, total, seen)?;
         } else {
             ensure!(meta.is_file(), "技能资源只能包含普通文件：{next}");
             *total = file_budget(files.len(), *total, &meta, &next)?;

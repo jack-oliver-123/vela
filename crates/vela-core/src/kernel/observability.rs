@@ -11,6 +11,7 @@
 //!   fit the event payload while the model still received the complete
 //!   result. A preview of exactly [`PREVIEW_CAP_CHARS`] chars is not cut.
 
+use crate::event_log;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -107,22 +108,10 @@ pub(super) fn duration_stats(samples: &[u64]) -> Option<DurationStats> {
 pub(super) fn tool_durations(db: &Connection, task_id: &str) -> Result<Value> {
     // Fetch one past the cap so `sampled` reports whether older valid
     // samples were left out; exactly at the cap is not sampled.
-    // Missing/zero/negative durations are excluded in SQL so they neither
-    // drag the percentiles nor consume cap slots.
-    let mut stmt = db.prepare(
-        "SELECT CAST(json_extract(payload_json,'$.durationMs') AS INTEGER)
-         FROM events WHERE task_id=?1 AND kind='tool.result'
-           AND CAST(json_extract(payload_json,'$.durationMs') AS INTEGER) > 0
-         ORDER BY seq DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![task_id, DURATION_SAMPLE_CAP + 1], |row| {
-        row.get::<_, i64>(0)
-    })?;
-    let mut samples = rows
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|value| value as u64)
-        .collect::<Vec<_>>();
+    // Missing/zero/negative durations are excluded in the event_log
+    // projection so they neither drag the percentiles nor consume cap
+    // slots.
+    let mut samples = event_log::recent_tool_durations(db, task_id, DURATION_SAMPLE_CAP + 1)?;
     let sampled = samples.len() as i64 > DURATION_SAMPLE_CAP;
     samples.truncate(DURATION_SAMPLE_CAP as usize);
     let stats = duration_stats(&samples);
@@ -329,8 +318,10 @@ mod tests {
             "CREATE TABLE events (
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  task_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
                  kind TEXT NOT NULL,
-                 payload_json TEXT NOT NULL
+                 payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
              );",
         )
         .unwrap();
@@ -338,11 +329,7 @@ mod tests {
     }
 
     fn insert_result(db: &Connection, task: &str, payload: Value) {
-        db.execute(
-            "INSERT INTO events(task_id, kind, payload_json) VALUES (?1, 'tool.result', ?2)",
-            rusqlite::params![task, payload.to_string()],
-        )
-        .unwrap();
+        event_log::append(db, task, "tool.result", payload).unwrap();
     }
 
     #[test]

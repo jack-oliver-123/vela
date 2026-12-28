@@ -2,9 +2,10 @@
 //! this module owns data access, auditing and Skill generation so all of it is
 //! independently testable on Windows.
 
-use crate::{approval_summary, pending_requests, VERSION};
+use crate::projection::{self, LimitMode, RuntimeState};
+use crate::VERSION;
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -225,85 +226,30 @@ fn optional_task(args: &Value) -> Result<Option<&str>> {
     task_arg(args).map(Some)
 }
 
-fn task_row(row: &rusqlite::Row<'_>, include_paths: bool) -> rusqlite::Result<Value> {
-    let id: String = row.get(0)?;
-    let mut value = json!({
-        "id": id,
-        "repo": row.get::<_, String>(1)?,
-        "repoName": row.get::<_, String>(2)?,
-        "title": row.get::<_, String>(3)?,
-        "state": row.get::<_, String>(4)?,
-        "branch": row.get::<_, Option<String>>(5)?,
-        "engine": row.get::<_, String>(6)?,
-        "updated": row.get::<_, i64>(7)?,
-        "accepting_prompts": Value::Null,
-        "terminal_open": Value::Null,
-    });
-    if include_paths {
-        value["path"] = json!(row.get::<_, String>(8)?);
-    }
-    Ok(value)
-}
-
-const TASK_COLUMNS: &str = "SELECT t.id,t.repo_id,r.name,t.title,t.state,t.branch_name,t.engine_id,t.updated_at,t.worktree_path FROM tasks t JOIN repositories r ON r.id=t.repo_id WHERE t.worktree_path IS NOT NULL";
-
+// 任务 / 事件 / Diff / 审批投影统一走 crate::projection（issue #237），
+// 本模块只留协议 adapter 与审计；只读来源拿不到运行时状态，恒为 null。
 fn tasks(db: &Connection, args: &Value, id: Option<&str>) -> Result<Value> {
-    let include_paths = match args.get("includePaths") {
-        None => false,
-        Some(value) => value.as_bool().context("includePaths 必须是布尔值")?,
-    };
+    let include_paths = projection::include_paths_arg(args)?;
     if let Some(id) = id {
-        return db
-            .query_row(&format!("{TASK_COLUMNS} AND t.id=?1"), [id], |row| {
-                task_row(row, include_paths)
-            })
-            .optional()?
-            .context("任务不存在或已归档");
+        return projection::summary(db, id, include_paths, RuntimeState::read_only());
     }
-    let mut stmt = db.prepare(&format!("{TASK_COLUMNS} ORDER BY t.updated_at DESC, t.id"))?;
-    let tasks = stmt
-        .query_map([], |row| task_row(row, include_paths))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let tasks = projection::summaries(db, include_paths, false, &|_| RuntimeState::read_only())?;
     Ok(json!({"tasks":tasks}))
 }
 
 fn events_query(db: &Connection, args: &Value) -> Result<Value> {
     let id = task_arg(args)?;
-    let cursor = match args.get("cursor") {
-        None => 0,
-        Some(value) => value
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .context("cursor 必须是非负整数")?,
-    };
-    let limit = match args.get("limit") {
-        None => 200,
-        Some(value) => value
-            .as_u64()
-            .filter(|n| (1..=500).contains(n))
-            .context("limit 必须是 1 到 500 的整数")? as i64,
-    };
-    let events = crate::Core::query_events(db, id, cursor, limit)?;
-    let next = events.last().map_or(cursor, |event| event.seq);
-    Ok(json!({"events":events,"nextCursor":next}))
+    let cursor = projection::parse_cursor(args)?;
+    let limit = projection::parse_limit(args, LimitMode::Strict)?;
+    projection::events_value(db, id, cursor, limit)
 }
 
 fn diff_get(db: &Connection, args: &Value) -> Result<Value> {
     let id = task_arg(args)?;
-    let (path, base): (String, String) = db
-        .query_row(
-            "SELECT worktree_path,base_ref FROM tasks WHERE id=?1 AND worktree_path IS NOT NULL",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .context("任务不存在或已归档")?;
-    let mut diff = crate::workspace::diff(Path::new(&path), &base)?;
-    const LIMIT: usize = 256 * 1024;
-    let truncated = diff.len() > LIMIT;
-    if truncated {
-        diff.truncate(diff.floor_char_boundary(LIMIT));
-    }
-    Ok(json!({"diff":diff,"truncated":truncated}))
+    let (path, base) = projection::diff_target(db, id)?;
+    Ok(projection::diff_value(crate::workspace::diff(
+        &path, &base,
+    )?))
 }
 
 fn verify_evidence(db: &Connection, home: &Path, args: &Value) -> Result<Value> {
@@ -322,11 +268,7 @@ fn verify_evidence(db: &Connection, home: &Path, args: &Value) -> Result<Value> 
 }
 
 fn approvals_list(db: &Connection, args: &Value) -> Result<Value> {
-    let filter = optional_task(args)?;
-    let approvals: Vec<Value> = pending_requests(db, filter)?
-        .into_iter()
-        .map(|(task, data)| approval_summary(&task, &data))
-        .collect();
+    let approvals = projection::approvals(db, optional_task(args)?)?;
     Ok(json!({"approvals":approvals}))
 }
 

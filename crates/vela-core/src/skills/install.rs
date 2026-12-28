@@ -1,5 +1,6 @@
 use super::{file_digest, safe_file, Manifest};
 use crate::{
+    event_log,
     workspace::{self, linked},
     Core,
 };
@@ -33,6 +34,9 @@ pub struct SkillInstallPreview {
     pub source: String,
     pub digest: String,
     pub files: Vec<String>,
+    /// Sum of the planned file sizes, shown before confirming (issue #254).
+    #[serde(default)]
+    pub total_bytes: u64,
     pub target: String,
     pub destination: String,
 }
@@ -305,6 +309,7 @@ fn source_plan(
         source,
         digest: manifest_digest,
         files: files.keys().cloned().collect(),
+        total_bytes: files.values().map(|file| file.bytes).sum(),
         target: target.to_string(),
         destination: resolved.destination.to_string_lossy().into_owned(),
     };
@@ -348,7 +353,11 @@ fn verify_vela(source_root: &Path, files: &BTreeMap<String, PlannedFile>) -> Res
         files.len() == 1 && files.contains_key(SKILL_FILE),
         "vela 内置技能包含附加资源，拒绝冒充内置"
     );
-    let entries = fs::read_dir(source_root)?.collect::<std::io::Result<Vec<_>>>()?;
+    // Bounded: stop after the second entry instead of collecting the
+    // whole directory just to prove it holds only SKILL.md (issue #254).
+    let entries = fs::read_dir(source_root)?
+        .take(2)
+        .collect::<std::io::Result<Vec<_>>>()?;
     ensure!(
         entries.len() == 1 && entries[0].file_name().to_str() == Some(SKILL_FILE),
         "vela 内置技能包含附加资源，拒绝冒充内置"
@@ -664,7 +673,14 @@ fn inspect_target(
         }
     }
     let mut seen = BTreeSet::new();
-    let conflict = scan_target(destination, destination, expected, &mut seen)?;
+    let mut entries_seen = 0usize;
+    let conflict = scan_target(
+        destination,
+        destination,
+        expected,
+        &mut seen,
+        &mut entries_seen,
+    )?;
     if conflict || seen.len() != expected.len() {
         Ok(TargetState::Conflict)
     } else {
@@ -672,16 +688,26 @@ fn inspect_target(
     }
 }
 
+/// Hard cap on entries visited while inspecting an install target
+/// (issue #254). The expected plan holds at most 64 files, so anything
+/// beyond this is a conflict; scanning stops instead of walking an
+/// unbounded target tree.
+const MAX_TARGET_ENTRIES: usize = 512;
+
 fn scan_target(
     root: &Path,
     dir: &Path,
     expected: &BTreeMap<String, PlannedFile>,
     seen: &mut BTreeSet<String>,
+    entries_seen: &mut usize,
 ) -> Result<bool> {
     let mut conflict = false;
-    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    for entry in fs::read_dir(dir)? {
+        *entries_seen += 1;
+        if *entries_seen > MAX_TARGET_ENTRIES {
+            return Ok(true);
+        }
+        let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         ensure!(!linked(&meta), "拒绝链接路径：{}", path.display());
@@ -694,7 +720,7 @@ fn scan_target(
             if !expected.keys().any(|key| key.starts_with(&prefix)) {
                 conflict = true;
             }
-            if scan_target(root, &path, expected, seen)? {
+            if scan_target(root, &path, expected, seen, entries_seen)? {
                 conflict = true;
             }
         } else if meta.is_file() {
@@ -945,27 +971,15 @@ fn write_stream(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Res
 
 fn installed_recorded(core: &Core, task: &str, preview: &SkillInstallPreview) -> Result<bool> {
     let db = core.db()?;
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-            WHERE task_id=?1 AND kind='skill.installed'
-              AND json_extract(payload_json,'$.name')=?2
-              AND json_extract(payload_json,'$.version')=?3
-              AND json_extract(payload_json,'$.source')=?4
-              AND json_extract(payload_json,'$.digest')=?5
-              AND json_extract(payload_json,'$.target')=?6
-        )",
-        rusqlite::params![
-            task,
-            preview.name,
-            preview.version,
-            preview.source,
-            preview.digest,
-            preview.target
-        ],
-        |row| row.get(0),
-    )?;
-    Ok(exists)
+    event_log::skill_install_recorded(
+        &db,
+        task,
+        &preview.name,
+        &preview.version,
+        &preview.source,
+        &preview.digest,
+        &preview.target,
+    )
 }
 
 fn ensure_installed_record(core: &Core, task: &str, preview: &SkillInstallPreview) -> Result<()> {

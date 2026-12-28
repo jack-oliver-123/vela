@@ -1,4 +1,4 @@
-use crate::{workspace, Core};
+use crate::{event_log, workspace, Core};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -65,12 +65,7 @@ fn registered_artifacts(
 ) -> Result<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
     let mut matched = false;
-    let mut stmt = db.prepare(
-        "SELECT payload_json FROM events WHERE task_id=?1 AND kind='verify.result' ORDER BY seq",
-    )?;
-    let rows = stmt.query_map([task], |row| crate::json_column(row, 0))?;
-    for payload in rows {
-        let payload: serde_json::Value = payload?;
+    for payload in event_log::payloads(db, task, "verify.result")? {
         if payload["runId"] != run || payload["stepIndex"] != step {
             continue;
         }

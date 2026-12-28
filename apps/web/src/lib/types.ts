@@ -91,6 +91,7 @@ export interface SkillPreview {
   name: string;
   digest: string;
   files: string[];
+  totalBytes: number;
   version: string;
   source: string;
 }
@@ -150,6 +151,8 @@ export interface Policy {
   pattern: string;
   decision: string;
   reason: string;
+  // 旧版迁移可能放大了这条 Allow 的 *，已降级为每次确认，待用户复核。
+  legacyReview?: boolean;
 }
 
 export interface EnvironmentInfo {

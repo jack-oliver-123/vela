@@ -788,26 +788,48 @@ fn budget_without_prices_fails_closed() -> Result<()> {
     // Budget with valid prices and no usage passes.
     check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
     // A zero-token turn costs nothing even when its price was unknown.
-    db.execute(
-        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
-         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
-        rusqlite::params![
-            task,
-            json!({"input":0,"output":0,"estimatedCostUsd":null}).to_string()
-        ],
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"input":0,"output":0,"estimatedCostUsd":null}),
     )?;
     check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
-    // Past usage with unknown cost was recorded as 0, so the budget total
-    // cannot be trusted for this task even after prices are configured.
-    db.execute(
-        "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) \
-         VALUES(?1,'session-'||?1,'kernel.usage',?2,0)",
-        rusqlite::params![
-            task,
-            json!({"input":100,"output":10,"estimatedCostUsd":null}).to_string()
-        ],
+    // Local builtin estimates never called a model and cost nothing, so a
+    // null cost there must not poison a correctly configured budget (#250).
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"source":"vela-builtin-estimate","input":100,"output":10,"estimatedCostUsd":null}),
+    )?;
+    check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]"))?;
+    // Past model usage with unknown cost was recorded as 0, so the budget
+    // total cannot be trusted for this task even after prices are configured.
+    crate::event_log::append(
+        &db,
+        task,
+        "kernel.usage",
+        json!({"source":"model-jsonl","input":100,"output":10,"estimatedCostUsd":null}),
     )?;
     let err = check_budget_with(&db, task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
+    assert!(err.to_string().contains("费用未知"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn budget_unknown_compact_cost_still_blocks() -> Result<()> {
+    // Compact summaries are real model calls: unknown cost there still
+    // blocks, unlike zero-cost local estimates.
+    let fixture = Fixture::new()?;
+    let db = fixture.core.db()?;
+    crate::event_log::append(
+        &db,
+        &fixture.task,
+        "kernel.usage",
+        json!({"source":"compact-summary","input":100,"output":10,"estimatedCostUsd":null}),
+    )?;
+    let err = check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
     assert!(err.to_string().contains("费用未知"), "{err}");
     Ok(())
 }
@@ -825,5 +847,76 @@ fn budget_with_known_cost_still_triggers() -> Result<()> {
     let err = check_budget_with(&db, &fixture.task, Some("1.0"), Some("[3,0.3,15]")).unwrap_err();
     assert!(err.to_string().contains("达到任务预算"), "{err}");
     check_budget_with(&db, &fixture.task, Some("2.0"), Some("[3,0.3,15]"))?;
+    Ok(())
+}
+
+#[test]
+fn memory_save_retry_after_landed_write_does_not_duplicate() -> Result<()> {
+    // Simulates persist succeeding but the event commit failing: the file
+    // already holds the appended candidate, no memory.saved/resolved event
+    // exists, and the candidate is still open.
+    let fx = Fixture::new()?;
+    let save = |expected: &str, text: &str| {
+        Some(MemorySave {
+            project: true,
+            expected: expected.into(),
+            text: text.into(),
+        })
+    };
+    let resolved_saved = |fx: &Fixture| -> Result<usize> {
+        Ok(fx
+            .core
+            .events(&fx.task, 0)?
+            .iter()
+            .filter(|event| event.kind == "memory.resolved" && event.data["saved"] == true)
+            .count())
+    };
+
+    // Retry with the original baseline: only the events are recorded.
+    fx.activate(&fx.task, "t1");
+    fx.core.suggest_memory(&fx.task, "t1", "记录一")?;
+    fx.write(&fx.project_location(), "旧记录\n记录一")?;
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t1", save("旧记录", "记录一"))?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一");
+    assert_eq!(fx.core.memory_candidate(&fx.task, "t1")?, None);
+    assert_eq!(resolved_saved(&fx)?, 1);
+
+    // Reload first, then retry with the landed content as the baseline: the
+    // landed marker keeps the retry from appending the text again.
+    fx.activate(&fx.task, "t2");
+    fx.core.suggest_memory(&fx.task, "t2", "记录二")?;
+    fx.write(&fx.project_location(), "旧记录\n记录一\n记录二")?;
+    {
+        let mut candidates = fx.core.candidates()?;
+        let key = (fx.task.clone(), "t2".to_owned());
+        let mut candidate = decode_candidate(candidates.get(&key).unwrap()).unwrap();
+        candidate.landed = Some(LandedMemory {
+            project: true,
+            text: "记录二".into(),
+            content: "旧记录\n记录一\n记录二".into(),
+        });
+        candidates.insert(key, encode_candidate(&candidate));
+    }
+    // A landed candidate can no longer be ignored away.
+    let error = fx
+        .core
+        .resolve_memory_candidate(&fx.task, "t2", None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("已写入文件"), "{error}");
+    assert_eq!(
+        fx.core.memory_candidate(&fx.task, "t2")?,
+        Some("记录二".into())
+    );
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t2", save("旧记录\n记录一\n记录二", "记录二"))?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
+    assert_eq!(resolved_saved(&fx)?, 2);
+
+    // Whole-file save retry with the old baseline is likewise idempotent.
+    fx.core
+        .save_memory(&fx.task, true, "旧记录", "旧记录\n记录一\n记录二")?;
+    assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
     Ok(())
 }
