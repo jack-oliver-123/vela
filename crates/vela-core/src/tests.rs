@@ -3602,6 +3602,55 @@ fn job_exec_runs_cmd_and_powershell_adapters_with_utf8_arguments() {
 }
 
 #[test]
+fn activities_summarize_latest_normalized_event_of_active_tasks() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(repo.path())?;
+    let active = core.create(&repo_id, "进行中", false)?;
+    let sleeping = core.create(&repo_id, "已休眠", false)?;
+    {
+        let db = core.db()?;
+        for (task, kind, payload, created_at) in [
+            (
+                &active,
+                "tool.call",
+                json!({"summaryLabel": "读取 payment-form.tsx", "name": "read_file"}),
+                now() - 4 * 60_000,
+            ),
+            (
+                &active,
+                "message.delta",
+                json!({"role": "agent", "chunk": " 已经复现问题\n下一行"}),
+                now() - 60_000,
+            ),
+            (
+                &sleeping,
+                "tool.call",
+                json!({"summaryLabel": "不该出现"}),
+                now(),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) VALUES(?1,'session-'||?1,?2,?3,?4)",
+                params![task, kind, payload.to_string(), created_at],
+            )?;
+        }
+        db.execute(
+            "UPDATE tasks SET state='SLEEPING_DONE' WHERE id=?1",
+            params![sleeping],
+        )?;
+    }
+    let items = core.activities()?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].task, active);
+    assert_eq!(items[0].kind, "message.delta");
+    assert_eq!(items[0].label, "已经复现问题");
+    assert!((3 * 60_000..=5 * 60_000).contains(&items[0].elapsed_ms));
+    Ok(())
+}
+
+#[test]
 fn config_hash_changes_with_trusted_bytes_and_rejects_unsafe_paths() {
     let repo = repo();
     let (_, empty) = workspace::load(repo.path()).unwrap();

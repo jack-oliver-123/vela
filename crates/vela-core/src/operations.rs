@@ -20,6 +20,7 @@ macro_rules! operation_catalog {
                 }
                 tasks {
                     [vela_tasks] tasks() -> Vec<$crate::Task>;
+                    [] activities() -> Vec<$crate::TaskActivity>;
                     [vela_events] events_page(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
                     [] create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
                     [] create_with_engine(

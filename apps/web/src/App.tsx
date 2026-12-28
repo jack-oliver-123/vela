@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
+import { api } from './lib/api';
+import { buildAgentTaskLog } from './lib/agentTaskLog';
 import { missingTaskView } from './lib/taskNavigation';
 import {
   applyAppearance,
@@ -15,6 +17,7 @@ import { useSnapshot } from './app/useSnapshot';
 import { useTaskProjection } from './app/useTaskProjection';
 import { useSessionNavigation } from './app/useSessionNavigation';
 import { useOperationChannel, useTaskOperations } from './app/useOperationChannel';
+import { AgentTaskLog } from './components/AgentTaskLog';
 import { WindowTitlebar } from './components/layout/WindowTitlebar';
 import { ChatView } from './components/ChatView';
 import { HomeView } from './components/HomeView';
@@ -42,15 +45,27 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode());
   const [material, setMaterial] = useState<MaterialMode>(() => readMaterialMode());
   const [isDark, setIsDark] = useState(false);
+  const [taskLogOpen, setTaskLogOpen] = useState(false);
 
   const {
-    env, repos, tasks, engines, mcps, templates, selectedTaskId, selectedTask,
+    env, repos, tasks, activities, engines, mcps, templates, selectedTaskId, selectedTask,
     selectedRepoId, selectedEngineId, setSelectedRepoId, setSelectedEngineId,
     refreshAll, inboxStatus, snapshotStatus, refreshTick, error, setError, syncError, setSyncError,
   } = workspace;
   const { busy, lifecycleBusy, retrySyncRefresh, inlineReviewScope } = channel;
   const { transcript } = projection;
   const { initialPromptFailure, retryInitialPrompt, reviewOpen } = navigation;
+  const logItems = useMemo(
+    () => buildAgentTaskLog(tasks, activities, engines),
+    [tasks, activities, engines],
+  );
+  const pauseAll = () => {
+    const running = logItems.filter((item) => item.running);
+    if (running.length === 0) return;
+    void channel.run(async () => {
+      for (const item of running) await api.stop(item.id);
+    });
+  };
 
   // Keep appearance & window focus state synced (Mica inactive fallback + reduced transparency).
   useEffect(() => {
@@ -91,6 +106,9 @@ export default function App() {
         onNewSession={navigation.newSession}
         onToggleReview={navigation.toggleReview}
         onToggleTheme={handleToggleTheme}
+        taskLogOpen={taskLogOpen}
+        runningCount={logItems.length}
+        onToggleTaskLog={() => setTaskLogOpen((value) => !value)}
       />
 
       <div className="shell-body">
@@ -182,6 +200,21 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <AgentTaskLog
+        items={logItems}
+        open={taskLogOpen}
+        busy={busy}
+        onSelectTask={(id) => {
+          navigation.navigateSession(id);
+          setTaskLogOpen(false);
+        }}
+        onNewTask={() => {
+          navigation.newSession();
+          setTaskLogOpen(false);
+        }}
+        onPauseAll={pauseAll}
+      />
 
       <SettingsDialog
         {...navigation.settings}

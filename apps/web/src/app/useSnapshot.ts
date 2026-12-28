@@ -123,7 +123,7 @@ export function useSnapshot() {
   };
 
   return {
-    env, tasks, repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
+    env, tasks, activities: snapshot?.activities ?? [], repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
     mcps: snapshot?.mcpServers ?? [], templates: snapshot?.mcpTemplates ?? [],
     selectedRepoId, setSelectedRepoId, selectedEngineId, setSelectedEngineId,
     selectedTaskId, setSelectedTaskId, selectedTask: tasks.find((task) => task.id === selectedTaskId) ?? null,
