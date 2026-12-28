@@ -1647,7 +1647,13 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "add-content",
         "clear-content",
     ];
-    let first = if KNOWN_COMMANDS.contains(&joined) && !KNOWN_COMMANDS.contains(&basename) {
+    // A lone assignment keeps its `NAME=` spelling even when
+    // the value contains a path (`folder="release/vela-..."`):
+    // reducing it to the basename would make it look like a
+    // dynamic command name.
+    let first = if is_assignment_prefix(&joined)
+        || (KNOWN_COMMANDS.contains(&joined) && !KNOWN_COMMANDS.contains(&basename))
+    {
         joined
     } else {
         basename
@@ -6212,6 +6218,11 @@ mod tests {
             effective_tokens("result=\"$(cargo run -- \"${args[@]}\")\"")
                 .first()
                 .is_some_and(|first| first.starts_with("result="))
+        );
+        assert!(
+            effective_tokens("folder=\"release/vela-${release_version}-win-x64\"")
+                .first()
+                .is_some_and(|first| first.starts_with("folder="))
         );
         assert!(is_function_definition("time cargo() { :; }"));
         assert!(is_function_definition("time -p cargo() { :; }"));
