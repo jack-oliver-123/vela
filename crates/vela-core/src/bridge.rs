@@ -948,11 +948,12 @@ impl DispatchQueue {
                         .front()
                         .map(|entry| entry.deadline.saturating_duration_since(now));
                     state = match wait {
-                        Some(wait) => self
-                            .changed
-                            .wait_timeout(state, wait)
-                            .unwrap_or_else(|error| error.into_inner())
-                            .0,
+                        Some(wait) => {
+                            self.changed
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(|error| error.into_inner())
+                                .0
+                        }
                         None => self
                             .changed
                             .wait(state)
