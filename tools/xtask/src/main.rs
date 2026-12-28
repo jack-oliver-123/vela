@@ -7830,6 +7830,463 @@ fn check_release_workflow() -> Result<()> {
     Ok(())
 }
 
+/// Exact pin of every `run:` script in the three guarded
+/// workflows, per job, in step order (normalized lines:
+/// trimmed, blank lines dropped).
+///
+/// This is the structural remedy for the shell-guard
+/// denylist's non-convergence (PR #439 review rounds
+/// 1-15): string-level guards kept missing the next
+/// spelling of the same bypass class (quoted-word
+/// trailing natives, multi-assignment, parenthesized
+/// scriptblocks, cast-prefixed construction, ...).
+/// With every gated script pinned whole, any script
+/// content change fails here first, whatever spelling
+/// it uses; the denylist guards below remain as a
+/// second layer for the non-script surface (env,
+/// conditions, actions) and for defense in depth.
+/// Changing a workflow script therefore requires
+/// updating this pin in the same PR, where review
+/// sees both sides of the change.
+const PINNED_CI_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
+    ("repo-checks", &[
+        &[
+            "cargo run --locked -p xtask -- check-release-workflow",
+        ],
+        &[
+            "cargo run --locked -p xtask -- check-versions",
+        ],
+        &[
+            "cargo run --locked -p xtask -- check-workflow-pins",
+        ],
+        &[
+            "cargo run --locked -p xtask -- check-ipc-contract",
+        ],
+        &[
+            "cargo run --locked -p xtask -- check-verify-config",
+        ],
+        &[
+            "cargo test --locked -p xtask",
+        ],
+        &[
+            "python3 tools/test-verify-codex-acp-bundle.py",
+        ],
+        &[
+            "python3 tools/test-check-windows-smoke.py",
+        ],
+    ]),
+    ("native-linux", &[
+        &[
+            "cargo test --locked -p vela-core",
+        ],
+        &[
+            "cargo build --release --locked -p vela-core --bin vela-wsl",
+            "docker run --name vela-smoke ubuntu:24.04 bash -ec '",
+            "apt-get update",
+            "apt-get install -y --no-install-recommends git",
+            "git init -b main /root/repo",
+            "cd /root/repo",
+            "git config user.name Vela",
+            "git config user.email vela@example.invalid",
+            "echo base > README.md",
+            "git add README.md",
+            "git commit -m base",
+            "'",
+            "docker cp target/release/vela-wsl vela-smoke:/usr/local/bin/vela-wsl",
+            "docker export --output=ubuntu.tar vela-smoke",
+        ],
+    ]),
+    ("ade-headless", &[
+        &[
+            "node --test apps/web/tests/windows-webview.test.cjs",
+        ],
+        &[
+            "pnpm --dir apps/web install --frozen-lockfile",
+            "pnpm --dir apps/web build",
+        ],
+        &[
+            "cargo build --locked -p vela-core --example task_graph_headless",
+        ],
+        &[
+            "tools=\"$RUNNER_TEMP/vela-ade-tests\"",
+            "npm install --prefix \"$tools\" --ignore-scripts --no-audit --no-fund playwright@1.59.1",
+            "\"$tools/node_modules/.bin/playwright\" install --with-deps chromium --only-shell",
+            "VELA_PLAYWRIGHT_MODULE=\"$tools/node_modules/playwright\" node apps/web/tests/ade-browser.cjs",
+        ],
+    ]),
+    ("windows-worktrees", &[
+    ]),
+    ("native-windows", &[
+        &[
+            "$tokens = $null",
+            "$errors = $null",
+            "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-windows-live-acp.ps1').Path, [ref]$tokens, [ref]$errors)",
+            "if ($errors.Count -gt 0) { throw \"Parse errors in tools/test-windows-live-acp.ps1: $($errors[0].Message)\" }",
+            "$tokens = $null",
+            "$errors = $null",
+            "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-webview-accessibility.ps1').Path, [ref]$tokens, [ref]$errors)",
+            "if ($errors.Count -gt 0) { throw \"Parse errors in tools/test-webview-accessibility.ps1: $($errors[0].Message)\" }",
+        ],
+        &[
+            "pnpm --dir apps/web install --frozen-lockfile",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "pnpm --dir apps/web typecheck",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "pnpm --dir apps/web test",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "pnpm --dir apps/web build",
+        ],
+        &[
+            "cargo fmt --all -- --check",
+        ],
+        &[
+            "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
+        ],
+        &[
+            "cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model",
+        ],
+        &[
+            "$homeDir = Join-Path $env:RUNNER_TEMP 'vela-native-smoke'",
+            "$outFile = Join-Path $env:RUNNER_TEMP 'vela-native-doctor.txt'",
+            "cmd.exe /c \"set VELA_HOME=$homeDir&& target\\release\\vela-native.exe doctor --isolated > `\"$outFile`\" 2>&1 & exit 0\"",
+            "$text = Get-Content -Raw -Encoding UTF8 $outFile",
+            "$expectedLines = @(",
+            "'Windows 11: OK (',",
+            "'Credential Manager: OK (read/write/delete)',",
+            "'Job Object: OK (kill-on-close)',",
+            "'WSL2: SKIPPED (isolated smoke)',",
+            "'ACP profiles: FAILED (unconfigured',",
+            "'MCP profiles: FAILED (unconfigured',",
+            "'Claude login: SKIPPED (isolated smoke)',",
+            "'Codex login: SKIPPED (isolated smoke)'",
+            ")",
+            "foreach ($expected in $expectedLines) {",
+            "if (-not $text.Contains($expected)) { throw \"Missing '$expected' in doctor output: $text\" }",
+            "}",
+        ],
+        &[
+            "$env:VELA_HOME = Join-Path $env:RUNNER_TEMP 'vela-desktop-doctor'",
+            "$exe = (Resolve-Path .\\target\\release\\vela-desktop.exe).Path",
+            "$verOut = Join-Path $env:RUNNER_TEMP 'vela-ver-out.txt'",
+            "$p1 = Start-Process -FilePath $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $verOut",
+            "$versionOut = (Get-Content -Raw -Encoding UTF8 $verOut).Trim()",
+            "if ($p1.ExitCode -ne 0 -or -not $versionOut.StartsWith('Vela ')) { throw \"Unexpected --version output: $versionOut\" }",
+            "$docOut = Join-Path $env:RUNNER_TEMP 'vela-doc-out.txt'",
+            "$docErr = Join-Path $env:RUNNER_TEMP 'vela-doc-err.txt'",
+            "$p2 = Start-Process -FilePath $exe -ArgumentList '--doctor-json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $docOut -RedirectStandardError $docErr",
+            "if ($p2.ExitCode -ne 0) { throw \"doctor-json failed: $(Get-Content -Raw $docErr)\" }",
+            "$report = Get-Content -Raw -Encoding UTF8 $docOut | ConvertFrom-Json",
+            "if (-not $report.home) { throw \"doctor-json missing home\" }",
+        ],
+        &[
+            "$log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'",
+            "# The runner merges cargo stderr (per-binary `Running ...`",
+            "# headers) into the log so check-windows-smoke.py can",
+            "# attribute passes to the vela-core lib tests.",
+            "python tools/run-windows-release-tests.py $log",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "python tools/check-windows-smoke.py $log",
+        ],
+        &[
+            "$runtime = \"${env:ProgramFiles(x86)}\\Microsoft\\EdgeWebView\\Application\\*\\msedgewebview2.exe\"",
+            "if (!(Test-Path $runtime)) {",
+            "$installer = Join-Path $env:RUNNER_TEMP 'WebView2Setup.exe'",
+            "Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer",
+            "$signature = Get-AuthenticodeSignature $installer",
+            "if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {",
+            "throw 'Invalid WebView2 installer signature'",
+            "}",
+            "$setup = Start-Process $installer -ArgumentList '/silent','/install' -Wait -PassThru",
+            "if ($setup.ExitCode) { throw \"WebView2 setup failed: $($setup.ExitCode)\" }",
+            "}",
+            "$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'",
+            "npm install --prefix $tools --ignore-scripts --no-audit --no-fund playwright@1.59.1",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "$env:VELA_PLAYWRIGHT_MODULE = Join-Path $tools 'node_modules/playwright'",
+            "node apps/web/tests/windows-webview.cjs",
+        ],
+        &[
+            "$log = Join-Path $env:RUNNER_TEMP 'approval-desktop.log'",
+            "cargo test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture |",
+            "Tee-Object -FilePath $log",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "if (!(Select-String -Path $log -SimpleMatch 'PASS: Windows desktop approval gates')) { throw 'Missing approval acceptance evidence' }",
+        ],
+        &[
+            "$log = Join-Path $env:RUNNER_TEMP 'mission-control.log'",
+            "cargo test --release --locked -p vela-core --lib tests::mission_control_isolates_three_worktrees -- --ignored --exact --nocapture |",
+            "Tee-Object -FilePath $log",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "if (!(Select-String -Path $log -SimpleMatch 'PASS: Mission Control verified three worktrees')) { throw 'Missing Mission Control evidence' }",
+        ],
+        &[
+            "$tools = Join-Path $env:RUNNER_TEMP 'browser-mcp'",
+            "New-Item -ItemType Directory -Force $tools | Out-Null",
+            "Copy-Item tools/browser-mcp/package.json, tools/browser-mcp/package-lock.json -Destination $tools",
+            "npm ci --prefix $tools --ignore-scripts --no-audit --no-fund",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "$env:VELA_PLAYWRIGHT_CLI = Join-Path $tools 'node_modules/@playwright/mcp/cli.js'",
+            "node \"$tools/node_modules/playwright/cli.js\" install chromium",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "cargo test --release --locked -p vela-core --lib live_playwright -- --ignored --nocapture",
+        ],
+    ]),
+    ("wsl-smoke", &[
+        &[
+            "cargo build --locked -p vela-native",
+        ],
+        &[
+            "cargo test --locked -p vela-core --lib --no-run",
+        ],
+        &[
+            "wsl.exe --import VelaSmoke \"$env:RUNNER_TEMP\\VelaSmoke\" ubuntu.tar --version 2",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "cargo test --locked -p vela-core --lib live_wsl -- --ignored --nocapture",
+        ],
+    ]),
+    ("checks", &[
+        &[
+            "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"; do",
+            "if [ \"$result\" != \"success\" ]; then",
+            "echo \"Required job failed: $result\"",
+            "exit 1",
+            "fi",
+            "done",
+            "if [ \"$WSL_SMOKE\" != \"success\" ] && [ \"$WSL_SMOKE\" != \"skipped\" ]; then",
+            "echo \"Optional job failed: $WSL_SMOKE\"",
+            "exit 1",
+            "fi",
+        ],
+    ]),
+];
+
+const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
+    ("prepare", &[
+        &[
+            "set -euo pipefail",
+            "git fetch origin main --no-tags",
+            "sha=\"$(git rev-parse HEAD)\"",
+            "if ! git merge-base --is-ancestor \"$sha\" origin/main; then",
+            "echo \"Target commit $sha is not on origin/main; merge to main first, then release from a main ref.\" >&2",
+            "exit 1",
+            "fi",
+            "echo \"sha=$sha\" >> \"$GITHUB_OUTPUT\"",
+        ],
+        &[
+            "set -euo pipefail",
+            "cargo run --quiet --locked -p xtask -- check-versions",
+            "cargo test --locked -p xtask",
+            "python3 tools/test-verify-codex-acp-bundle.py",
+        ],
+        &[
+            "set -euo pipefail",
+            "git fetch origin '+refs/tags/*:refs/tags/*' --force",
+            "existing=\"$(git tag --list 'v*' | tr '\\n' ' ')\"",
+            "args=(resolve-release --channel \"${{ inputs.channel }}\" --existing-tags \"$existing\")",
+            "base=\"${{ inputs.base_version }}\"",
+            "if [ -n \"$base\" ]; then",
+            "args+=(--base \"$base\")",
+            "fi",
+            "result=\"$(cargo run --quiet --locked -p xtask -- \"${args[@]}\")\"",
+            "tag=\"$(printf '%s' \"$result\" | jq -r .tag)\"",
+            "version=\"$(printf '%s' \"$result\" | jq -r .version)\"",
+            "channel_name=\"$(printf '%s' \"$result\" | jq -r .channel)\"",
+            "echo \"Resolved tag=$tag version=$version channel=$channel_name\"",
+            "{",
+            "echo \"tag=$tag\"",
+            "echo \"version=$version\"",
+            "echo \"channel=$channel_name\"",
+            "} >> \"$GITHUB_OUTPUT\"",
+        ],
+    ]),
+    ("ci-gates", &[
+    ]),
+    ("linux-core", &[
+        &[
+            "set -euo pipefail",
+            "cargo build --release --locked -p vela-core --bin vela-wsl",
+        ],
+        &[
+            "set -euo pipefail",
+            "expected=\"vela-wsl ${{ needs.prepare.outputs.version }}\"",
+            "output=\"$(./target/release/vela-wsl --version)\"",
+            "test \"$output\" = \"$expected\" || { echo \"Expected '$expected', got '$output'\"; exit 1; }",
+        ],
+        &[
+            "set -euo pipefail",
+            "python3 - <<'PY'",
+            "from pathlib import Path",
+            "data = Path(\"target/release/vela-wsl\").read_bytes()",
+            "stamp = b\"vela-wsl ${{ needs.prepare.outputs.version }}\\0\"",
+            "if stamp not in data:",
+            "raise SystemExit(\"ELF missing NUL-terminated version stamp\")",
+            "print(\"ELF version stamp verified\")",
+            "PY",
+        ],
+    ]),
+    ("windows-portable", &[
+        &[
+            "pnpm --dir apps/web install --frozen-lockfile",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "pnpm --dir apps/web build",
+        ],
+        &[
+            "cargo fmt --all -- --check",
+        ],
+        &[
+            "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
+        ],
+        &[
+            "cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model",
+        ],
+        &[
+            "$log = Join-Path $env:RUNNER_TEMP 'windows-release-tests.log'",
+            "# The runner merges cargo stderr (per-binary `Running ...`",
+            "# headers) into the log so check-windows-smoke.py can",
+            "# attribute passes to the vela-core lib tests.",
+            "python tools/run-windows-release-tests.py $log",
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "python tools/check-windows-smoke.py $log",
+        ],
+        &[
+            "cargo run --locked -p xtask -- build-portable --label \"${{ needs.prepare.outputs.version }}\"",
+        ],
+        &[
+            "set -euo pipefail",
+            "cargo run --locked -p xtask -- verify-zip \"release/vela-${RELEASE_VERSION}-win-x64.zip\" --version \"$RELEASE_VERSION\" --channel \"$RELEASE_CHANNEL\"",
+        ],
+    ]),
+    ("publish", &[
+        &[
+            "set -euo pipefail",
+            "folder=\"release/vela-${RELEASE_VERSION}-win-x64\"",
+            "zip=\"${folder}.zip\"",
+            "sha_asset=\"${zip}.sha256\"",
+            "for f in \"$zip\" \"$sha_asset\"; do",
+            "test -f \"$f\" || { echo \"Missing artifact: $f\" >&2; exit 1; }",
+            "done",
+            "# Ensure the tag points at the exact verified commit. Only create it",
+            "# now, after CI and packaging have both passed.",
+            "if tag_sha=\"$(gh api \"repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}\" --jq .object.sha 2>/dev/null)\"; then",
+            "commit_sha=\"$(gh api \"repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}\" --jq .sha)\"",
+            "if [ \"$commit_sha\" != \"$RELEASE_SHA\" ]; then",
+            "echo \"Tag $RELEASE_TAG already exists at $commit_sha, expected $RELEASE_SHA; refusing to move it.\" >&2",
+            "exit 1",
+            "fi",
+            "echo \"Tag $RELEASE_TAG already exists at $RELEASE_SHA.\"",
+            "else",
+            "gh api -X POST \"repos/${GITHUB_REPOSITORY}/git/refs\" \\",
+            "-f \"ref=refs/tags/${RELEASE_TAG}\" \\",
+            "-f \"sha=${RELEASE_SHA}\" > /dev/null",
+            "echo \"Created tag $RELEASE_TAG at $RELEASE_SHA.\"",
+            "fi",
+            "if [ \"$RELEASE_CHANNEL\" = \"preview\" ]; then",
+            "header=\"> **尝鲜版（Beta）**：与稳定版完全隔离，可同时安装运行。程序为 Vela-Preview.exe，默认数据目录为 %USERPROFILE%\\\\.vela-preview（可与稳定版 %USERPROFILE%\\\\.vela 并行使用）。未经完整真机验收，仅供尝鲜。\"",
+            "channel_flags=(--prerelease --latest=false)",
+            "title=\"Vela ${RELEASE_VERSION}（尝鲜版）\"",
+            "else",
+            "header=\"> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。\"",
+            "channel_flags=(--latest)",
+            "title=\"Vela ${RELEASE_VERSION}\"",
+            "fi",
+            "view_err=\"$(mktemp)\"",
+            "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
+            "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
+            "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
+            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "for asset in \"$zip\" \"$sha_asset\"; do",
+            "base=\"$(basename \"$asset\")\"",
+            "uploaded=\"\"",
+            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "[ \"$name\" = \"$base\" ] || continue",
+            "if [ \"$state\" = \"uploaded\" ]; then",
+            "uploaded=1",
+            "else",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "fi",
+            "done <<< \"$existing_lines\"",
+            "if [ -z \"$uploaded\" ]; then",
+            "gh release upload \"$RELEASE_TAG\" \"$asset\"",
+            "fi",
+            "done",
+            "if [ \"$is_draft\" = \"true\" ]; then",
+            "gh release edit \"$RELEASE_TAG\" --draft=false",
+            "fi",
+            "elif grep -qi \"release not found\" \"$view_err\"; then",
+            "gh release create \"$RELEASE_TAG\" \\",
+            "\"$zip\" \"$sha_asset\" \\",
+            "--title \"$title\" \\",
+            "--generate-notes \\",
+            "--notes \"$header\" \\",
+            "--target \"$RELEASE_SHA\" \\",
+            "\"${channel_flags[@]}\"",
+            "else",
+            "cat \"$view_err\" >&2",
+            "echo \"gh release view $RELEASE_TAG failed for a reason other than not found; aborting.\" >&2",
+            "exit 1",
+            "fi",
+        ],
+    ]),
+];
+
+const PINNED_ACCEPTANCE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[(
+    "isolated-backend",
+    &[
+        &["cargo fetch --locked --target x86_64-pc-windows-msvc"],
+        &[
+            "$ErrorActionPreference = 'Stop'",
+            "$log = Join-Path $env:RUNNER_TEMP 'vela-worktree-acceptance.log'",
+            ".\\tools\\test-windows-orchestration.ps1 -ConfirmIsolatedRunner 2>&1 |",
+            "Tee-Object -FilePath $log",
+        ],
+    ],
+)];
+
+/// Enforce PINNED_*_RUN_SCRIPTS for one workflow document: the
+/// job set must match exactly (a new job could run unguarded
+/// scripts; a removed job is a deleted gate), and each job's
+/// `run:` scripts must match the pin in order, line for line.
+/// A non-string `run:` is rejected rather than read as empty.
+fn check_pinned_run_scripts(
+    label: &str,
+    doc: &YamlValue,
+    expected: &[(&str, &[&[&str]])],
+) -> Result<()> {
+    let jobs_map = yget(doc, "jobs")
+        .and_then(YamlValue::as_mapping)
+        .with_context(|| format!("{label} jobs must be a mapping"))?;
+    let actual_jobs: BTreeSet<&str> = jobs_map.keys().filter_map(YamlValue::as_str).collect();
+    let expected_jobs: BTreeSet<&str> = expected.iter().map(|(name, _)| *name).collect();
+    if jobs_map.len() != expected.len() || actual_jobs != expected_jobs {
+        bail!(
+            "{label} job set must match the pinned gate jobs exactly; got {actual_jobs:?}, want {expected_jobs:?}"
+        );
+    }
+    for (job_name, expected_scripts) in expected {
+        let job_val = job(doc, job_name, label)?;
+        let mut actual_scripts: Vec<Vec<String>> = Vec::new();
+        for step in steps(job_val, job_name)? {
+            if let Some(run) = yget(step, "run") {
+                let Some(run) = run.as_str() else {
+                    bail!("{label} job `{job_name}` run script must be a string");
+                };
+                actual_scripts.push(normalized_script(run));
+            }
+        }
+        let expected_scripts: Vec<Vec<String>> = expected_scripts
+            .iter()
+            .map(|script| script.iter().map(|line| (*line).to_owned()).collect())
+            .collect();
+        if actual_scripts != expected_scripts {
+            bail!(
+                "{label} job `{job_name}` run scripts must match the pinned gate scripts exactly (update PINNED_*_RUN_SCRIPTS in the same PR as any workflow script change); got: {actual_scripts:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_release_workflow_docs(
     release_text: &str,
     ci_text: &str,
@@ -7839,11 +8296,18 @@ fn check_release_workflow_docs(
     let ci = parse_yaml(ci_text, "ci.yml")?;
     let acceptance = parse_yaml(acceptance_text, "windows-worktree-acceptance.yml")?;
 
-    for (label, doc) in [
-        ("release.yml", &release),
-        ("ci.yml", &ci),
-        ("windows-worktree-acceptance.yml", &acceptance),
+    for (label, doc, pinned) in [
+        ("release.yml", &release, PINNED_RELEASE_RUN_SCRIPTS),
+        ("ci.yml", &ci, PINNED_CI_RUN_SCRIPTS),
+        (
+            "windows-worktree-acceptance.yml",
+            &acceptance,
+            PINNED_ACCEPTANCE_RUN_SCRIPTS,
+        ),
     ] {
+        // Structural pin first: any gated script content change
+        // fails here regardless of spelling (see the pin tables).
+        check_pinned_run_scripts(label, doc, pinned)?;
         if !permissions_contents_read(doc) {
             bail!("{label} top-level permissions must be contents: read");
         }
@@ -10941,16 +11405,67 @@ mod tests {
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
         check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML).unwrap();
-        // A heredoc terminator line is not a command in any
-        // job, not just release linux-core: a legitimate
-        // `cat <<PY` in ci repo-checks ends with a bare `PY`
-        // line that must not be read as a `py` launcher.
+        // Even a benign script edit (here a heredoc added to
+        // repo-checks) is rejected until the pin table is
+        // updated in the same PR: that is the structural
+        // remedy for the denylist spelling race.
         let ci_with_heredoc = REAL_CI_YML.replace(
             "        run: cargo test --locked -p xtask\n",
             "        run: |\n          cat <<PY\n          hello\n          PY\n          cargo test --locked -p xtask\n",
         );
-        check_release_workflow_docs(REAL_RELEASE_YML, &ci_with_heredoc, REAL_ACCEPTANCE_YML)
-            .unwrap();
+        assert_ne!(ci_with_heredoc, REAL_CI_YML);
+        assert!(check_release_workflow_docs(
+            REAL_RELEASE_YML,
+            &ci_with_heredoc,
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pinned_run_scripts_reject_round15_spellings_and_new_jobs() {
+        // PR #439 round 15: each of these script spellings
+        // bypassed a denylist guard; the exact script pin
+        // rejects all of them without naming the spelling.
+        let clippy = "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n";
+        for suffix in [
+            "; Write-Host 'x',(hostname)",
+            "; $LASTEXITCODE,$x=0,1",
+            "; 1 | ForEach-Object -Process ($sb)",
+            "; $exe=[string]$s.Remove(3); Start-Process -FilePath $exe -Wait",
+            "; $env:PSModulePath='x'",
+            "; $env:RUNNER_TEMP='x'",
+        ] {
+            let mutated = REAL_CI_YML.replace(
+                clippy,
+                &format!("        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings{suffix}\n"),
+            );
+            assert_ne!(mutated, REAL_CI_YML);
+            assert!(
+                check_release_workflow_docs(REAL_RELEASE_YML, &mutated, REAL_ACCEPTANCE_YML)
+                    .is_err(),
+                "pinned scripts must reject suffix {suffix}"
+            );
+        }
+        // A whole new job (unguarded scripts) and a non-string
+        // run value are rejected too.
+        let new_job = format!(
+            "{REAL_CI_YML}  extra-job:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hi\n"
+        );
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &new_job, REAL_ACCEPTANCE_YML).is_err()
+        );
+        let non_string_run = REAL_CI_YML.replace(
+            "        run: cargo test --locked -p xtask\n",
+            "        run: [cargo, test]\n",
+        );
+        assert_ne!(non_string_run, REAL_CI_YML);
+        assert!(check_release_workflow_docs(
+            REAL_RELEASE_YML,
+            &non_string_run,
+            REAL_ACCEPTANCE_YML
+        )
+        .is_err());
     }
 
     #[test]
