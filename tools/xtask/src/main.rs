@@ -2888,9 +2888,7 @@ fn check_release_workflow_docs(
                     );
                 }
                 if is_checkout_step(step) && !step_persist_credentials_is_false(step) {
-                    bail!(
-                        "{label} job `{job_name}` checkout must set persist-credentials: false"
-                    );
+                    bail!("{label} job `{job_name}` checkout must set persist-credentials: false");
                 }
                 for line in step_run(step).lines() {
                     let line = line.trim();
