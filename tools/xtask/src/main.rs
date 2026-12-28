@@ -7188,7 +7188,7 @@ mod tests {
         let ci_ok = REAL_CI_YML;
         let acc_ok = REAL_ACCEPTANCE_YML;
         // Deleted / renamed required CI jobs.
-        for mutated_ci in [
+        for (mutation_index, mutated_ci) in [
             ci_ok.replace("  ade-headless:", "  ade-headless-removed:"),
             ci_ok.replace("  native-windows:", "  native-windows-removed:"),
             ci_ok.replace("  repo-checks:", "  repo-checks-removed:"),
@@ -8223,10 +8223,13 @@ mod tests {
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; git --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 check_release_workflow_docs(ok, &mutated_ci, acc_ok).is_err(),
-                "must reject weakened ci.yml"
+                "must reject weakened ci.yml mutation {mutation_index}"
             );
         }
         // Broken release needs chain, link by link.
