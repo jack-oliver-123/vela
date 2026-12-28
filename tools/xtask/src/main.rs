@@ -6245,6 +6245,20 @@ mod tests {
                 "segment: {segment}"
             );
         }
+        // The shipped ParseFile guard line is not a dynamic
+        // command: `$errors` is a condition/argument, not a
+        // command name.
+        let parsefile_guard =
+            "if ($errors.count -gt 0) { throw \"parse errors: $($errors[0].message)\" }";
+        assert!(
+            command_starts(parsefile_guard).iter().all(|start| {
+                !effective_tokens(start)
+                    .first()
+                    .is_some_and(|first| first.contains('$'))
+            }),
+            "starts: {:?}",
+            command_starts(parsefile_guard)
+        );
         // Line continuations join before scanning, in both
         // shells, and a needle split across one still counts.
         assert_eq!(joined_script_lines("ex\\\nit 0", false), ["exit 0"]);
