@@ -1502,7 +1502,7 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         .collect();
     let basename = dequoted.rsplit(['/', '\\']).next().unwrap_or(&dequoted);
     let basename = basename.strip_suffix(".exe").unwrap_or(basename);
-    let joined = dequote_token(&dequoted);
+    let joined = dequote_token(first);
     let joined = joined.strip_suffix(".exe").unwrap_or(&joined);
     const KNOWN_COMMANDS: &[&str] = &[
         "exit",
@@ -2033,25 +2033,24 @@ fn check_step_execution_guards(
                 let later_content = script_lines[line_index + 1..]
                     .iter()
                     .any(|later| !later.trim().is_empty())
-                    || segments[segment_index + 1..].iter().any(|(op, seg)| {
-                        matches!(*op, ";" | "&" | "|") && !seg.trim().is_empty()
-                    });
-                let or_terminator_later =
-                    segments[segment_index + 1..].iter().any(|(op, seg)| {
-                        if *op != "||" {
-                            return false;
-                        }
-                        let seg_lower = seg.trim().to_ascii_lowercase();
-                        let seg_first = effective_tokens(&seg_lower)
-                            .first()
-                            .cloned()
-                            .unwrap_or_default();
-                        seg.trim().starts_with('{')
-                            || matches!(
-                                seg_first.as_str(),
-                                "false" | "$false" | "throw" | "exit" | "return"
-                            )
-                    });
+                    || segments[segment_index + 1..]
+                        .iter()
+                        .any(|(op, seg)| matches!(*op, ";" | "&" | "|") && !seg.trim().is_empty());
+                let or_terminator_later = segments[segment_index + 1..].iter().any(|(op, seg)| {
+                    if *op != "||" {
+                        return false;
+                    }
+                    let seg_lower = seg.trim().to_ascii_lowercase();
+                    let seg_first = effective_tokens(&seg_lower)
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    seg.trim().starts_with('{')
+                        || matches!(
+                            seg_first.as_str(),
+                            "false" | "$false" | "throw" | "exit" | "return"
+                        )
+                });
                 if later_content && !or_terminator_later {
                     bail!(
                         "{label} job `{job_name}` step swallows command failures (&& list not last): {}",
@@ -2221,8 +2220,8 @@ fn check_step_execution_guards(
             // recognition strips then/else/do/{ prefixes and
             // allows whitespace inside the parentheses.
             const SHADOWED_NAMES: &[&str] = &[
-                "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc",
-                "exit", "return", "false", "true", "throw",
+                "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc", "exit",
+                "return", "false", "true", "throw",
             ];
             if let Some(name) = function_definition_name(&lower) {
                 if SHADOWED_NAMES.contains(&name.as_str()) {
@@ -2413,8 +2412,16 @@ fn check_step_execution_guards(
                             if arg.starts_with('-') && arg.len() > 1 {
                                 if matches!(
                                     arg.as_str(),
-                                    "-p" | "-n" | "-N" | "-t" | "-u" | "-d" | "-i" | "-O" | "-s"
-                                        | "-C" | "-c"
+                                    "-p" | "-n"
+                                        | "-N"
+                                        | "-t"
+                                        | "-u"
+                                        | "-d"
+                                        | "-i"
+                                        | "-O"
+                                        | "-s"
+                                        | "-C"
+                                        | "-c"
                                 ) {
                                     skip_next = true;
                                 }
@@ -3071,9 +3078,7 @@ fn strip_segment_prefixes(lower: &str) -> &str {
 fn function_definition_name(lower: &str) -> Option<String> {
     let rest = strip_segment_prefixes(lower);
     let (rest, had_function_keyword) = match rest.strip_prefix("function") {
-        Some(tail) if tail.starts_with(|ch: char| ch.is_whitespace()) => {
-            (tail.trim_start(), true)
-        }
+        Some(tail) if tail.starts_with(|ch: char| ch.is_whitespace()) => (tail.trim_start(), true),
         _ => (rest, false),
     };
     let name_len = rest
@@ -3087,8 +3092,19 @@ fn function_definition_name(lower: &str) -> Option<String> {
     let name = &rest[..name_len];
     if matches!(
         name,
-        "if" | "elif" | "while" | "until" | "for" | "foreach" | "switch" | "catch" | "try"
-            | "then" | "else" | "do" | "select" | "case"
+        "if" | "elif"
+            | "while"
+            | "until"
+            | "for"
+            | "foreach"
+            | "switch"
+            | "catch"
+            | "try"
+            | "then"
+            | "else"
+            | "do"
+            | "select"
+            | "case"
     ) {
         return None;
     }
