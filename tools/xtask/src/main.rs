@@ -2636,7 +2636,14 @@ fn logical_line_runs_native(line: &str) -> bool {
     // like `hostname` does, and an enumerated native list
     // can always be outrun by the next tool name.
     fn bare_token_runs_native(token: &str) -> bool {
-        let token = dequote_token(token.trim_start_matches(['(', '{', ';', '&', '!']));
+        // A quoted token is a string value, not a command:
+        // `$ErrorActionPreference = 'Stop'` must not read
+        // as the native command `Stop` once dequoted.
+        let raw = token.trim_start_matches(['(', '{', ';', '&', '!']);
+        if raw.starts_with(['\'', '"']) {
+            return false;
+        }
+        let token = dequote_token(raw);
         if token.is_empty()
             || token.starts_with(['$', '[', '\'', '"', ')', ']', '}', ',', '@', '-', '%', '?'])
             || token.chars().next().is_some_and(|ch| ch.is_ascii_digit())
@@ -7512,6 +7519,7 @@ fn check_release_workflow_docs(
         "Check PowerShell acceptance script syntax",
         &[
             "$tokens = $null",
+            "$erroractionpreference = 'stop'",
             "$errors = $null",
             "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-windows-live-acp.ps1').Path, [ref]$tokens, [ref]$errors)",
             "if ($errors.Count -gt 0) { throw \"Parse errors in tools/test-windows-live-acp.ps1: $($errors[0].Message)\" }",
