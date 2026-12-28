@@ -2837,7 +2837,7 @@ fn check_step_execution_guards(
                 // operator only ever runs a literal command or
                 // a script path in shipped workflows, never a
                 // parenthesized construction.
-                if (operator == "&" && start_trimmed.starts_with('('))
+                if (operator == "&" && segment.starts_with('('))
                     || start_trimmed
                         .strip_prefix('&')
                         .is_some_and(|rest| rest.trim_start().starts_with('('))
