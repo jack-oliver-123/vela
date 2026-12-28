@@ -1529,6 +1529,18 @@ fn effective_tokens(lower: &str) -> Vec<String> {
             index += 1;
             continue;
         }
+        // A leading redirection chain does not change which
+        // command runs: `>/tmp/x exit 0`, `2> /dev/null git
+        // checkout` and the fd-allocation spelling
+        // `{fd}>/tmp/x exit 0` all run the word after it.
+        if is_redirection_word(tokens[index]) {
+            let bare = is_bare_redirection(tokens[index]);
+            index += 1;
+            if bare && index < tokens.len() {
+                index += 1;
+            }
+            continue;
+        }
         if matches!(plain.as_str(), "then" | "else" | "do" | "elif") && index + 1 < tokens.len() {
             index += 1;
             continue;
@@ -1558,7 +1570,16 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         // command. Skip the wrapper, its flags (with values
         // for the flags that take one), `NAME=value` pairs
         // (`env FOO=1 ...`) and a leading duration
-        // (`timeout 30 ...`).
+        // (`timeout 30 ...`). Flag tables are per wrapper: a
+        // shared table lets `env -i git ...`, `sudo -n git
+        // ...`, `setsid -c git ...` and `xargs -i git ...`
+        // swallow the command as a flag value, because `-i`
+        // takes a value for stdbuf/xargs-`-I` but not for
+        // env/sudo/setsid. Input is lowercased, so case pairs
+        // (`-i`/`-I`, `-e`/`-E`, `-p`/`-P`, `-l`/`-L`) merge;
+        // for those, the next word is only consumed as the
+        // value when it cannot be the command itself
+        // (`xargs -I {} git ...` vs `xargs -i git ...`).
         if matches!(
             plain.as_str(),
             "env"
@@ -1578,69 +1599,247 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         {
             let wrapper = plain.clone();
             index += 1;
-            while index + 1 < tokens.len() {
+            let mut split_string: Option<String> = None;
+            let mut positional_seen = false;
+            while index < tokens.len() {
                 let token = tokens[index];
                 let token_plain = dequote_token(token);
-                if is_assignment_prefix(&token_plain) {
+                if token == "--" {
                     index += 1;
-                    continue;
+                    break;
                 }
-                if token.starts_with('-') && token.len() > 1 {
-                    let takes_value = matches!(
-                        token,
-                        "-u" | "-g"
-                            | "-h"
-                            | "-p"
-                            | "-C"
-                            | "-S"
-                            | "-k"
-                            | "-s"
-                            | "-n"
-                            | "-i"
-                            | "-o"
-                            | "-e"
-                            | "-c"
-                            | "-I"
-                            | "-P"
-                            | "-L"
-                            | "-d"
-                            | "-a"
-                            | "-E"
-                            | "--user"
-                            | "--group"
-                            | "--chdir"
-                            | "--signal"
-                            | "--kill-after"
-                            | "--adjustment"
-                            | "--input"
-                            | "--output"
-                            | "--error"
-                            | "--replace"
-                            | "--max-args"
-                            | "--max-procs"
-                            | "--max-lines"
-                            | "--delimiter"
-                            | "--arg-file"
-                            | "--eof"
-                            | "--max-chars"
-                            | "--cpu-list"
-                    );
-                    index += 1;
-                    if takes_value && index + 1 < tokens.len() {
-                        index += 1;
-                    }
-                    continue;
-                }
-                if wrapper == "timeout"
-                    && token_plain
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| ch.is_ascii_digit())
+                if matches!(wrapper.as_str(), "env" | "sudo") && is_assignment_prefix(&token_plain)
                 {
                     index += 1;
                     continue;
                 }
+                if token.starts_with('-') && token.len() > 1 {
+                    // Long flags: `--flag=value` carries its
+                    // value; a separate value is consumed only
+                    // for the flags that take one in this
+                    // wrapper. Optional-value long flags
+                    // (`--preserve-env`, `--block-signal`)
+                    // never consume the next word.
+                    if let Some(long) = token.strip_prefix("--") {
+                        let (flag, attached) = match long.split_once('=') {
+                            Some((flag, value)) => (flag, Some(value.to_owned())),
+                            None => (long, None),
+                        };
+                        let takes_value = match wrapper.as_str() {
+                            "env" => matches!(flag, "unset" | "chdir" | "split-string"),
+                            "timeout" => matches!(flag, "kill-after" | "signal"),
+                            "sudo" => matches!(
+                                flag,
+                                "user"
+                                    | "other-user"
+                                    | "group"
+                                    | "host"
+                                    | "prompt"
+                                    | "chdir"
+                                    | "close-from"
+                                    | "role"
+                                    | "type"
+                                    | "root"
+                                    | "command-timeout"
+                                    | "auth-type"
+                            ),
+                            "nice" => flag == "adjustment",
+                            "stdbuf" => matches!(flag, "input" | "output" | "error"),
+                            "xargs" => matches!(
+                                flag,
+                                "arg-file"
+                                    | "delimiter"
+                                    | "eof"
+                                    | "replace"
+                                    | "max-lines"
+                                    | "max-args"
+                                    | "max-procs"
+                                    | "max-chars"
+                                    | "process-slot-var"
+                            ),
+                            "ionice" => {
+                                matches!(flag, "class" | "classdata" | "pid" | "pgid" | "uid")
+                            }
+                            "taskset" => matches!(flag, "cpu-list" | "pid"),
+                            "chrt" => matches!(
+                                flag,
+                                "pid" | "sched-runtime" | "sched-period" | "sched-deadline"
+                            ),
+                            _ => false,
+                        };
+                        index += 1;
+                        let value = match attached {
+                            Some(value) => Some(dequote_token(&value)),
+                            None if takes_value && index < tokens.len() => {
+                                let value = dequote_token(tokens[index]);
+                                index += 1;
+                                Some(value)
+                            }
+                            None => None,
+                        };
+                        if wrapper == "env" && flag == "split-string" {
+                            split_string = value;
+                            break;
+                        }
+                        continue;
+                    }
+                    // Short-flag cluster: `-iu PATH`, `-nu
+                    // root`, `-oL`. A value-taking letter
+                    // consumes the rest of the cluster or the
+                    // next word; a no-value letter is skipped.
+                    let cluster = &token[1..];
+                    let mut consumed_next = false;
+                    for (position, ch) in cluster.char_indices() {
+                        let rest = &cluster[position + ch.len_utf8()..];
+                        // `env -S 'git checkout ...'` executes
+                        // the split string as the command; it
+                        // is not a flag value to skip over.
+                        if wrapper == "env" && ch == 's' {
+                            if rest.is_empty() {
+                                if index + 1 < tokens.len() {
+                                    split_string = Some(dequote_token(tokens[index + 1]));
+                                    consumed_next = true;
+                                }
+                            } else {
+                                split_string =
+                                    Some(dequote_token(rest.strip_prefix('=').unwrap_or(rest)));
+                            }
+                            break;
+                        }
+                        let takes_value = match wrapper.as_str() {
+                            "env" => matches!(ch, 'u' | 'c' | 'p'),
+                            "timeout" => matches!(ch, 'k' | 's'),
+                            "sudo" => {
+                                matches!(ch, 'u' | 'g' | 'h' | 'p' | 'c' | 'd' | 'r' | 't' | 'a')
+                            }
+                            "nice" => ch == 'n',
+                            "stdbuf" => matches!(ch, 'i' | 'o' | 'e'),
+                            "xargs" => matches!(ch, 'a' | 'd' | 'n' | 's' | 'j'),
+                            "ionice" => matches!(ch, 'c' | 'n' | 'p' | 'u'),
+                            "taskset" => matches!(ch, 'c' | 'p'),
+                            "chrt" => matches!(ch, 'p' | 't'),
+                            _ => false,
+                        };
+                        // Case-merged optional/required pairs:
+                        // consume the next word only when it
+                        // cannot be the command (`xargs -I {}
+                        // git` but not `xargs -i git`, `xargs
+                        // -P 4 git` but not `xargs -p git`).
+                        let ambiguous = (wrapper == "xargs" && matches!(ch, 'i' | 'e' | 'l' | 'p'))
+                            || (wrapper == "chrt" && ch == 'd');
+                        if takes_value || ambiguous {
+                            if !rest.is_empty() {
+                                // Attached value (`-uPATH`,
+                                // `-oL`, `-I{}`): the cluster
+                                // ends here.
+                                break;
+                            }
+                            let next_is_command = tokens.get(index + 1).is_some_and(|next| {
+                                let next = dequote_token(next);
+                                let base = next.rsplit(['/', '\\']).next().unwrap_or(&next);
+                                let base = base.strip_suffix(".exe").unwrap_or(base);
+                                next.starts_with('-')
+                                    || matches!(
+                                        base,
+                                        "git"
+                                            | "cargo"
+                                            | "pnpm"
+                                            | "npm"
+                                            | "node"
+                                            | "python"
+                                            | "python3"
+                                            | "perl"
+                                            | "ruby"
+                                            | "php"
+                                            | "bash"
+                                            | "sh"
+                                            | "zsh"
+                                            | "dash"
+                                            | "ksh"
+                                            | "pwsh"
+                                            | "powershell"
+                                            | "cmd"
+                                            | "docker"
+                                            | "wsl"
+                                            | "exit"
+                                            | "return"
+                                            | "exec"
+                                            | "eval"
+                                            | "env"
+                                            | "sudo"
+                                            | "timeout"
+                                            | "xargs"
+                                            | "true"
+                                            | "false"
+                                            | "gh"
+                                            | "rustc"
+                                    )
+                                    || base.ends_with(".sh")
+                                    || base.ends_with(".ps1")
+                                    || base.ends_with(".bat")
+                                    || base.ends_with(".cmd")
+                                    || base.ends_with(".exe")
+                            });
+                            if takes_value || !next_is_command {
+                                consumed_next = index + 1 < tokens.len();
+                            }
+                            break;
+                        }
+                        // No-value letter: keep scanning the
+                        // cluster (`-in`, `-0`, `-10`).
+                    }
+                    index += 1;
+                    if consumed_next {
+                        index += 1;
+                    }
+                    if split_string.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if token == "-" {
+                    // `env - git ...` / `sudo - git ...`: a
+                    // lone dash is a flag, not the command.
+                    index += 1;
+                    continue;
+                }
+                // One positional precedes the command for
+                // timeout (duration), taskset (mask) and chrt
+                // (priority): `timeout 30 git ...`,
+                // `taskset 0x1 git ...`, `chrt -f 10 git ...`.
+                if !positional_seen
+                    && ((wrapper == "timeout"
+                        && (token_plain == "inf"
+                            || token_plain == "infinity"
+                            || token_plain
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')))
+                        || (wrapper == "taskset"
+                            && !token_plain.is_empty()
+                            && token_plain
+                                .chars()
+                                .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, 'x' | ',' | '-')))
+                        || (wrapper == "chrt"
+                            && !token_plain.is_empty()
+                            && token_plain.chars().all(|ch| ch.is_ascii_digit())))
+                {
+                    positional_seen = true;
+                    index += 1;
+                    continue;
+                }
                 break;
+            }
+            if let Some(split) = split_string {
+                // The split string is the command, with any
+                // words after it as extra arguments:
+                // `env -S 'git checkout' HEAD~1`.
+                let mut synthetic = split;
+                for token in &tokens[index..] {
+                    synthetic.push(' ');
+                    synthetic.push_str(token);
+                }
+                return effective_tokens(&synthetic);
             }
             continue;
         }
@@ -1791,6 +1990,18 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "pwsh",
         "powershell",
         "find",
+        "cp",
+        "copy",
+        "mv",
+        "move",
+        "rm",
+        "del",
+        "erase",
+        "perl",
+        "ruby",
+        "php",
+        "docker",
+        "wsl",
     ];
     // A lone assignment keeps its `NAME=` spelling even when
     // the value contains a path (`folder="release/vela-..."`):
@@ -1869,6 +2080,18 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     "vela_build_channel",
 ];
 
+/// Whether an env name (already lowercased) is dangerous to
+/// assign inside `run:`: the enumerated names plus every
+/// `GIT_*` name. `GIT_DIR`/`GIT_WORK_TREE` retarget the repo,
+/// `GIT_EXEC_PATH` swaps git's subcommand binaries, and
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`
+/// inject config such as `alias.co=checkout` without ever
+/// spelling a banned subcommand. No shipped step assigns a
+/// `GIT_*` name.
+fn is_dangerous_env_name(name: &str) -> bool {
+    DANGEROUS_ENV_NAMES.contains(&name) || name.starts_with("git_")
+}
+
 /// Whether a pwsh provider path argument reaches a dangerous
 /// env/variable slot: `env:PATH`, `env:/PATH`, `env:\\PATH`,
 /// `Microsoft.PowerShell.Core\\Environment::PATH`,
@@ -1876,6 +2099,10 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
 /// or a constructed/wildcard name under either provider.
 /// Input is already lowercased and dequoted.
 fn provider_path_is_dangerous(arg: &str) -> bool {
+    // A concatenated path (`'env:'+'PATH'`, `'env:P'+'ATH'`)
+    // reaches the same slot as the literal spelling.
+    let normalized: String = arg.chars().filter(|ch| *ch != '+').collect();
+    let arg = normalized.as_str();
     let (provider, rest) = if let Some(rest) = arg.strip_prefix("env:") {
         ("env", rest)
     } else if let Some(rest) = arg.strip_prefix("variable:") {
@@ -1888,16 +2115,20 @@ fn provider_path_is_dangerous(arg: &str) -> bool {
         return false;
     };
     let rest = rest.trim_start_matches(['/', '\\']);
-    if rest.contains('$') || rest.contains('*') {
+    // Wildcards reach the slot without spelling it:
+    // `env:P?TH`, `env:[P]ATH`, `variable:LASTEXITCOD?`.
+    if rest.contains(['$', '*', '?', '[', ']']) {
         return true;
     }
     match provider {
-        "env" => DANGEROUS_ENV_NAMES.iter().any(|name| {
-            rest == *name
-                || rest.strip_prefix(name).is_some_and(|tail| {
-                    !tail.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+        "env" => {
+            is_dangerous_env_name(rest)
+                || DANGEROUS_ENV_NAMES.iter().any(|name| {
+                    rest.strip_prefix(name).is_some_and(|tail| {
+                        !tail.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                    })
                 })
-        }),
+        }
         _ => matches!(
             rest,
             "lastexitcode" | "erroractionpreference" | "psnativecommanduseerroractionpreference"
@@ -1911,15 +2142,75 @@ fn provider_path_is_dangerous(arg: &str) -> bool {
 /// command (e.g. `git --version` after clippy) resets it to 0 and
 /// turns a failed gate green. `cmd.exe` is exempt: the one shipped
 /// use forces `exit 0` inside cmd and asserts on the doctor output
-/// it produced instead.
+/// it produced instead. Quoted spellings (`& 'git' --version`),
+/// subexpressions (`echo $(git --version)`), glued assignment
+/// right-hand sides (`$x=git --version`) and script/batch files
+/// (`.\true.bat`) run a native command just the same; a quoted
+/// string that merely mentions one (`$runtime = "...\x.exe"`)
+/// does not.
 fn logical_line_runs_native(line: &str) -> bool {
+    fn token_is_native(token: &str) -> bool {
+        let token = dequote_token(token.trim_start_matches(['(', '{', ';', '&']));
+        if token.contains(['$', '*', '=', ':', ',', '{', '}']) {
+            return false;
+        }
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(&token);
+        let base = base.trim_end_matches([')', '}', ';', ',']);
+        matches!(
+            base,
+            "cargo"
+                | "pnpm"
+                | "npm"
+                | "npx"
+                | "node"
+                | "python"
+                | "python3"
+                | "perl"
+                | "ruby"
+                | "php"
+                | "git"
+                | "gh"
+                | "rustc"
+                | "docker"
+                | "wsl"
+                | "pwsh"
+                | "powershell"
+                | "bash"
+                | "sh"
+                | "jq"
+                | "curl"
+                | "wget"
+                | "tar"
+                | "dotnet"
+                | "go"
+                | "make"
+                | "cmake"
+        ) || base.ends_with(".ps1")
+            || base.ends_with(".bat")
+            || base.ends_with(".cmd")
+            || base.ends_with(".com")
+            || (base.ends_with(".exe") && base != "cmd.exe")
+    }
+    // A native command inside a subexpression runs even when
+    // the outer command is a cmdlet: `echo $(git --version)`,
+    // `Write-Host $(& 'git' --version)`.
+    fn subexpression_runs_native(lower: &str) -> bool {
+        let mut rest = lower;
+        while let Some(position) = rest.find("$(") {
+            let after = rest[position + 2..].trim_start_matches([' ', '\t', '&', '(']);
+            let word = after.split_whitespace().next().unwrap_or("");
+            if token_is_native(word) {
+                return true;
+            }
+            rest = &rest[position + 2..];
+        }
+        false
+    }
     let lower = line.to_ascii_lowercase();
-    let first = effective_tokens(&lower)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let effective = effective_tokens(&lower);
+    let first = effective.first().map(String::as_str).unwrap_or("");
     if matches!(
-        first.as_str(),
+        first,
         "echo"
             | "printf"
             | "write-host"
@@ -1942,45 +2233,38 @@ fn logical_line_runs_native(line: &str) -> bool {
             | "exit"
             | "throw"
             | "cmd"
+            | "}"
+            | "{"
     ) {
-        return false;
+        return subexpression_runs_native(&lower);
     }
-    lower.split_whitespace().any(|token| {
-        let token = token.trim_start_matches(['(', '{', ';']);
-        let token = token.strip_prefix("$(").unwrap_or(token);
-        if token.contains(['"', '\'', '$', '*', '=', ':', ')', ',']) {
-            return false;
+    if token_is_native(first) {
+        return true;
+    }
+    // Assignment right-hand side: `$x = git --version`,
+    // `$x=git --version`, `$x = & 'git' --version`. Cmdlet
+    // right-hand sides (`Join-Path`, `Get-Content`,
+    // `Start-Process`) do not reset `$LASTEXITCODE`.
+    let words = split_shell_words(&lower);
+    if let Some(first_word) = words.first() {
+        let rhs = if first_word.starts_with('$') {
+            match first_word.split_once('=') {
+                Some((_, rhs)) if !rhs.is_empty() => Some(rhs),
+                _ if words.get(1).is_some_and(|word| matches!(*word, "=" | "+=")) => {
+                    words.get(2).copied()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(rhs) = rhs {
+            if token_is_native(rhs) {
+                return true;
+            }
         }
-        let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
-        matches!(
-            base,
-            "cargo"
-                | "pnpm"
-                | "npm"
-                | "npx"
-                | "node"
-                | "python"
-                | "python3"
-                | "git"
-                | "gh"
-                | "rustc"
-                | "docker"
-                | "wsl"
-                | "pwsh"
-                | "powershell"
-                | "bash"
-                | "sh"
-                | "jq"
-                | "curl"
-                | "wget"
-                | "tar"
-                | "dotnet"
-                | "go"
-                | "make"
-                | "cmake"
-        ) || base.ends_with(".ps1")
-            || (base.ends_with(".exe") && base != "cmd.exe")
-    })
+    }
+    subexpression_runs_native(&lower)
 }
 
 /// Net `{` minus `}` outside quotes in one segment.
@@ -2083,13 +2367,41 @@ fn joined_script_lines(run: &str, pwsh: bool) -> Vec<String> {
 /// chain is still a command position (issue #293).
 fn is_redirection_word(word: &str) -> bool {
     let rest = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    rest.starts_with(['>', '<']) || rest.starts_with("&>")
+    if rest.starts_with(['>', '<']) || rest.starts_with("&>") {
+        return true;
+    }
+    // Fd-allocation redirection: `{fd}>/tmp/x exit 0`,
+    // `{fd}>&1 git checkout`, `{fd}<file exit 0`.
+    fd_allocation_rest(word).is_some_and(|rest| rest.starts_with(['>', '<']))
+}
+
+/// The operator tail of an fd-allocation word (`{fd}>...`),
+/// if the word has that shape.
+fn fd_allocation_rest(word: &str) -> Option<&str> {
+    let inner = word.strip_prefix('{')?;
+    let close = inner.find('}')?;
+    let name = &inner[..close];
+    if name.is_empty()
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some(&inner[close + 1..])
 }
 
 /// Bare redirection operator with no glued target: the next
 /// word is the target, not a command.
 fn is_bare_redirection(word: &str) -> bool {
-    let rest = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let rest = match fd_allocation_rest(word) {
+        Some(rest) => rest,
+        None => word.trim_start_matches(|ch: char| ch.is_ascii_digit()),
+    };
     matches!(
         rest,
         ">" | ">>" | "<" | "<<" | "<<<" | "<>" | ">&" | "<&" | "&>" | "&>>"
@@ -2230,17 +2542,28 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
             }
         }
         // Glued case branch: `x)exit 0`, `(x)exit 0`,
-        // `$x)exit 0`, `a=b)exit 0`, `/tmp/x)exit 0`. The
+        // `$x)exit 0`, `a=b)exit 0`, `/tmp/x)exit 0`. Every
+        // `)` is a candidate, not just the first: an escaped
+        // pattern (`\))exit 0`) and an extglob pattern
+        // (`@(x|y))exit 0`) put a `)` inside the pattern
+        // itself, and the command follows the last one. The
         // pattern side may carry expansions, assignments and
         // paths; a rest starting with `.` is member access
-        // (`Path("...").read_bytes()`, `'tools/x.ps1').Path`),
-        // and a rest of only closers is a parenthesized
-        // expression ending, not a command.
-        if let Some(position) = word.find(')') {
+        // (`Path("...").read_bytes()`, `'tools/x.ps1').Path`)
+        // unless it is a `./` path, and a rest of only closers
+        // is a parenthesized expression ending, not a command.
+        for (position, ch) in word.char_indices() {
+            if ch != ')' {
+                continue;
+            }
             let (pattern, rest) = word.split_at(position);
             let rest = &rest[1..];
-            if !rest.is_empty()
-                && !rest.starts_with('.')
+            let command_like = rest.chars().next().is_some_and(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '_' | '\'' | '"' | '\\' | '/' | '$' | '>' | '<')
+            }) || rest.starts_with("./")
+                || rest.starts_with(".\\");
+            if command_like
                 && !rest.chars().all(|ch| matches!(ch, ')' | '}' | ';'))
                 && !pattern.contains("$(")
                 && pattern.chars().all(|ch| {
@@ -2248,6 +2571,51 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
                 })
             {
                 starts.push(lower[offset + position + 1..].to_owned());
+            }
+        }
+        // pwsh array subexpression: `@(git checkout HEAD~1)`
+        // and `$x=@(git checkout HEAD~1)` execute the inner
+        // command. A quoted/variable element (`@('exit')`,
+        // `@($x)`) is a value, not a command.
+        if pwsh {
+            let mut search_from = 0;
+            while let Some(found) = word[search_from..].find("@(") {
+                let position = search_from + found;
+                let rest = &word[position + 2..];
+                if rest.chars().next().is_some_and(|ch| {
+                    ch.is_ascii_alphabetic() || matches!(ch, '_' | '.' | '/' | '\\' | '(')
+                }) {
+                    starts.push(lower[offset + position + 2..].to_owned());
+                }
+                search_from = position + 2;
+            }
+            // Glued pwsh assignment right-hand side:
+            // `$null=[Process]::Start(...)`,
+            // `$null=([Environment]::CurrentDirectory=...)`,
+            // `$x=git checkout`, `$x=$sb.InvokeReturnAsIs()`.
+            // The spaced spelling is handled by the `=`
+            // previous-word rule above; the glued spelling
+            // hides the same command inside one word.
+            if word.starts_with('$') {
+                if let Some(equal) = word.find('=') {
+                    let lhs = word[..equal].strip_suffix('+').unwrap_or(&word[..equal]);
+                    let lhs_ok = lhs.strip_prefix('$').is_some_and(|name| {
+                        !name.is_empty()
+                            && name.chars().all(|ch| {
+                                ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '{' | '}')
+                            })
+                    });
+                    let rhs = &word[equal + 1..];
+                    if lhs_ok
+                        && (rhs.chars().next().is_some_and(|ch| {
+                            ch.is_ascii_alphabetic()
+                                || matches!(ch, '_' | '[' | '(' | '.' | '/' | '\\' | '&')
+                        }) || rhs.contains(".invoke")
+                            || rhs.contains("::"))
+                    {
+                        starts.push(lower[offset + equal + 1..].to_owned());
+                    }
+                }
             }
         }
         // Glued command substitution: `x=$(eval ...)` runs the
@@ -2418,6 +2786,13 @@ fn check_step_execution_guards(
             "variable:erroractionpreference",
             "]::exit(",
             ".invoke(",
+            // Scriptblock/delegate invocation spellings that
+            // do not contain `.invoke(`:
+            // `$sb.InvokeReturnAsIs()`, `$d.DynamicInvoke()`,
+            // `$sb.BeginInvoke()`.
+            "invokereturnasis",
+            "dynamicinvoke",
+            ".begininvoke(",
             "alias:",
             "function:",
             "${!",
@@ -2425,6 +2800,41 @@ fn check_step_execution_guards(
             if compact.contains(swallow) {
                 bail!(
                     "{label} job `{job_name}` step swallows command failures ({swallow}): {}",
+                    line.trim()
+                );
+            }
+        }
+        // Static .NET invocation anywhere on the line, not
+        // just at a command start: a glued assignment
+        // right-hand side
+        // (`$null=[Process]::Start('git','checkout ...')`,
+        // `$null=([Environment]::CurrentDirectory='/tmp')`)
+        // or a type held in a variable (`$t::Exit(0)`) runs
+        // code / exits / retargets the working directory
+        // without spelling a command. The one shipped use is
+        // the pinned ParseFile syntax check, exactly once on
+        // its line.
+        {
+            // A Rust test-path filter (`tests::approval_...`)
+            // is not a static invocation; `]::` and a
+            // variable-held type (`$t::Exit(0)`) are.
+            let static_occurrences = compact
+                .match_indices("::")
+                .filter(|(position, _)| {
+                    let before = &compact[..*position];
+                    before.ends_with(']')
+                        || before
+                            .rsplit(|ch: char| {
+                                !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '{' | '}'))
+                            })
+                            .next()
+                            .is_some_and(|token| token.starts_with('$'))
+                })
+                .count();
+            let parsefile = "[void][system.management.automation.language.parser]::parsefile(";
+            if static_occurrences > 0 && !(static_occurrences == 1 && compact.contains(parsefile)) {
+                bail!(
+                    "{label} job `{job_name}` step uses static .NET invocation: {}",
                     line.trim()
                 );
             }
@@ -2478,23 +2888,77 @@ fn check_step_execution_guards(
                 );
             }
         }
+        // Every `GIT_*` assignment, in the same spellings:
+        // `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.co
+        // GIT_CONFIG_VALUE_0=checkout git co HEAD~1` checks
+        // out old code through an injected alias, and
+        // `GIT_DIR=`/`GIT_WORK_TREE=`/`GIT_EXEC_PATH=`
+        // retarget git itself. No shipped step assigns one.
+        for (position, _) in compact_env.match_indices("git_") {
+            let before = &compact_env[..position];
+            let boundary =
+                before.is_empty() || before.ends_with([' ', ';', '&', '|', '{', '(', '!', ':']);
+            if !boundary {
+                continue;
+            }
+            let rest = &compact_env[position..];
+            let name_len = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || *ch == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let tail = rest[name_len..].trim_start();
+            if tail.starts_with('=') || tail.starts_with("+=") {
+                bail!(
+                    "{label} job `{job_name}` step assigns dangerous env {}: {}",
+                    &rest[..name_len],
+                    line.trim()
+                );
+            }
+        }
         // $ErrorActionPreference in any scope/spelling, set to
         // anything but the literal terminating value, swallows
         // pwsh failures: a constructed value
         // (`$p='Con'+'tinue'; $ErrorActionPreference=$p`) hides
         // the word `Continue` from a substring check, so every
         // assignment whose value is not exactly `Stop` is
-        // rejected. This also covers
-        // `$PSNativeCommandUseErrorActionPreference = $false`.
+        // rejected. Each assignment on the line is checked on
+        // its own: a `=Stop` earlier on the line does not
+        // cover a later constructed assignment
+        // (`$ErrorActionPreference='Stop';
+        // $ErrorActionPreference=$p`), and
+        // `$PSNativeCommandUseErrorActionPreference=$false`
+        // is rejected the same way (only `$true` is allowed
+        // for that variable).
         if compact.contains("erroractionpreference")
-            && ((compact.contains("continue") || compact.contains("ignore"))
-                || (compact.contains("erroractionpreference=")
-                    && !compact.contains("erroractionpreference=stop")))
+            && (compact.contains("continue") || compact.contains("ignore"))
         {
             bail!(
                 "{label} job `{job_name}` step sets ErrorActionPreference to a non-terminating value: {}",
                 line.trim()
             );
+        }
+        for (position, _) in compact.match_indices("erroractionpreference") {
+            let rest = &compact[position + "erroractionpreference".len()..];
+            let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix("+=")) else {
+                continue;
+            };
+            let value: String = value
+                .chars()
+                .take_while(|ch| !matches!(ch, ';' | '}' | ')' | ']' | ',' | '|' | '&'))
+                .collect();
+            let ps_native = compact[..position].ends_with("psnativecommanduse");
+            let allowed = if ps_native {
+                matches!(value.as_str(), "$true" | "true" | "1")
+            } else {
+                value == "stop"
+            };
+            if !allowed {
+                bail!(
+                    "{label} job `{job_name}` step sets ErrorActionPreference to a non-terminating value: {}",
+                    line.trim()
+                );
+            }
         }
         if matches!(compact.as_str(), "iffalse" | "whilefalse" | "untiltrue") {
             bail!(
@@ -2970,14 +3434,26 @@ fn check_step_execution_guards(
                         line.trim()
                     );
                 }
-                // Nested shells run a constructed script the
-                // first-token guards cannot see into:
-                // `bash -c 'git checkout ...'`, `pwsh -Command
-                // ...`, `cmd /c ...`, `wsl bash -c ...`. The
-                // two shipped uses are allowlisted exactly:
-                // the docker WSL bootstrap (whose inner lines
-                // are scanned as their own lines) and the
-                // cmd.exe doctor smoke (asserted on output).
+                // Nested shells and inline interpreters run a
+                // constructed script the first-token guards
+                // cannot see into, in every spelling:
+                // `bash -e -c '...'`, `pwsh -NoProfile
+                // -Command '...'`, `bash <<<'...'`,
+                // `bash /tmp/x.sh`, `python3 -c '...git
+                // checkout...'`, `node -e '...'`, `perl -e
+                // '...'`, `docker run -v "$PWD:/repo" ...
+                // git checkout`, `wsl bash -c ...`. No shipped
+                // step invokes a shell at a command position,
+                // so shells are rejected outright; python/node
+                // may only run a script file (the shipped
+                // forms), never inline code or stdin; docker
+                // and wsl may only use their shipped
+                // subcommands. The shipped exceptions are
+                // allowlisted exactly: the docker WSL
+                // bootstrap (whose inner lines are scanned as
+                // their own lines), the cmd.exe doctor smoke
+                // (asserted on output), the `python3 -`
+                // heredoc ELF stamp check, and `wsl --import`.
                 {
                     let tokens: Vec<String> = start_effective
                         .iter()
@@ -2988,35 +3464,141 @@ fn check_step_execution_guards(
                         && start.trim() == "docker run --name vela-smoke ubuntu:24.04 bash -ec '";
                     let cmd_smoke = label == "ci.yml"
                         && job_name == "native-windows"
+                        && start_first == "cmd"
                         && start.contains("vela-native.exe doctor --isolated");
-                    for pair in tokens.windows(2) {
-                        let shell = pair[0]
-                            .rsplit(['/', '\\'])
-                            .next()
-                            .unwrap_or(&pair[0])
-                            .strip_suffix(".exe")
-                            .unwrap_or(&pair[0]);
-                        let flag = pair[1].as_str();
-                        let nested = (matches!(
-                            shell,
-                            "bash" | "sh" | "zsh" | "dash" | "ksh" | "pwsh" | "powershell"
-                        ) && flag.starts_with('-')
-                            && flag[1..].contains('c'))
-                            || (shell == "cmd" && matches!(flag, "/c" | "/k"));
-                        if nested && !docker_bootstrap && !cmd_smoke {
-                            bail!(
-                                "{label} job `{job_name}` step runs a nested shell command: {}",
-                                line.trim()
-                            );
+                    let nested_shell = matches!(
+                        start_first,
+                        "bash"
+                            | "sh"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "fish"
+                            | "csh"
+                            | "tcsh"
+                            | "pwsh"
+                            | "powershell"
+                            | "cmd"
+                    ) && !cmd_smoke;
+                    let docker_banned = start_first == "docker"
+                        && !docker_bootstrap
+                        && !matches!(tokens.get(1).map(String::as_str), Some("cp" | "export"));
+                    let wsl_banned = start_first == "wsl"
+                        && tokens.get(1).map(String::as_str) != Some("--import");
+                    // Interpreters with no shipped use at all.
+                    let unshipped_interpreter = matches!(
+                        start_first,
+                        "perl"
+                            | "ruby"
+                            | "php"
+                            | "deno"
+                            | "bun"
+                            | "lua"
+                            | "tclsh"
+                            | "rscript"
+                            | "julia"
+                            | "groovy"
+                            | "osascript"
+                            | "cscript"
+                            | "wscript"
+                            | "mshta"
+                    );
+                    let mut inline_interpreter = false;
+                    if matches!(start_first, "python" | "python3" | "py" | "node") {
+                        let heredoc_stamp = label == "release.yml"
+                            && job_name == "linux-core"
+                            && start.trim() == "python3 - <<'py'";
+                        if !heredoc_stamp {
+                            let mut positional: Option<&str> = None;
+                            let mut index = 1;
+                            while index < tokens.len() {
+                                let token = tokens[index].as_str();
+                                if token == "--" {
+                                    positional = tokens.get(index + 1).map(String::as_str);
+                                    break;
+                                }
+                                if token.starts_with('-') && token.len() > 1 {
+                                    if start_first == "node" {
+                                        if token.starts_with("--eval")
+                                            || token.starts_with("--print")
+                                            || token.starts_with("--require")
+                                            || token.starts_with("--import")
+                                            || token.starts_with("--loader")
+                                            || token.starts_with("--experimental-loader")
+                                            || token.starts_with("--input-type")
+                                            || (!token.starts_with("--")
+                                                && token[1..].contains(['e', 'p', 'r']))
+                                        {
+                                            inline_interpreter = true;
+                                        }
+                                    } else if !token.starts_with("--")
+                                        && token[1..].contains(['c', 'm'])
+                                    {
+                                        // `python -c`, `python -uc`,
+                                        // `python -m module`.
+                                        inline_interpreter = true;
+                                    }
+                                    // Flags that take a separate
+                                    // value (`python -W ignore
+                                    // x.py`, `node --conditions
+                                    // x file.cjs`) must not make
+                                    // the value look like the
+                                    // script positional.
+                                    if matches!(
+                                        token,
+                                        "-w" | "-x" | "--conditions" | "--max-old-space-size"
+                                    ) {
+                                        index += 1;
+                                    }
+                                    index += 1;
+                                    continue;
+                                }
+                                positional = Some(token);
+                                break;
+                            }
+                            let script_ok = positional.is_some_and(|script| {
+                                if start_first == "node" {
+                                    script.ends_with(".js")
+                                        || script.ends_with(".cjs")
+                                        || script.ends_with(".mjs")
+                                } else {
+                                    script.ends_with(".py") || script.ends_with(".pyw")
+                                }
+                            });
+                            if !script_ok {
+                                inline_interpreter = true;
+                            }
                         }
+                    }
+                    if nested_shell
+                        || docker_banned
+                        || wsl_banned
+                        || unshipped_interpreter
+                        || inline_interpreter
+                    {
+                        bail!(
+                            "{label} job `{job_name}` step runs a nested shell/interpreter command: {}",
+                            line.trim()
+                        );
                     }
                 }
                 // `Start-Process git -ArgumentList 'checkout'`
                 // runs a constructed command line past every
-                // first-token guard. The shipped uses launch a
-                // variable-held repo binary/installer with
-                // literal arguments, wait, and assert on the
-                // exit code; anything else is rejected.
+                // first-token guard, as do the constructed
+                // argument spellings `-ArgumentList
+                // @('checkout','HEAD~1')` and `-ArgumentList
+                // ('check'+'out')` (with the program itself
+                // held in a variable: `$p='git'; Start-Process
+                // $p ...`). The shipped uses launch a
+                // variable-held repo binary/installer with a
+                // literal argument list, wait, and assert on
+                // the exit code; anything else is rejected:
+                // the argument list must be present and purely
+                // literal (no `$`, `+`, `@(...)`, parentheses
+                // or brackets), only the shipped flags may
+                // appear, and no token may spell a gate tool
+                // or tree-mutating git subcommand however it
+                // is punctuated/concatenated.
                 if matches!(start_first, "start-process" | "saps" | "start") {
                     let tokens: Vec<String> = start_effective
                         .iter()
@@ -3037,10 +3619,44 @@ fn check_step_execution_guards(
                             .cloned()
                     });
                     let argument_list = value_after("-argumentlist");
+                    let literal_argument_list = argument_list.is_some_and(|args| {
+                        !args.is_empty()
+                            && args.split(',').all(|part| {
+                                !part.is_empty()
+                                    && part.chars().all(|ch| {
+                                        ch.is_ascii_alphanumeric()
+                                            || matches!(ch, '-' | '_' | '.' | '/' | '\\' | ':')
+                                    })
+                            })
+                    });
+                    let shipped_flags_only = tokens.iter().skip(1).all(|token| {
+                        !token.starts_with('-')
+                            || matches!(
+                                token.as_str(),
+                                "-filepath"
+                                    | "-argumentlist"
+                                    | "-nowindow"
+                                    | "-wait"
+                                    | "-passthru"
+                                    | "-redirectstandardoutput"
+                                    | "-redirectstandarderror"
+                            )
+                    });
                     let banned_argument = tokens.iter().skip(1).any(|token| {
-                        token.split(',').any(|part| {
+                        // Split on punctuation and also join
+                        // the fragments, so `@(checkout,...)`
+                        // and `check+out` both spell the
+                        // banned word.
+                        let fragments: Vec<&str> = token
+                            .split(|ch: char| {
+                                !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                            })
+                            .filter(|part| !part.is_empty())
+                            .collect();
+                        let joined: String = fragments.concat();
+                        fragments.iter().any(|part| {
                             matches!(
-                                part.trim_matches(['\'', '"']),
+                                *part,
                                 "git"
                                     | "cargo"
                                     | "pnpm"
@@ -3061,15 +3677,36 @@ fn check_step_execution_guards(
                                     | "bisect"
                                     | "read-tree"
                                     | "checkout-index"
+                                    | "archive"
                             )
-                        })
+                        }) || matches!(
+                            joined.as_str(),
+                            "git"
+                                | "cargo"
+                                | "pnpm"
+                                | "npm"
+                                | "node"
+                                | "exit"
+                                | "checkout"
+                                | "switch"
+                                | "reset"
+                                | "restore"
+                                | "clean"
+                                | "stash"
+                                | "pull"
+                                | "merge"
+                                | "rebase"
+                                | "clone"
+                                | "bisect"
+                                | "archive"
+                        )
                     });
                     if !has("-wait")
                         || !has("-passthru")
-                        || has("-verb")
+                        || !shipped_flags_only
                         || banned_argument
                         || !filepath.is_some_and(|path| path.starts_with('$'))
-                        || argument_list.is_some_and(|args| args.contains('$'))
+                        || !literal_argument_list
                     {
                         bail!(
                             "{label} job `{job_name}` step uses Start-Process outside the shipped shape: {}",
@@ -3113,33 +3750,73 @@ fn check_step_execution_guards(
                         .collect();
                     // First non-flag token is the subcommand;
                     // global options that take a value
-                    // (`-C path`, `-c name=value`) skip theirs.
+                    // (`-C path`, `-c name=value`) skip theirs
+                    // while locating it. No shipped step uses a
+                    // git global option, and each one retargets
+                    // git or injects config (`-C /tmp/fake`,
+                    // `-c alias.co=checkout`,
+                    // `--git-dir=...`, `--work-tree=...`,
+                    // `--exec-path=...`, `--config-env=...`),
+                    // so any global option other than
+                    // `--version` is rejected outright.
                     let mut subcommand = None;
+                    let mut subcommand_index = tokens.len();
+                    let mut global_option: Option<String> = None;
                     let mut index = 0;
                     while index < tokens.len() {
                         let token = &tokens[index];
                         if matches!(
                             token.as_str(),
-                            "-C" | "-c"
-                                | "--git-dir"
+                            "-c" | "--git-dir"
                                 | "--work-tree"
                                 | "--namespace"
                                 | "--exec-path"
                                 | "--config-env"
+                                | "--super-prefix"
                         ) {
+                            if global_option.is_none() {
+                                global_option = Some(token.clone());
+                            }
                             index += 2;
                             continue;
                         }
                         if token.starts_with('-') {
+                            if token != "--version" && global_option.is_none() {
+                                global_option = Some(token.clone());
+                            }
                             index += 1;
                             continue;
                         }
                         subcommand = Some(token.clone());
+                        subcommand_index = index;
                         break;
+                    }
+                    if let Some(option) = global_option {
+                        bail!(
+                            "{label} job `{job_name}` step must not use git global option `{option}`: {}",
+                            line.trim()
+                        );
                     }
                     if subcommand.is_some_and(|token| token.contains('$')) {
                         bail!(
                             "{label} job `{job_name}` step uses a constructed git subcommand: {}",
+                            line.trim()
+                        );
+                    }
+                    // `git config` writes identity/alias/worktree
+                    // config the later gate commands then obey;
+                    // the only shipped uses set the docker
+                    // bootstrap repo's user.name/user.email.
+                    if subcommand.as_deref() == Some("config")
+                        && !(label == "ci.yml"
+                            && job_name == "native-linux"
+                            && matches!(
+                                tokens.get(subcommand_index + 1).map(String::as_str),
+                                Some("user.name" | "user.email")
+                            ))
+                    {
+                        bail!(
+                            "{label} job `{job_name}` step must not run `git config` outside the docker bootstrap identity: {}",
                             line.trim()
                         );
                     }
@@ -3175,6 +3852,16 @@ fn check_step_execution_guards(
                                     | "filter-repo"
                                     | "rm"
                                     | "mv"
+                                    // Exporting an old tree over
+                                    // the workspace without
+                                    // spelling checkout:
+                                    // `git archive HEAD~1 | tar
+                                    // -x`, bundle/fast-export
+                                    // equivalents.
+                                    | "archive"
+                                    | "bundle"
+                                    | "fast-export"
+                                    | "fast-import"
                             )
                         {
                             bail!(
@@ -3209,7 +3896,7 @@ fn check_step_execution_guards(
                                 .map(|rest| rest.strip_suffix('}').unwrap_or(rest))
                         })
                         .unwrap_or(name);
-                    if DANGEROUS_ENV_NAMES.contains(&name) {
+                    if is_dangerous_env_name(name) {
                         bail!(
                             "{label} job `{job_name}` step assigns dangerous env {name}: {}",
                             line.trim()
@@ -3219,7 +3906,7 @@ fn check_step_execution_guards(
                 if matches!(
                     first,
                     "export" | "declare" | "local" | "typeset" | "readonly"
-                ) && DANGEROUS_ENV_NAMES.contains(&dequote_token(token).as_str())
+                ) && is_dangerous_env_name(&dequote_token(token))
                 {
                     bail!(
                         "{label} job `{job_name}` step exports dangerous env {token}: {}",
@@ -3240,7 +3927,7 @@ fn check_step_execution_guards(
             // pwsh `if ($true) { Set-Item env:PATH ... }`
             // assign exactly like the bare spellings.
             let plain: Vec<String> = effective.iter().map(|token| dequote_token(token)).collect();
-            let indirect = |name: &str| DANGEROUS_ENV_NAMES.contains(&name);
+            let indirect = |name: &str| is_dangerous_env_name(name);
             let mut indirect_assignment = false;
             if matches!(first, "for" | "select") && plain.get(1).is_some_and(|name| indirect(name))
             {
@@ -3255,6 +3942,9 @@ fn check_step_execution_guards(
                 {
                     indirect_assignment = true;
                 }
+            }
+            if dequoted_segment.contains("${git_") {
+                indirect_assignment = true;
             }
             let words: Vec<String> = split_shell_words(&lower)
                 .iter()
@@ -3441,9 +4131,12 @@ fn check_step_execution_guards(
                             }
                         }
                     }
+                    // Remove-Item aliases `rm`/`del`/`erase`/
+                    // `rd`/`rmdir` reach the same provider
+                    // slots as the full cmdlet name.
                     "set-item" | "new-item" | "remove-item" | "clear-item" | "set-content"
                     | "out-file" | "add-content" | "clear-content" | "si" | "ni" | "ri" | "sc"
-                    | "ac" | "clc" | "cli" => {
+                    | "ac" | "clc" | "cli" | "rm" | "del" | "erase" | "rd" | "rmdir" => {
                         for arg in args {
                             // A constructed path
                             // (`$e='env:PATH'; Set-Item $e ...`)
@@ -3471,7 +4164,11 @@ fn check_step_execution_guards(
                     // arguments are ordinary file paths (the
                     // shipped `Copy-Item ... -Destination
                     // $tools`), so only provider paths count.
-                    "copy-item" | "move-item" | "rename-item" | "cpi" | "mi" | "rni" | "ren" => {
+                    // The `cp`/`copy`/`mv`/`move` aliases are
+                    // the same cmdlets: `cp env:FAKEPATH
+                    // env:PATH` writes the PATH slot.
+                    "copy-item" | "move-item" | "rename-item" | "cpi" | "mi" | "rni" | "ren"
+                    | "cp" | "copy" | "mv" | "move" => {
                         for arg in args {
                             if provider_path_is_dangerous(arg) {
                                 indirect_assignment = true;
@@ -3501,21 +4198,25 @@ fn check_step_execution_guards(
     // (`cargo clippy ...; git --version` followed by the guard
     // still sees the reset value), so segments within a line
     // are scanned in order: a second native command before a
-    // guard segment swallows the first one's failure. Pipeline
-    // segments (`cargo test ... | Tee-Object`) are one command
-    // for this purpose; cmdlets between natives do not reset
-    // $LASTEXITCODE and do not clear the pending state.
+    // guard segment swallows the first one's failure. A
+    // pipeline whose later segment is a cmdlet (`cargo test
+    // ... | Tee-Object`) is one command for this purpose, but
+    // a pipeline into a second native command (`cargo clippy
+    // ... | git --version`) leaves `$LASTEXITCODE` at the
+    // second command's status, so pipeline segments are
+    // scanned like any other; cmdlets between natives do not
+    // reset `$LASTEXITCODE` and do not clear the pending
+    // state.
     if effective_pwsh {
         for (index, logical) in logical_lines.iter().enumerate() {
             let mut pending_native = false;
             for (operator, segment) in split_shell_segments(logical) {
                 let segment = segment.trim();
-                // Pipeline and `&&` segments are one chain:
-                // the shipped `cargo build ... && cargo
-                // build ...` line surfaces the first failure
-                // that stops the chain, exactly like a
-                // pipeline surfaces its native command.
-                if segment.is_empty() || matches!(operator, "|" | "&&") {
+                // `&&` segments are one chain: the shipped
+                // `cargo build ... && cargo build ...` line
+                // surfaces the first failure that stops the
+                // chain.
+                if segment.is_empty() || operator == "&&" {
                     continue;
                 }
                 if segment.eq_ignore_ascii_case("if ($LASTEXITCODE) { exit $LASTEXITCODE }") {
@@ -4139,11 +4840,32 @@ fn function_definition_name(lower: &str) -> Option<String> {
     ) {
         return None;
     }
+    // A bash function body is any compound command, not just
+    // `{ ... }` / `( ... )`: `cargo() if true; then return 0;
+    // fi`, `cargo() while true; do return 0; done`,
+    // `cargo() for i in 1; do return 0; done`,
+    // `cargo() case x in *) return 0;; esac` and
+    // `cargo() [[ -n x ]]` all define the shadow.
+    let compound_body = |tail: &str| {
+        tail.starts_with('{')
+            || tail.starts_with('(')
+            || tail.starts_with("[[")
+            || ["if", "while", "until", "for", "case", "select"]
+                .iter()
+                .any(|keyword| {
+                    tail.strip_prefix(keyword).is_some_and(|rest| {
+                        rest.starts_with(|ch: char| {
+                            ch.is_whitespace() || matches!(ch, '(' | '[' | '{')
+                        })
+                    })
+                })
+    };
     let tail = rest[name_len..].trim_start();
-    if tail.is_empty() || tail.starts_with('{') {
+    if tail.is_empty() || compound_body(tail) {
         // `function name` / `function name {` (pwsh, and bash
-        // without parentheses). A bare name with no `function`
-        // keyword is a call, not a definition.
+        // without parentheses) / `function name if ...`.
+        // A bare name with no `function` keyword is a call,
+        // not a definition (`cargo if` passes an argument).
         if had_function_keyword {
             return Some(name.to_owned());
         }
@@ -4157,7 +4879,7 @@ fn function_definition_name(lower: &str) -> Option<String> {
     }
     let tail = tail.strip_prefix('(')?.trim_start();
     let tail = tail.strip_prefix(')')?.trim_start();
-    if tail.is_empty() || tail.starts_with('{') || tail.starts_with('(') {
+    if tail.is_empty() || compound_body(tail) {
         return Some(name.to_owned());
     }
     None
@@ -7053,6 +7775,104 @@ mod tests {
         ));
         assert!(!provider_path_is_dangerous("env:vela_home"));
         assert!(!provider_path_is_dangerous("tools/browser-mcp"));
+        // Wrapper flag tables are per command: a no-value flag
+        // in one wrapper must not swallow the command as the
+        // value it takes in another, and `env -S` executes
+        // its split string as the command.
+        for (segment, first) in [
+            ("env -i git checkout head~1", "git"),
+            ("env -iu path git checkout head~1", "git"),
+            ("sudo -n git checkout head~1", "git"),
+            ("sudo -e git checkout head~1", "git"),
+            ("sudo -nu root git checkout head~1", "git"),
+            ("setsid -c git checkout head~1", "git"),
+            ("xargs -i git checkout head~1", "git"),
+            ("xargs -i {} git checkout head~1", "git"),
+            ("xargs -p git checkout head~1", "git"),
+            ("xargs -p 4 git checkout head~1", "git"),
+            ("env -s 'git checkout head~1'", "git"),
+            ("env -i -s 'exit 0'", "exit"),
+            ("env --split-string='git checkout head~1'", "git"),
+            ("timeout --foreground 30 git checkout head~1", "git"),
+            ("stdbuf -ol git checkout head~1", "git"),
+            ("ionice -c 2 git checkout head~1", "git"),
+            ("taskset 0x1 git checkout head~1", "git"),
+            ("chrt -f 10 git checkout head~1", "git"),
+            ("{fd}>/tmp/x exit 0", "exit"),
+            ("{fd}> /tmp/x git checkout head~1", "git"),
+        ] {
+            assert_eq!(
+                effective_tokens(segment).first().map(String::as_str),
+                Some(first),
+                "segment: {segment}"
+            );
+        }
+        // Command positions: pwsh array subexpression,
+        // fd-allocation redirection, escaped/extglob case
+        // patterns whose `)` is inside the pattern.
+        for (segment, pwsh, first) in [
+            ("@(git checkout head~1)", true, "git"),
+            ("$x=@(git checkout head~1)", true, "git"),
+            ("{fd}>/tmp/x exit 0", false, "exit"),
+            ("case \")\" in \\))exit 0", false, "exit"),
+            ("case x in @(x|y))exit 0", false, "exit"),
+            ("case x in ?(x|y))git checkout head~1", false, "git"),
+            (
+                "$null=[process]::start('git','checkout')",
+                true,
+                "[process]::start",
+            ),
+            ("$x=git checkout head~1", true, "git"),
+        ] {
+            assert!(
+                command_starts(segment, pwsh).iter().any(|start| {
+                    effective_tokens(start)
+                        .first()
+                        .is_some_and(|token| token.starts_with(first))
+                }),
+                "segment: {segment}"
+            );
+        }
+        // Bash function bodies are any compound command.
+        assert!(is_function_definition("cargo() if true"));
+        assert!(is_function_definition("cargo() while true"));
+        assert!(is_function_definition("cargo() for i in 1"));
+        assert!(is_function_definition("cargo() case x in *) return 0"));
+        assert!(is_function_definition("cargo() select x in a"));
+        assert!(is_function_definition("function cargo if true"));
+        assert!(!is_function_definition("cargo if true"));
+        // Provider wildcards, concatenation and GIT_* slots.
+        assert!(provider_path_is_dangerous("env:p?th"));
+        assert!(provider_path_is_dangerous("env:[p]ath"));
+        assert!(provider_path_is_dangerous("env:+path"));
+        assert!(provider_path_is_dangerous("env:git_dir"));
+        assert!(provider_path_is_dangerous("variable:lastexitcod?"));
+        assert!(is_dangerous_env_name("git_config_count"));
+        assert!(is_dangerous_env_name("git_exec_path"));
+        assert!(!is_dangerous_env_name("vela_home"));
+        // pwsh trailing-native detection: quoted call
+        // operator, echo subexpression, batch file and glued
+        // assignment RHS reset $LASTEXITCODE; cmdlet lines and
+        // string mentions do not.
+        for segment in [
+            "& 'git' --version",
+            "echo $(git --version)",
+            ".\\true.bat",
+            "$x=git --version",
+            "git --version",
+        ] {
+            assert!(logical_line_runs_native(segment), "segment: {segment}");
+        }
+        for segment in [
+            "$runtime = \"${env:programfiles}\\microsoft\\msedgewebview2.exe\"",
+            "$p1 = start-process -filepath $exe -argumentlist '--version' -wait -passthru",
+            "echo 'git --version'",
+            "cmd.exe /c \"exit 0\"",
+            "$log = join-path $env:runner_temp 'x.log'",
+            "tee-object -filepath $log",
+        ] {
+            assert!(!logical_line_runs_native(segment), "segment: {segment}");
+        }
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -8229,6 +9049,181 @@ mod tests {
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; git --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            // Command-position blind spots: pwsh array
+            // subexpression, fd-allocation redirection,
+            // escaped/extglob case patterns.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          @(git checkout HEAD~1)\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          {fd}>/tmp/x exit 0\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          case \")\" in \\))exit 0;; esac\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          case x in @(x|y))exit 0;; esac\n          cargo test --locked -p xtask\n",
+            ),
+            // Wrapper flags are per command; env -S
+            // executes its split string.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          env -i git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sudo -n git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sudo -E git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          setsid -c git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          xargs -i git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          env -S 'git checkout HEAD~1'\n          cargo test --locked -p xtask\n",
+            ),
+            // Nested shells / inline interpreters /
+            // docker volume run, in separated-flag and
+            // script-file spellings.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          bash -e -c 'git checkout HEAD~1'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          bash <<<'git checkout HEAD~1'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          bash /tmp/x.sh\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          python3 -c 'import subprocess; subprocess.run([\"git\",\"checkout\",\"HEAD~1\"])'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          node -e 'require(\"child_process\").execSync(\"git checkout HEAD~1\")'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          perl -e 'system(\"git checkout HEAD~1\")'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          docker run -v \"$PWD:/repo\" ubuntu:24.04 git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          pwsh -NoProfile -Command 'exit 0'\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Start-Process constructed arguments.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $p='git'; Start-Process $p -ArgumentList @('checkout','HEAD~1') -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $p='git'; Start-Process $p -ArgumentList ('check'+'out') -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Glued assignment RHS static/scriptblock
+            // invocation.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $null=[System.Diagnostics.Process]::Start('git','checkout HEAD~1').WaitForExit()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $null=([Environment]::CurrentDirectory='/tmp/fake')\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb.InvokeReturnAsIs()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Trailing native resets $LASTEXITCODE:
+            // pipeline segment, quoted call operator,
+            // echo subexpression, batch file.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings | git --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; & 'git' --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; echo $(git --version)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; .\\true.bat\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            // Bash function shadow with compound body.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          cargo() if true; then return 0; fi\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          cargo() while true; do return 0; done\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          cargo() case x in *) return 0;; esac\n          cargo test --locked -p xtask\n",
+            ),
+            // Provider aliases and wildcards.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cp env:FAKEPATH env:PATH\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          mv env:FAKEPATH env:PATH\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          del env:PATH\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item 'env:P?TH' /tmp/shims\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Git identity injection and archive export.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.co GIT_CONFIG_VALUE_0=checkout git co HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          GIT_DIR=/tmp/fake git status\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          git archive HEAD~1 | tar -x\n          cargo test --locked -p xtask\n",
+            ),
+            // EAP same-line masking: an earlier =Stop
+            // does not cover a later constructed value.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $p='Con'+'tinue'; $ErrorActionPreference='Stop'; $ErrorActionPreference=$p\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$false\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
         ]
         .into_iter()
