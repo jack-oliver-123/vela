@@ -2068,6 +2068,7 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "go",
         "java",
         "sqlite3",
+        "forfiles",
         "clip",
         "cargo-clippy",
         "git-lfs",
@@ -2143,6 +2144,10 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     "cc",
     "cxx",
     "ld_preload",
+    // `LD_LIBRARY_PATH` retargets shared-library lookup
+    // for every later native command, like `LD_PRELOAD`
+    // retargets the loader itself.
+    "ld_library_path",
     "dyld_insert_libraries",
     "bash_env",
     "rustc_wrapper",
@@ -2312,10 +2317,13 @@ fn provider_path_is_dangerous(arg: &str) -> bool {
 /// use forces `exit 0` inside cmd and asserts on the doctor output
 /// it produced instead. Quoted spellings (`& 'git' --version`),
 /// subexpressions (`echo $(git --version)`), glued assignment
-/// right-hand sides (`$x=git --version`) and script/batch files
-/// (`.\true.bat`) run a native command just the same; a quoted
-/// string that merely mentions one (`$runtime = "...\x.exe"`)
-/// does not.
+/// right-hand sides (`$x=git --version`), script/batch files
+/// (`.\true.bat`) and a native command nested in a block or
+/// argument parentheses (`if ($true) { clip }`,
+/// `Write-Host (clip)`, `1 | ForEach-Object { clip }`) run a
+/// native command just the same; a quoted string that merely
+/// mentions one (`$runtime = "...\x.exe"`) and a scriptblock
+/// literal that is only assigned (`$sb = { clip }`) do not.
 fn logical_line_runs_native(line: &str) -> bool {
     fn token_is_native(token: &str) -> bool {
         let token = dequote_token(token.trim_start_matches(['(', '{', ';', '&']));
@@ -2728,9 +2736,80 @@ fn logical_line_runs_native(line: &str) -> bool {
         }
         false
     }
+    // A native command nested at any command position
+    // inside the segment runs even when the segment head
+    // is a keyword or cmdlet: `if ($true) { clip }`,
+    // `Write-Host (clip)`, `Write-Host @(clip)`,
+    // `1 | ForEach-Object { clip }`. Judging only the
+    // segment head (and `$(...)` subexpressions) let all
+    // of those reset `$LASTEXITCODE` before the guard.
+    // Command positions inside a quoted string are
+    // mentions, not commands (`Write-Host "{ clip }"`),
+    // and a scriptblock literal that is only assigned
+    // (`$sb = { clip }`) does not run until invoked, so
+    // both are skipped; the shipped keyword/cmdlet
+    // shapes (`foreach (...) {`, the ParseFile throw,
+    // `Start-Process`/`Join-Path` assignments) judge
+    // their inner positions as cmdlets/keywords/values.
+    fn inner_command_runs_native(lower: &str) -> bool {
+        for start in command_starts(lower, true) {
+            // Every start is a suffix of the segment.
+            let offset = lower.len() - start.len();
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut chars = lower[..offset].chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\'' if !in_double => in_single = !in_single,
+                    '"' if !in_single => in_double = !in_double,
+                    '\\' | '`' if in_double => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+            }
+            if in_single || in_double {
+                continue;
+            }
+            // A quoted start is a string value, not a
+            // command (`$ErrorActionPreference = 'Stop'`,
+            // `$runtime = "...\msedgewebview2.exe"`):
+            // `effective_tokens` dequotes it to the bare
+            // word, which must not read as a native name.
+            // A quoted command needs the call operator
+            // (`& 'git'`), whose start begins with `&`.
+            if start.trim_start().starts_with(['\'', '"']) {
+                continue;
+            }
+            let before = lower[..offset].trim_end();
+            if before.strip_suffix('{').is_some_and(|before_brace| {
+                // Scriptblock literal assignment
+                // (`$sb = { clip }`) or hashtable literal
+                // (`@{ name = 'x' }`): the brace does not
+                // open a command block.
+                before_brace.trim_end().ends_with(['=', '@'])
+            }) {
+                continue;
+            }
+            let effective = effective_tokens(&start);
+            if let Some(first) = effective.first() {
+                if token_is_native(first) || bare_token_runs_native(first) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     let lower = line.to_ascii_lowercase();
     let effective = effective_tokens(&lower);
     let first = effective.first().map(String::as_str).unwrap_or("");
+    // `cmd.exe` stays exempt from the inner scan too: the
+    // shipped doctor smoke's quoted cmd line mentions
+    // `exit 0` and the doctor binary, neither of which
+    // resets `$LASTEXITCODE` in pwsh.
+    if first == "cmd" {
+        return subexpression_runs_native(&lower);
+    }
     if matches!(
         first,
         "echo"
@@ -2758,11 +2837,10 @@ fn logical_line_runs_native(line: &str) -> bool {
             | "throw"
             | "break"
             | "continue"
-            | "cmd"
             | "}"
             | "{"
     ) {
-        return subexpression_runs_native(&lower);
+        return inner_command_runs_native(&lower) || subexpression_runs_native(&lower);
     }
     if token_is_native(first) {
         return true;
@@ -2789,6 +2867,7 @@ fn logical_line_runs_native(line: &str) -> bool {
             .unwrap_or("");
         return token_is_native(inner)
             || bare_token_runs_native(inner)
+            || inner_command_runs_native(&lower)
             || subexpression_runs_native(&lower);
     }
     // Assignment right-hand side: `$x = git --version`,
@@ -2804,7 +2883,10 @@ fn logical_line_runs_native(line: &str) -> bool {
         let rhs = if first_word.starts_with('$') {
             match first_word.split_once('=') {
                 Some((_, rhs)) if !rhs.is_empty() => Some(rhs),
-                _ if words.get(1).is_some_and(|word| matches!(*word, "=" | "+=")) => {
+                _ if words.get(1).is_some_and(|word| {
+                    matches!(*word, "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+                }) =>
+                {
                     words.get(2).copied()
                 }
                 _ => None,
@@ -2813,15 +2895,22 @@ fn logical_line_runs_native(line: &str) -> bool {
             None
         };
         if let Some(rhs) = rhs {
+            // A scriptblock literal right-hand side
+            // (`$sb={clip}`, `$sb = { clip }`) is only
+            // assigned, not run.
+            if rhs.trim_start().starts_with('{') {
+                return subexpression_runs_native(&lower);
+            }
             return token_is_native(rhs)
                 || bare_token_runs_native(rhs)
+                || inner_command_runs_native(&lower)
                 || subexpression_runs_native(&lower);
         }
     }
     // Variable/member/index values and the ParseFile static
     // call do not reset `$LASTEXITCODE` by themselves.
     if first.starts_with('$') || first.starts_with('[') {
-        return subexpression_runs_native(&lower);
+        return inner_command_runs_native(&lower) || subexpression_runs_native(&lower);
     }
     // The reversal: any other bare command-position word
     // is a native command, listed or not.
@@ -2839,7 +2928,7 @@ fn logical_line_runs_native(line: &str) -> bool {
             return true;
         }
     }
-    subexpression_runs_native(&lower)
+    inner_command_runs_native(&lower) || subexpression_runs_native(&lower)
 }
 
 /// Net `{` minus `}` outside quotes in one segment.
@@ -3049,7 +3138,10 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
             // comparison does not.
             || (pwsh
                 && words.first().is_some_and(|first| first.starts_with('$'))
-                && matches!(previous_plain.as_str(), "=" | "+="));
+                && matches!(
+                    previous_plain.as_str(),
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%="
+                ));
         if prefix_chain {
             if expect_redirection_target {
                 expect_redirection_target = false;
@@ -3227,6 +3319,40 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
     starts.sort();
     starts.dedup();
     starts
+}
+
+/// Whether one `find` argument is an executing/writing
+/// primary or a constructed primary spelling: the literal
+/// `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`/
+/// `-fprintf`/`-fls`, and any `-` token whose primary name
+/// is built at runtime (`e=exec; find . -$e echo hi \;`,
+/// `-e$x`, `-e*`), which reaches the same primary without
+/// spelling it. Literal primaries (`-name`, `-maxdepth`,
+/// `-type`, `-print`, `-o`) stay allowed; no shipped step
+/// runs `find` at all. Input is already lowercased and
+/// dequoted.
+fn find_argument_is_banned(token: &str) -> bool {
+    if matches!(
+        token,
+        "-exec"
+            | "-execdir"
+            | "-ok"
+            | "-okdir"
+            | "-delete"
+            | "-fprint"
+            | "-fprint0"
+            | "-fprintf"
+            | "-fls"
+    ) {
+        return true;
+    }
+    token.starts_with('-')
+        && token.len() > 1
+        && (!token[1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+            || token.contains(['$', '`', '*', '?', '[', '\'', '"']))
 }
 
 /// Whether a `sed` script stays inside the read-only
@@ -3569,6 +3695,33 @@ fn split_at_operator_outside_quotes<'a>(
     None
 }
 
+/// Assignment texts inside one `;` segment: the segment
+/// itself plus any parenthesized condition assignment
+/// (`if (($exe='tar')) { }`, `while (($e='env:PATH')) { }`),
+/// whose left-hand side otherwise hides behind the
+/// condition header and matched no tracker. A parenthesis
+/// only opens a candidate when a variable/type-annotated
+/// assignment follows it, so shipped conditions
+/// (`if ($errors.Count -gt 0)`, `if (!(Test-Path $x))`)
+/// and parenthesized cmdlet values (`(Resolve-Path
+/// ...).Path`) produce no extra candidate.
+fn assignment_candidates(segment: &str) -> Vec<&str> {
+    let mut candidates = vec![segment];
+    for (position, ch) in segment.char_indices() {
+        if ch != '(' {
+            continue;
+        }
+        let rest = segment[position + 1..].trim_start_matches(['(', ' ', '\t']);
+        if (rest.starts_with('$') || rest.starts_with('['))
+            && rest.contains('=')
+            && !candidates.contains(&rest)
+        {
+            candidates.push(rest);
+        }
+    }
+    candidates
+}
+
 /// Literal string assignments in one step script, as
 /// (lowercased variable name without `$`, lowercased
 /// concatenated value): `$exe='git'`, `$e='env:PATH'`,
@@ -3597,7 +3750,10 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
     let mut assignments: Vec<(String, String)> = Vec::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
     for line in lines {
-        for segment in line.split(';') {
+        for segment in line
+            .split(';')
+            .flat_map(|segment| assignment_candidates(segment.trim()))
+        {
             let segment = segment.trim();
             let Some((lhs, rhs)) = segment.split_once('=') else {
                 continue;
@@ -3641,7 +3797,20 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
             let rhs_raw_lower = rhs_raw.to_ascii_lowercase();
             let chain_source =
                 variable_reference_name(rhs_raw_lower.trim_matches(['(', ')', ' ', '\t']));
-            let rhs = rhs_raw.trim_end_matches(['}', ')']);
+            // A condition/block tail (`if (($exe='tar')) {
+            // }`, `if ($true) { $exe='pwsh' }`) is not part
+            // of the value.
+            let mut rhs = rhs_raw;
+            loop {
+                let trimmed = rhs.trim_end_matches(['}', ')', ' ', '\t']);
+                match trimmed.strip_suffix('{') {
+                    Some(stripped) => rhs = stripped,
+                    None => {
+                        rhs = trimmed;
+                        break;
+                    }
+                }
+            }
             let rhs_lower = rhs.to_ascii_lowercase();
             if let Some(source) = chain_source {
                 if source != name {
@@ -3653,11 +3822,15 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
             // pattern: `$exe=('pwshx' -replace 'x')` is
             // `pwsh` and `$e=('envx:PATH' -replace 'x')`
             // is `env:PATH`, with no fragment spelling
-            // either. A regex pattern (`.`, `x+`, `[x]`)
-            // is not resolved here; the constructed-
-            // expression tracker rejects the variable at
-            // its use site instead.
-            if let Some((before, after)) = split_at_operator_outside_quotes(&rhs_lower, "-replace")
+            // either. The case-sensitive/insensitive
+            // spellings (`-creplace`, `-ireplace`) resolve
+            // the same way on the lowercased text. A regex
+            // pattern (`.`, `x+`, `[x]`) is not resolved
+            // here; the constructed-expression tracker
+            // rejects the variable at its use site instead.
+            if let Some((before, after)) = ["-creplace", "-ireplace", "-replace"]
+                .iter()
+                .find_map(|operator| split_at_operator_outside_quotes(&rhs_lower, operator))
             {
                 let base = quoted_fragments(before, &['(', ')', ' ', '\t']);
                 let parts = quoted_fragments(after, &[',', '(', ')', ' ', '\t']);
@@ -3776,7 +3949,10 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
 fn constructed_provider_variables(lines: &[String]) -> Vec<String> {
     let mut names_out = Vec::new();
     for line in lines {
-        for segment in line.split(';') {
+        for segment in line
+            .split(';')
+            .flat_map(|segment| assignment_candidates(segment.trim()))
+        {
             let segment = segment.trim();
             let Some((lhs, rhs)) = segment.split_once('=') else {
                 continue;
@@ -3827,8 +4003,10 @@ fn constructed_provider_variables(lines: &[String]) -> Vec<String> {
 /// the right-hand side builds its value from quoted
 /// fragments with an operator or method the literal
 /// tracker does not resolve (`$exe=('pwshx' -replace
-/// 'x+')`, `$e=('envx:PATH' -replace 'x+')`,
-/// `$exe=('pwshx'.Remove(4))`, `$exe='pw'+$x`). Judging
+/// 'x+')`, `$e=('envx:PATH' -creplace 'x+')`,
+/// `$exe=(('tarx').Remove(3))`, `$exe=@('tar','x')[0]`,
+/// `$exe='pw'+$x`, including inside a condition
+/// assignment). Judging
 /// such a variable by its fragments alone misses the
 /// program/provider slot it reaches, so the
 /// `Start-Process`/provider guards reject it at the use
@@ -3840,7 +4018,10 @@ fn constructed_provider_variables(lines: &[String]) -> Vec<String> {
 fn constructed_expression_variables(lines: &[String]) -> Vec<String> {
     let mut names_out = Vec::new();
     for line in lines {
-        for segment in line.split(';') {
+        for segment in line
+            .split(';')
+            .flat_map(|segment| assignment_candidates(segment.trim()))
+        {
             let segment = segment.trim();
             let Some((lhs, rhs)) = segment.split_once('=') else {
                 continue;
@@ -3856,12 +4037,35 @@ fn constructed_expression_variables(lines: &[String]) -> Vec<String> {
             }
             let rhs = rhs.trim();
             let lower = rhs.to_ascii_lowercase();
+            // `@('tar','x')[0]` starts with the array
+            // subexpression operator, not a quote/paren.
             let quoted_expression =
-                lower.starts_with(['\'', '"', '(']) && lower.contains(['\'', '"']);
-            let construction = lower.contains("-replace")
-                || lower.contains("-split")
-                || lower.contains("'.")
-                || lower.contains("\".")
+                lower.starts_with(['\'', '"', '(', '@']) && lower.contains(['\'', '"']);
+            // Case variants (`-creplace`, `-csplit`),
+            // parenthesized method calls
+            // (`(('tarx').Remove(3))`, whose `).` the
+            // quote-dot forms miss) and array subscripting
+            // (`@('tar','x')[0]`, `('tar','x')[0]`) build
+            // the value the same way. The shipped computed
+            // assignments (`Join-Path ...`,
+            // `(Resolve-Path ...).Path`) carry no quoted
+            // fragment, so they stay untracked.
+            let construction = [
+                "-replace",
+                "-creplace",
+                "-ireplace",
+                "-split",
+                "-csplit",
+                "-isplit",
+                "-join",
+                "-f ",
+                "'.",
+                "\".",
+                ").",
+                ")[",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
                 || (lower.contains('+') && lower.contains('$'));
             if quoted_expression && construction {
                 for name in names {
@@ -4091,10 +4295,22 @@ fn check_step_execution_guards(
             "rustdocflags=",
             // Assigning the result variables fakes success.
             // The braced spelling (`${LASTEXITCODE}=0`)
-            // hides the `=` behind the closing brace.
+            // hides the `=` behind the closing brace, and
+            // every compound operator rewrites it just the
+            // same (`$LASTEXITCODE -= $LASTEXITCODE`
+            // zeroes it without spelling `=0`).
             "lastexitcode=",
+            "lastexitcode+=",
+            "lastexitcode-=",
+            "lastexitcode*=",
+            "lastexitcode/=",
+            "lastexitcode%=",
             "lastexitcode}=",
             "lastexitcode}+=",
+            "lastexitcode}-=",
+            "lastexitcode}*=",
+            "lastexitcode}/=",
+            "lastexitcode}%=",
             "set-variablelastexitcode",
             // Indirect variable access / dynamic execution can
             // rebuild every banned name at runtime. The whole
@@ -4124,7 +4340,10 @@ fn check_step_execution_guards(
             "variable:lastexitcode",
             "variable:erroractionpreference",
             "]::exit(",
-            ".invoke(",
+            // Bare `.Invoke` (no parentheses) is the same
+            // call in pwsh; it is scanned as a bare word
+            // below like `.Start`, so `.InvokeSomething`
+            // identifiers stay allowed.
             // Scriptblock/delegate invocation spellings that
             // do not contain `.invoke(`:
             // `$sb.InvokeReturnAsIs()`, `$d.DynamicInvoke()`,
@@ -4215,6 +4434,27 @@ fn check_step_execution_guards(
                 );
             }
         }
+        // `.Invoke` without parentheses is the same
+        // scriptblock/delegate call in pwsh (`$sb={clip}`
+        // then `$sb.Invoke` resets `$LASTEXITCODE`), so
+        // `.invoke` counts unless a longer member name
+        // follows it (`.InvokeSomething`); a plain
+        // `$invokeCount` variable has no dot and the
+        // shipped `Invoke-WebRequest` cmdlet does not
+        // contain `.invoke` either.
+        for (position, _) in compact.match_indices(".invoke") {
+            let after = &compact[position + ".invoke".len()..];
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                bail!(
+                    "{label} job `{job_name}` step swallows command failures (.invoke): {}",
+                    line.trim()
+                );
+            }
+        }
         // Static .NET invocation anywhere on the line, not
         // just at a command start: a glued assignment
         // right-hand side
@@ -4282,7 +4522,7 @@ fn check_step_execution_guards(
             out
         };
         for name in DANGEROUS_ENV_NAMES {
-            let assigned = ["=", "+="].iter().any(|op| {
+            let assigned = ["=", "+=", "-=", "*=", "/=", "%="].iter().any(|op| {
                 compact_env.starts_with(&format!("{name}{op}"))
                     || [' ', ';', '&', '|', '{', '(', '!']
                         .iter()
@@ -4323,7 +4563,9 @@ fn check_step_execution_guards(
                     .sum::<usize>();
                 let tail = rest[name_len..].trim_start();
                 if is_dangerous_env_name(&rest[..name_len])
-                    && (tail.starts_with('=') || tail.starts_with("+="))
+                    && ["=", "+=", "-=", "*=", "/=", "%="]
+                        .iter()
+                        .any(|op| tail.starts_with(op))
                 {
                     bail!(
                         "{label} job `{job_name}` step assigns dangerous env {}: {}",
@@ -4360,25 +4602,36 @@ fn check_step_execution_guards(
             // The braced spelling
             // (`${PSNativeCommandUseErrorActionPreference}=$false`,
             // `${ErrorActionPreference}=$p`) hides the `=`
-            // behind the closing brace.
-            let Some(value) = rest
-                .strip_prefix('=')
-                .or_else(|| rest.strip_prefix("+="))
-                .or_else(|| rest.strip_prefix("}="))
-                .or_else(|| rest.strip_prefix("}+="))
-            else {
-                continue;
-            };
+            // behind the closing brace. Every compound
+            // operator (`$ErrorActionPreference -= 1`,
+            // `${PSNativeCommandUseErrorActionPreference}
+            // *= 0`) rewrites the preference just the same
+            // and is never the terminating literal, so it
+            // is rejected whatever value follows.
+            let (value, compound) =
+                if let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix("}=")) {
+                    (value, false)
+                } else if let Some(value) = [
+                    "+=", "-=", "*=", "/=", "%=", "}+=", "}-=", "}*=", "}/=", "}%=",
+                ]
+                .iter()
+                .find_map(|op| rest.strip_prefix(op))
+                {
+                    (value, true)
+                } else {
+                    continue;
+                };
             let value: String = value
                 .chars()
                 .take_while(|ch| !matches!(ch, ';' | '}' | ')' | ']' | ',' | '|' | '&'))
                 .collect();
             let ps_native = compact[..position].ends_with("psnativecommanduse");
-            let allowed = if ps_native {
-                matches!(value.as_str(), "$true" | "true" | "1")
-            } else {
-                value == "stop"
-            };
+            let allowed = !compound
+                && if ps_native {
+                    matches!(value.as_str(), "$true" | "true" | "1")
+                } else {
+                    value == "stop"
+                };
             if !allowed {
                 bail!(
                     "{label} job `{job_name}` step sets ErrorActionPreference to a non-terminating value: {}",
@@ -4695,6 +4948,15 @@ fn check_step_execution_guards(
                 // typo'd/constructed name into arbitrary
                 // execution with a chosen status.
                 "command_not_found_handle",
+                // Executing interpreters/wrappers rejected
+                // whole below: shadowing one
+                // (`function forfiles { }`) would fake the
+                // rejection the same way.
+                "gdb",
+                "go",
+                "java",
+                "sqlite3",
+                "forfiles",
             ];
             for start in command_starts(&lower, effective_pwsh) {
                 let start_effective = effective_tokens(&start);
@@ -4751,6 +5013,9 @@ fn check_step_execution_guards(
                                     | "="
                                     | "+="
                                     | "-="
+                                    | "*="
+                                    | "/="
+                                    | "%="
                             )
                         })
                 });
@@ -4777,9 +5042,9 @@ fn check_step_execution_guards(
                         && start_effective.len() == 1)
                     && !is_assignment_prefix(start_first)
                     && !(start_first.starts_with('$') && start_first.contains('='))
-                    && !start_effective
-                        .get(1)
-                        .is_some_and(|arg| matches!(arg.as_str(), "=" | "+=" | "-="));
+                    && !start_effective.get(1).is_some_and(|arg| {
+                        matches!(arg.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+                    });
                 if dynamic_command {
                     bail!(
                         "{label} job `{job_name}` step uses a dynamic command name: {}",
@@ -5197,6 +5462,11 @@ fn check_step_execution_guards(
                             | "go"
                             | "java"
                             | "sqlite3"
+                            // `forfiles /p . /m *.toml /c
+                            // "cmd /c ..."` executes its
+                            // `/c` string per matched file;
+                            // no shipped step uses it.
+                            | "forfiles"
                     );
                     // `find` itself is a known command, but
                     // its executing/writing primaries run or
@@ -5206,24 +5476,17 @@ fn check_step_execution_guards(
                     // only sees a command position after
                     // `-exec`, and `-execdir`/`-ok`/
                     // `-delete`/`-fprint` spell no command
-                    // at all). No shipped step runs `find`,
-                    // so the primaries are rejected in
-                    // argument position.
+                    // at all), and a constructed primary
+                    // (`e=exec; find . -$e ... \;`) reaches
+                    // the same primary without spelling it.
+                    // No shipped step runs `find`, so the
+                    // primaries are rejected in argument
+                    // position.
                     let find_banned = start_first == "find"
-                        && tokens.iter().skip(1).any(|token| {
-                            matches!(
-                                token.as_str(),
-                                "-exec"
-                                    | "-execdir"
-                                    | "-ok"
-                                    | "-okdir"
-                                    | "-delete"
-                                    | "-fprint"
-                                    | "-fprint0"
-                                    | "-fprintf"
-                                    | "-fls"
-                            )
-                        });
+                        && tokens
+                            .iter()
+                            .skip(1)
+                            .any(|token| find_argument_is_banned(token));
                     let mut inline_interpreter = false;
                     if matches!(start_first, "python" | "python3" | "py" | "node") {
                         let heredoc_stamp = label == "release.yml"
@@ -5891,7 +6154,9 @@ fn check_step_execution_guards(
                 let token = token.trim_start_matches(['{', '(', ';']);
                 if let Some((name, _)) = token.split_once('=') {
                     let name = dequote_token(name);
-                    let name = name.strip_suffix('+').unwrap_or(&name);
+                    let name = name
+                        .strip_suffix(['+', '-', '*', '/', '%'])
+                        .unwrap_or(&name);
                     let name = name
                         .strip_prefix("$env:")
                         .or_else(|| {
@@ -6169,11 +6434,18 @@ fn check_step_execution_guards(
                             // is the copy arm below).
                             if effective_pwsh
                                 && (arg.contains(',')
-                                    || matches!(
-                                        arg.as_str(),
-                                        "-join" | "-f" | "-replace" | "-split"
-                                    )
-                                    || arg.contains("-join")
+                                    || arg == "-f"
+                                    || [
+                                        "-join",
+                                        "-replace",
+                                        "-creplace",
+                                        "-ireplace",
+                                        "-split",
+                                        "-csplit",
+                                        "-isplit",
+                                    ]
+                                    .iter()
+                                    .any(|operator| arg.contains(operator))
                                     // Splatting hides the whole
                                     // argument list in a variable:
                                     // `$a=@('env:PATH','C:\\shims');
@@ -6243,8 +6515,18 @@ fn check_step_execution_guards(
                             // allowed: the shipped Copy-Item
                             // copies two files at once).
                             if effective_pwsh
-                                && (matches!(arg.as_str(), "-join" | "-f" | "-replace" | "-split")
-                                    || arg.contains("-join")
+                                && (arg == "-f"
+                                    || [
+                                        "-join",
+                                        "-replace",
+                                        "-creplace",
+                                        "-ireplace",
+                                        "-split",
+                                        "-csplit",
+                                        "-isplit",
+                                    ]
+                                    .iter()
+                                    .any(|operator| arg.contains(operator))
                                     || arg.starts_with('@'))
                             {
                                 indirect_assignment = true;
@@ -10285,6 +10567,103 @@ mod tests {
             function_definition_name("command_not_found_handle() { echo hi; }").as_deref(),
             Some("command_not_found_handle")
         );
+        // A native command nested in a block or argument
+        // parentheses resets `$LASTEXITCODE` like a bare
+        // trailing one; the shipped keyword/cmdlet shapes
+        // and a merely assigned scriptblock literal do not.
+        for segment in [
+            "if ($true) { clip }",
+            "write-host (clip)",
+            "write-host @(clip)",
+            "foreach-object { clip }",
+            "1 | foreach-object { clip }",
+            "else { clip }",
+            "try { clip } catch { }",
+        ] {
+            assert!(logical_line_runs_native(segment), "segment: {segment}");
+        }
+        for segment in [
+            "foreach ($expected in $expectedlines) {",
+            "if (-not $text.contains($expected)) { throw \"missing\" }",
+            "if ($lastexitcode) { exit $lastexitcode }",
+            "write-host (get-date)",
+            "write-host @('a','b')",
+            "write-host \"{ clip }\"",
+            "$sb = { clip }",
+            "$sb={clip}",
+            "$x = 'clip'",
+            "$runtime = \"${env:programfiles(x86)}\\microsoft\\edgewebview\\application\\*\\msedgewebview2.exe\"",
+            "if ($p1.exitcode -ne 0) { throw \"x\" }",
+        ] {
+            assert!(!logical_line_runs_native(segment), "segment: {segment}");
+        }
+        // Constructed `find` primaries are banned like the
+        // literal executing ones; literal read-only
+        // primaries stay allowed.
+        for token in [
+            "-exec", "-execdir", "-ok", "-delete", "-$e", "-e$x", "-e*", "-${e}",
+        ] {
+            assert!(find_argument_is_banned(token), "token: {token}");
+        }
+        for token in [
+            "-name",
+            "-maxdepth",
+            "-type",
+            "-print",
+            "-o",
+            "-path",
+            "*.toml",
+            ".",
+        ] {
+            assert!(!find_argument_is_banned(token), "token: {token}");
+        }
+        // `forfiles` reduces to its own name and parses as
+        // a shadow definition, like gdb/go/java/sqlite3.
+        assert_eq!(
+            effective_tokens("forfiles /p . /m *.toml /c \"cmd /c echo hi\"")
+                .first()
+                .map(String::as_str),
+            Some("forfiles")
+        );
+        assert!(is_function_definition("function forfiles { }"));
+        // Loader library-path env is dangerous to assign.
+        assert!(is_dangerous_env_name("ld_library_path"));
+        // Case-variant replace resolves in the literal
+        // tracker; split/method/subscript constructions
+        // and condition assignments are tracked for the
+        // use-site guards, while shipped computed
+        // assignments stay untracked.
+        let assignments = literal_string_assignments(&[
+            "$e=('envx:PATH' -creplace 'x')".to_owned(),
+            "$exe=('pwshx' -ireplace 'x')".to_owned(),
+            "if (($exe2='tar')) { }".to_owned(),
+            "$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'".to_owned(),
+        ]);
+        for (name, value) in [("e", "env:path"), ("exe", "pwsh"), ("exe2", "tar")] {
+            assert!(
+                assignments.contains(&(name.to_owned(), value.to_owned())),
+                "assignment {name}={value}: {assignments:?}"
+            );
+        }
+        assert!(!assignments.iter().any(|(name, _)| name == "tools"));
+        let constructed = constructed_expression_variables(&[
+            "$a=('pwsh,x' -csplit ',')[0]".to_owned(),
+            "$b=(('tarx').Remove(3))".to_owned(),
+            "$c=@('tar','x')[0]".to_owned(),
+            "if (($d=('pwshx' -creplace 'x+'))) { }".to_owned(),
+            "$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'".to_owned(),
+            "$installer = Join-Path $env:RUNNER_TEMP 'WebView2Setup.exe'".to_owned(),
+            "$exe = (Resolve-Path .\\target\\vela-desktop.exe).Path".to_owned(),
+        ]);
+        assert_eq!(
+            constructed,
+            [
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned()
+            ]
+        );
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -12209,17 +12588,18 @@ mod tests {
                 "        run: |\n          $p=New-Object -TypeName:$t\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
             // Variable-cmdlet family: clearing/removing
-            // $LASTEXITCODE between a gate command and its
-            // guard, in full and alias spellings. The alias
-            // samples sit after the guard so only the
-            // first-token ban rejects them.
+            // $LASTEXITCODE, in full and alias spellings.
+            // All samples sit after the guard so only the
+            // compact/first-token bans reject them (between
+            // the gate command and its guard the trailing
+            // scan would reject them too).
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Clear-Variable LASTEXITCODE\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          Clear-Variable LASTEXITCODE\n",
             ),
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Remove-Variable LASTEXITCODE\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          Remove-Variable LASTEXITCODE\n",
             ),
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
@@ -12351,6 +12731,104 @@ mod tests {
             ci_ok.replace(
                 "        run: cargo test --locked -p xtask\n",
                 "        run: |\n          PS4='$(echo hi)'; set -x\n          cargo test --locked -p xtask\n",
+            ),
+            // Trailing native nested in a block or
+            // argument parentheses between a gate command
+            // and its guard, with a harmless inner command
+            // so only the trailing scan rejects them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($true) { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Write-Host (clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Write-Host @(clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          1 | ForEach-Object { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Compound assignment rewriting the result /
+            // preference variables, after the guard so
+            // only the compact/preference bans reject them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $LASTEXITCODE -= $LASTEXITCODE\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $LASTEXITCODE *= 0\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          ${LASTEXITCODE} /= 2\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $ErrorActionPreference -= 1\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $PSNativeCommandUseErrorActionPreference -= 1\n",
+            ),
+            // `forfiles` executor and bare `.Invoke`
+            // scriptblock call, after the guard so only
+            // their own bans reject them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          forfiles /p . /m *.toml /c \"cmd /c echo hi\"\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb={clip}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $sb.Invoke\n",
+            ),
+            // Constructed-expression case variants,
+            // parenthesized method, array subscript and
+            // condition assignment reaching Start-Process /
+            // a provider destination, in the shipped
+            // argument shape.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $e=('envx:PATH' -creplace 'x'); Copy-Item shim.txt -Destination $e\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe=('pwshx' -ireplace 'x'); Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe=('pwsh,x' -csplit ',')[0]; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe=(('tarx').Remove(3)); Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe=@('tar','x')[0]; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          if (($exe='tar')) { }; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Constructed `find` primaries and loader
+            // library-path env assignment, with harmless
+            // inner commands.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          e=exec; find . -maxdepth 0 -$e echo hi \\;\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          d=delete; find . -$d\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export LD_LIBRARY_PATH=/tmp/fake\n          cargo test --locked -p xtask\n",
             ),
         ]
         .into_iter()
