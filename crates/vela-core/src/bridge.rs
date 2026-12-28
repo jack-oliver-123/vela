@@ -825,6 +825,10 @@ where
             drop(guard);
         });
     }
+    // Only the workers hold the receiver: when the last one dies, queued
+    // items drop with it and release their in-flight counts, and try_send
+    // reports Disconnected instead of queueing work nobody will run.
+    drop(queue_rx);
     let outcome = loop {
         let request = match reader.read() {
             Ok(request) => request,
@@ -1527,6 +1531,30 @@ mod tests {
         let error = outcome.unwrap_err();
         assert!(error.contains("格式无效"), "{error}");
         assert_eq!(completed.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dead_workers_release_queued_dispatch_instead_of_wedging_drain() -> Result<()> {
+        // If every worker panics, queued items must drop with the
+        // receiver and release their in-flight counts; otherwise the
+        // drain after a disconnect waits out the full bound on work
+        // nobody will ever run.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (mut client, done_rx) = serve_in_background(Duration::from_secs(30), move |_| {
+            let _ = entered_tx.send(());
+            panic!("dispatch panicked");
+        })?;
+        for id in 0..DISPATCH_WORKERS {
+            client.send(&json!([id, "archive", null]))?;
+        }
+        for _ in 0..DISPATCH_WORKERS {
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+        }
+        client.send(&json!([100, "archive", null]))?; // queued, never runs
+        drop(client);
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(outcome.is_err());
         Ok(())
     }
 
