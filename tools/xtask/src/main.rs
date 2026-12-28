@@ -1313,8 +1313,7 @@ fn check_continue_on_error_absent(
 ) -> Result<()> {
     if let Some(value) = yget(node, "continue-on-error") {
         let disabled = value.as_bool() == Some(false)
-            || condition_text(Some(value))
-                .is_some_and(|text| text.eq_ignore_ascii_case("false"));
+            || condition_text(Some(value)).is_some_and(|text| text.eq_ignore_ascii_case("false"));
         if !disabled {
             bail!("{label} job `{job_name}` {what} must not set continue-on-error");
         }
@@ -1344,9 +1343,7 @@ fn check_job_execution_guards(label: &str, job_name: &str, job_val: &YamlValue) 
             .as_str()
             .is_some_and(|image| matches!(image, "ubuntu-24.04" | "windows-2025"));
         if !allowed {
-            bail!(
-                "{label} job `{job_name}` runs-on must be ubuntu-24.04 or windows-2025"
-            );
+            bail!("{label} job `{job_name}` runs-on must be ubuntu-24.04 or windows-2025");
         }
     }
     // Only the two known reusable-workflow jobs may delegate;
@@ -1476,10 +1473,7 @@ fn strip_shell_comment(line: &str) -> &str {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b'\\' if in_double => i += 1,
-            b'#' if !in_single
-                && !in_double
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
-            {
+            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
                 return &line[..i];
             }
             _ => {}
@@ -1511,7 +1505,8 @@ fn split_shell_segments(line: &str) -> Vec<(&'static str, &str)> {
                     [b'&', b'&', ..] => ("&&", 2),
                     [b';', ..] => (";", 1),
                     [b'|', ..] => ("|", 1),
-                    [b'&', ..] => ("&", 1),
+                    // `2>&1` / `>&2` is fd duplication, not `&`.
+                    [b'&', ..] if i == 0 || !matches!(bytes[i - 1], b'>' | b'<') => ("&", 1),
                     _ => ("", 0),
                 };
                 if len > 0 {
@@ -1813,7 +1808,10 @@ fn check_release_workflow_docs(
                                 Some("persist-credentials" | "fetch-depth") => {}
                                 Some("ref")
                                     if label == "release.yml"
-                                        && matches!(job_name, "linux-core" | "windows-portable")
+                                        && matches!(
+                                            job_name,
+                                            "linux-core" | "windows-portable"
+                                        )
                                         && value.as_str()
                                             == Some("${{ needs.prepare.outputs.sha }}") => {}
                                 other => {
