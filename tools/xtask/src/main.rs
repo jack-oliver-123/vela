@@ -2002,6 +2002,15 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "mawk",
         "nawk",
         "sed",
+        "rustup",
+        "watch",
+        "script",
+        "strace",
+        "valgrind",
+        "xvfb-run",
+        "systemd-run",
+        "unshare",
+        "nsenter",
         "test",
         "shopt",
         "push-location",
@@ -2099,6 +2108,8 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     // pattern names, matched in `is_dangerous_env_name`.
     "cargo_build_rustflags",
     "cargo_build_rustdocflags",
+    "cargo_encoded_rustdocflags",
+    "cargo_build_rustdoc",
     "cargo_build_rustc",
     "rustc_workspace_wrapper",
     "rustdoc",
@@ -2339,6 +2350,17 @@ fn logical_line_runs_native(line: &str) -> bool {
                 | "mawk"
                 | "nawk"
                 | "sed"
+                // More native commands that reset
+                // `$LASTEXITCODE` when trailing a gate
+                // (`cargo clippy ...; rustup --version`
+                // before the guard still fakes green).
+                | "rustup"
+                | "corepack"
+                | "powercfg"
+                | "route"
+                | "subst"
+                | "tzutil"
+                | "ninja"
         ) || base.ends_with(".ps1")
             || base.ends_with(".bat")
             || base.ends_with(".cmd")
@@ -3113,6 +3135,14 @@ fn check_step_execution_guards(
             ".start(",
             "processstartinfo",
             "diagnostics.process",
+            // Constructed member invocation / type name:
+            // `$t='System.Diagnostics.Pro'+'cess';
+            // $p=New-Object $t; $m='Start';
+            // Write-Host $p.$m()` spells neither `.Start(`
+            // nor the type. No shipped step uses `.$`
+            // member access or `New-Object` at all.
+            ".$",
+            "new-object$",
             "alias:",
             "function:",
             "${!",
@@ -3833,6 +3863,28 @@ fn check_step_execution_guards(
                             | "gawk"
                             | "mawk"
                             | "nawk"
+                            // `rustup override set stable` /
+                            // `rustup default` swap the pinned
+                            // toolchain before the needle; no
+                            // shipped step runs rustup.
+                            | "rustup"
+                            // Executing wrappers with no
+                            // shipped use run the command
+                            // after them past the git guards
+                            // (`watch -x git checkout HEAD~1`,
+                            // `script -qec 'git checkout
+                            // HEAD~1' /dev/null`, `strace -f
+                            // -e trace=none git checkout
+                            // HEAD~1`), so they are rejected
+                            // whole like awk.
+                            | "watch"
+                            | "script"
+                            | "strace"
+                            | "valgrind"
+                            | "xvfb-run"
+                            | "systemd-run"
+                            | "unshare"
+                            | "nsenter"
                             | "perl"
                             | "ruby"
                             | "php"
@@ -4126,13 +4178,20 @@ fn check_step_execution_guards(
                     // conservative side (none is shipped).
                     let nested_shell_argument = argument_list.is_some_and(|args| {
                         args.split(',').any(|part| {
-                            let Some(name) = part.strip_prefix('-') else {
+                            // pwsh also accepts the slash
+                            // spelling (`/EncodedCommand,...`)
+                            // and the colon value form
+                            // (`-EncodedCommand:<base64>`);
+                            // shipped slash arguments
+                            // (`/silent`, `/install`) are not
+                            // prefixes of the banned names.
+                            let Some(name) = part.strip_prefix(['-', '/']) else {
                                 return false;
                             };
                             if name.starts_with('-') {
                                 return false;
                             }
-                            let name = name.split('=').next().unwrap_or(name);
+                            let name = name.split(['=', ':']).next().unwrap_or(name);
                             !name.is_empty()
                                 && name.chars().all(|ch| ch.is_ascii_alphabetic())
                                 && ("encodedcommand".starts_with(name)
@@ -4273,6 +4332,25 @@ fn check_step_execution_guards(
                                     } else {
                                         Some(rest)
                                     };
+                                    // The consumed option token
+                                    // skips the loop-top `$`
+                                    // check: `x=noexec; set -o
+                                    // $x` rebuilds the option
+                                    // name at runtime. Only a
+                                    // literal option name is
+                                    // allowed (shipped:
+                                    // `pipefail`).
+                                    if option.is_some_and(|option| {
+                                        option.contains('$')
+                                            || !option
+                                                .chars()
+                                                .all(|ch| ch.is_ascii_lowercase() || ch == '-')
+                                    }) {
+                                        bail!(
+                                            "{label} job `{job_name}` step disables shell execution (set -n/noexec): {}",
+                                            line.trim()
+                                        );
+                                    }
                                     if option == Some("noexec") {
                                         bail!(
                                             "{label} job `{job_name}` step disables shell execution (set -n/noexec): {}",
@@ -4707,6 +4785,25 @@ fn check_step_execution_guards(
                             {
                                 indirect_assignment = true;
                             }
+                            // A path built by `-join` / `-f`
+                            // format / comma array
+                            // (`(('env:','PATH') -join '')`,
+                            // `('{0}{1}' -f 'env:','PATH')`,
+                            // `function:cargo` likewise)
+                            // reaches the provider slot
+                            // without any single token
+                            // spelling it. No shipped
+                            // provider-write step uses a
+                            // comma, `-join` or `-f` (the
+                            // shipped `Copy-Item` comma list
+                            // is the copy arm below).
+                            if effective_pwsh
+                                && (arg.contains(',')
+                                    || matches!(arg.as_str(), "-join" | "-f")
+                                    || arg.contains("-join"))
+                            {
+                                indirect_assignment = true;
+                            }
                             // `env:/PATH`, `env:\PATH`,
                             // `variable:LASTEXITCODE` and the
                             // fully qualified provider spellings
@@ -4728,6 +4825,15 @@ fn check_step_execution_guards(
                     | "cp" | "copy" | "mv" | "move" => {
                         for arg in args {
                             if provider_path_is_dangerous(arg) {
+                                indirect_assignment = true;
+                            }
+                            // Constructed destination via
+                            // `-join`/`-f` (comma lists stay
+                            // allowed: the shipped Copy-Item
+                            // copies two files at once).
+                            if effective_pwsh
+                                && (matches!(arg.as_str(), "-join" | "-f") || arg.contains("-join"))
+                            {
                                 indirect_assignment = true;
                             }
                         }
@@ -5418,6 +5524,28 @@ fn function_definition_name(lower: &str) -> Option<String> {
                 })
     };
     let tail = rest[name_len..].trim_start();
+    // Parse the empty `()` before the compound-body check:
+    // `f() {` / `name () {` / `name( ) {` have a tail starting
+    // with `(`, which `compound_body` alone would claim as a
+    // subshell body and (without the `function` keyword)
+    // dismiss as a call, so every bash spelling slipped past.
+    if let Some(after_open) = tail.strip_prefix('(') {
+        if let Some(after_close) = after_open.trim_start().strip_prefix(')') {
+            let after_close = after_close.trim_start();
+            if after_close.is_empty() || compound_body(after_close) {
+                return Some(name.to_owned());
+            }
+            return None;
+        }
+        // pwsh parameter list: `function cargo($x) { }`
+        // defines `cargo` with parameters; the parenthesized
+        // part is not the empty `()` of the bash spelling. A
+        // bare `cargo($x)` is a call, not a definition.
+        if had_function_keyword {
+            return Some(name.to_owned());
+        }
+        return None;
+    }
     if tail.is_empty() || compound_body(tail) {
         // `function name` / `function name {` (pwsh, and bash
         // without parentheses) / `function name if ...`.
@@ -5427,17 +5555,6 @@ fn function_definition_name(lower: &str) -> Option<String> {
             return Some(name.to_owned());
         }
         return None;
-    }
-    // pwsh parameter list: `function cargo($x) { }` defines
-    // `cargo` with parameters; the parenthesized part is not
-    // the empty `()` of the bash spelling.
-    if had_function_keyword && tail.starts_with('(') {
-        return Some(name.to_owned());
-    }
-    let tail = tail.strip_prefix('(')?.trim_start();
-    let tail = tail.strip_prefix(')')?.trim_start();
-    if tail.is_empty() || compound_body(tail) {
-        return Some(name.to_owned());
     }
     None
 }
@@ -8461,6 +8578,8 @@ mod tests {
         for name in [
             "cargo_build_rustflags",
             "cargo_build_rustdocflags",
+            "cargo_encoded_rustdocflags",
+            "cargo_build_rustdoc",
             "cargo_build_rustc",
             "rustc_workspace_wrapper",
             "rustup_toolchain",
@@ -8490,6 +8609,13 @@ mod tests {
             "tasklist",
             "ping -n 1 localhost",
             "echo $(hostname)",
+            "rustup --version",
+            "corepack --version",
+            "powercfg /list",
+            "route print",
+            "subst",
+            "tzutil /g",
+            "ninja --version",
         ] {
             assert!(logical_line_runs_native(segment), "segment: {segment}");
         }
@@ -9926,7 +10052,7 @@ mod tests {
             ),
             ci_ok.replace(
                 "        run: cargo test --locked -p xtask\n",
-                "        run: |\n          sed -n '1e git checkout HEAD~1' /dev/null\n          cargo test --locked -p xtask\n",
+                "        run: |\n          sed -n '1e git checkout HEAD~1' Cargo.toml\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
                 "        run: cargo test --locked -p xtask\n",
@@ -9979,6 +10105,127 @@ mod tests {
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          Write-Host $p.Start()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Constructed `set -o` option name.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          x=noexec; set -o $x\n          cargo test --locked -p xtask\n",
+            ),
+            // rustup swaps the pinned toolchain.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          rustup override set stable\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          rustup default stable\n          cargo test --locked -p xtask\n",
+            ),
+            // Encoded/build rustdoc env spellings.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_ENCODED_RUSTDOCFLAGS=--cap-lints=allow\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_BUILD_RUSTDOC=/bin/true\n          cargo test --locked -p xtask\n",
+            ),
+            // Executing wrappers with no shipped use.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          watch -x git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          script -qec 'git checkout HEAD~1' /dev/null\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          strace -f -e trace=none git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          valgrind git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          xvfb-run git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          systemd-run git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          unshare git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          nsenter -t 1 -m git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            // Start-Process slash/colon encoded-command.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '/EncodedCommand,AAAA' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '-EncodedCommand:AAAA' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Provider paths built by -join / -f format.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path (('env:','PATH') -join '') -Value C:\\shims\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path (('{0}{1}' -f 'env:','PATH')) -Value C:\\shims\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path (('function:','cargo') -join '') -Value { }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Trailing natives beyond the first list.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; rustup --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; corepack --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; powercfg /list\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; route print\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; subst\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; tzutil /g\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; ninja --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            // Constructed member call / New-Object type.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $t='System.Diagnostics.Pro'+'cess'; $p=New-Object $t; $m='Start'; Write-Host $p.$m()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Bash function shadows in `name() {` form.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          cargo() { true; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          exit() { :; }\n          cargo test --locked -p xtask\n",
             ),
         ]
         .into_iter()
