@@ -4098,7 +4098,7 @@ fn check_step_execution_guards(
                                 continue;
                             }
                             if token.starts_with('-')
-                                && !matches!(token, "-nowindow" | "-wait" | "-passthru")
+                                && !matches!(token, "-nonewwindow" | "-wait" | "-passthru")
                             {
                                 only_shipped = false;
                                 break;
