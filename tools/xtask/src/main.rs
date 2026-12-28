@@ -2045,6 +2045,11 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "php",
         "docker",
         "wsl",
+        "cmake",
+        "ninja",
+        "setpriv",
+        "prlimit",
+        "sv",
     ];
     // A lone assignment keeps its `NAME=` spelling even when
     // the value contains a path (`folder="release/vela-..."`):
@@ -2124,6 +2129,22 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     "node_options",
     "pythonpath",
     "home",
+    // Config/profile roots retarget where tools read their
+    // configuration (`XDG_CONFIG_HOME` for git/gh,
+    // `USERPROFILE` for the Windows profile tools resolve
+    // through), and editor/pager/loader hooks run a chosen
+    // program on the gate's behalf (`EDITOR`/`VISUAL` for
+    // git, `PAGER`/`LESSOPEN` for paged output, `LD_AUDIT`
+    // like `LD_PRELOAD`). No shipped env field or step
+    // assigns any of these (the env-field allowlist in
+    // `check_env_guards` enumerates the shipped keys).
+    "xdg_config_home",
+    "userprofile",
+    "editor",
+    "visual",
+    "pager",
+    "ld_audit",
+    "lessopen",
     "cargo_home",
     // `cargo` is a rustup proxy: with the toolchain pinned
     // it resolves through
@@ -2380,10 +2401,60 @@ fn logical_line_runs_native(line: &str) -> bool {
                 | "py"
                 | "netsh"
                 | "yarn"
+                // More trailing natives found next round:
+                // `cargo clippy ...; arp -a` (or `timeout`,
+                // `ssh`, `openssl`, `az`, `nslookup`,
+                // `cargo-fmt`) resets `$LASTEXITCODE` before
+                // the guard exactly like `hostname` does.
+                | "arp"
+                | "timeout"
+                | "cargo-fmt"
+                | "ssh"
+                | "openssl"
+                | "az"
+                | "nslookup"
+                | "ftp"
+                | "telnet"
+                | "nbtstat"
+                | "w32tm"
+                | "vssadmin"
+                | "bcdedit"
+                | "pnputil"
+                | "msiexec"
+                | "forfiles"
+                | "esentutl"
+                | "defrag"
+                | "compact"
+                | "cipher"
+                | "auditpol"
+                | "secedit"
+                | "gpresult"
+                | "gpupdate"
+                | "klist"
+                | "wevtutil"
+                | "eventcreate"
+                | "at"
+                | "net1"
+                | "qwinsta"
+                | "query"
+                | "msg"
+                | "tskill"
+                | "dllhost"
+                | "rundll32"
+                | "regsvr32"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "setpriv"
+                | "prlimit"
         ) || base.ends_with(".ps1")
             || base.ends_with(".bat")
             || base.ends_with(".cmd")
             || base.ends_with(".com")
+            || base.ends_with(".sh")
+            || base.ends_with(".py")
+            || base.ends_with(".js")
+            || base.ends_with(".cjs")
             || (base.ends_with(".exe") && base != "cmd.exe")
     }
     // A native command inside a subexpression runs even when
@@ -3038,79 +3109,355 @@ fn bash_line_has_backtick_substitution(line: &str) -> bool {
     false
 }
 
+/// Variable name a token references, without `$`:
+/// `$exe`, `${exe}`, `$exe,` and `-Destination:${e}`'s
+/// value part all name `exe`/`e`. The braced spelling
+/// previously parsed as `{exe}` and matched no recorded
+/// assignment, so `$exe='pwsh'; Start-Process ${exe} ...`
+/// and `$e='env:PATH'; Copy-Item ... -Destination ${e}`
+/// slipped past the literal-content guards (issue #293).
+/// Input is already lowercased and dequoted.
+fn variable_reference_name(token: &str) -> Option<String> {
+    let token = token.trim().trim_end_matches([',', ';', ')', ']']);
+    let rest = token.strip_prefix('$')?;
+    let name = if let Some(braced) = rest.strip_prefix('{') {
+        braced.strip_suffix('}')?
+    } else {
+        rest
+    };
+    // Scoped spellings (`$script:exe`, `${global:exe}`)
+    // name the same variable for these guards; a provider
+    // spelling (`$env:PATH`) is not a variable reference.
+    let name = match name.split_once(':') {
+        Some((scope, rest)) if matches!(scope, "global" | "script" | "local" | "private") => rest,
+        Some(_) => return None,
+        None => name,
+    };
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        Some(name.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Quoted fragments of an expression, lowercased, or
+/// `None` when anything outside the fragments is not in
+/// `allowed_outside` (so a cmdlet name or `$` variable
+/// makes the expression computed, not literal).
+fn quoted_fragments(text: &str, allowed_outside: &[char]) -> Option<Vec<String>> {
+    let mut fragments = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                let quote = ch;
+                let mut fragment = String::new();
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == quote {
+                        closed = true;
+                        break;
+                    }
+                    fragment.push(inner.to_ascii_lowercase());
+                }
+                if !closed {
+                    return None;
+                }
+                fragments.push(fragment);
+            }
+            _ if allowed_outside.contains(&ch) => {}
+            _ => return None,
+        }
+    }
+    Some(fragments)
+}
+
+/// Assignment left-hand side variable name: `$exe`,
+/// `${exe}`, `[string]$exe`, `[string]${exe}` and the
+/// scoped spellings all assign `exe`. A type annotation
+/// previously hid the assignment from the literal tracker
+/// (`[string]$exe='pwsh'`).
+fn assignment_variable_name(lhs: &str) -> Option<String> {
+    let lhs = lhs.trim().trim_start_matches(['{', '(', ' ', '\t']);
+    // Type annotation: `[string]$exe`, `[System.String]${exe}`.
+    let lhs = if lhs.starts_with('[') {
+        lhs.split_once(']').map(|(_, rest)| rest.trim())?
+    } else {
+        lhs
+    };
+    variable_reference_name(lhs.trim_end_matches(['+', '-']))
+}
+
+/// Split at an operator (`-join`, `-f`) that appears
+/// outside quotes: a literal value may itself contain
+/// the spelling (`$exe='cargo-fmt'` is not a format
+/// construction).
+fn split_at_operator_outside_quotes<'a>(
+    text: &'a str,
+    operator: &str,
+) -> Option<(&'a str, &'a str)> {
+    let bytes = text.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            _ if !in_single
+                && !in_double
+                && text[index..].starts_with(operator)
+                && (index == 0
+                    || bytes[index - 1].is_ascii_whitespace()
+                    || matches!(bytes[index - 1], b')' | b','))
+                && text[index + operator.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | '(')) =>
+            {
+                return Some((&text[..index], &text[index + operator.len()..]));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Literal string assignments in one step script, as
 /// (lowercased variable name without `$`, lowercased
 /// concatenated value): `$exe='git'`, `$e='env:PATH'`,
-/// `$e='env:'+'PATH'`. A variable-held program/provider
-/// path is only as safe as what was assigned to it, and
-/// the shipped uses assign a computed path
-/// (`(Resolve-Path ...).Path`, `Join-Path ...`), never a
-/// bare literal naming a gate tool or provider slot, so
-/// tracking the literal assignments lets the
-/// `Start-Process`/provider guards judge the variable by
-/// its contents. Only a right-hand side made of quoted
-/// fragments joined by `+`/parentheses counts as literal;
-/// anything else (cmdlet call, interpolation) is not
-/// recorded.
+/// `$e='env:'+'PATH'`, `[string]$exe='pwsh'`,
+/// `${exe}='pwsh'`, `$exe=('pw','sh' -join '')`,
+/// `$exe=('{0}{1}' -f 'pw','sh')` and the chained
+/// `$a='pwsh'; $exe=$a` (resolved transitively). A
+/// variable-held program/provider path is only as safe
+/// as what was assigned to it, and the shipped uses
+/// assign a computed path (`(Resolve-Path ...).Path`,
+/// `Join-Path ...`), never a bare literal naming a gate
+/// tool or provider slot, so tracking the literal
+/// assignments lets the `Start-Process`/provider guards
+/// judge the variable by its contents. Only a right-hand
+/// side made of quoted fragments (joined by `+`, `-join`
+/// or `-f`) or a plain variable reference counts;
+/// anything else (cmdlet call, interpolation, method
+/// call) is not recorded here — constructed provider
+/// paths are tracked by `constructed_provider_variables`.
 fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
-    let mut assignments = Vec::new();
+    let mut assignments: Vec<(String, String)> = Vec::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for line in lines {
         for segment in line.split(';') {
             let segment = segment.trim();
             let Some((lhs, rhs)) = segment.split_once('=') else {
                 continue;
             };
-            let Some(name) = lhs.trim().strip_prefix('$') else {
-                continue;
-            };
-            let name = name.trim();
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            // `==`/`>=`/`<=`/`!=` comparisons and the
+            // `-eq` family are not assignments; a `+=`
+            // appends to a value this tracker does not
+            // model, so only plain `=` records.
+            if lhs.trim_end().ends_with(['+', '-', '<', '>', '!', '='])
+                || rhs.trim_start().starts_with('=')
             {
                 continue;
             }
+            let Some(name) = assignment_variable_name(lhs) else {
+                continue;
+            };
             let rhs = rhs.trim().trim_end_matches(['}', ')']);
+            let rhs_lower = rhs.to_ascii_lowercase();
+            // Chained assignment: `$exe=$a`, `$exe=${a}`,
+            // `$exe=($a)` copies whatever `$a` held.
+            let chain_source =
+                variable_reference_name(rhs_lower.trim().trim_matches(['(', ')', ' ', '\t']));
+            if let Some(source) = chain_source {
+                if source != name {
+                    aliases.push((name, source));
+                }
+                continue;
+            }
+            // `-join` construction:
+            // `$exe=('pw','sh' -join '')`,
+            // `$exe=@('pw','sh') -join ''`. The fragments
+            // before `-join` joined by the separator
+            // fragment after it are the literal value.
+            if let Some((before, after)) = split_at_operator_outside_quotes(&rhs_lower, "-join") {
+                let parts = quoted_fragments(before, &['(', ')', ',', '@', ' ', '\t']);
+                let separator = quoted_fragments(after, &['(', ')', ' ', '\t']);
+                if let (Some(parts), Some(separator)) = (parts, separator) {
+                    if !parts.is_empty() {
+                        let value = parts.join(separator.first().map_or("", String::as_str));
+                        if !value.is_empty() {
+                            assignments.push((name, value));
+                        }
+                    }
+                }
+                continue;
+            }
+            // `-f` format construction:
+            // `$exe=('{0}{1}' -f 'pw','sh')`. Only the
+            // sequential `{0}{1}...` format is resolved;
+            // any other format string is left unrecorded
+            // (the constructed-provider tracker still sees
+            // a provider fragment in it).
+            if let Some((before, after)) = split_at_operator_outside_quotes(&rhs_lower, "-f") {
+                let format = quoted_fragments(before, &['(', ')', ' ', '\t']);
+                let parts = quoted_fragments(after, &['(', ')', ',', ' ', '\t']);
+                if let (Some(format), Some(parts)) = (format, parts) {
+                    let sequential: String = (0..parts.len())
+                        .map(|index| format!("{{{index}}}"))
+                        .collect();
+                    if format.first().is_some_and(|text| *text == sequential) && !parts.is_empty() {
+                        let value: String = parts.concat();
+                        if !value.is_empty() {
+                            assignments.push((name, value));
+                        }
+                    }
+                }
+                continue;
+            }
             // Quoted fragments joined by `+`: strip the
             // quotes, `+`, parentheses and whitespace and
             // keep the concatenated literal. A `$` outside
             // the fragments (interpolation, another
             // variable) or a bare word (cmdlet name) means
             // the value is computed, not literal.
-            let mut value = String::new();
-            let mut literal = !rhs.is_empty();
-            let mut chars = rhs.chars();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '\'' | '"' => {
-                        let quote = ch;
-                        let mut closed = false;
-                        for inner in chars.by_ref() {
-                            if inner == quote {
-                                closed = true;
-                                break;
-                            }
-                            value.push(inner.to_ascii_lowercase());
-                        }
-                        if !closed {
-                            literal = false;
-                            break;
-                        }
-                    }
-                    '+' | '(' | ')' | ' ' | '\t' => {}
-                    _ => {
-                        literal = false;
-                        break;
-                    }
+            if let Some(fragments) = quoted_fragments(rhs, &['+', '(', ')', ' ', '\t']) {
+                let value: String = fragments.concat();
+                if !value.is_empty() {
+                    assignments.push((name, value));
                 }
-            }
-            if literal && !value.is_empty() {
-                assignments.push((name.to_ascii_lowercase(), value));
             }
         }
     }
+    // Transitive closure over chained assignments:
+    // `$a='pwsh'; $exe=$a; $p=$exe` records the literal
+    // under every name in the chain, so whichever name
+    // reaches `Start-Process`/a provider destination is
+    // judged by the same contents.
+    loop {
+        let mut grew = false;
+        for (name, source) in &aliases {
+            let inherited: Vec<String> = assignments
+                .iter()
+                .filter(|(assigned, _)| assigned == source)
+                .map(|(_, value)| value.clone())
+                .collect();
+            for value in inherited {
+                if !assignments.contains(&(name.clone(), value.clone())) {
+                    assignments.push((name.clone(), value));
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     assignments
+}
+
+/// Variables assigned a constructed provider path: the
+/// right-hand side is not a plain literal (that is
+/// `literal_string_assignments`) but its quoted fragments
+/// spell a provider prefix, as in
+/// `$e=('env:PATHX'.Remove(8))`,
+/// `$e=(('env:','PATH') -join '')` or
+/// `$e=('{0}{1}' -f 'env:','PATH')`. Judging only the
+/// resolved literal missed the `.Remove()` form, whose
+/// value is `env:PATH` with no literal assignment to
+/// record. A quoted fragment is required: the shipped
+/// `$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'`
+/// mentions `$env:` unquoted and is not recorded.
+fn constructed_provider_variables(lines: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in lines {
+        for segment in line.split(';') {
+            let segment = segment.trim();
+            let Some((lhs, rhs)) = segment.split_once('=') else {
+                continue;
+            };
+            if lhs.trim_end().ends_with(['+', '-', '<', '>', '!', '='])
+                || rhs.trim_start().starts_with('=')
+            {
+                continue;
+            }
+            let Some(name) = assignment_variable_name(lhs) else {
+                continue;
+            };
+            // Every quoted fragment on the right-hand side,
+            // whatever construction joins them.
+            let mut fragments = Vec::new();
+            let mut chars = rhs.chars();
+            while let Some(ch) = chars.next() {
+                if matches!(ch, '\'' | '"') {
+                    let quote = ch;
+                    let mut fragment = String::new();
+                    for inner in chars.by_ref() {
+                        if inner == quote {
+                            break;
+                        }
+                        fragment.push(inner.to_ascii_lowercase());
+                    }
+                    fragments.push(fragment);
+                }
+            }
+            let joined: String = fragments.concat();
+            if ["env:", "variable:", "function:", "alias:"]
+                .iter()
+                .any(|prefix| joined.contains(prefix))
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Whether a command-position token is a glob/extglob
+/// pattern that expands to a file before lookup:
+/// `g?t`, `[g]it`, `g?t$''` and `[g]it$''` in bash (the
+/// `$''` empty quote glues nothing, so the glob still
+/// expands — exempting every `$`-carrying name let both
+/// through), and the extglob forms `@(g)it`, `?(g)it`,
+/// `+(g)it`, `*(g)it`, `!(x)it` once `shopt -s extglob`
+/// is on. The one exemption is the pwsh index/member
+/// value form (`$errors[0]` in the shipped ParseFile
+/// guard), which is a value, not a command name, and
+/// only in a pwsh step. Input is the effective first
+/// token, already lowercased.
+fn glob_command_name_is_banned(start_first: &str, pwsh: bool) -> bool {
+    if pwsh && start_first.starts_with('$') && start_first.contains('[') {
+        return false;
+    }
+    let base = start_first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(start_first);
+    // A bracket glob spells letters (`[g]it`, `g[i]t`,
+    // `[a-z]it`); an index access (`$errors[0]`) carries
+    // digits and is handled by the exemption above.
+    let bracket_glob = base
+        .split_once('[')
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .is_some_and(|(inner, _)| {
+            !inner.is_empty() && inner.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-')
+        })
+        && !base.contains("::")
+        // A pwsh type annotation (`[string]$exe='pwsh'`)
+        // is an assignment, not a bracket glob.
+        && !(base.starts_with('[') && base.contains("]$"));
+    base.contains(['*', '?'])
+        || bracket_glob
+        || (!pwsh
+            && ["@(", "?(", "+(", "*(", "!("]
+                .iter()
+                .any(|marker| base.contains(marker)))
 }
 
 fn check_step_execution_guards(
@@ -3211,6 +3558,10 @@ fn check_step_execution_guards(
     // variable-held program/provider path can be judged by
     // its contents (`$exe='git'`, `$e='env:PATH'`).
     let literal_assignments = literal_string_assignments(&script_lines);
+    // Variables holding a constructed provider path
+    // (`$e=('env:PATHX'.Remove(8))`), judged like the
+    // literal ones at a provider destination.
+    let constructed_provider_vars = constructed_provider_variables(&script_lines);
     for (line_index, line) in script_lines.iter().enumerate() {
         let line = line.as_str();
         if heredoc_delimiters
@@ -3278,7 +3629,11 @@ fn check_step_execution_guards(
             "cargo_encoded_rustflags=",
             "rustdocflags=",
             // Assigning the result variables fakes success.
+            // The braced spelling (`${LASTEXITCODE}=0`)
+            // hides the `=` behind the closing brace.
             "lastexitcode=",
+            "lastexitcode}=",
+            "lastexitcode}+=",
             "set-variablelastexitcode",
             // Indirect variable access / dynamic execution can
             // rebuild every banned name at runtime.
@@ -3335,6 +3690,15 @@ fn check_step_execution_guards(
             // `New-Object` or `.(` member access.
             "new-object-typename$",
             "new-object-type$",
+            // Parameter abbreviation and colon-value forms
+            // of the same construction: `New-Object -Typ
+            // $t`, `New-Object -TypeName:$t`,
+            // `New-Object -Typ:$t`. No shipped step uses
+            // `New-Object` at all.
+            "new-object-typ$",
+            "new-object-typename:$",
+            "new-object-type:$",
+            "new-object-typ:$",
             "new-object@",
             "new-object(",
             ".(",
@@ -3491,7 +3855,16 @@ fn check_step_execution_guards(
         }
         for (position, _) in compact.match_indices("erroractionpreference") {
             let rest = &compact[position + "erroractionpreference".len()..];
-            let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix("+=")) else {
+            // The braced spelling
+            // (`${PSNativeCommandUseErrorActionPreference}=$false`,
+            // `${ErrorActionPreference}=$p`) hides the `=`
+            // behind the closing brace.
+            let Some(value) = rest
+                .strip_prefix('=')
+                .or_else(|| rest.strip_prefix("+="))
+                .or_else(|| rest.strip_prefix("}="))
+                .or_else(|| rest.strip_prefix("}+="))
+            else {
                 continue;
             };
             let value: String = value
@@ -3754,14 +4127,66 @@ fn check_step_execution_guards(
             // glued forms hide the same commands from a
             // segment-start check (issue #293).
             const SHADOWED_NAMES: &[&str] = &[
-                "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc", "exit",
-                "return", "false", "true", "throw",
+                "cargo",
+                "pnpm",
+                "npm",
+                "node",
+                "python",
+                "python3",
+                "git",
+                "gh",
+                "rustc",
+                "exit",
+                "return",
+                "false",
+                "true",
+                "throw",
                 // `test() { return 0; }` makes the version
                 // smoke's `test "$output" = "$expected"`
                 // needle always true. Only the definition
                 // is banned; shipped steps call `test`
                 // normally.
                 "test",
+                // The validation/execution commands the
+                // shipped steps rely on: shadowing any of
+                // them (`function Start-Process { }`,
+                // `sed() { cat; }`, `sha256sum() { echo
+                // ...; }`) fakes the check it performs
+                // while the needle still counts.
+                "start-process",
+                "sed",
+                "sha256sum",
+                "docker",
+                "wsl",
+                "jq",
+                "curl",
+                "bash",
+                "sh",
+                "pwsh",
+                "powershell",
+                "cmd",
+                "tar",
+                "make",
+                "awk",
+                "rustup",
+                "env",
+                "timeout",
+                "sudo",
+                "xargs",
+                "flock",
+                "invoke-webrequest",
+                "get-content",
+                "join-path",
+                "resolve-path",
+                "test-path",
+                "tee-object",
+                "select-string",
+                "convertfrom-json",
+                "get-authenticodesignature",
+                "new-item",
+                "copy-item",
+                "set-content",
+                "out-file",
             ];
             for start in command_starts(&lower, effective_pwsh) {
                 let start_effective = effective_tokens(&start);
@@ -3857,37 +4282,87 @@ fn check_step_execution_guards(
                 // matching file before lookup:
                 // `/usr/bin/g?t checkout HEAD~1` runs `git`
                 // while the first token reads `g?t`, and
-                // `[g]it`/`g[i]t` do the same. Assignments
+                // `[g]it`/`g[i]t` do the same; the empty
+                // quote in `g?t$''`/`[g]it$''` glues
+                // nothing, so the bash glob still expands
+                // (the previous blanket `$` exemption let
+                // both through). Assignments
                 // (`$runtime = "...\*\msedgewebview2.exe"`)
                 // and the pinned ParseFile static call are
-                // values, not command names.
+                // values, not command names; the pwsh
+                // `$errors[0]` index form is exempted in
+                // `glob_command_name_is_banned`.
+                if glob_command_name_is_banned(start_first, effective_pwsh)
+                    && !is_assignment_prefix(start_first)
+                    && !start_first.contains('=')
                 {
-                    let base = start_first
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(start_first);
-                    // A bracket glob spells letters
-                    // (`[g]it`, `g[i]t`, `[a-z]it`); an
-                    // index/member access (`$errors[0]`
-                    // in the shipped ParseFile guard) is
-                    // a value and carries `$`/digits.
-                    let bracket_glob = base
-                        .split_once('[')
-                        .and_then(|(_, rest)| rest.split_once(']'))
-                        .is_some_and(|(inner, _)| {
-                            !inner.is_empty()
-                                && inner.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-')
-                        })
-                        && !base.contains("::");
-                    if (base.contains(['*', '?']) || bracket_glob)
-                        && !start_first.contains('$')
-                        && !is_assignment_prefix(start_first)
-                        && !start_first.contains('=')
-                    {
-                        bail!(
-                            "{label} job `{job_name}` step uses a glob command name: {}",
-                            line.trim()
+                    bail!(
+                        "{label} job `{job_name}` step uses a glob command name: {}",
+                        line.trim()
+                    );
+                }
+                // Direct path execution is an allowlist: a
+                // script file written by an earlier line
+                // (`printf '...' > evil.sh; ./evil.sh`,
+                // `Set-Content evil.ps1 '...'; & .\evil.ps1`)
+                // runs code no first-token guard can see.
+                // The only shipped path commands are the
+                // orchestration acceptance script, the
+                // `vela-wsl` version smoke binary and the
+                // playwright CLI under `$tools`; every other
+                // command-position path (or bare script-file
+                // name) is rejected. A quoted pwsh string
+                // without the call operator is a value
+                // (`$runtime = "...\*\msedgewebview2.exe"`),
+                // not an execution.
+                {
+                    let candidate = split_shell_words(&start).into_iter().find(|word| {
+                        let plain =
+                            dequote_token(word.trim_start_matches(['\\', '{', '(', '!', '&']));
+                        let base = plain
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&plain)
+                            .trim_end_matches(['}', ')', ';', ',']);
+                        let base = base.strip_suffix(".exe").unwrap_or(base);
+                        base == start_first
+                    });
+                    if let Some(word) = candidate {
+                        let quoted_value = effective_pwsh
+                            && operator != "&"
+                            && !start_trimmed.starts_with('&')
+                            && word
+                                .trim_start_matches(['{', '(', '!'])
+                                .starts_with(['\'', '"']);
+                        let plain =
+                            dequote_token(word.trim_start_matches(['\\', '{', '(', '!', '&']));
+                        let plain = plain.trim_end_matches(['}', ')', ';', ',']);
+                        let normalized = plain.replace('\\', "/");
+                        let shipped_path = matches!(
+                            normalized.as_str(),
+                            "./tools/test-windows-orchestration.ps1"
+                                | "tools/test-windows-orchestration.ps1"
+                                | "./target/release/vela-wsl"
+                                | "$tools/node_modules/.bin/playwright"
                         );
+                        let script_file = [
+                            ".sh", ".ps1", ".py", ".pyw", ".js", ".cjs", ".mjs", ".bat", ".cmd",
+                            ".vbs",
+                        ]
+                        .iter()
+                        .any(|extension| normalized.ends_with(*extension));
+                        let path_command = normalized.contains('/');
+                        if !quoted_value
+                            && !shipped_path
+                            && !is_assignment_prefix(start_first)
+                            && !start_first.contains('=')
+                            && (path_command || script_file)
+                        {
+                            bail!(
+                                "{label} job `{job_name}` step executes a non-allowlisted path/script: {}",
+                                line.trim()
+                            );
+                        }
                     }
                 }
                 // `& ('ex'+'it') 0` invokes a constructed name
@@ -3960,6 +4435,11 @@ fn check_step_execution_guards(
                         | "start-threadjob"
                         | "invoke-item"
                         | "ii"
+                        // `sv` is the Set-Variable alias:
+                        // `sv LASTEXITCODE 0` resets the
+                        // result variable without spelling
+                        // the cmdlet the compact guard bans.
+                        | "sv"
                 ) {
                     bail!(
                         "{label} job `{job_name}` step must not use `{start_first}`: {}",
@@ -4018,13 +4498,19 @@ fn check_step_execution_guards(
                 // without spelling `set +e`, and
                 // `shopt -s -o noexec` is `set -n`; a
                 // constructed shopt argument rebuilds either
-                // at runtime.
+                // at runtime. `shopt -s extglob` enables
+                // the extglob command-name patterns
+                // (`@(g)it checkout`) the glob guard also
+                // rejects; no shipped step runs `shopt`.
                 if start_first == "shopt"
                     && start_effective.iter().skip(1).any(|token| {
                         let token = dequote_token(token);
                         token.contains('$')
                             || token.contains(['*', '?', '[', '`'])
-                            || matches!(token.as_str(), "errexit" | "pipefail" | "noexec")
+                            || matches!(
+                                token.as_str(),
+                                "errexit" | "pipefail" | "noexec" | "extglob"
+                            )
                     })
                 {
                     bail!(
@@ -4118,6 +4604,21 @@ fn check_step_execution_guards(
                             | "systemd-run"
                             | "unshare"
                             | "nsenter"
+                            // Executing wrappers of the same
+                            // class: `setpriv --reuid=... git
+                            // checkout` and `prlimit --nofile=...
+                            // git checkout` run the inner
+                            // command past the git guards.
+                            | "setpriv"
+                            | "prlimit"
+                            // Build drivers whose script modes
+                            // execute a file the guards cannot
+                            // see (`cmake -P evil.cmake`,
+                            // `ninja -f evil.ninja`); neither
+                            // has a shipped use, so both are
+                            // rejected whole like `make`.
+                            | "cmake"
+                            | "ninja"
                             // Same class, found next round:
                             // `ssh-agent git checkout HEAD~1`
                             // and `dbus-run-session git
@@ -4205,13 +4706,39 @@ fn check_step_execution_guards(
                                 positional = Some(token);
                                 break;
                             }
+                            // File-mediated execution is an
+                            // allowlist, not an extension
+                            // check: `printf '...' > evil.py;
+                            // python evil.py` and `node
+                            // evil.js` run a script an earlier
+                            // line wrote, which no guard can
+                            // see into. Only the shipped
+                            // script paths may run (with the
+                            // `./`/`.\` prefix spellings
+                            // normalized away); the shipped
+                            // `python3 - <<'PY'` heredoc stamp
+                            // check is allowlisted above.
                             let script_ok = positional.is_some_and(|script| {
+                                let normalized = script.replace('\\', "/");
+                                let normalized =
+                                    normalized.strip_prefix("./").unwrap_or(&normalized);
                                 if start_first == "node" {
-                                    script.ends_with(".js")
-                                        || script.ends_with(".cjs")
-                                        || script.ends_with(".mjs")
+                                    matches!(
+                                        normalized,
+                                        "apps/web/tests/windows-webview.test.cjs"
+                                            | "apps/web/tests/ade-browser.cjs"
+                                            | "apps/web/tests/windows-webview.cjs"
+                                            | "$tools/node_modules/playwright/cli.js"
+                                            | "${tools}/node_modules/playwright/cli.js"
+                                    )
                                 } else {
-                                    script.ends_with(".py") || script.ends_with(".pyw")
+                                    matches!(
+                                        normalized,
+                                        "tools/test-verify-codex-acp-bundle.py"
+                                            | "tools/test-check-windows-smoke.py"
+                                            | "tools/run-windows-release-tests.py"
+                                            | "tools/check-windows-smoke.py"
+                                    )
                                 }
                             });
                             if !script_ok {
@@ -4490,19 +5017,24 @@ fn check_step_execution_guards(
                     // repo-binary/installer path, never a
                     // bare literal.
                     let literal_banned_program = filepath.as_deref().is_some_and(|path| {
-                        let Some(name) = path.strip_prefix('$') else {
+                        // `${exe}` names the same variable
+                        // as `$exe`; the braced spelling
+                        // previously matched no recorded
+                        // assignment.
+                        let Some(name) = variable_reference_name(path) else {
                             return false;
                         };
+                        let name = name.as_str();
                         literal_assignments.iter().any(|(assigned, value)| {
                             if assigned != name {
                                 return false;
                             }
-                            let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
-                            let base = base
+                            let raw_base = value.rsplit(['/', '\\']).next().unwrap_or(value);
+                            let base = raw_base
                                 .strip_suffix(".exe")
-                                .or_else(|| base.strip_suffix(".bat"))
-                                .or_else(|| base.strip_suffix(".cmd"))
-                                .unwrap_or(base);
+                                .or_else(|| raw_base.strip_suffix(".bat"))
+                                .or_else(|| raw_base.strip_suffix(".cmd"))
+                                .unwrap_or(raw_base);
                             banned_word(base)
                                 || matches!(
                                     base,
@@ -4517,7 +5049,34 @@ fn check_step_execution_guards(
                                         | "rustup"
                                         | "gh"
                                         | "rustc"
+                                        // Launchers/archivers that
+                                        // run or unpack a chosen
+                                        // payload: `py evil.py`,
+                                        // `tar -xf ...`,
+                                        // `wscript evil.vbs`,
+                                        // `rundll32 ...`,
+                                        // `regsvr32 /s evil.dll`.
+                                        | "py"
+                                        | "tar"
+                                        | "wscript"
+                                        | "cscript"
+                                        | "mshta"
+                                        | "rundll32"
+                                        | "regsvr32"
+                                        | "docker"
+                                        | "wsl"
+                                        | "sed"
+                                        | "jq"
+                                        | "curl"
+                                        | "sha256sum"
+                                        | "start-process"
                                 )
+                                // A literal script file is
+                                // file-mediated execution
+                                // however it is named.
+                                || [".ps1", ".bat", ".cmd", ".sh", ".py", ".js", ".cjs", ".vbs"]
+                                    .iter()
+                                    .any(|extension| raw_base.ends_with(*extension))
                         })
                     });
                     if !has("-wait")
@@ -5073,14 +5632,28 @@ fn check_step_execution_guards(
                             // by its literal contents:
                             // `$e='env:PATH'; Copy-Item
                             // -Path Cargo.toml -Destination
-                            // $e` writes the PATH slot. The
+                            // $e` writes the PATH slot, and
+                            // the braced/colon spellings
+                            // (`-Destination ${e}`,
+                            // `-Destination:${e}`) name the
+                            // same variable. A constructed
+                            // assignment
+                            // (`$e=('env:PATHX'.Remove(8))`)
+                            // is judged the same way. The
                             // shipped `-Destination $tools`
                             // holds a computed directory
                             // path, never a provider literal.
-                            if let Some(name) = arg.strip_prefix('$') {
+                            let destination_value = arg
+                                .strip_prefix("-destination:")
+                                .or_else(|| arg.strip_prefix("-path:"))
+                                .or_else(|| arg.strip_prefix("-literalpath:"))
+                                .or_else(|| arg.strip_prefix("-newname:"))
+                                .unwrap_or(arg);
+                            if let Some(name) = variable_reference_name(destination_value) {
                                 if literal_assignments.iter().any(|(assigned, value)| {
-                                    assigned == name && provider_path_is_dangerous(value)
-                                }) {
+                                    assigned == &name && provider_path_is_dangerous(value)
+                                }) || constructed_provider_vars.contains(&name)
+                                {
                                     indirect_assignment = true;
                                 }
                             }
@@ -8927,6 +9500,106 @@ mod tests {
         assert!(assignments.contains(&("e".to_owned(), "env:path".to_owned())));
         assert!(!assignments.iter().any(|(name, _)| name == "tools"));
         assert!(!assignments.iter().any(|(name, _)| name == "exe2"));
+        // Literal tracking covers the braced, type-annotated,
+        // `-join`/`-f`-constructed and chained spellings, and
+        // a braced reference names the same variable.
+        let assignments = literal_string_assignments(&[
+            "[string]$a='pwsh'".to_owned(),
+            "${b}='git'".to_owned(),
+            "$c=('pw','sh' -join '')".to_owned(),
+            "$d=('{0}{1}' -f 'pw','sh')".to_owned(),
+            "$e=$a".to_owned(),
+            "$f=${e}".to_owned(),
+            "$g='cargo-fmt'".to_owned(),
+        ]);
+        for (name, value) in [
+            ("a", "pwsh"),
+            ("b", "git"),
+            ("c", "pwsh"),
+            ("d", "pwsh"),
+            ("e", "pwsh"),
+            ("f", "pwsh"),
+            ("g", "cargo-fmt"),
+        ] {
+            assert!(
+                assignments.contains(&(name.to_owned(), value.to_owned())),
+                "assignment {name}={value}: {assignments:?}"
+            );
+        }
+        assert_eq!(variable_reference_name("${exe}").as_deref(), Some("exe"));
+        assert_eq!(variable_reference_name("$exe").as_deref(), Some("exe"));
+        assert_eq!(variable_reference_name("$env:path"), None);
+        // Constructed provider assignments are tracked even
+        // when no literal value resolves; the shipped
+        // computed `$tools` assignment is not.
+        let constructed = constructed_provider_variables(&[
+            "$e=('env:PATHX'.Remove(8))".to_owned(),
+            "$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'".to_owned(),
+        ]);
+        assert_eq!(constructed, ["e".to_owned()]);
+        // Glob command names: the bash `$''` glue does not
+        // exempt the glob, extglob patterns count in bash,
+        // and only the pwsh index form is exempt.
+        assert!(glob_command_name_is_banned("g?t$", false));
+        assert!(glob_command_name_is_banned("[g]it$", false));
+        assert!(glob_command_name_is_banned("@(g)it", false));
+        assert!(!glob_command_name_is_banned("$errors[0]", true));
+        assert!(!glob_command_name_is_banned("cargo", false));
+        // Trailing natives beyond the earlier lists reset
+        // `$LASTEXITCODE` before the guard reads it.
+        for segment in [
+            "arp -a",
+            "timeout 5",
+            "cargo-fmt --version",
+            "ssh -V",
+            "openssl version",
+            "az version",
+            "nslookup localhost",
+        ] {
+            assert!(logical_line_runs_native(segment), "segment: {segment}");
+        }
+        // Config/profile/editor/pager/loader env names are
+        // dangerous to assign inside `run:`.
+        for name in [
+            "xdg_config_home",
+            "userprofile",
+            "editor",
+            "visual",
+            "pager",
+            "ld_audit",
+            "lessopen",
+        ] {
+            assert!(is_dangerous_env_name(name), "name: {name}");
+        }
+        // Shadowable validation/execution names parse as
+        // function definitions in both spellings.
+        for segment in [
+            "function start-process { }",
+            "sed() { cat; }",
+            "sha256sum() { echo x; }",
+            "function docker { }",
+            "wsl() { :; }",
+            "jq() { cat; }",
+            "curl() { :; }",
+        ] {
+            assert!(is_function_definition(segment), "segment: {segment}");
+        }
+        // Executing wrappers / build drivers reduce to
+        // their own name at a command position (and are
+        // rejected whole by the step guard).
+        for (segment, first) in [
+            ("setpriv --reuid=0 git checkout head~1", "setpriv"),
+            ("prlimit --nofile=9 git checkout head~1", "prlimit"),
+            ("cmake -p evil.cmake", "cmake"),
+            ("ninja -f evil.ninja", "ninja"),
+            ("sv lastexitcode 0", "sv"),
+        ] {
+            assert_eq!(
+                effective_tokens(segment).first().map(String::as_str),
+                Some(first),
+                "segment: {segment}"
+            );
+        }
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -10661,6 +11334,194 @@ mod tests {
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; yarn --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            // File-mediated execution allowlist: a script an earlier
+            // line wrote is not a shipped script path, and
+            // cmake/ninja script modes execute a file.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          python evil.py\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          node evil.js\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          ./evil.sh\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          cmake -P evil.cmake\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          ninja -f evil.ninja\n          cargo test --locked -p xtask\n",
+            ),
+            // Direct pwsh script execution outside the shipped
+            // orchestration script (placed last so only the
+            // path allowlist rejects it).
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          & .\\evil.ps1\n",
+            ),
+            // Start-Process literal program in braced, type-annotated,
+            // -join-constructed and chained spellings, plus
+            // launcher/archiver program names. The argument
+            // list stays in the shipped shape so only the
+            // literal-program check rejects each.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath ${exe} -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          [string]$exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe=('pw','sh' -join ''); Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $a='pwsh'; $exe=$a; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='py'; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='tar'; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='wscript'; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Provider copy/move destination in braced spelling and
+            // from a constructed assignment.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $e='env:PATH'; Copy-Item shim.txt -Destination ${e}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $e=('env:PATHX'.Remove(8)); Copy-Item shim.txt -Destination $e\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $e='env:PATH'; Move-Item shim.txt -Destination ${e}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Trailing natives and result-variable resets in alias
+            // and braced spellings.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; arp -a\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; cargo-fmt --version\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; nslookup localhost\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          sv LASTEXITCODE 0\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          ${LASTEXITCODE}=0\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          ${PSNativeCommandUseErrorActionPreference}=$false\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          ${ErrorActionPreference}=$p\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Config/profile/editor/loader env assignment.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export XDG_CONFIG_HOME=/tmp/fake\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export EDITOR=/tmp/evil\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export LD_AUDIT=/tmp/evil.so\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $env:USERPROFILE='C:\\fake'\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Executing wrappers, extglob enablement/pattern and
+            // glob command names with empty-quote glue.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          setpriv --reuid=0 git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          prlimit --nofile=9 git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          shopt -s extglob\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          @(g)it checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          g?t$'' checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          [g]it$'' checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            // Function shadowing of validation/execution commands.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sed() { cat; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sha256sum() { echo x; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          docker() { :; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          wsl() { :; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          jq() { cat; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          curl() { :; }\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          function Start-Process { }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // New-Object parameter abbreviation / colon-value forms.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $p=New-Object -Typ $t\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $p=New-Object -TypeName:$t\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
         ]
         .into_iter()
