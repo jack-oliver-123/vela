@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -40,6 +40,13 @@ const PROTOCOL: u64 = 2;
 /// so a long probe/archive/commit cannot block cancelling or approving.
 const DISPATCH_WORKERS: usize = 8;
 const DISPATCH_QUEUE: usize = 64;
+/// How long the server waits for already-accepted dispatch to finish
+/// after the read side disconnects before exiting anyway (issue #311).
+/// It covers the longest per-call client budget (`probe_mcp`, 210s) plus
+/// margin, so any single operation that would have completed inside its
+/// budget is not killed mid-write by one call's timeout disconnecting
+/// the socket; a hung dispatch still cannot hold the process forever.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(240);
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -704,12 +711,94 @@ fn bypasses_dispatch_pool(method: &str) -> bool {
     )
 }
 
+/// Count of accepted-but-unfinished dispatch (queued, running on the
+/// pool, or running on a bypass thread). The guard decrements on drop,
+/// including panic unwinding and queued items dropped with the queue, so
+/// the drain wait below can never be wedged by a dead worker holding a
+/// count it will never release.
+struct InFlight {
+    remaining: Mutex<usize>,
+    empty: Condvar,
+}
+
+struct InFlightGuard(Arc<InFlight>);
+
+impl InFlight {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            remaining: Mutex::new(0),
+            empty: Condvar::new(),
+        })
+    }
+
+    fn begin(self: &Arc<Self>) -> InFlightGuard {
+        *self
+            .remaining
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) += 1;
+        InFlightGuard(self.clone())
+    }
+
+    /// Wait until every accepted dispatch has finished or `timeout`
+    /// passes; returns how many were still unfinished at the deadline.
+    fn wait_empty(&self, timeout: Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut remaining = self
+            .remaining
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while *remaining > 0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, _) = self
+                .empty
+                .wait_timeout(remaining, left)
+                .unwrap_or_else(|error| error.into_inner());
+            remaining = guard;
+        }
+        *remaining
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut remaining = self
+            .0
+            .remaining
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            self.0.empty.notify_all();
+        }
+    }
+}
+
 /// Serve one authenticated connection concurrently. Ordinary operations run
 /// on a bounded worker pool with a bounded queue (overflow is an explicit
 /// busy error, never unbounded threads or silent queueing); stop/decide
 /// and revision bypass the pool (see `bypasses_dispatch_pool`). Replies
 /// carry the request id and may overtake each other.
+///
+/// When the read side disconnects or a request frame is malformed, no new
+/// requests are accepted, but dispatch already accepted — queued, running,
+/// or on a bypass thread — is given a bounded window to finish before
+/// returning (and the process exiting) instead of being killed mid-write
+/// by another call's timeout disconnect (issue #311).
 fn serve_requests<F>(channel: Channel, dispatch: F) -> Result<()>
+where
+    F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
+{
+    serve_requests_with_drain(channel, dispatch, DRAIN_TIMEOUT)
+}
+
+fn serve_requests_with_drain<F>(
+    channel: Channel,
+    dispatch: F,
+    drain_timeout: Duration,
+) -> Result<()>
 where
     F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
 {
@@ -719,7 +808,8 @@ where
     enter_session(&writer.stream)?;
     let writer = Arc::new(Mutex::new(writer));
     let dispatch = Arc::new(dispatch);
-    let (queue_tx, queue_rx) = mpsc::sync_channel::<(u64, Value)>(DISPATCH_QUEUE);
+    let in_flight = InFlight::new();
+    let (queue_tx, queue_rx) = mpsc::sync_channel::<(u64, Value, InFlightGuard)>(DISPATCH_QUEUE);
     let queue_rx = Arc::new(Mutex::new(queue_rx));
     for _ in 0..DISPATCH_WORKERS {
         let queue_rx = queue_rx.clone();
@@ -727,27 +817,39 @@ where
         let dispatch = dispatch.clone();
         std::thread::spawn(move || loop {
             let item = queue_rx.lock().ok().and_then(|rx| rx.recv().ok());
-            let Some((id, request)) = item else { break };
+            let Some((id, request, guard)) = item else {
+                break;
+            };
             let result = dispatch(request);
             send_reply(&writer, id, result);
+            drop(guard);
         });
     }
-    loop {
-        let request = reader.read()?;
+    let outcome = loop {
+        let request = match reader.read() {
+            Ok(request) => request,
+            Err(error) => break Err(error),
+        };
         let (id, method, args): (u64, String, Value) =
-            serde_json::from_value(request).context("WSL 请求格式无效")?;
+            match serde_json::from_value(request).context("WSL 请求格式无效") {
+                Ok(parsed) => parsed,
+                Err(error) => break Err(error),
+            };
         let request = json!([method, args]);
+        let guard = in_flight.begin();
         if bypasses_dispatch_pool(&method) {
             let writer = writer.clone();
             let dispatch = dispatch.clone();
             std::thread::spawn(move || {
                 let result = dispatch(request);
                 send_reply(&writer, id, result);
+                drop(guard);
             });
         } else {
-            match queue_tx.try_send((id, request)) {
+            match queue_tx.try_send((id, request, guard)) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full((id, _))) => {
+                Err(mpsc::TrySendError::Full((id, _, guard))) => {
+                    drop(guard);
                     send_reply(
                         &writer,
                         id,
@@ -755,11 +857,22 @@ where
                     );
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {
-                    bail!("WSL 核心调度已停止")
+                    break Err(anyhow::anyhow!("WSL 核心调度已停止"));
                 }
             }
         }
+    };
+    // Stop accepting (the loop above has ended) and let accepted dispatch
+    // finish within the bound. Closing the queue lets workers exit once
+    // it is empty instead of parking on recv.
+    drop(queue_tx);
+    let remaining = in_flight.wait_empty(drain_timeout);
+    if remaining > 0 {
+        eprintln!(
+            "WSL 连接断开后等待 {drain_timeout:?} 仍有 {remaining} 个已接受操作未完成，进程退出，未完成操作结果未知"
+        );
     }
+    outcome
 }
 
 #[cfg(windows)]
@@ -1280,6 +1393,140 @@ mod tests {
         );
         drop(client);
         let _ = server.join();
+        Ok(())
+    }
+
+    fn serve_in_background<F>(
+        drain_timeout: Duration,
+        dispatch: F,
+    ) -> Result<(Channel, mpsc::Receiver<std::result::Result<(), String>>)>
+    where
+        F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server_stream = listener.accept()?.0;
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = Channel::new(server_stream, [7; 32])
+                .and_then(|channel| serve_requests_with_drain(channel, dispatch, drain_timeout))
+                .map_err(|error| format!("{error:#}"));
+            let _ = done_tx.send(outcome);
+        });
+        Ok((client, done_rx))
+    }
+
+    #[test]
+    fn disconnect_drains_in_flight_queued_and_bypass_dispatch() -> Result<()> {
+        // Issue #311: the client disconnecting (one call's timeout, app
+        // exit) must not kill dispatch already accepted. Fill every
+        // worker, queue one more ordinary call, start a bypass call, then
+        // drop the client: the server must stay up until all of them —
+        // including the queued one — have run to completion.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_completed = completed.clone();
+        let (mut client, done_rx) = serve_in_background(Duration::from_secs(30), move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            dispatch_completed.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("done"))
+        })?;
+        for id in 0..DISPATCH_WORKERS {
+            client.send(&json!([id, "archive", null]))?;
+        }
+        for _ in 0..DISPATCH_WORKERS {
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+        }
+        client.send(&json!([100, "archive", null]))?; // queued behind the pool
+        client.send(&json!([101, "stop", null]))?; // bypass thread
+        entered_rx.recv_timeout(Duration::from_secs(5))?; // stop entered
+        drop(client);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "server exited while accepted dispatch was still blocked"
+        );
+        // Release the running calls; the queued call must then start and
+        // the server must keep waiting for it too.
+        for _ in 0..DISPATCH_WORKERS + 1 {
+            release_tx.send(())?;
+        }
+        entered_rx.recv_timeout(Duration::from_secs(5))?; // queued call entered
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "server exited while the queued dispatch was still blocked"
+        );
+        release_tx.send(())?;
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(
+            outcome.is_err(),
+            "disconnect must still surface as an error"
+        );
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            DISPATCH_WORKERS + 2,
+            "every accepted dispatch ran to completion"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_is_bounded_when_dispatch_never_returns() -> Result<()> {
+        // The drain window is a bound, not a promise to wait forever: a
+        // hung dispatch cannot hold the process past it.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (mut client, done_rx) = serve_in_background(Duration::from_millis(200), move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Ok(json!("done"))
+        })?;
+        client.send(&json!([0, "archive", null]))?;
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+        drop(client);
+        let started = std::time::Instant::now();
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain waited {:?} past its bound",
+            started.elapsed()
+        );
+        release_tx.send(())?; // let the abandoned worker finish
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_request_drains_in_flight_dispatch() -> Result<()> {
+        // A framing/format failure ends the read loop the same way a
+        // disconnect does; accepted dispatch still finishes first and
+        // the format error is what surfaces.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_completed = completed.clone();
+        let (mut client, done_rx) = serve_in_background(Duration::from_secs(30), move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            dispatch_completed.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("done"))
+        })?;
+        client.send(&json!([0, "archive", null]))?;
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+        client.send(&json!("not-a-request"))?;
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "server exited on the malformed frame while dispatch was blocked"
+        );
+        release_tx.send(())?;
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5))?;
+        let error = outcome.unwrap_err();
+        assert!(error.contains("格式无效"), "{error}");
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
