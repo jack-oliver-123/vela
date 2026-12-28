@@ -3797,7 +3797,7 @@ fn check_step_execution_guards(
                             line.trim()
                         );
                     }
-                    if subcommand.is_some_and(|token| token.contains('$')) {
+                    if subcommand.as_deref().is_some_and(|token| token.contains('$')) {
                         bail!(
                             "{label} job `{job_name}` step uses a constructed git subcommand: {}",
                             line.trim()
