@@ -1432,7 +1432,10 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         return Vec::new();
     }
     let first = tokens[index].trim_start_matches(['\\', '{', '(', '!', '&']);
-    let first = first.trim_end_matches(['}', ')']);
+    // `exit}` is still `exit`, but a lone `}`/`)` closer segment
+    // must keep its identity for block-depth tracking.
+    let stripped = first.trim_end_matches(['}', ')']);
+    let first = if stripped.is_empty() { first } else { stripped };
     // Dequote first so `'exit'`/`e''xit` hit the same guards as
     // the bare spelling; then a path prefix (`/usr/bin/git`,
     // `.\tools\git.exe`) reduces to its basename. A backslash
