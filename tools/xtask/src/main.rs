@@ -2801,7 +2801,13 @@ fn check_step_execution_guards(
                         })
                 });
                 let start_trimmed = start.trim_start();
+                // `& $sb` reaches here as a segment behind
+                // the `&` operator (split_shell_segments
+                // splits at the call operator), so the
+                // operator, not the segment text, tells an
+                // invocation from a plain value.
                 let plain_variable_value = effective_pwsh
+                    && operator != "&"
                     && start_effective.len() == 1
                     && !start_trimmed.starts_with('&')
                     && start_first.strip_prefix('$').is_some_and(|rest| {
@@ -2831,9 +2837,10 @@ fn check_step_execution_guards(
                 // operator only ever runs a literal command or
                 // a script path in shipped workflows, never a
                 // parenthesized construction.
-                if start_trimmed
-                    .strip_prefix('&')
-                    .is_some_and(|rest| rest.trim_start().starts_with('('))
+                if (operator == "&" && start_trimmed.starts_with('('))
+                    || start_trimmed
+                        .strip_prefix('&')
+                        .is_some_and(|rest| rest.trim_start().starts_with('('))
                 {
                     bail!(
                         "{label} job `{job_name}` step invokes a constructed command name: {}",
