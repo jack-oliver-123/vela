@@ -7860,6 +7860,7 @@ fn require_step_script_by_name(
 
 fn check_release_workflow() -> Result<()> {
     let root = workspace_root()?;
+    check_workflow_dir_exact(&root.join(".github/workflows"))?;
     let release_text = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .context("read release.yml")?;
     let ci_text =
@@ -7867,8 +7868,91 @@ fn check_release_workflow() -> Result<()> {
     let acceptance_text =
         fs::read_to_string(root.join(".github/workflows/windows-worktree-acceptance.yml"))
             .context("read windows-worktree-acceptance.yml")?;
+    check_pinned_workflow_texts(&release_text, &ci_text, &acceptance_text)?;
     check_release_workflow_docs(&release_text, &ci_text, &acceptance_text)?;
     println!("release workflow structure check passed");
+    Ok(())
+}
+
+/// Whole-file SHA-256 pin of the three guarded workflows.
+///
+/// PR #439 review rounds 15-17 showed the non-script surface
+/// enumerates the same way the script surface did: pinning
+/// every `run:` script whole closed the shell-spelling race,
+/// then each round found the next unpinned field (`if:`
+/// placement, permissions, `uses:` spelling, job `name:`
+/// impersonating the required `checks` context, `uses:`
+/// step presence/order, release `on:` input defaults,
+/// workflow name and extra triggers). Pinning the files
+/// whole closes that class instead of enumerating fields:
+/// any byte change to a guarded workflow fails here first,
+/// whatever field it touches. The structural and denylist
+/// guards in `check_release_workflow_docs` remain as a
+/// second layer (and keep their mutation-test isolation,
+/// which is why this pin is only applied to the shipped
+/// files, not inside the docs checker). Changing a guarded
+/// workflow therefore requires updating this pin in the same
+/// PR, where review sees the workflow diff next to the pin
+/// change. Line endings are LF on every platform via
+/// `.gitattributes` (`* text=auto eol=lf`), so the hash is
+/// checkout-stable.
+const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
+    (
+        "release.yml",
+        "4076a7f7a2de2539f391d004a4b49d83a7fdc617d810bf76d620ce9a5f27663d",
+    ),
+    (
+        "ci.yml",
+        "8f4913694bc379b4fe661d43ab1efde8cfb8b5ec49b577e5be0c498e068b5bbc",
+    ),
+    (
+        "windows-worktree-acceptance.yml",
+        "abb2b5cc390cc9e90b618d39b262e349323d5a19633ca1a6572c0d35290e5cf5",
+    ),
+];
+
+fn check_pinned_workflow_texts(
+    release_text: &str,
+    ci_text: &str,
+    acceptance_text: &str,
+) -> Result<()> {
+    for ((label, expected), text) in
+        PINNED_WORKFLOW_SHA256
+            .iter()
+            .zip([release_text, ci_text, acceptance_text])
+    {
+        let mut digest = Sha256::new();
+        digest.update(text.as_bytes());
+        let actual = format!("{:x}", digest.finalize());
+        if actual != *expected {
+            bail!(
+                "{label} must match the pinned workflow file exactly (update PINNED_WORKFLOW_SHA256 in the same PR as any workflow change); got sha256 {actual}, want {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The workflows directory must contain exactly the three
+/// guarded files: an added workflow could otherwise define
+/// its own job named like a required check (`checks`,
+/// `repo-checks`) that reports success without running the
+/// gates, and a removed file is a deleted gate.
+fn check_workflow_dir_exact(dir: &Path) -> Result<()> {
+    let mut actual: BTreeSet<String> = BTreeSet::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        actual.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    let expected: BTreeSet<String> = PINNED_WORKFLOW_SHA256
+        .iter()
+        .map(|(label, _)| (*label).to_owned())
+        .collect();
+    if actual != expected {
+        bail!(
+            "workflows directory must contain exactly the pinned workflow files; got {actual:?}, want {expected:?}"
+        );
+    }
     Ok(())
 }
 
@@ -11503,6 +11587,93 @@ mod tests {
             );
         }
         assert!(parse_args("check-verify-config", &owned(&["extra"]), &[], &[], 0).is_err());
+    }
+
+    #[test]
+    fn pinned_workflow_files_reject_round17_non_script_mutations() {
+        check_pinned_workflow_texts(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML).unwrap();
+
+        // P1: the dispatch-skipped wsl-smoke job impersonates
+        // the required `checks` context while the real
+        // aggregator is renamed away from it.
+        let impersonated = REAL_CI_YML
+            .replacen(
+                "  wsl-smoke:\n    if:",
+                "  wsl-smoke:\n    name: checks\n    if:",
+                1,
+            )
+            .replacen(
+                "  checks:\n    if: always()",
+                "  checks:\n    name: checks-aggregator\n    if: always()",
+                1,
+            );
+        // P2: a toolchain setup step is deleted, and a second
+        // toolchain step with another exact version is added.
+        let toolchain_deleted = REAL_CI_YML.replacen(
+            "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        with:\n          toolchain: 1.100.1\n",
+            "",
+            1,
+        );
+        let toolchain_replaced = REAL_CI_YML.replacen(
+            "          toolchain: 1.100.1\n",
+            "          toolchain: 1.100.1\n      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        with:\n          toolchain: 1.85.0\n",
+            1,
+        );
+        // P3: the workflow is renamed (dispatch-only conditions
+        // keyed on the workflow name go permanently false) and
+        // an extra trigger is added.
+        let renamed = REAL_CI_YML.replacen("name: CI\n", "name: CI2\n", 1);
+        let extra_trigger = REAL_CI_YML.replacen(
+            "  workflow_dispatch:\n",
+            "  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n",
+            1,
+        );
+        for mutated_ci in [
+            impersonated,
+            toolchain_deleted,
+            toolchain_replaced,
+            renamed,
+            extra_trigger,
+        ] {
+            assert_ne!(mutated_ci, REAL_CI_YML);
+            assert!(
+                check_pinned_workflow_texts(REAL_RELEASE_YML, &mutated_ci, REAL_ACCEPTANCE_YML)
+                    .is_err(),
+                "whole-file pin must reject non-script ci.yml mutation"
+            );
+        }
+
+        // P2: release dispatch defaults are changed so a manual
+        // dispatch publishes stable / a fixed version by default.
+        for mutated_release in [
+            REAL_RELEASE_YML.replacen("        default: beta\n", "        default: stable\n", 1),
+            REAL_RELEASE_YML.replacen(
+                "        type: string\n",
+                "        type: string\n        default: 9.9.9\n",
+                1,
+            ),
+        ] {
+            assert_ne!(mutated_release, REAL_RELEASE_YML);
+            assert!(
+                check_pinned_workflow_texts(&mutated_release, REAL_CI_YML, REAL_ACCEPTANCE_YML)
+                    .is_err(),
+                "whole-file pin must reject release.yml on: mutation"
+            );
+        }
+
+        // The workflows directory holds exactly the pinned
+        // files: an added workflow could impersonate a
+        // required check, a removed one is a deleted gate.
+        let dir = tempfile::tempdir().unwrap();
+        for (label, _) in PINNED_WORKFLOW_SHA256 {
+            fs::write(dir.path().join(label), "").unwrap();
+        }
+        check_workflow_dir_exact(dir.path()).unwrap();
+        fs::write(dir.path().join("evil.yml"), "").unwrap();
+        assert!(check_workflow_dir_exact(dir.path()).is_err());
+        fs::remove_file(dir.path().join("evil.yml")).unwrap();
+        fs::remove_file(dir.path().join("ci.yml")).unwrap();
+        assert!(check_workflow_dir_exact(dir.path()).is_err());
     }
 
     #[test]
