@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
+import { Activity, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { IconTooltip } from '../ui/tooltip';
@@ -11,11 +11,13 @@ interface WindowTitlebarProps {
   selectedTask: Task | null;
   sidebarCollapsed: boolean;
   reviewOpen: boolean;
+  observabilityOpen: boolean;
   isDark: boolean;
   onToggleSidebar: () => void;
   onOpenQuickSwitch: () => void;
   onNewSession: () => void;
   onToggleReview: () => void;
+  onToggleObservability: () => void;
   onToggleTheme: () => void;
 }
 
@@ -46,11 +48,13 @@ export function WindowTitlebar({
   selectedTask,
   sidebarCollapsed,
   reviewOpen,
+  observabilityOpen,
   isDark,
   onToggleSidebar,
   onOpenQuickSwitch,
   onNewSession,
   onToggleReview,
+  onToggleObservability,
   onToggleTheme,
 }: WindowTitlebarProps) {
   const repo = selectedTask ? repos.find((item) => item.id === selectedTask.repo) : null;
@@ -188,6 +192,21 @@ export function WindowTitlebar({
               </button>
             </IconTooltip>
           )}
+
+          <IconTooltip label="运行概览">
+            <button
+              type="button"
+              onClick={onToggleObservability}
+              aria-label="运行概览"
+              aria-expanded={observabilityOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                observabilityOpen && 'bg-active text-foreground',
+              )}
+            >
+              <Activity size={15} />
+            </button>
+          </IconTooltip>
 
           <IconTooltip label={isDark ? '浅色外观' : '深色外观'}>
             <button

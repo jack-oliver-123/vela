@@ -22,6 +22,7 @@ import { ReviewView } from './components/ReviewView';
 import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
+import { AgentObservabilityStack } from './components/AgentObservabilityStack';
 import { TaskInbox } from './components/TaskInbox';
 import { QuickSwitch } from './components/QuickSwitch';
 import { Button } from './components/ui/button';
@@ -42,11 +43,12 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode());
   const [material, setMaterial] = useState<MaterialMode>(() => readMaterialMode());
   const [isDark, setIsDark] = useState(false);
+  const [observabilityOpen, setObservabilityOpen] = useState(false);
 
   const {
     env, repos, tasks, engines, mcps, templates, selectedTaskId, selectedTask,
     selectedRepoId, selectedEngineId, setSelectedRepoId, setSelectedEngineId,
-    refreshAll, inboxStatus, snapshotStatus, refreshTick, error, setError, syncError, setSyncError,
+    draftScope, refreshAll, inboxStatus, snapshotStatus, refreshTick, error, setError, syncError, setSyncError,
   } = workspace;
   const { busy, lifecycleBusy, retrySyncRefresh, inlineReviewScope } = channel;
   const { transcript } = projection;
@@ -85,11 +87,13 @@ export default function App() {
         selectedTask={selectedTask}
         sidebarCollapsed={navigation.sidebar.collapsed}
         reviewOpen={reviewOpen}
+        observabilityOpen={observabilityOpen}
         isDark={isDark}
         onToggleSidebar={navigation.sidebar.onToggle}
         onOpenQuickSwitch={navigation.sidebar.onOpenQuickSwitch}
         onNewSession={navigation.newSession}
         onToggleReview={navigation.toggleReview}
+        onToggleObservability={() => setObservabilityOpen((open) => !open)}
         onToggleTheme={handleToggleTheme}
       />
 
@@ -196,6 +200,19 @@ export default function App() {
         onMaterialChange={handleMaterialChange}
         onChanged={() => {
           refreshAll();
+        }}
+      />
+
+      <AgentObservabilityStack
+        open={observabilityOpen}
+        tasks={tasks}
+        selectedTaskId={selectedTaskId}
+        scope={draftScope}
+        refreshTick={refreshTick}
+        onClose={() => setObservabilityOpen(false)}
+        onSelectTask={(id) => {
+          navigation.sidebar.onSelectTask(id);
+          setObservabilityOpen(false);
         }}
       />
 
