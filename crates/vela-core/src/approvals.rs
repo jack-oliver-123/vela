@@ -372,17 +372,42 @@ fn policy_decision(
 }
 
 /// 会话授权落库的唯一写入点（与 session_granted 的查询口径同处一地）。
-fn grant_session(db: &Connection, task: &str, grant_target: &str) -> Result<()> {
+/// 返回授权行 id：裁决交付失败时按 id 回滚这一行，不误删既有授权。
+fn grant_session(db: &Connection, task: &str, grant_target: &str) -> Result<String> {
+    let grant = id();
     db.execute(
         "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
-        params![id(), task, grant_target, now()],
+        params![grant, task, grant_target, now()],
     )?;
     append(
         db,
         task,
         "session_grant.created",
         json!({"sessionId":format!("session-{task}"),"target":grant_target}),
-    )
+    )?;
+    Ok(grant)
+}
+
+/// 裁决交付失败时回滚刚落的会话授权（issue #271）：等待方已退出
+/// 说明这次批准没有被任何回合消费，不能留作之后自动免审。
+fn revoke_session_grant(
+    db: &mut Connection,
+    task: &str,
+    grant: &str,
+    grant_target: &str,
+) -> Result<()> {
+    let tx = db.transaction()?;
+    let removed = tx.execute("DELETE FROM session_grants WHERE id=?1", [grant])?;
+    if removed == 1 {
+        append(
+            &tx,
+            task,
+            "session_grant.revoked",
+            json!({"sessionId":format!("session-{task}"),"target":grant_target}),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 启动恢复：会话授权只活在本进程内，重启即清空。
@@ -484,6 +509,7 @@ impl Core {
         Ok(self
             .active()?
             .get(task)
+            .filter(|entry| !entry.cancelled)
             .and_then(|entry| entry.pending.as_ref())
             .map(|pending| pending.info.clone()))
     }
@@ -613,7 +639,7 @@ impl Core {
             "无效审批选项"
         );
         let mut choice = choice;
-        let pending = {
+        let (pending, granted) = {
             let mut active = self.active()?;
             let Some((task, entry)) = active.iter_mut().find(|(_, entry)| {
                 entry
@@ -627,7 +653,21 @@ impl Core {
                 }
                 bail!("审批已失效");
             };
+            // stop 已发起（预取消/teardown）的审批一律失效：GUI
+            // 来源此前不做轮次校验，stop 窗口内点「会话允许」会
+            // 先落 grant 再因等待方退出报错且不回滚（issue #271）。
+            if entry.cancelled {
+                if matches!(source, DecisionSource::Timeout { .. }) {
+                    return Ok(());
+                }
+                bail!("审批已失效");
+            }
             let pending = entry.pending.as_ref().context("审批已失效")?;
+            // 等待方已退出时批准无从交付，先失效再谈落库，避免
+            // grant 落了却没人消费（交付竞态另有回滚兜底）。
+            if choice != "deny" && pending.reply.is_closed() {
+                bail!("审批已失效");
+            }
             if let DecisionSource::BuiltinChat {
                 task: expected,
                 turn,
@@ -658,6 +698,7 @@ impl Core {
                     "timeout"
                 }
             };
+            let mut granted: Option<(String, String, String)> = None;
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let info = &pending.info;
@@ -682,7 +723,9 @@ impl Core {
             } else {
                 if choice == "allow_session" {
                     ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
-                    grant_session(&tx, task, &info.grant_target())?;
+                    let target = info.grant_target();
+                    let grant = grant_session(&tx, task, &target)?;
+                    granted = Some((task.clone(), grant, target));
                 }
                 let extra = if choice == "deny" {
                     json!({"rule":info.rule,"reason":if matches!(source, DecisionSource::Timeout { .. }) {
@@ -714,13 +757,20 @@ impl Core {
             if let Some(key) = remove {
                 active.remove(&key);
             }
-            pending
+            (pending, granted)
         };
         self.changed();
-        pending
-            .reply
-            .send(choice.into())
-            .map_err(|_| anyhow::anyhow!("审批已记录，但等待方已退出"))
+        if pending.reply.send(choice.into()).is_err() {
+            // 交付失败回滚刚落的会话授权：这次批准没被消费，
+            // 不能留作之后同 target 自动免审（issue #271）。
+            if let Some((task, grant, target)) = granted {
+                let mut db = self.db()?;
+                revoke_session_grant(&mut db, &task, &grant, &target)?;
+                self.changed();
+            }
+            bail!("审批已记录，但等待方已退出");
+        }
+        Ok(())
     }
 
     pub fn prompt_from_mcp(

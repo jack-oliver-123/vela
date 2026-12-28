@@ -63,6 +63,12 @@ pub(crate) struct Active {
     pub(crate) step_steering: bool,
     pub(crate) work: Option<Box<dyn jobs::Work>>,
     pub(crate) pending: Option<approvals::Pending>,
+    /// stop 已发起（预取消或正常 teardown）：审批失效、内核执行前
+    /// 复查不通过，但占位保留到 teardown 完成，挡住同任务新操作。
+    pub(crate) cancelled: bool,
+    /// interrupt 已进入结算 bookkeeping：并发的第二次 stop 直接
+    /// 返回，不重复结算、不提前移除占位（issue #271）。
+    pub(crate) teardown: bool,
     pub(crate) queued: queue::FollowUps,
     pub(crate) coalescer: Option<kernel::ChunkCoalescer>,
 }
@@ -103,9 +109,11 @@ impl Active {
         }
     }
 
-    /// 是否真正在跑的回合（非 MCP 待派发占位）。审批挂起仍算在跑。
+    /// 是否真正在跑的回合（非 MCP 待派发占位、未被 stop 取消）。
+    /// 审批挂起仍算在跑；预取消后立即不算，`active_turn` 随之
+    /// 返回 None，内核工具执行前的轮次复查因此失败（issue #271）。
     pub(crate) fn is_live(&self) -> bool {
-        self.idle_state.is_none()
+        self.idle_state.is_none() && !self.cancelled
     }
 
     /// Running -> PendingApproval。调用方（approvals）已校验无既有待决项。
@@ -211,7 +219,7 @@ impl Core {
         Ok(self
             .active()?
             .get(task)
-            .is_some_and(|entry| entry.turn == turn))
+            .is_some_and(|entry| entry.turn == turn && !entry.cancelled))
     }
 
     /// 结算当前回合：turn 仍为当前占位时移除占位并在占位锁内执行
@@ -224,7 +232,10 @@ impl Core {
         settle: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<bool> {
         let mut active = self.active()?;
-        if !active.get(task).is_some_and(|entry| entry.turn == turn) {
+        if !active
+            .get(task)
+            .is_some_and(|entry| entry.turn == turn && !entry.cancelled)
+        {
             return Ok(false);
         }
         active.remove(task);
@@ -244,10 +255,11 @@ impl Core {
     ) -> Result<bool> {
         let mut active = self.active()?;
         let Some(entry) = active.get(task).filter(|entry| {
-            entry
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.info.request == request)
+            !entry.cancelled
+                && entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.info.request == request)
         }) else {
             return Ok(false);
         };
@@ -267,10 +279,11 @@ impl Core {
         request: &str,
     ) -> Result<Option<String>> {
         let mut active = self.active()?;
-        let Some(entry) = active
-            .get(task)
-            .filter(|entry| entry.turn == request && entry.phase() == TurnPhase::AwaitingDispatch)
-        else {
+        let Some(entry) = active.get(task).filter(|entry| {
+            entry.turn == request
+                && !entry.cancelled
+                && entry.phase() == TurnPhase::AwaitingDispatch
+        }) else {
             return Ok(None);
         };
         let previous = entry.idle_state.clone().context("缺少审批前状态")?;
@@ -330,6 +343,10 @@ impl Core {
                 let mut active = self.active()?;
                 match active.get_mut(task) {
                     Some(entry) if turn.is_none_or(|expected| entry.turn == expected) => {
+                        // 先同步失效再取消引擎：stop 窗口内审批卡不可
+                        // 再裁决落 grant，内核工具的轮次复查也随之
+                        // 失败，占位本身保留挡住同任务新操作。
+                        entry.cancelled = true;
                         pre_cancelled_turn = Some(entry.turn.clone());
                         (entry.work.take(), entry.mcp.take())
                     }
@@ -343,6 +360,9 @@ impl Core {
             }
             if let Some(mut work) = taken.0 {
                 work.cancel();
+            }
+            if pre_cancelled_turn.is_some() {
+                self.changed();
             }
             guard = Some(self.workspace_lock()?);
         }
@@ -363,7 +383,15 @@ impl Core {
             }
         }
         let entry = active.get_mut(task).context("任务未运行")?;
+        if entry.teardown {
+            // 另一路 stop 已在 teardown：占位由它移除，本路不重复
+            // 结算，也不能提前放行同任务新操作。
+            return Ok(());
+        }
         let entry_turn = entry.turn.clone();
+        // 捕获当前终端代次：teardown 窗口内新开的终端代次不同，
+        // 不会被这次 stop 误关（issue #271）。
+        let terminal_generation = self.terminal_generation(task)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let engine: String =
@@ -437,23 +465,47 @@ impl Core {
         )?;
         tx.commit()?;
         drop(db);
-        let entry = active.remove(task).context("任务未运行")?;
+        // 占位先不移除：取走 work/mcp/pending 后保留 cancelled
+        // 占位到引擎取消完成，同任务 prompt/archive/commit 仍被
+        // 占位挡住，不与未取消的旧引擎同工作树并发。标记在事务
+        // 提交后、放占位锁前落下：bookkeeping 失败时不楔死任务，
+        // stop 可重试；放锁后 decide/内核复查立即失效。
+        let entry = active.get_mut(task).context("任务未运行")?;
+        entry.cancelled = true;
+        entry.teardown = true;
+        let work = entry.work.take();
+        let mcp = entry.mcp.take();
+        let pending = entry.pending.take();
         drop(active);
-        drop(entry.pending);
+        drop(pending);
         self.changed();
         // Release the workspace lock before process teardown: an MCP
         // server ignoring SIGTERM must not keep holding it (and thereby
-        // block every other workspace operation) while we wait.
+        // block every other workspace operation) while we wait. The
+        // cancelled placeholder above still blocks this task, and
+        // decide/kernel checks already fail on `cancelled`.
         drop(guard);
-        if let Some(child) = entry.mcp {
+        if let Some(mut work) = work {
+            work.cancel();
+        }
+        if let Some(child) = mcp {
             if let Ok(mut child) = child.lock() {
                 workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
             }
         }
-        if let Some(mut work) = entry.work {
-            work.cancel();
+        let closed = self.terminal_close_generation(task, terminal_generation.as_deref(), reason);
+        // 无论关终端成败都移除占位，否则任务被永久挡住。
+        {
+            let mut active = self.active()?;
+            if active
+                .get(task)
+                .is_some_and(|entry| entry.turn == entry_turn && entry.teardown)
+            {
+                active.remove(task);
+            }
         }
-        self.terminal_close(task, reason)?;
+        self.changed();
+        closed?;
         Ok(())
     }
 
@@ -462,6 +514,7 @@ impl Core {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务已停止")?;
         ensure!(entry.turn == turn, "完成事件轮次已失效");
+        ensure!(!entry.cancelled, "任务已停止");
         ensure!(entry.pending.is_none(), "审批未结算");
         ensure!(entry.mcp.is_none(), "MCP 尚未结束");
         self.validate_activated(task, &entry.skills, true)?;
@@ -617,6 +670,76 @@ mod tests {
         });
         jobs::Work::cancel(&mut work);
         participant.join().unwrap();
+    }
+
+    fn pending_approval(
+        request: &str,
+    ) -> (approvals::Pending, tokio::sync::oneshot::Receiver<String>) {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        (
+            approvals::Pending {
+                info: approvals::Approval {
+                    task: "task".into(),
+                    request: request.into(),
+                    target: "write:a.txt".into(),
+                    rule: "NATIVE_APPROVAL".into(),
+                    reason: "需要确认后继续。".into(),
+                    session: true,
+                    detail: None,
+                },
+                reply,
+                kernel_call: Some("call-1".into()),
+                requested_at: std::time::Instant::now(),
+            },
+            answer,
+        )
+    }
+
+    fn grant_count(core: &Core) -> i64 {
+        core.db()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM session_grants", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn cancelled_turn_invalidates_approval_and_blocks_settle() {
+        let (_home, core) = core();
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+            .unwrap();
+        let (pending, _answer) = pending_approval("req-1");
+        {
+            let mut active = core.active().unwrap();
+            let entry = active.get_mut("task").unwrap();
+            entry.suspend(pending);
+            // 预取消同步失效：占位保留，但轮次不再 live。
+            entry.cancelled = true;
+        }
+        assert!(core.has_active_turn("task").unwrap());
+        assert_eq!(core.active_turn("task"), None);
+        assert!(!core.is_turn_current("task", "turn-1").unwrap());
+        assert!(core.pending_approval("task").unwrap().is_none());
+        // stop 窗口内点「会话允许」不得落 grant。
+        assert!(core.decide("req-1", "allow_session").is_err());
+        assert_eq!(grant_count(&core), 0);
+        // 参与者结算不得移除 teardown 占位。
+        assert!(!core.settle_turn("task", "turn-1", |_| Ok(())).unwrap());
+        assert!(core.has_active_turn("task").unwrap());
+    }
+
+    #[test]
+    fn decide_with_exited_waiter_does_not_grant_session() {
+        let (_home, core) = core();
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+            .unwrap();
+        let (pending, answer) = pending_approval("req-1");
+        drop(answer);
+        {
+            let mut active = core.active().unwrap();
+            active.get_mut("task").unwrap().suspend(pending);
+        }
+        assert!(core.decide("req-1", "allow_session").is_err());
+        assert_eq!(grant_count(&core), 0);
     }
 
     #[test]

@@ -44,6 +44,43 @@ pub(super) fn validate(
     Ok(())
 }
 
+/// An inherited directory-valued environment variable, accepted only
+/// when it is an absolute path to an existing directory outside the
+/// workspace `cwd` (issue #274). `UV_CACHE_DIR` and
+/// `PLAYWRIGHT_BROWSERS_PATH` name locations whose contents get
+/// executed (uvx tool environments, browser binaries); a relative path
+/// would resolve against the workspace, and an in-workspace path lets
+/// repository content plant what runs. Anything else returns `None` and
+/// the caller substitutes its own default. Comparison uses canonical
+/// paths (so symlinks/junctions cannot smuggle the workspace back in),
+/// but the original spelling is returned for the child.
+fn validated_inherited_dir(name: &str, cwd: &Path) -> Option<std::path::PathBuf> {
+    let value = std::path::PathBuf::from(std::env::var_os(name)?);
+    if !value.is_absolute() {
+        return None;
+    }
+    let canonical = value.canonicalize().ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    let cwd = cwd.canonicalize().ok()?;
+    if canonical.starts_with(&cwd) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Serena `ignored_paths`：凭据/配置名单由 kernel 的
+/// `protected_ignored_patterns` 同源生成（issue #290，含 #123 备份
+/// 变体），此处只补与凭据无关的构建目录。全树搜索不带路径时不走
+/// `validate` 的 `safe_read_path`，这份名单是唯一防线。
+fn serena_ignored_paths() -> Vec<String> {
+    let mut paths = crate::kernel::protected_ignored_patterns();
+    paths.push("node_modules".into());
+    paths.push("target".into());
+    paths
+}
+
 pub struct Probe {
     pub protocol: String,
     pub tools: usize,
@@ -72,7 +109,7 @@ impl Process {
                     "projects":[],
                     "project_serena_folder_location":dir.join("project"),
                     "trusted_project_path_patterns":[],
-                    "ignored_paths":[".env*", ".git", ".ssh", ".aws", ".codex", ".kube", ".gnupg", ".docker", ".azure", ".claude", ".npmrc", ".netrc", ".git-credentials", ".pypirc", ".pgpass", ".vela.local.yaml", ".vela.yaml", ".vela.yml", ".vela", "*.key", "*.pem", "*.pfx", "*.p12", "*.keystore", "auth.json", "credential*", "credentials*", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "node_modules", "target"]
+                    "ignored_paths":serena_ignored_paths()
                 });
                 std::fs::write(
                     dir.join("serena_config.yml"),
@@ -85,8 +122,13 @@ impl Process {
                     .env("UV_NO_PROGRESS", "1");
                 // job() cleared the inherited environment, so a configured
                 // cache location must be passed explicitly or replaced
-                // with the Vela-local default.
-                match std::env::var_os("UV_CACHE_DIR") {
+                // with the Vela-local default. The inherited value is
+                // validated first (issue #274): uvx executes tool
+                // environments out of this cache, so a relative path or
+                // one inside the workspace — where repository content
+                // could plant a poisoned cache — falls back to the
+                // Vela-local default instead of being trusted as-is.
+                match validated_inherited_dir("UV_CACHE_DIR", cwd) {
                     Some(cache) => {
                         command.env("UV_CACHE_DIR", cache);
                     }
@@ -95,7 +137,11 @@ impl Process {
                     }
                 }
             } else {
-                match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+                // Same validation as UV_CACHE_DIR (issue #274): this
+                // path names browser executables Playwright launches,
+                // so a relative or in-workspace inherited value is not
+                // trusted; fall back to the standard per-user location.
+                match validated_inherited_dir("PLAYWRIGHT_BROWSERS_PATH", cwd) {
                     Some(browsers) => {
                         command.env("PLAYWRIGHT_BROWSERS_PATH", browsers);
                     }
@@ -106,6 +152,16 @@ impl Process {
                                 Path::new(&cache).join("ms-playwright"),
                             );
                         }
+                    }
+                }
+                // The one restricted child that legitimately needs the
+                // desktop session: a headed browser. Hand DISPLAY /
+                // WAYLAND_DISPLAY to this preset explicitly instead of
+                // whitelisting them for every third-party child
+                // (issue #274); SSH_AUTH_SOCK stays withheld.
+                for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        command.env(name, value);
                     }
                 }
                 command
@@ -371,6 +427,314 @@ pub fn run_fixture() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_inherited_dir_rejects_relative_and_in_workspace_paths() {
+        // Issue #274: inherited UV_CACHE_DIR / PLAYWRIGHT_BROWSERS_PATH
+        // values are execution surfaces and must not resolve into the
+        // workspace. (Env mutation is process-global; the suite runs
+        // single-threaded per AGENTS.md.)
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside = workspace.path().join("cache");
+        std::fs::create_dir(&inside).unwrap();
+        let name = "VELA_TEST_VALIDATED_DIR_274";
+
+        std::env::set_var(name, "relative/cache");
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, &inside);
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, workspace.path());
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, outside.path().join("missing"));
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+        std::env::set_var(name, outside.path());
+        assert_eq!(
+            validated_inherited_dir(name, workspace.path()),
+            Some(outside.path().to_path_buf())
+        );
+        std::env::remove_var(name);
+        assert_eq!(validated_inherited_dir(name, workspace.path()), None);
+    }
+
+    /// 单段 gitignore 风格匹配（`*`、`[ab]` 字符类与 `\#` 转义），
+    /// 仅供下面的覆盖断言：模式不含 `/`，按任意层级路径段逐段
+    /// 判定。行首未转义的 `#` 按 gitignore 语义是注释、永不匹配，
+    /// `\#` 才是字面量 `#`（PR #432 审核 P1）。模式数量随名单
+    /// 增长，用动态规划避免多 `*` 模式递归回溯爆炸。
+    fn glob_segment_matches(pattern: &[char], text: &[char]) -> bool {
+        if pattern.first() == Some(&'#') {
+            return false;
+        }
+        enum Token {
+            Star,
+            Class(Vec<char>),
+            Literal(char),
+        }
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < pattern.len() {
+            match pattern[index] {
+                '*' => {
+                    tokens.push(Token::Star);
+                    index += 1;
+                }
+                '\\' if index + 1 < pattern.len() => {
+                    tokens.push(Token::Literal(pattern[index + 1]));
+                    index += 2;
+                }
+                '[' => match pattern[index..].iter().position(|ch| *ch == ']') {
+                    Some(end) if end > 1 => {
+                        tokens.push(Token::Class(pattern[index + 1..index + end].to_vec()));
+                        index += end + 1;
+                    }
+                    _ => {
+                        tokens.push(Token::Literal('['));
+                        index += 1;
+                    }
+                },
+                literal => {
+                    tokens.push(Token::Literal(literal));
+                    index += 1;
+                }
+            }
+        }
+        // dp[token][text]：从该位置起模式与文本后缀是否匹配。
+        let mut dp = vec![vec![false; text.len() + 1]; tokens.len() + 1];
+        dp[tokens.len()][text.len()] = true;
+        for token_index in (0..tokens.len()).rev() {
+            for text_index in (0..=text.len()).rev() {
+                dp[token_index][text_index] = match &tokens[token_index] {
+                    Token::Star => {
+                        dp[token_index + 1][text_index]
+                            || (text_index < text.len() && dp[token_index][text_index + 1])
+                    }
+                    Token::Class(chars) => {
+                        text_index < text.len()
+                            && chars.contains(&text[text_index])
+                            && dp[token_index + 1][text_index + 1]
+                    }
+                    Token::Literal(literal) => {
+                        text_index < text.len()
+                            && text[text_index] == *literal
+                            && dp[token_index + 1][text_index + 1]
+                    }
+                };
+            }
+        }
+        dp[0][0]
+    }
+
+    #[test]
+    fn serena_ignored_paths_cover_protected_and_backup_variants() {
+        // Issue #290/#291：Serena 全树搜索只靠 ignored_paths，必须与
+        // kernel 的 protected/hidden_from_model 覆盖一致，含 #123
+        // 备份变体、#291 swap/副本变体与标准凭据名、嵌套层级与
+        // 大小写变体。
+        let patterns: Vec<Vec<char>> = serena_ignored_paths()
+            .iter()
+            .map(|pattern| pattern.chars().collect())
+            .collect();
+        let ignored = |path: &str| {
+            path.split('/').any(|segment| {
+                let segment: Vec<char> = segment.chars().collect();
+                patterns
+                    .iter()
+                    .any(|pattern| glob_segment_matches(pattern, &segment))
+            })
+        };
+        for path in [
+            "auth.json",
+            "auth.json.bak",
+            "nested/auth.json.1",
+            "auth.json~",
+            "auth.json:stream",
+            "AUTH.JSON.BAK",
+            ".npmrc.old",
+            ".netrc.bak.txt",
+            ".pgpass.bak",
+            ".pypirc.txt",
+            ".git-credentials.bak",
+            "server.pem.bak",
+            "a/b/server.PEM.BAK",
+            "cert.pfx.bak",
+            "release.p12.old",
+            "release.keystore.bak",
+            "signing.key~",
+            ".kube.bak/config",
+            ".ssh.bak/id_rsa",
+            ".aws.old/credentials",
+            ".claude.bak/settings.json",
+            ".git.bak/config",
+            ".env.bak",
+            ".env.production",
+            "credentials.json.bak",
+            "credentials.yaml",
+            "Credentials.JSON.BAK",
+            "id_rsa.txt",
+            "id_ed25519-old",
+            "id_ecdsa2",
+            ".vela.yaml.bak",
+            ".vela.yml~",
+            ".vela.local.yaml.bak",
+            "sub/.vela/hooks/run.sh",
+            "auth.json ",
+            ".npmrc ",
+            ".kube /config",
+            "server.pem ",
+            ".vela.yaml ",
+            "auth.json .",
+            "auth.json :stream",
+            // issue #291 变体：swap 前导点、Emacs、空格副本、
+            // 编号备份词、.rej 与日期后缀，与 kernel 同步命中
+            ".credentials.json.swp",
+            ".auth.json.swp",
+            "..vela.yaml.swp",
+            "#auth.json#",
+            "#.vela.yaml#",
+            ".#auth.json",
+            "auth.json.bak1",
+            "auth.json (1)",
+            "id_rsa (1)",
+            "credentials (1).json",
+            "auth (1).json",
+            "copy of credentials.json",
+            "Copy of AUTH.JSON",
+            "copy of .vela.yaml",
+            "auth.json-2024",
+            "server.pem-2024",
+            "auth.json.rej",
+            "server.pem.rej",
+            "auth - copy.json",
+            "auth copy 2.json",
+            ".vela (1)/hooks/run.sh",
+            // PR #432 审核：Emacs 组合形态（`\#` 转义后仍命中）、
+            // `copy of`+空格副本、旧 Windows 编号副本与 GNOME
+            // `(copy)` 形态，逐样本与 hidden_from_model 一致
+            "#auth.json.bak#",
+            "#kubeconfig.bak#",
+            "#auth.json-2024#",
+            "#.env.local#",
+            "copy of auth (1).json",
+            "Copy (2) of auth.json",
+            "auth (copy).json",
+            "auth.json (copy)",
+            "auth (another copy).json",
+            // PR #432 审核第二轮：两层组合（前缀+前缀、前缀+
+            // Emacs/点、Emacs/锁/点+空格副本、`copy (*) of`+
+            // copy 词）由边界闭包模式覆盖，逐样本与
+            // hidden_from_model 一致
+            "copy of copy of auth.json",
+            "copy of copy of .vela.yaml",
+            "copy (2) of copy of auth.json",
+            "Copy (2) of auth copy.json",
+            "Copy (2) of auth - copy.json",
+            "copy of #auth.json#",
+            "copy of .auth.json",
+            "#copy of auth.json#",
+            "#auth (1).json#",
+            ".#auth (1).json",
+            ".auth (1).json",
+            ".auth (1).json.swp",
+            "...npmrc",
+            "prod.env.local",
+            // PR #432 审核第三轮：词干空格副本两层组合（括号标记
+            // 后接 copy 词）与标记边界前缀，逐样本与
+            // hidden_from_model 一致
+            "auth (1) copy.json",
+            "auth (1) copy 2.json",
+            "auth (1) - copy.json",
+            "#auth (1) copy.json#",
+            "secrets (1) copy.yaml",
+            "auth (1) (2) (3) (4) (5) (6) (7) (8) copy.json",
+            // PR #432 审核第四轮：前导点过剥 + 空格副本洪泛，
+            // kernel 与 Serena 同步命中
+            "..npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
+            "..vela.yaml (1) (2) (3) (4) (5) (6) (7) (8)",
+            // PR #432 审核第五轮：多前导点 + 空格副本洪泛，
+            // kernel 与 Serena 同步命中
+            "......npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
+            "copy of ....npmrc (1) (2) (3) (4) (5) (6) (7) (8)",
+            "copy of auth (1) copy.json",
+            ".auth (1) copy.json",
+            "auth (1) copy (2).json",
+            ".vela (1) copy.yaml",
+            "kubeconfig (1) copy",
+            "credentials (1) copy.json",
+            "id_rsa (1) copy",
+            // issue #291 标准凭据名与扩展名
+            "application_default_credentials.json",
+            "nested/application_default_credentials.json.bak",
+            "service-account.json",
+            "service_account_key.json",
+            "prod.env",
+            "production.env.bak",
+            "copy of prod.env",
+            "#prod.env#",
+            "kubeconfig",
+            ".kubeconfig",
+            "kubeconfig.bak",
+            "copy of kubeconfig",
+            "cert.ppk",
+            "keystore.jks",
+            "krb5.keytab",
+            "vault.kdbx",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "prod.tfvars",
+            "prod.tfvars.json",
+            "secrets.yaml",
+            "secrets.yml",
+            ".secrets/config",
+            "node_modules/pkg/index.js",
+            "target/debug/build.log",
+        ] {
+            assert!(ignored(path), "{path}");
+            if !path.starts_with("node_modules") && !path.starts_with("target") {
+                assert!(
+                    path.split('/').any(crate::kernel::hidden_from_model),
+                    "{path}"
+                );
+            }
+        }
+        for path in [
+            "README.md",
+            "src/auth.ts",
+            "src/main.rs",
+            "dockerfile",
+            "claude.md",
+            "notes.txt",
+            "version.1",
+            ".github/workflows/ci.yml",
+            "src/key.rs",
+            // issue #291 变体模式不误伤普通文件
+            "copy of notes.md",
+            "#notes.md#",
+            ".notes.md.swp",
+            "notes (1).md",
+            "notes (copy).md",
+            "copy (2) of notes.md",
+            "my.environment",
+            "secrets-guide.md",
+            "auth copycat.json",
+            // PR #432 审核第三轮：精确名/词干模式只认标记边界
+            // 前缀，受保护名之前不是空格/`#`/`.` 的普通文件不
+            // 误拦，kernel 同步不拦截
+            "oauth.json",
+            "foo.git/config",
+            "app.secrets",
+            "x.npmrc",
+            "my.vela.yaml",
+            "company-credentials",
+            "backup-auth.json",
+        ] {
+            assert!(!ignored(path), "{path}");
+            assert!(
+                !path.split('/').any(crate::kernel::hidden_from_model),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn drop_detaches_readers_when_a_descendant_holds_the_pipes() {
