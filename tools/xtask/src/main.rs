@@ -1602,10 +1602,7 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
     // Strip leading `NAME=value` env assignments; the value must be
     // one balanced token so `x="cargo test ..."` stays a mention.
     let mut rest = segment;
-    loop {
-        let Some((token, tail)) = rest.split_once(char::is_whitespace) else {
-            break;
-        };
+    while let Some((token, tail)) = rest.split_once(char::is_whitespace) {
         let Some((name, value)) = token.split_once('=') else {
             break;
         };
