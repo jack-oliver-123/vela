@@ -167,6 +167,7 @@ jobs:
       - name: Install and build web UI
         run: |
           pnpm --dir apps/web install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm --dir apps/web build
       - name: Format
         run: cargo fmt --all -- --check
