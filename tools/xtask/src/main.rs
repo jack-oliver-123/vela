@@ -3129,7 +3129,7 @@ fn variable_reference_name(token: &str) -> Option<String> {
     // name the same variable for these guards; a provider
     // spelling (`$env:PATH`) is not a variable reference.
     let name = match name.split_once(':') {
-        Some((scope, rest)) if matches!(scope, "global" | "script" | "local" | "private") => rest,
+        Some(("global" | "script" | "local" | "private", rest)) => rest,
         Some(_) => return None,
         None => name,
     };
@@ -3268,12 +3268,21 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
             let Some(name) = assignment_variable_name(lhs) else {
                 continue;
             };
-            let rhs = rhs.trim().trim_end_matches(['}', ')']);
+            // Chained assignment first, on the untrimmed
+            // right-hand side: `$exe=$a`, `$exe=${a}`,
+            // `$exe=($a)` copies whatever `$a` held. The
+            // braced spelling must be read before the
+            // trailing-`}` trim below eats its closing
+            // brace.
+            let rhs_raw = rhs.trim();
+            let chain_source = variable_reference_name(
+                &rhs_raw
+                    .to_ascii_lowercase()
+                    .trim_matches(['(', ')', ' ', '\t'])
+                    .to_owned(),
+            );
+            let rhs = rhs_raw.trim_end_matches(['}', ')']);
             let rhs_lower = rhs.to_ascii_lowercase();
-            // Chained assignment: `$exe=$a`, `$exe=${a}`,
-            // `$exe=($a)` copies whatever `$a` held.
-            let chain_source =
-                variable_reference_name(rhs_lower.trim().trim_matches(['(', ')', ' ', '\t']));
             if let Some(source) = chain_source {
                 if source != name {
                     aliases.push((name, source));
@@ -4325,7 +4334,12 @@ fn check_step_execution_guards(
                             .unwrap_or(&plain)
                             .trim_end_matches(['}', ')', ';', ',']);
                         let base = base.strip_suffix(".exe").unwrap_or(base);
-                        base == start_first
+                        // `.\evil.ps1` dequotes to
+                        // `.evil.ps1` (the backslash is an
+                        // escape), so a leading dot left
+                        // from the relative-path prefix
+                        // still names the same command.
+                        base == start_first || base.strip_prefix('.') == Some(start_first)
                     });
                     if let Some(word) = candidate {
                         let quoted_value = effective_pwsh
