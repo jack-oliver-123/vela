@@ -2191,7 +2191,7 @@ fn check_step_execution_guards(
                     if token == "-v" && plain.get(position + 1).is_some_and(|name| indirect(name)) {
                         indirect_assignment = true;
                     }
-                    if token.strip_prefix("-v").is_some_and(|name| indirect(name)) {
+                    if token.strip_prefix("-v").is_some_and(&indirect) {
                         indirect_assignment = true;
                     }
                 }
