@@ -1312,8 +1312,10 @@ fn check_continue_on_error_absent(
     what: &str,
 ) -> Result<()> {
     if let Some(value) = yget(node, "continue-on-error") {
-        let disabled = value.as_bool() == Some(false)
-            || condition_text(Some(value)).is_some_and(|text| text.eq_ignore_ascii_case("false"));
+        // Only a real YAML boolean false is disabled; a quoted
+        // 'False' relies on GitHub's string-to-boolean coercion,
+        // which is not verified, so it is rejected like `true`.
+        let disabled = value.as_bool() == Some(false);
         if !disabled {
             bail!("{label} job `{job_name}` {what} must not set continue-on-error");
         }
@@ -1371,10 +1373,30 @@ fn check_step_execution_guards(label: &str, job_name: &str, step: &YamlValue) ->
             bail!("{label} job `{job_name}` step shell must be pwsh or bash, got {shell}");
         }
     }
+    // Only known actions may run in a gated job: an arbitrary
+    // third-party action can write $GITHUB_PATH shims that shadow
+    // cargo/pnpm for every later step. Pinning (check-workflow-pins)
+    // fixes the version; this list fixes the identity.
+    let uses = step_uses(step);
+    if !uses.is_empty() {
+        let action = uses.split('@').next().unwrap_or("");
+        if !matches!(
+            action,
+            "actions/checkout"
+                | "actions/setup-node"
+                | "actions/upload-artifact"
+                | "actions/download-artifact"
+                | "dtolnay/rust-toolchain"
+                | "pnpm/action-setup"
+        ) {
+            bail!("{label} job `{job_name}` step uses non-allowlisted action `{uses}`");
+        }
+    }
+    check_env_guards(label, job_name, step)?;
     // `cmd || true` is continue-on-error spelled in shell. Match on
     // a whitespace-free lowercase form so spacing/case variants
-    // (`||true`, `||  echo ok`, `$ErrorActionPreference='Continue'`)
-    // cannot slip past a fixed-substring blacklist.
+    // cannot slip past a fixed-substring blacklist, and parse the
+    // segment structure for the variants a substring cannot see.
     for line in step_run(step).lines() {
         let line = strip_shell_comment(line);
         let compact: String = line
@@ -1383,26 +1405,26 @@ fn check_step_execution_guards(label: &str, job_name: &str, step: &YamlValue) ->
             .collect::<String>()
             .to_ascii_lowercase();
         for swallow in [
-            "||true",
-            "||echo",
-            "||printf",
-            "||:",
-            "||exit0",
-            "||return0",
-            "||write-host",
-            "||write-output",
             "set+e",
             "set+oerrexit",
             "set+opipefail",
-            "$erroractionpreference='continue'",
-            "$erroractionpreference=\"continue\"",
-            "$erroractionpreference=continue",
-            "lastexitcode=0",
             "iffalse;",
             "if($false)",
             "whilefalse;",
             "while($false)",
             "untiltrue;",
+            // Writing these files rewires later steps' env/PATH.
+            "github_env",
+            "github_path",
+            // Compiler-flag env can silence clippy/tests wholesale.
+            "rustflags=",
+            "cargo_encoded_rustflags=",
+            "rustdocflags=",
+            "$env:rustflags",
+            "$env:path=",
+            // Assigning the result variables fakes success.
+            "lastexitcode=",
+            "set-variablelastexitcode",
         ] {
             if compact.contains(swallow) {
                 bail!(
@@ -1411,28 +1433,151 @@ fn check_step_execution_guards(label: &str, job_name: &str, step: &YamlValue) ->
                 );
             }
         }
+        // $ErrorActionPreference in any scope/spelling, set to a
+        // non-terminating value, swallows pwsh failures.
+        if compact.contains("erroractionpreference")
+            && (compact.contains("continue") || compact.contains("ignore"))
+            && !compact.contains("erroractionpreference='stop'")
+            && !compact.contains("erroractionpreference=\"stop\"")
+        {
+            bail!(
+                "{label} job `{job_name}` step sets ErrorActionPreference to a non-terminating value: {}",
+                line.trim()
+            );
+        }
         if matches!(compact.as_str(), "iffalse" | "whilefalse" | "untiltrue") {
             bail!(
                 "{label} job `{job_name}` step has a never-true condition: {}",
                 line.trim()
             );
         }
-        // A segment that is `exit 0` / `return 0` ends the step
-        // successfully wherever it sits, making every later line
-        // (including a required command) dead code. Anchored to a
-        // segment start so `cmd.exe /c "... & exit 0"` is untouched.
-        for (_, segment) in split_shell_segments(line) {
+        for (operator, segment) in split_shell_segments(line) {
             let segment = segment.trim();
-            for dead in ["exit 0", "return 0"] {
-                if segment == dead
-                    || segment
-                        .strip_prefix(dead)
-                        .is_some_and(|rest| rest.starts_with([';', ' ', '\t', '}']))
+            let lower = segment.to_ascii_lowercase();
+            let mut tokens = lower.split_whitespace();
+            let first = tokens.next().unwrap_or("");
+            // `||` may only guard with a failing block, exit 1,
+            // throw, or loop control; every other right-hand side
+            // (`|| true`, `|| command true`, `|| /bin/true`, ...)
+            // turns a failed gate command into a green step.
+            if operator == "||"
+                && !(segment.starts_with('{')
+                    || matches!(lower.as_str(), "continue" | "break")
+                    || lower == "exit 1"
+                    || first == "throw")
+            {
+                bail!(
+                    "{label} job `{job_name}` step swallows command failures (|| {segment}): {}",
+                    line.trim()
+                );
+            }
+            // A segment that exits/returns 0 (any case, `exit 00`,
+            // bare `exit`) ends the step successfully wherever it
+            // sits. Anchored to a segment start so the quoted
+            // `cmd.exe /c "... & exit 0"` smoke is untouched.
+            if matches!(first, "exit" | "return") {
+                let arg = tokens.next().unwrap_or("");
+                let arg = arg.trim_end_matches(['}', ';', ')']);
+                if arg.is_empty()
+                    || (!arg.is_empty()
+                        && arg.chars().all(|ch| ch == '0' || ch == '.')
+                        && arg.contains('0'))
                 {
                     bail!(
                         "{label} job `{job_name}` step exits 0 before finishing: {}",
                         line.trim()
                     );
+                }
+            }
+            // `exec` replaces the shell, `trap ... EXIT` rewrites
+            // the exit status, and a function/alias named like a
+            // gate tool shadows it for the rest of the step.
+            if first == "exec" || first == "trap" {
+                bail!(
+                    "{label} job `{job_name}` step must not use `{first}`: {}",
+                    line.trim()
+                );
+            }
+            for tool in [
+                "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc",
+            ] {
+                let shadow = lower.starts_with(&format!("{tool}()"))
+                    || lower.starts_with(&format!("{tool} ()"))
+                    || lower.starts_with(&format!("function {tool}"))
+                    || lower.starts_with(&format!("alias {tool}="))
+                    || lower.starts_with(&format!("set-alias {tool}"))
+                    || lower.starts_with(&format!("new-alias {tool}"));
+                if shadow {
+                    bail!(
+                        "{label} job `{job_name}` step shadows `{tool}` with a function/alias: {}",
+                        line.trim()
+                    );
+                }
+            }
+            // `set` parsed by token: `set -o pipefail +e` disables
+            // errexit just as surely as `set +e`.
+            if first == "set" {
+                for token in lower.split_whitespace().skip(1) {
+                    if token.starts_with('+') && (token.contains('e') || token == "+o") {
+                        bail!(
+                            "{label} job `{job_name}` step disables shell error handling: {}",
+                            line.trim()
+                        );
+                    }
+                }
+            }
+            // Checking out other code inside run: defeats the
+            // checkout pinning above; the gate must test the
+            // commit that was checked out.
+            if first == "git" {
+                for token in lower.split_whitespace().skip(1) {
+                    if matches!(
+                        token,
+                        "checkout"
+                            | "switch"
+                            | "reset"
+                            | "restore"
+                            | "clean"
+                            | "stash"
+                            | "pull"
+                            | "merge"
+                            | "rebase"
+                            | "cherry-pick"
+                            | "clone"
+                    ) {
+                        bail!(
+                            "{label} job `{job_name}` step must not run `git {token}`: {}",
+                            line.trim()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Env mappings must not carry compiler flags or PATH: a job/step
+/// `env: { RUSTFLAGS: --cap-lints=allow }` silences clippy while
+/// every command still "runs".
+fn check_env_guards(label: &str, job_name: &str, node: &YamlValue) -> Result<()> {
+    if let Some(env) = yget(node, "env").and_then(YamlValue::as_mapping) {
+        for (key, _) in env {
+            if let Some(key) = key.as_str() {
+                if matches!(
+                    key.to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "RUSTFLAGS"
+                        | "CARGO_ENCODED_RUSTFLAGS"
+                        | "RUSTDOCFLAGS"
+                        | "RUSTC"
+                        | "CARGO"
+                        | "CC"
+                        | "CXX"
+                        | "LD_PRELOAD"
+                        | "DYLD_INSERT_LIBRARIES"
+                ) {
+                    bail!("{label} job `{job_name}` env must not set {key}");
                 }
             }
         }
@@ -1532,18 +1677,21 @@ fn segment_is_false_literal(segment: &str) -> bool {
 }
 
 /// Whether one `run:` line actually executes `needle`, as opposed to
-/// merely mentioning it in an echo or comment. A command needle
-/// (with spaces) must start a shell segment — after optional env
-/// assignments or a path prefix — in a position that runs
-/// unconditionally: not behind `false &&`, not only on failure
-/// (`cmd || needle`), and not backgrounded (`needle &`). Bare
-/// path/token needles may appear inside the segment that uses them
-/// (a foreach list, a test-name filter), but not in an echo or a
-/// trailing comment.
+/// merely mentioning it in an echo or comment. The needle must start
+/// a shell segment in a position that runs unconditionally: not
+/// behind `false &&` or any other `&&` guard (`test -f x && cmd`
+/// may never run), not only on failure (`cmd || needle`), and not
+/// backgrounded (`needle &`).
 fn run_line_executes(line: &str, needle: &str) -> bool {
     let line = strip_shell_comment(line).trim();
     if line.is_empty() {
         return false;
+    }
+    // A needle that is the whole line (e.g. a chained build line)
+    // executes exactly as written; callers have already excluded
+    // conditional blocks, strings, and dead code.
+    if line == needle {
+        return true;
     }
     let segments = split_shell_segments(line);
     let mut dead = false;
@@ -1559,9 +1707,11 @@ fn run_line_executes(line: &str, needle: &str) -> bool {
             && !backgrounded
             && match *operator {
                 // Only runs when the previous command failed, unless
-                // that command is a literal false/exit.
+                // that command is a literal false/exit. Behind `&&`
+                // it runs only when the guard passes, which a
+                // textual check cannot prove.
                 "||" => previous_false,
-                "&&" => !previous_false,
+                "&&" => false,
                 _ => true,
             };
         if runs && segment_executes(segment, needle) {
@@ -1580,52 +1730,88 @@ fn run_line_executes(line: &str, needle: &str) -> bool {
 }
 
 fn segment_executes(segment: &str, needle: &str) -> bool {
-    if segment.is_empty() {
+    if segment.is_empty() || !needle.contains(' ') {
+        // Bare token needles are mentions, not commands: `grep -r
+        // <test-name> crates` and `ls tools/<script>.ps1` must not
+        // satisfy a gate. Every required needle is a full command.
         return false;
     }
+    let lower = segment.to_ascii_lowercase();
     for mention in [
         "echo ",
         "printf ",
-        "Write-Host",
-        "Write-Output",
+        "write-host",
+        "write-output",
         ": ",
         "true ",
         "false ",
+        // Conditional/block prefixes: the command after them runs
+        // only inside the block, if at all.
+        "if ",
+        "if(",
+        "then ",
+        "else ",
+        "elif ",
+        "for ",
+        "foreach ",
+        "while ",
+        "until ",
+        "case ",
+        "do ",
+        "{ ",
+        "! ",
+        "test ",
+        "[ ",
+        "[[ ",
     ] {
-        if segment.starts_with(mention) {
+        if lower.starts_with(mention) {
             return false;
         }
     }
-    if !needle.contains(' ') {
-        return segment.contains(needle);
+    if segment.starts_with(['(', '{', '!']) {
+        return false;
     }
-    // Strip leading `NAME=value` env assignments; the value must be
-    // one balanced token so `x="cargo test ..."` stays a mention.
+    // Strip leading `NAME=value` env assignments, but only from a
+    // small allowlist: `RUSTFLAGS=--cap-lints=allow cargo clippy`
+    // would otherwise count while silencing the check.
     let mut rest = segment;
     while let Some((token, tail)) = rest.split_once(char::is_whitespace) {
-        let Some((name, value)) = token.split_once('=') else {
+        let Some((name, _value)) = token.split_once('=') else {
             break;
         };
-        let name_ok = !name.is_empty()
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit());
-        let value_ok = !value.contains(['\'', '"'])
-            || (value.len() >= 2
-                && ((value.starts_with('"') && value.ends_with('"'))
-                    || (value.starts_with('\'') && value.ends_with('\''))));
-        if !name_ok || !value_ok {
+        if name != "VELA_PLAYWRIGHT_MODULE" {
             break;
         }
         rest = tail.trim_start();
     }
-    if rest == needle
-        || rest
-            .strip_prefix(needle)
-            .is_some_and(|tail| tail.starts_with([' ', '\t']))
-    {
-        return true;
+    // The segment must be the needle exactly, or the needle plus
+    // one of the few argument tails the shipped workflows use.
+    // A prefix match would let `cargo test ... nonexistent_filter`,
+    // `-- --list`, or clippy `--cap-lints allow` count as running
+    // the gate while testing/linting nothing.
+    let tail_ok = |tail: &str| -> bool {
+        if tail.is_empty() {
+            return true;
+        }
+        match needle {
+            "python tools/run-windows-release-tests.py" | "python tools/check-windows-smoke.py" => {
+                tail == " $log"
+            }
+            "cargo test --locked -p vela-core --lib live_wsl" => {
+                tail == " -- --ignored --nocapture"
+            }
+            "cargo run --locked -p xtask -- build-portable" => {
+                tail.starts_with(" --label \"") && tail.ends_with('"')
+            }
+            "cargo run --locked -p xtask -- verify-zip" => tail.starts_with(" \"release/vela-"),
+            "test-windows-orchestration.ps1 -ConfirmIsolatedRunner" => tail == " 2>&1",
+            _ => false,
+        }
+    };
+    if let Some(tail) = rest.strip_prefix(needle) {
+        if tail_ok(tail) {
+            return true;
+        }
     }
     // Path-prefixed invocation: `.\tools\script.ps1 -Flag` for the
     // needle `script.ps1 -Flag`. The prefix must be a single token
@@ -1635,6 +1821,7 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
         if !prefix.is_empty()
             && !prefix.contains(char::is_whitespace)
             && prefix.ends_with(['/', '\\'])
+            && tail_ok(&rest[position + needle.len()..])
         {
             return true;
         }
@@ -1645,8 +1832,9 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
 /// Every required command must execute in an unconditional step of
 /// the named job itself — not in another job, not behind an `if:`,
 /// not as an echoed string, and not in dead code after a top-level
-/// `exit`/`return`, inside a heredoc, or inside a function body
-/// that may never be called.
+/// `exit`/`return`, inside a heredoc, a conditional block, a
+/// multi-line string/block comment, or a function body that may
+/// never be called.
 fn require_job_commands(
     doc: &YamlValue,
     label: &str,
@@ -1670,16 +1858,51 @@ fn require_job_commands(
     Ok(())
 }
 
+/// Advance single/double quote state across one line. Approximate
+/// for both bash and pwsh: backslash/backtick escape inside double
+/// quotes; a doubled single quote toggles twice and nets out.
+fn scan_quote_state(line: &str, in_single: &mut bool, in_double: &mut bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !*in_double => *in_single = !*in_single,
+            b'"' if !*in_single => *in_double = !*in_double,
+            b'\\' | b'`' if *in_double => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 fn run_script_executes(run: &str, needle: &str) -> bool {
     let mut dead = false;
     let mut heredoc: Option<String> = None;
     let mut in_function = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_block_comment = false;
+    // Depth of enclosing if/for/while/foreach/case blocks. A
+    // command inside one runs only when the condition holds, so
+    // it cannot satisfy a needle however it is indented.
+    let mut block_depth: i32 = 0;
     for raw_line in run.lines() {
         let line = raw_line.trim();
         if let Some(delimiter) = &heredoc {
             if line == delimiter {
                 heredoc = None;
             }
+            continue;
+        }
+        if in_block_comment {
+            if line.contains("#>") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if in_single || in_double {
+            // Inside a multi-line string: data, not commands.
+            scan_quote_state(raw_line, &mut in_single, &mut in_double);
             continue;
         }
         if in_function {
@@ -1691,9 +1914,33 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
         if dead {
             continue;
         }
+        // pwsh block comment opener.
+        if let Some(position) = line.find("<#") {
+            if !line[position + 2..].contains("#>") {
+                in_block_comment = true;
+                continue;
+            }
+        }
+        let lower = line.to_ascii_lowercase();
+        // Block closers first so `fi`/`done`/`}` lines themselves
+        // never count and following lines are top-level again.
+        let closer = matches!(lower.as_str(), "fi" | "done" | "esac" | "}")
+            || lower.starts_with("fi ")
+            || lower.starts_with("done ")
+            || lower.starts_with("} else")
+            || lower.starts_with("} catch")
+            || lower.starts_with("} finally")
+            || lower.starts_with("} while");
+        if closer {
+            if !lower.contains('{') {
+                block_depth = (block_depth - 1).max(0);
+            }
+            scan_quote_state(raw_line, &mut in_single, &mut in_double);
+            continue;
+        }
         // Function definition: `name() {`, `function name {`. The
         // body only runs if called, so it cannot satisfy a needle.
-        let function_start = (line.starts_with("function ") && line.contains('{'))
+        let function_start = (lower.starts_with("function ") && line.contains('{'))
             || (line.contains("()") && line.trim_end().ends_with('{'));
         if function_start {
             if !line.contains('}') {
@@ -1701,8 +1948,28 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
             }
             continue;
         }
-        if run_line_executes(raw_line, needle) {
+        let opener = [
+            "if ", "if(", "for ", "foreach ", "while ", "until ", "case ", "switch ", "try ",
+            "try{", "catch ", "do ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+            || lower == "try"
+            || lower == "do";
+        if block_depth == 0 && !opener && run_line_executes(raw_line, needle) {
             return true;
+        }
+        if opener {
+            // One-liners (`if ...; then cmd; fi`,
+            // `if (...) { throw }`) open and close on the same
+            // line and leave the depth unchanged.
+            let closes_inline = lower.contains(" fi")
+                || lower.ends_with("fi")
+                || lower.contains(" done")
+                || (line.contains('{') && line.contains('}'));
+            if !closes_inline {
+                block_depth += 1;
+            }
         }
         // Heredoc body lines are data, not commands.
         if let Some(position) = line.find("<<") {
@@ -1716,19 +1983,62 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
                 heredoc = Some(delimiter);
             }
         }
+        scan_quote_state(raw_line, &mut in_single, &mut in_double);
         // A top-level (unindented) exit/return ends the script;
         // everything after it is dead code. Indented exits sit in
         // if/for bodies and do not end the whole script.
         if !raw_line.starts_with(char::is_whitespace)
-            && (line == "exit"
-                || line.starts_with("exit ")
-                || line == "return"
-                || line.starts_with("return "))
+            && (lower == "exit"
+                || lower.starts_with("exit ")
+                || lower == "return"
+                || lower.starts_with("return "))
         {
             dead = true;
         }
     }
     false
+}
+
+/// Normalize a run script for exact comparison: trimmed non-empty
+/// lines, so re-indentation is free but any content change is not.
+fn normalized_script(run: &str) -> Vec<String> {
+    run.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Pin a step's whole script. For small aggregator/prepare scripts
+/// whose logic is itself the gate, needle presence is not enough:
+/// deleting the `exit 1` inside the loop or reassigning a result
+/// variable keeps every needle while making the gate always green.
+fn require_step_script(
+    doc: &YamlValue,
+    label: &str,
+    job_name: &str,
+    step_id: Option<&str>,
+    expected: &[&str],
+) -> Result<()> {
+    let job_val = job(doc, job_name, label)?;
+    let step = steps(job_val, job_name)?
+        .into_iter()
+        .find(|step| match step_id {
+            Some(id) => yget(step, "id").and_then(YamlValue::as_str) == Some(id),
+            None => !step_run(step).is_empty(),
+        })
+        .with_context(|| format!("{label} job `{job_name}` step {step_id:?} not found"))?;
+    if yget(step, "if").is_some() {
+        bail!("{label} job `{job_name}` pinned step must be unconditional");
+    }
+    let actual = normalized_script(step_run(step));
+    let expected: Vec<String> = expected.iter().map(|line| (*line).to_owned()).collect();
+    if actual != expected {
+        bail!(
+            "{label} job `{job_name}` step script must match the pinned gate script exactly; got: {actual:?}"
+        );
+    }
+    Ok(())
 }
 
 fn check_release_workflow() -> Result<()> {
@@ -1780,6 +2090,7 @@ fn check_release_workflow_docs(
         for (job_key, job_val) in jobs_map {
             let job_name = job_key.as_str().unwrap_or("<non-string>");
             check_job_execution_guards(label, job_name, job_val)?;
+            check_env_guards(label, job_name, job_val)?;
             for step in steps(job_val, job_name)? {
                 check_step_execution_guards(label, job_name, step)?;
                 let uses = step_uses(step);
@@ -1842,9 +2153,25 @@ fn check_release_workflow_docs(
     // moving a required command into a job that does not gate the
     // release must fail here instead of silently weakening the gate.
     let ci_on = yget(&ci, "on").context("ci.yml missing on")?;
-    for trigger in ["workflow_call", "pull_request", "push"] {
+    for trigger in ["workflow_call", "workflow_dispatch", "pull_request", "push"] {
         if yget(ci_on, trigger).is_none() {
             bail!("ci.yml must declare on.{trigger}");
+        }
+    }
+    // Trigger filters can stop PR/push CI from ever starting
+    // (`branches: [nonexistent]`, `paths:` that never match), so
+    // pull_request/push may carry exactly `branches: [main]`.
+    for trigger in ["pull_request", "push"] {
+        let node = yget(ci_on, trigger).context("ci trigger")?;
+        let mapping = node
+            .as_mapping()
+            .with_context(|| format!("ci.yml on.{trigger} must be a mapping"))?;
+        let branches: Vec<&str> = yget(node, "branches")
+            .and_then(YamlValue::as_sequence)
+            .map(|list| list.iter().filter_map(YamlValue::as_str).collect())
+            .unwrap_or_default();
+        if mapping.len() != 1 || branches != ["main"] {
+            bail!("ci.yml on.{trigger} must be exactly branches: [main]");
         }
     }
     if yget(&acceptance, "on")
@@ -1889,39 +2216,51 @@ fn check_release_workflow_docs(
         (
             "native-windows",
             &[
-                "tools/test-windows-live-acp.ps1",
-                "tools/test-webview-accessibility.ps1",
-                "System.Management.Automation.Language.Parser]::ParseFile",
+                "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-windows-live-acp.ps1').Path, [ref]$tokens, [ref]$errors)",
+                "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-webview-accessibility.ps1').Path, [ref]$tokens, [ref]$errors)",
                 "pnpm --dir apps/web install --frozen-lockfile",
                 "pnpm --dir apps/web typecheck",
                 "pnpm --dir apps/web test",
                 "pnpm --dir apps/web build",
                 "cargo fmt --all -- --check",
                 "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
-                "cargo build --release --locked -p vela-desktop -p vela-native",
+                "cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model",
                 "python tools/run-windows-release-tests.py",
                 "python tools/check-windows-smoke.py",
                 "node apps/web/tests/windows-webview.cjs",
-                "approval_controls_gate_builtin_tools_in_windows_desktop",
-                "mission_control_isolates_three_worktrees",
+                "cargo test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture",
+                "cargo test --release --locked -p vela-core --lib tests::mission_control_isolates_three_worktrees -- --ignored --exact --nocapture",
             ],
         ),
         (
             "wsl-smoke",
             &["cargo test --locked -p vela-core --lib live_wsl"],
         ),
-        (
-            "checks",
-            &[
-                "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"",
-                "if [ \"$WSL_SMOKE\" != \"success\" ]",
-                "exit 1",
-            ],
-        ),
     ];
     for (job_name, required) in ci_required {
         require_job_commands(&ci, "ci.yml", job_name, required)?;
     }
+    // The aggregator script is pinned whole: needle presence would
+    // survive deleting the loop's `exit 1` or reassigning a result
+    // variable before the loop.
+    require_step_script(
+        &ci,
+        "ci.yml",
+        "checks",
+        None,
+        &[
+            "for result in \"$REPO_CHECKS\" \"$NATIVE_LINUX\" \"$NATIVE_WINDOWS\" \"$WINDOWS_WORKTREES\" \"$ADE_HEADLESS\"; do",
+            "if [ \"$result\" != \"success\" ]; then",
+            "echo \"Required job failed: $result\"",
+            "exit 1",
+            "fi",
+            "done",
+            "if [ \"$WSL_SMOKE\" != \"success\" ] && [ \"$WSL_SMOKE\" != \"skipped\" ]; then",
+            "echo \"Optional job failed: $WSL_SMOKE\"",
+            "exit 1",
+            "fi",
+        ],
+    )?;
     // The reusable-workflow job has no steps of its own; pin where it
     // points and guard the workflow it calls below.
     let windows_worktrees = job(&ci, "windows-worktrees", "ci.yml")?;
@@ -2017,22 +2356,73 @@ fn check_release_workflow_docs(
     if job_mentions_secrets(prepare)? {
         bail!("prepare job must not reference secrets");
     }
-    if yget(prepare, "outputs").is_none() {
-        bail!("prepare job must publish resolved version outputs");
+    // Outputs must map exactly to the verify/meta steps: a literal
+    // old sha here would point the allowlisted checkout ref and
+    // the publish target at old code while every gate stays green.
+    let prepare_outputs = yget(prepare, "outputs")
+        .and_then(YamlValue::as_mapping)
+        .context("prepare job must publish resolved version outputs")?;
+    let expected_outputs: [(&str, &str); 4] = [
+        ("sha", "${{ steps.verify.outputs.sha }}"),
+        ("tag", "${{ steps.meta.outputs.tag }}"),
+        ("version", "${{ steps.meta.outputs.version }}"),
+        ("channel", "${{ steps.meta.outputs.channel }}"),
+    ];
+    if prepare_outputs.len() != expected_outputs.len() {
+        bail!("prepare outputs must be exactly sha/tag/version/channel");
     }
-    let prepare_runs: String = steps(prepare, "prepare")?
-        .iter()
-        .map(|s| step_run(s))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !prepare_runs.contains("merge-base --is-ancestor")
-        || !prepare_runs.contains("resolve-release")
-        || !prepare_runs.contains("check-versions")
-        || !prepare_runs.contains("python3 tools/test-verify-codex-acp-bundle.py")
-        || !prepare_runs.contains("cargo test --locked -p xtask")
-    {
-        bail!("prepare must verify commit on origin/main, versions, xtask tests, bundle verifier and resolve-release");
+    for (key, expected) in expected_outputs {
+        let actual = prepare_outputs
+            .get(YamlValue::String(key.to_owned()))
+            .and_then(YamlValue::as_str);
+        if actual != Some(expected) {
+            bail!("prepare output {key} must be {expected}, got {actual:?}");
+        }
     }
+    // The verify/meta scripts are pinned whole for the same
+    // reason: substring presence survives echoing the commands.
+    require_step_script(
+        &release,
+        "release.yml",
+        "prepare",
+        Some("verify"),
+        &[
+            "set -euo pipefail",
+            "git fetch origin main --no-tags",
+            "sha=\"$(git rev-parse HEAD)\"",
+            "if ! git merge-base --is-ancestor \"$sha\" origin/main; then",
+            "echo \"Target commit $sha is not on origin/main; merge to main first, then release from a main ref.\" >&2",
+            "exit 1",
+            "fi",
+            "echo \"sha=$sha\" >> \"$GITHUB_OUTPUT\"",
+        ],
+    )?;
+    require_step_script(
+        &release,
+        "release.yml",
+        "prepare",
+        Some("meta"),
+        &[
+            "set -euo pipefail",
+            "git fetch origin '+refs/tags/*:refs/tags/*' --force",
+            "existing=\"$(git tag --list 'v*' | tr '\\n' ' ')\"",
+            "args=(resolve-release --channel \"${{ inputs.channel }}\" --existing-tags \"$existing\")",
+            "base=\"${{ inputs.base_version }}\"",
+            "if [ -n \"$base\" ]; then",
+            "args+=(--base \"$base\")",
+            "fi",
+            "result=\"$(cargo run --quiet --locked -p xtask -- \"${args[@]}\")\"",
+            "tag=\"$(printf '%s' \"$result\" | jq -r .tag)\"",
+            "version=\"$(printf '%s' \"$result\" | jq -r .version)\"",
+            "channel_name=\"$(printf '%s' \"$result\" | jq -r .channel)\"",
+            "echo \"Resolved tag=$tag version=$version channel=$channel_name\"",
+            "{",
+            "echo \"tag=$tag\"",
+            "echo \"version=$version\"",
+            "echo \"channel=$channel_name\"",
+            "} >> \"$GITHUB_OUTPUT\"",
+        ],
+    )?;
 
     require_job_commands(
         &release,
@@ -2083,7 +2473,7 @@ fn check_release_workflow_docs(
             "pnpm --dir apps/web build",
             "cargo fmt --all -- --check",
             "cargo clippy --release --locked --workspace --all-targets -- -D warnings",
-            "cargo build --release --locked -p vela-desktop -p vela-native",
+            "cargo build --release --locked -p vela-desktop -p vela-native && cargo build --release --locked -p vela-core --bin vela-mcp && cargo build --release --locked -p vela-core --features test-fixture --bin vela-test-model",
             "python tools/run-windows-release-tests.py",
             "python tools/check-windows-smoke.py",
             "cargo run --locked -p xtask -- build-portable",
@@ -2098,35 +2488,19 @@ fn check_release_workflow_docs(
         .map(|s| step_run(s))
         .collect::<Vec<_>>()
         .join("\n");
-    for required in [
-        "vela-test-model",
-        "build-portable",
-        "verify-zip",
-        "python tools/run-windows-release-tests.py",
-        "python tools/check-windows-smoke.py",
-    ] {
-        if !windows_runs.contains(required) {
-            bail!("windows-portable steps must include `{required}`");
-        }
-    }
     if windows_runs.contains("docs/release/") {
         bail!("release must not require pre-existing docs/release notes files");
     }
 
-    let linux = job(&release, "linux-core", "release.yml")?;
-    let linux_runs: String = steps(linux, "linux-core")?
-        .iter()
-        .map(|s| step_run(s))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !linux_runs.contains("--version") || !linux_runs.contains("vela-wsl") {
-        bail!("linux-core must execute `vela-wsl --version` smoke");
-    }
     require_job_commands(
         &release,
         "release.yml",
         "linux-core",
-        &["cargo build --release --locked -p vela-core --bin vela-wsl"],
+        &[
+            "cargo build --release --locked -p vela-core --bin vela-wsl",
+            "output=\"$(./target/release/vela-wsl --version)\"",
+            "test \"$output\" = \"$expected\"",
+        ],
     )?;
 
     let publish = job(&release, "publish", "release.yml")?;
@@ -2142,14 +2516,18 @@ fn check_release_workflow_docs(
         publish_runs.push_str(run);
         publish_runs.push('\n');
     }
+    // Exact trimmed lines, not substrings: an echo mentioning
+    // --prerelease must not satisfy the publish shape.
+    let publish_lines: Vec<&str> = publish_runs.lines().map(str::trim).collect();
     for required in [
-        "--prerelease",
-        "--latest=false",
-        "--generate-notes",
-        "--target",
+        "channel_flags=(--prerelease --latest=false)",
+        "channel_flags=(--latest)",
+        "gh release create \"$RELEASE_TAG\" \\",
+        "--generate-notes \\",
+        "--target \"$RELEASE_SHA\" \\",
     ] {
-        if !publish_runs.contains(required) {
-            bail!("publish job must contain `{required}`");
+        if !publish_lines.contains(&required) {
+            bail!("publish job must contain exact line `{required}`");
         }
     }
     let env_has_gh_repo = |node: &YamlValue| {
@@ -4162,6 +4540,133 @@ mod tests {
                 "        run: cargo run --locked -p xtask -- check-release-workflow\n",
                 "        shell: python\n        run: cargo run --locked -p xtask -- check-release-workflow\n",
             ),
+            // Conditional execution impersonating a required command.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: test -f /nonexistent && cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          if [ 1 -eq 2 ]; then\n          cargo test --locked -p vela-core\n          fi\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          echo \"\n          cargo test --locked -p vela-core\n          \"\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          <#\n          cargo test --locked -p vela-core\n          #>\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          foreach ($i in @()) {\n            cargo test --locked -p vela-core\n          }\n",
+            ),
+            // Appended arguments that make the command test nothing.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core nonexistent_filter\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core -- --list\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: RUSTFLAGS=--cap-lints=allow cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "  native-windows:\n",
+                "  native-windows:\n    env:\n      RUSTFLAGS: --cap-lints=allow\n",
+            ),
+            // Bare-token mentions instead of running the acceptance.
+            ci_ok.replace(
+                "cargo test --release --locked -p vela-core --lib tests::approval_controls_gate_builtin_tools_in_windows_desktop -- --ignored --exact --nocapture",
+                "grep -r approval_controls_gate_builtin_tools_in_windows_desktop crates",
+            ),
+            ci_ok.replace(
+                "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-windows-live-acp.ps1').Path, [ref]$tokens, [ref]$errors)",
+                "ls tools/test-windows-live-acp.ps1",
+            ),
+            // Aggregator script gutted while keeping every needle.
+            ci_ok.replace(
+                "              echo \"Required job failed: $result\"\n              exit 1",
+                "              echo \"Required job failed: $result\"",
+            ),
+            ci_ok.replace(
+                "        run: |\n          for result in",
+                "        run: |\n          REPO_CHECKS=success\n          for result in",
+            ),
+            ci_ok.replace(
+                "      - name: Verify required jobs\n",
+                "      - name: Prime env\n        run: echo \"REPO_CHECKS=success\" >> \"$GITHUB_ENV\"\n      - name: Verify required jobs\n",
+            ),
+            // Swallow variants: case, exit spelling, || whitelist,
+            // set tokens, preference scope, LASTEXITCODE setter.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cargo test --locked -p vela-core\n          Exit 0\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core; exit 00\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || command true\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || /bin/true\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          set -o pipefail +e\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: $global:ErrorActionPreference='SilentlyContinue'; cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cargo test --locked -p vela-core\n          Set-Variable LASTEXITCODE 0\n",
+            ),
+            // exec / trap / tool shadowing.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          exec true\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          trap 'exit 0' EXIT\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cargo() { true; }\n          cargo test --locked -p vela-core\n",
+            ),
+            // Code identity: checkout other code in run:, unknown
+            // action, PATH shim via GITHUB_PATH.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          git checkout HEAD~1\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: echo \"/tmp/shims\" >> \"$GITHUB_PATH\"\n",
+            ),
+            ci_ok.replacen(
+                "uses: dtolnay/rust-toolchain@",
+                "uses: someone/shim-action@",
+                1,
+            ),
+            // Trigger filters that stop CI from starting.
+            ci_ok.replace(
+                "  pull_request:\n    branches: [main]",
+                "  pull_request:\n    branches: [nonexistent]",
+            ),
+            ci_ok.replace(
+                "  push:\n    branches: [main]",
+                "  push:\n    branches: [main]\n    paths: ['never/**']",
+            ),
         ] {
             assert!(
                 check_release_workflow_docs(ok, &mutated_ci, acc_ok).is_err(),
@@ -4192,13 +4697,40 @@ mod tests {
             ),
             // Packaging checkout pinned away from the verified sha.
             ok.replace("ref: ${{ needs.prepare.outputs.sha }}", "ref: main"),
+            // Prepare outputs pinned to a literal old commit.
+            ok.replace(
+                "sha: ${{ steps.verify.outputs.sha }}",
+                "sha: 0123456789abcdef0123456789abcdef01234567",
+            ),
+            // Prepare scripts echoed instead of executed.
+            ok.replace(
+                "git merge-base --is-ancestor",
+                "echo merge-base --is-ancestor",
+            ),
+            ok.replace("args=(resolve-release", "args=(echo resolve-release"),
+            // Publish shape only mentioned.
+            ok.replace(
+                "channel_flags=(--prerelease --latest=false)",
+                "echo channel_flags=(--prerelease --latest=false)",
+            ),
+            // Linux version smoke only mentioned.
+            ok.replace(
+                "output=\"$(./target/release/vela-wsl --version)\"",
+                "echo vela-wsl --version",
+            ),
+            // Resetting the tree inside run:.
+            ok.replace(
+                "          cargo build --release --locked -p vela-core --bin vela-wsl\n",
+                "          git reset --hard HEAD~1\n          cargo build --release --locked -p vela-core --bin vela-wsl\n",
+            ),
         ] {
             assert!(
                 check_release_workflow_docs(&mutated_release, ci_ok, acc_ok).is_err(),
                 "must reject weakened release.yml"
             );
         }
-        // A quoted 'False' continue-on-error is still disabled.
+        // A quoted 'False' continue-on-error relies on unverified
+        // string-to-boolean coercion and is rejected.
         assert!(check_release_workflow_docs(
             ok,
             &ci_ok.replace(
@@ -4207,7 +4739,7 @@ mod tests {
             ),
             acc_ok
         )
-        .is_ok());
+        .is_err());
         // The called acceptance workflow cannot be gutted either.
         for mutated_acc in [
             acc_ok.replace(
