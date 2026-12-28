@@ -1760,9 +1760,6 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
         "do ",
         "{ ",
         "! ",
-        "test ",
-        "[ ",
-        "[[ ",
     ] {
         if lower.starts_with(mention) {
             return false;
