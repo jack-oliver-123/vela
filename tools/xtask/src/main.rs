@@ -2207,6 +2207,10 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     // env-field allowlist enumerates the shipped keys).
     "cargo_build_runner",
     "cargo_build_linker",
+    // `RUSTFMT` selects the rustfmt binary `cargo fmt`
+    // runs (`RUSTFMT=/bin/true` makes the fmt gate pass
+    // without checking), like `RUSTC`/`RUSTDOC` above.
+    "rustfmt",
     "pythonhome",
     "npm_config_script_shell",
     "ps4",
@@ -3256,6 +3260,47 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
                 }
                 search_from = position + 2;
             }
+            // Parenthesized command glued to a prefix:
+            // `Write-Host ([string](hostname))`,
+            // `-Object:(hostname)`, `@('x',(hostname))`,
+            // `@{a=(hostname)}`,
+            // `('x'.Replace('x',(hostname)))` and a bare
+            // `[string](hostname)` all run the inner
+            // command, but the glued-paren rule above
+            // only fires when the word itself starts with
+            // `(`. Every quote-free `(` whose preceding
+            // character is not part of a name/method call
+            // (`ParseFile($path)`, `.Replace('x',...)`
+            // arguments are values; the `$(`/`@(` forms
+            // are handled by their own rules) and whose
+            // following word looks like a command name
+            // starts a command. Cmdlet/keyword inners
+            // (`(Resolve-Path ...).Path` inside
+            // `ParseFile((Resolve-Path ...).Path, ...)`)
+            // judge as cmdlets at the call sites.
+            // A quoted word is a string mention, except a
+            // method call on a string literal
+            // (`'x'.Replace('x',(hostname))`), whose
+            // argument parentheses still run commands.
+            if !word.starts_with(['\'', '"']) || word.contains("'.") || word.contains("\".") {
+                for (position, ch) in word.char_indices() {
+                    if ch != '(' {
+                        continue;
+                    }
+                    let before = word[..position].chars().next_back();
+                    if before.is_some_and(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '@' | '.')
+                    }) {
+                        continue;
+                    }
+                    let rest = &word[position + 1..];
+                    if rest.chars().next().is_some_and(|ch| {
+                        ch.is_ascii_alphabetic() || matches!(ch, '_' | '.' | '/' | '\\' | '&')
+                    }) {
+                        starts.push(lower[offset + position + 1..].to_owned());
+                    }
+                }
+            }
             // Glued pwsh assignment right-hand side:
             // `$null=[Process]::Start(...)`,
             // `$null=([Environment]::CurrentDirectory=...)`,
@@ -4067,7 +4112,36 @@ fn constructed_expression_variables(lines: &[String]) -> Vec<String> {
             .iter()
             .any(|marker| lower.contains(marker))
                 || (lower.contains('+') && lower.contains('$'));
-            if quoted_expression && construction {
+            // Construction through an intermediate
+            // variable: `$s='tarx'; $exe=$s.Remove(3)`,
+            // `$exe=$a[0]`, `$exe=$h.exe` and the
+            // interpolation `$s='tar'; $exe="$s"` build
+            // the same value with no quoted fragment on
+            // this right-hand side for the check above.
+            // A plain chain (`$exe=$a`) stays with the
+            // literal tracker's transitive closure, and
+            // the shipped cmdlet-computed assignments
+            // (`Join-Path ...`, `(Resolve-Path
+            // ...).Path`) do not start with a variable
+            // or an interpolating string.
+            let rhs_trimmed = lower.trim_start_matches(['(', ' ', '\t']);
+            let variable_construction = (rhs_trimmed.starts_with('$')
+                && (rhs_trimmed.contains(['[', '.'])
+                    || [
+                        "-replace",
+                        "-creplace",
+                        "-ireplace",
+                        "-split",
+                        "-csplit",
+                        "-isplit",
+                        "-join",
+                        "-f ",
+                        "+",
+                    ]
+                    .iter()
+                    .any(|marker| rhs_trimmed.contains(marker))))
+                || (rhs_trimmed.starts_with('"') && rhs_trimmed.contains('$'));
+            if (quoted_expression && construction) || variable_construction {
                 for name in names {
                     if !names_out.contains(&name) {
                         names_out.push(name);
@@ -4311,6 +4385,20 @@ fn check_step_execution_guards(
             "lastexitcode}*=",
             "lastexitcode}/=",
             "lastexitcode}%=",
+            // Increment/decrement rewrites it just the
+            // same: `while ($LASTEXITCODE -gt 0) {
+            // $null=$LASTEXITCODE-- }` walks any positive
+            // exit code down to 0 before the guard reads
+            // it, and the prefix spelling
+            // (`++$LASTEXITCODE`) is the same write.
+            "lastexitcode--",
+            "lastexitcode++",
+            "lastexitcode}--",
+            "lastexitcode}++",
+            "--$lastexitcode",
+            "++$lastexitcode",
+            "--${lastexitcode}",
+            "++${lastexitcode}",
             "set-variablelastexitcode",
             // Indirect variable access / dynamic execution can
             // rebuild every banned name at runtime. The whole
@@ -4608,6 +4696,31 @@ fn check_step_execution_guards(
             // *= 0`) rewrites the preference just the same
             // and is never the terminating literal, so it
             // is rejected whatever value follows.
+            // Increment/decrement (`$ErrorActionPreference--`,
+            // `++$PSNativeCommandUseErrorActionPreference`)
+            // is the same rewrite with no `=` at all.
+            let before = &compact[..position];
+            if ["++", "--", "}++", "}--"]
+                .iter()
+                .any(|op| rest.starts_with(op))
+                || [
+                    "++$",
+                    "--$",
+                    "++${",
+                    "--${",
+                    "++$psnativecommanduse",
+                    "--$psnativecommanduse",
+                    "++${psnativecommanduse",
+                    "--${psnativecommanduse",
+                ]
+                .iter()
+                .any(|op| before.ends_with(op))
+            {
+                bail!(
+                    "{label} job `{job_name}` step sets ErrorActionPreference to a non-terminating value: {}",
+                    line.trim()
+                );
+            }
             let (value, compound) =
                 if let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix("}=")) {
                     (value, false)
@@ -5855,9 +5968,15 @@ fn check_step_execution_guards(
                         // `${exe}` names the same variable
                         // as `$exe`; the braced spelling
                         // previously matched no recorded
-                        // assignment.
+                        // assignment. An index/member/
+                        // provider spelling (`$a[0]`,
+                        // `$h.exe`, `$env:FOO`) is a
+                        // constructed program the trackers
+                        // cannot judge by name, so it is
+                        // rejected outright; the shipped
+                        // uses pass a bare variable.
                         let Some(name) = variable_reference_name(path) else {
-                            return false;
+                            return path.starts_with('$');
                         };
                         let name = name.as_str();
                         // A constructed quoted expression
@@ -5932,6 +6051,80 @@ fn check_step_execution_guards(
                     {
                         bail!(
                             "{label} job `{job_name}` step uses Start-Process outside the shipped shape: {}",
+                            line.trim()
+                        );
+                    }
+                }
+                // A scriptblock held in a variable and
+                // handed to an executing cmdlet/method
+                // runs whatever it contains:
+                // `$sb={hostname}; 1 | ForEach-Object
+                // -Process $sb` resets `$LASTEXITCODE`
+                // after a gate command, and
+                // `$sb={git checkout HEAD~1};
+                // Measure-Command $sb` rewrites the tree,
+                // while the trailing/inner scans only see
+                // the cmdlet name. A literal block
+                // (`ForEach-Object { clip }`) is scanned
+                // at its inner command positions; a
+                // variable (or splat) scriptblock argument
+                // is rejected outright. No shipped step
+                // uses any of these cmdlets.
+                if effective_pwsh
+                    && matches!(
+                        start_first,
+                        "foreach-object"
+                            | "%"
+                            | "measure-command"
+                            | "where-object"
+                            | "?"
+                            | "sort-object"
+                            | "group-object"
+                    )
+                {
+                    // Only arguments outside a literal
+                    // block count: `ForEach-Object {
+                    // Write-Host $_ }` uses the pipeline
+                    // variable inside a scanned block.
+                    let mut brace_depth = 0i32;
+                    let mut variable_scriptblock = false;
+                    for token in start_effective.iter().skip(1) {
+                        let token = dequote_token(token);
+                        if brace_depth == 0 {
+                            let value = token
+                                .split_once(':')
+                                .filter(|(flag, _)| flag.starts_with('-'))
+                                .map_or(token.as_str(), |(_, value)| value);
+                            if variable_reference_name(value).is_some()
+                                || value.starts_with('@')
+                                || (value.starts_with('$') && value.contains(['[', '.']))
+                            {
+                                variable_scriptblock = true;
+                            }
+                        }
+                        brace_depth += token.matches('{').count() as i32;
+                        brace_depth -= token.matches('}').count() as i32;
+                    }
+                    if variable_scriptblock {
+                        bail!(
+                            "{label} job `{job_name}` step executes a variable scriptblock: {}",
+                            line.trim()
+                        );
+                    }
+                }
+                // `@(1).ForEach($sb)` / `.Where($sb)` are
+                // the method spellings of the same
+                // variable-scriptblock execution; a
+                // literal block argument is scanned at
+                // its inner command positions instead.
+                if effective_pwsh {
+                    let compact_segment: String =
+                        start.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    if compact_segment.contains(".foreach($")
+                        || compact_segment.contains(".where($")
+                    {
+                        bail!(
+                            "{label} job `{job_name}` step executes a variable scriptblock: {}",
                             line.trim()
                         );
                     }
@@ -6508,6 +6701,18 @@ fn check_step_execution_guards(
                                 {
                                     indirect_assignment = true;
                                 }
+                            } else if destination_value.starts_with('$')
+                                && destination_value.contains(['[', '.', ':'])
+                            {
+                                // An index/member/provider
+                                // destination (`$a[0]`,
+                                // `$h.dest`, `$env:PATH`) is
+                                // a constructed slot the
+                                // trackers cannot judge by
+                                // name; the shipped
+                                // destination is a bare
+                                // variable.
+                                indirect_assignment = true;
                             }
                             // Constructed destination via
                             // `-join`/`-f`/`-replace`/`-split`
@@ -10579,6 +10784,15 @@ mod tests {
             "1 | foreach-object { clip }",
             "else { clip }",
             "try { clip } catch { }",
+            // Parentheses glued to a cast/parameter/
+            // comma/hashtable/method-argument prefix
+            // still run the inner command.
+            "write-host ([string](hostname))",
+            "write-host -object:(hostname)",
+            "write-host @('x',(hostname))",
+            "write-host @{a=(hostname)}",
+            "write-host ('x'.replace('x',(hostname)))",
+            "[string](hostname)",
         ] {
             assert!(logical_line_runs_native(segment), "segment: {segment}");
         }
@@ -10594,6 +10808,12 @@ mod tests {
             "$x = 'clip'",
             "$runtime = \"${env:programfiles(x86)}\\microsoft\\edgewebview\\application\\*\\msedgewebview2.exe\"",
             "if ($p1.exitcode -ne 0) { throw \"x\" }",
+            // Cmdlet inners behind the same prefixes,
+            // and the shipped ParseFile shape, do not
+            // reset `$LASTEXITCODE`.
+            "write-host ([string](get-date))",
+            "write-host -object:(get-date)",
+            "[void][system.management.automation.language.parser]::parsefile((resolve-path 'tools/x.ps1').path, [ref]$tokens, [ref]$errors)",
         ] {
             assert!(!logical_line_runs_native(segment), "segment: {segment}");
         }
@@ -10664,6 +10884,33 @@ mod tests {
                 "d".to_owned()
             ]
         );
+        // Construction through an intermediate variable
+        // (method/index/member/interpolation) is tracked
+        // the same way; a plain chain and the shipped
+        // cmdlet-computed assignments are not.
+        let constructed = constructed_expression_variables(&[
+            "$s='tarx'".to_owned(),
+            "$exe=$s.Remove(3)".to_owned(),
+            "$exe2=$a[0]".to_owned(),
+            "$exe3=$h.exe".to_owned(),
+            "$exe4=\"$s\"".to_owned(),
+            "$e=$s.Remove(8)".to_owned(),
+            "$plain=$s".to_owned(),
+            "$tools = Join-Path $env:RUNNER_TEMP 'vela-webview'".to_owned(),
+            "$exe5 = (Resolve-Path .\\target\\vela-desktop.exe).Path".to_owned(),
+        ]);
+        assert_eq!(
+            constructed,
+            [
+                "exe".to_owned(),
+                "exe2".to_owned(),
+                "exe3".to_owned(),
+                "exe4".to_owned(),
+                "e".to_owned()
+            ]
+        );
+        // `RUSTFMT` selects the fmt gate binary.
+        assert!(is_dangerous_env_name("rustfmt"));
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -12733,24 +12980,26 @@ mod tests {
                 "        run: |\n          PS4='$(echo hi)'; set -x\n          cargo test --locked -p xtask\n",
             ),
             // Trailing native nested in a block or
-            // argument parentheses between a gate command
-            // and its guard, with a harmless inner command
-            // so only the trailing scan rejects them.
+            // argument parentheses on the gate line
+            // itself (same-line, so the guard on the
+            // next line cannot reject them on its own),
+            // with a harmless inner command so only the
+            // inner trailing scan rejects them.
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($true) { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; if ($true) { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Write-Host (clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host (clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          Write-Host @(clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host @(clip)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
             ci_ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
-                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          1 | ForEach-Object { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; 1 | ForEach-Object { clip }\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
             // Compound assignment rewriting the result /
             // preference variables, after the guard so
@@ -12829,6 +13078,98 @@ mod tests {
             ci_ok.replace(
                 "        run: cargo test --locked -p xtask\n",
                 "        run: |\n          export LD_LIBRARY_PATH=/tmp/fake\n          cargo test --locked -p xtask\n",
+            ),
+            // Trailing native in parentheses glued to a
+            // cast/parameter/comma/hashtable/method
+            // prefix, on the gate line itself so only
+            // the inner scan rejects them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host ([string](hostname))\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host -Object:(hostname)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host @('x',(hostname))\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host @{a=(hostname)}\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; Write-Host ('x'.Replace('x',(hostname)))\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; [string](hostname)\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Result/preference variable decrement and
+            // increment, after the guard so only the
+            // compact/preference bans reject them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          while ($LASTEXITCODE -gt 0) { $null=$LASTEXITCODE-- }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          ++$LASTEXITCODE\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          $ErrorActionPreference--\n",
+            ),
+            // Variable scriptblock executed through a
+            // cmdlet/method, with a harmless block body
+            // and placed after the guard so only the
+            // variable-scriptblock ban rejects them.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb={hostname}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          1 | ForEach-Object -Process $sb\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb={hostname}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          Measure-Command $sb\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb={hostname}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          1 | Where-Object -FilterScript $sb\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $sb={hostname}\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n          @(1).ForEach($sb)\n",
+            ),
+            // Construction through an intermediate
+            // variable reaching Start-Process / a
+            // provider destination, plus index/member
+            // use sites, in the shipped argument shape.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $s='tarx'; $exe=$s.Remove(3); Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $a=@('tar','x'); Start-Process -FilePath $a[0] -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $h=@{exe='tar'}; Start-Process -FilePath $h.exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $s='tar'; $exe=\"$s\"; Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $s='env:PATHx'; $e=$s.Remove(8); Copy-Item shim.txt -Destination $e\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // `RUSTFMT` selecting the fmt gate binary.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export RUSTFMT=/bin/true\n          cargo test --locked -p xtask\n",
             ),
         ]
         .into_iter()
