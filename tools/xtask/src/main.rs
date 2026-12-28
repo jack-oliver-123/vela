@@ -2644,6 +2644,10 @@ fn logical_line_runs_native(line: &str) -> bool {
             return false;
         }
         let token = dequote_token(raw);
+        // A subexpression word carries its closer:
+        // `echo $(clip)` and `@(clip)` reach here as
+        // `clip)`.
+        let token = token.trim_end_matches([')', '}', ';', ',']).to_owned();
         if token.is_empty()
             || token.starts_with(['$', '[', '\'', '"', ')', ']', '}', ',', '@', '-', '%', '?'])
             || token.chars().next().is_some_and(|ch| ch.is_ascii_digit())
@@ -12238,32 +12242,32 @@ mod tests {
             // harmless inner commands so only the new bans
             // reject them.
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          find . -maxdepth 0 -exec echo hi \\;\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          find . -maxdepth 0 -exec echo hi \\;\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          find . -execdir echo hi \\;\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          find . -execdir echo hi \\;\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          find . -delete\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          find . -delete\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          gdb -batch -ex run --args echo hi\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          gdb -batch -ex run --args echo hi\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          go run evil.go\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          go run evil.go\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          java Evil.java\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          java Evil.java\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          sqlite3 :memory: '.shell echo hi'\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sqlite3 :memory: '.shell echo hi'\n          cargo test --locked -p xtask\n",
             ),
             // Literal tracking: block-nested, -replace
             // and multiple assignments reaching
@@ -12307,20 +12311,20 @@ mod tests {
             // Runner/linker/interpreter-home/
             // script-shell env assignment.
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          export CARGO_BUILD_RUNNER=/bin/true\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_BUILD_RUNNER=/bin/true\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          export CARGO_BUILD_LINKER=/bin/true\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_BUILD_LINKER=/bin/true\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          export PYTHONHOME=/tmp/fake\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export PYTHONHOME=/tmp/fake\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          export npm_config_script_shell=/bin/true\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export npm_config_script_shell=/bin/true\n          cargo test --locked -p xtask\n",
             ),
             // Constructed New-Object type, bare
             // .Start member call and SetShouldExit.
@@ -12341,12 +12345,12 @@ mod tests {
             // harmless bodies so only the new bans reject
             // them.
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          command_not_found_handle() { echo hi; }\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          command_not_found_handle() { echo hi; }\n          cargo test --locked -p xtask\n",
             ),
             ci_ok.replace(
-                "      - run: cargo test --locked -p xtask\n",
-                "      - run: |\n          PS4='$(echo hi)'; set -x\n          cargo test --locked -p xtask\n",
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          PS4='$(echo hi)'; set -x\n          cargo test --locked -p xtask\n",
             ),
         ]
         .into_iter()
