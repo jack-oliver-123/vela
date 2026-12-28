@@ -7519,7 +7519,6 @@ fn check_release_workflow_docs(
         "Check PowerShell acceptance script syntax",
         &[
             "$tokens = $null",
-            "$erroractionpreference = 'stop'",
             "$errors = $null",
             "[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/test-windows-live-acp.ps1').Path, [ref]$tokens, [ref]$errors)",
             "if ($errors.Count -gt 0) { throw \"Parse errors in tools/test-windows-live-acp.ps1: $($errors[0].Message)\" }",
@@ -10211,6 +10210,7 @@ mod tests {
             "$p1 = start-process -filepath $exe -argumentlist '--version' -wait -passthru",
             "$env:vela_home = join-path $env:runner_temp 'vela-desktop-doctor'",
             "$tokens = $null",
+            "$erroractionpreference = 'stop'",
             "$expectedlines = @(",
             "'windows 11: ok (',",
             ")",
