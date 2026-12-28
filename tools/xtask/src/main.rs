@@ -1366,12 +1366,55 @@ fn check_job_execution_guards(label: &str, job_name: &str, job_val: &YamlValue) 
 }
 
 /// Remove quote/backslash splitting from one token: `'exit'`,
-/// `e''xit` and `e\xit` are all the `exit` builtin (issue #293).
+/// `e''xit`, `e\xit`, `$'exit'` and `e$''xit` are all the `exit`
+/// builtin (issue #293). A `$` only disappears when it introduces
+/// a quoted string (`$'...'`, `$"..."`); `$name` keeps its `$` so
+/// constructed-name checks can still see the expansion.
 fn dequote_token(token: &str) -> String {
-    token
-        .chars()
-        .filter(|ch| !matches!(ch, '\'' | '"' | '\\' | '`'))
-        .collect()
+    let mut out = String::new();
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' | '\\' | '`' => {}
+            '$' if matches!(chars.peek(), Some('\'' | '"')) => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Split one shell segment into words respecting quotes, so
+/// `FOO="a b" exit 0` is three words and the assignment prefix
+/// cannot hide the `exit` behind a quoted space (issue #293).
+/// Quote characters stay in the returned words; callers dequote.
+fn split_shell_words(lower: &str) -> Vec<&str> {
+    let bytes = lower.as_bytes();
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            _ if !in_single && !in_double && bytes[i].is_ascii_whitespace() => {
+                if let Some(begin) = start.take() {
+                    words.push(&lower[begin..i]);
+                }
+            }
+            _ => {}
+        }
+        if start.is_none() && i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            start = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(begin) = start {
+        words.push(&lower[begin..]);
+    }
+    words
 }
 
 /// `NAME=value` prefix before a command (`FOO=1 exit 0` still
@@ -1400,7 +1443,7 @@ fn is_assignment_prefix(token: &str) -> bool {
 /// `/usr/bin/git checkout` must hit the same guards as the bare
 /// spellings.
 fn effective_tokens(lower: &str) -> Vec<String> {
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let tokens: Vec<&str> = split_shell_words(lower);
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].trim_start_matches(['\\', '{', '(', '!', '&']);
@@ -1416,6 +1459,17 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         if matches!(plain.as_str(), "command" | "builtin") && index + 1 < tokens.len() {
             index += 1;
             while index < tokens.len() && tokens[index].starts_with('-') {
+                index += 1;
+            }
+            continue;
+        }
+        // `time exit 0` / `time -p exit 0`: the shell keyword
+        // runs the following command in this shell.
+        if plain == "time" && index + 1 < tokens.len() {
+            index += 1;
+            while index + 1 < tokens.len()
+                && (tokens[index].starts_with('-') || is_assignment_prefix(tokens[index]))
+            {
                 index += 1;
             }
             continue;
@@ -1505,6 +1559,7 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "readarray",
         "getopts",
         "select",
+        "unset",
     ];
     let first = if KNOWN_COMMANDS.contains(&joined) && !KNOWN_COMMANDS.contains(&basename) {
         joined
@@ -1569,7 +1624,10 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     // the build version/channel the smoke checks assert on.
     "release_sha",
     "release_tag",
+    "release_channel",
+    "release_version",
     "gh_repo",
+    "gh_token",
     "vela_build_version",
     "vela_build_channel",
 ];
@@ -1771,8 +1829,13 @@ fn check_step_execution_guards(
     // `GITHUB''_ENV`) cannot slip past a fixed-substring blacklist,
     // and parse the segment structure for the variants a substring
     // cannot see.
-    for line in step_run(step).lines() {
-        let line = strip_shell_comment(line);
+    let script_lines: Vec<&str> = step_run(step).lines().map(strip_shell_comment).collect();
+    // Inside an `if`/`while` condition until `then`/`do`: the
+    // pinned checks script's `if [ a ] && [ b ]` is a condition,
+    // not a swallowed gate command.
+    let mut in_condition = false;
+    for (line_index, line) in script_lines.iter().enumerate() {
+        let line = *line;
         let compact: String = line
             .chars()
             .filter(|ch| !ch.is_whitespace() && !matches!(ch, '\'' | '"' | '\\' | '`'))
@@ -1894,20 +1957,33 @@ fn check_step_execution_guards(
                 logical_lines.push(line.trim().to_owned());
             }
         }
-        for (operator, segment) in split_shell_segments(line) {
+        let segments = split_shell_segments(line);
+        for (segment_index, (operator, segment)) in segments.iter().enumerate() {
+            let operator = *operator;
             let segment = segment.trim();
             if segment.is_empty() {
                 continue;
             }
+            let next_operator = segments
+                .get(segment_index + 1)
+                .map(|(op, _)| *op)
+                .unwrap_or("");
             let lower = segment.to_ascii_lowercase();
             let effective = effective_tokens(&lower);
             let first = effective.first().map(String::as_str).unwrap_or("");
+            let raw_first = raw_first_token(&lower);
+            let segment_in_condition = if matches!(raw_first, "then" | "do" | "else") {
+                false
+            } else {
+                in_condition || matches!(raw_first, "if" | "elif" | "while" | "until")
+            };
+            in_condition = segment_in_condition && !(effective_pwsh && segment.contains('{'));
             // Loop/brace transitions first, so `for ...; do break`
             // sees the loop and `done; break` does not.
             let opens_brace = lower.matches('{').count() > lower.matches('}').count();
             if matches!(
                 first,
-                "for" | "while" | "until" | "foreach" | "case" | "switch"
+                "for" | "while" | "until" | "foreach" | "case" | "switch" | "select"
             ) {
                 if opens_brace {
                     brace_depth += 1;
@@ -1946,6 +2022,65 @@ fn check_step_execution_guards(
                 }
             }
             let in_loop = bash_loop_depth > 0 || !loop_brace_stack.is_empty();
+            // `cmd && true` followed by more script swallows
+            // cmd's failure just like `|| true`: bash -e exempts
+            // every AND-list command except the last, and the
+            // list's failure does not stop the next line. Only a
+            // trailing AND list (the shipped cargo build chain),
+            // an if/while condition, or a list rescued by a
+            // `||` terminator on the same line is safe.
+            if next_operator == "&&" && !segment_in_condition {
+                let later_content = script_lines[line_index + 1..]
+                    .iter()
+                    .any(|later| !later.trim().is_empty())
+                    || segments[segment_index + 1..].iter().any(|(op, seg)| {
+                        matches!(*op, ";" | "&" | "|") && !seg.trim().is_empty()
+                    });
+                let or_terminator_later =
+                    segments[segment_index + 1..].iter().any(|(op, seg)| {
+                        if *op != "||" {
+                            return false;
+                        }
+                        let seg_lower = seg.trim().to_ascii_lowercase();
+                        let seg_first = effective_tokens(&seg_lower)
+                            .first()
+                            .cloned()
+                            .unwrap_or_default();
+                        seg.trim().starts_with('{')
+                            || matches!(
+                                seg_first.as_str(),
+                                "false" | "$false" | "throw" | "exit" | "return"
+                            )
+                    });
+                if later_content && !or_terminator_later {
+                    bail!(
+                        "{label} job `{job_name}` step swallows command failures (&& list not last): {}",
+                        line.trim()
+                    );
+                }
+            }
+            // A terminator that is backgrounded or pipelined
+            // runs in a subshell: `|| { exit 1 & }`,
+            // `|| exit 1 &` and `|| { exit 1 | cat; }` all let
+            // the block return 0. The closing brace of a guard
+            // block backgrounded/pipelined as a whole is the
+            // same bypass.
+            let terminator = first == "throw"
+                || matches!(first, "false" | "$false")
+                || (matches!(first, "exit" | "return")
+                    && effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg)));
+            if matches!(next_operator, "&" | "|")
+                && ((terminator
+                    && (operator == "||"
+                        || or_block.is_some()
+                        || matches!(first, "exit" | "return")))
+                    || (segment.starts_with('}') && or_block.is_some()))
+            {
+                bail!(
+                    "{label} job `{job_name}` step backgrounds/pipelines a failure terminator: {}",
+                    line.trim()
+                );
+            }
             // `||` may only guard with a failing block, a non-zero
             // exit/return, throw, false, or loop control inside a
             // real loop; every other right-hand side (`|| true`,
@@ -2080,18 +2215,32 @@ fn check_step_execution_guards(
                 );
             }
             // A function/alias named like a gate tool shadows it
-            // for the rest of the step.
-            for tool in [
+            // for the rest of the step; the same goes for the
+            // terminators (`exit() { :; }` makes every
+            // `|| { exit 1; }` guard return 0). Definition
+            // recognition strips then/else/do/{ prefixes and
+            // allows whitespace inside the parentheses.
+            const SHADOWED_NAMES: &[&str] = &[
                 "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc",
-            ] {
-                let shadow = lower.starts_with(&format!("{tool}()"))
-                    || lower.starts_with(&format!("{tool} ()"))
-                    || lower.starts_with(&format!("function {tool}"))
-                    || lower.starts_with(&format!("function\t{tool}"))
-                    || lower.starts_with(&format!("alias {tool}="));
-                if shadow {
+                "exit", "return", "false", "true", "throw",
+            ];
+            if let Some(name) = function_definition_name(&lower) {
+                if SHADOWED_NAMES.contains(&name.as_str()) {
                     bail!(
-                        "{label} job `{job_name}` step shadows `{tool}` with a function/alias: {}",
+                        "{label} job `{job_name}` step shadows `{name}` with a function/alias: {}",
+                        line.trim()
+                    );
+                }
+            }
+            let alias_target = strip_segment_prefixes(&lower)
+                .strip_prefix("alias")
+                .map(str::trim_start)
+                .and_then(|rest| rest.split('=').next())
+                .map(str::trim);
+            if let Some(name) = alias_target {
+                if SHADOWED_NAMES.contains(&name) {
+                    bail!(
+                        "{label} job `{job_name}` step shadows `{name}` with a function/alias: {}",
                         line.trim()
                     );
                 }
@@ -2147,7 +2296,7 @@ fn check_step_execution_guards(
             // Dangerous env assignment in any position:
             // `export PATH=/tmp/shims:$PATH`, `RUSTC=/bin/true`,
             // `env NODE_OPTIONS=...`, `declare -x BASH_ENV=...`.
-            for token in lower.split_whitespace() {
+            for token in split_shell_words(&lower) {
                 let token = token.trim_start_matches(['{', '(', ';']);
                 if let Some((name, _)) = token.split_once('=') {
                     let name = dequote_token(name);
@@ -2181,82 +2330,174 @@ fn check_step_execution_guards(
             // without ever spelling `NAME=`: `printf -v PATH`,
             // `read PATH`, `for PATH in ...` (the loop variable
             // keeps its last value), namerefs
-            // (`declare -n ref=PATH; ref=/tmp/shims`), and the
-            // pwsh env provider (`Set-Item env:PATH ...`).
+            // (`declare -n ref=PATH; ref=/tmp/shims`), `unset`
+            // plus `${PATH:=...}`, constructed names
+            // (`declare "$n=..."`), and the pwsh env provider
+            // (`Set-Item env:PATH ...`). These are scanned at
+            // any command position in the segment, not just
+            // segment start: `if read -r PATH ...; then` and
+            // pwsh `if ($true) { Set-Item env:PATH ... }`
+            // assign exactly like the bare spellings.
             let plain: Vec<String> = effective.iter().map(|token| dequote_token(token)).collect();
             let indirect = |name: &str| DANGEROUS_ENV_NAMES.contains(&name);
             let mut indirect_assignment = false;
-            if first == "printf" {
-                for (position, token) in plain.iter().enumerate() {
-                    if token == "-v" && plain.get(position + 1).is_some_and(|name| indirect(name)) {
-                        indirect_assignment = true;
-                    }
-                    if token.strip_prefix("-v").is_some_and(indirect) {
-                        indirect_assignment = true;
-                    }
-                }
-            }
             if matches!(first, "for" | "select") && plain.get(1).is_some_and(|name| indirect(name))
             {
                 indirect_assignment = true;
             }
-            if matches!(first, "mapfile" | "readarray")
-                && plain.iter().skip(1).any(|name| indirect(name))
-            {
-                indirect_assignment = true;
-            }
-            // `read` at command position, including behind a
-            // loop header (`while IFS= read -r PATH`).
-            for (position, token) in plain.iter().enumerate() {
-                let command_position = position == 0 || matches!(first, "while" | "until");
-                if command_position
-                    && token == "read"
-                    && plain.iter().skip(position + 1).any(|name| indirect(name))
-                {
-                    indirect_assignment = true;
-                }
-                if command_position
-                    && token == "getopts"
-                    && plain.get(position + 2).is_some_and(|name| indirect(name))
+            // `${PATH:=/tmp/shims}` assigns when unset, e.g.
+            // after `unset PATH`; `${PATH=...}` likewise.
+            let dequoted_segment = dequote_token(&lower);
+            for name in DANGEROUS_ENV_NAMES {
+                if dequoted_segment.contains(&format!("${{{name}:="))
+                    || dequoted_segment.contains(&format!("${{{name}="))
                 {
                     indirect_assignment = true;
                 }
             }
-            // Namerefs are indirect assignment machinery; ban
-            // the declaration outright like `eval`.
-            if matches!(first, "declare" | "typeset" | "local")
-                && plain
-                    .iter()
-                    .skip(1)
-                    .any(|token| token.starts_with('-') && token.contains('n'))
-            {
-                indirect_assignment = true;
-            }
-            if matches!(
-                first,
-                "set-item"
-                    | "new-item"
-                    | "remove-item"
-                    | "clear-item"
-                    | "set-content"
-                    | "si"
-                    | "ni"
-                    | "ri"
-            ) {
-                for token in plain.iter().skip(1) {
-                    if let Some(rest) = token.strip_prefix("env:") {
-                        let dangerous = DANGEROUS_ENV_NAMES.iter().any(|name| {
-                            rest == *name
-                                || rest.strip_prefix(name).is_some_and(|tail| {
-                                    !tail.starts_with(|ch: char| {
-                                        ch.is_ascii_alphanumeric() || ch == '_'
-                                    })
-                                })
-                        });
-                        if dangerous {
+            let words: Vec<String> = split_shell_words(&lower)
+                .iter()
+                .map(|token| {
+                    let trimmed = token.trim_start_matches(['{', '(', '!']);
+                    dequote_token(if trimmed.is_empty() { token } else { trimmed })
+                })
+                .collect();
+            for (position, word) in words.iter().enumerate() {
+                // `x=$(printf -v PATH ...)` still spells the
+                // command after the substitution opener.
+                let command = match word.rfind("$(") {
+                    Some(position) => &word[position + 2..],
+                    None => word.as_str(),
+                };
+                let command_position = position == 0
+                    || words.get(position - 1).is_some_and(|previous| {
+                        matches!(
+                            previous.as_str(),
+                            "then"
+                                | "else"
+                                | "do"
+                                | "elif"
+                                | "if"
+                                | "while"
+                                | "until"
+                                | "!"
+                                | "{"
+                                | "("
+                                | "command"
+                                | "builtin"
+                                | "time"
+                        ) || is_assignment_prefix(previous)
+                            || previous.ends_with("$(")
+                            || (previous.starts_with('-')
+                                && position >= 2
+                                && matches!(
+                                    words[position - 2].as_str(),
+                                    "command" | "builtin" | "time"
+                                ))
+                    });
+                if !command_position {
+                    continue;
+                }
+                let args = &words[position + 1..];
+                match command {
+                    "read" | "mapfile" | "readarray" => {
+                        let mut skip_next = false;
+                        for arg in args {
+                            if skip_next {
+                                skip_next = false;
+                                continue;
+                            }
+                            if arg.starts_with('<') || arg.starts_with('>') {
+                                break;
+                            }
+                            if arg.starts_with('-') && arg.len() > 1 {
+                                if matches!(
+                                    arg.as_str(),
+                                    "-p" | "-n" | "-N" | "-t" | "-u" | "-d" | "-i" | "-O" | "-s"
+                                        | "-C" | "-c"
+                                ) {
+                                    skip_next = true;
+                                }
+                                continue;
+                            }
+                            if indirect(arg) || arg.contains('$') {
+                                indirect_assignment = true;
+                            }
+                        }
+                    }
+                    "printf" => {
+                        for (index, arg) in args.iter().enumerate() {
+                            if arg == "-v"
+                                && args
+                                    .get(index + 1)
+                                    .is_some_and(|name| indirect(name) || name.contains('$'))
+                            {
+                                indirect_assignment = true;
+                            }
+                            if let Some(rest) = arg.strip_prefix("-v") {
+                                if !rest.is_empty() && (indirect(rest) || rest.contains('$')) {
+                                    indirect_assignment = true;
+                                }
+                            }
+                        }
+                    }
+                    "getopts" => {
+                        if args
+                            .get(1)
+                            .is_some_and(|name| indirect(name) || name.contains('$'))
+                        {
                             indirect_assignment = true;
                         }
                     }
+                    "declare" | "typeset" | "local" | "export" | "readonly" => {
+                        for arg in args {
+                            // Namerefs are indirect assignment
+                            // machinery; ban the declaration
+                            // outright like `eval`.
+                            if matches!(command, "declare" | "typeset" | "local")
+                                && arg.starts_with('-')
+                                && !arg.contains('=')
+                                && arg.contains('n')
+                            {
+                                indirect_assignment = true;
+                            }
+                            // Constructed name: `declare
+                            // "$n=/tmp/shims"`, `export "$n"`.
+                            // A `$` in the value (`x=$y`) is fine.
+                            let name_part = arg.split('=').next().unwrap_or(arg);
+                            if name_part.contains('$') {
+                                indirect_assignment = true;
+                            }
+                        }
+                    }
+                    "unset" => {
+                        for arg in args {
+                            if !arg.starts_with('-') && (indirect(arg) || arg.contains('$')) {
+                                indirect_assignment = true;
+                            }
+                        }
+                    }
+                    "set-item" | "new-item" | "remove-item" | "clear-item" | "set-content"
+                    | "si" | "ni" | "ri" => {
+                        for arg in args {
+                            if let Some(rest) = arg.strip_prefix("env:") {
+                                let dangerous = rest.contains('$')
+                                    || rest.contains('*')
+                                    || DANGEROUS_ENV_NAMES.iter().any(|name| {
+                                        rest == *name
+                                            || rest.strip_prefix(name).is_some_and(|tail| {
+                                                !tail.starts_with(|ch: char| {
+                                                    ch.is_ascii_alphanumeric() || ch == '_'
+                                                })
+                                            })
+                                    });
+                                if dangerous {
+                                    indirect_assignment = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if indirect_assignment {
@@ -2724,6 +2965,7 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
             | "until"
             | "case"
             | "switch"
+            | "select"
             | "try"
             | "catch"
             | "finally"
@@ -2778,59 +3020,100 @@ fn segment_executes(segment: &str, needle: &str) -> bool {
             return true;
         }
     }
-    // Path-prefixed invocation: `.\tools\script.ps1 -Flag` for the
-    // needle `script.ps1 -Flag`. The prefix must be a single token
-    // ending in a path separator, not arbitrary preceding words.
-    if let Some(position) = rest.find(needle) {
-        let prefix = &rest[..position];
-        if !prefix.is_empty()
-            && !prefix.contains(char::is_whitespace)
-            && prefix.ends_with(['/', '\\'])
-            && tail_ok(&rest[position + needle.len()..])
-        {
-            return true;
+    // Path-prefixed invocation only for the shipped .ps1
+    // needle: `.\tools\script.ps1 -Flag` for the needle
+    // `script.ps1 -Flag`, with exactly the `./tools/` prefix.
+    // Any other path prefix (`/tmp/shims/cargo test ...`) is a
+    // shim the step wrote itself, not the gate tool.
+    if needle.contains(".ps1") {
+        if let Some(position) = rest.find(needle) {
+            let prefix = &rest[..position];
+            if matches!(prefix, "./tools/" | ".\\tools\\")
+                && tail_ok(&rest[position + needle.len()..])
+            {
+                return true;
+            }
         }
     }
     false
 }
 
-/// Function definition segment in either shell: `name() {`,
-/// `name() (` (bash subshell body), `function name {`, or pwsh
-/// `function name` with the `{` on the next line. The body only
+/// Strip block prefixes that can precede a command inside one
+/// segment: `{`, `(`, `!` and the `then`/`else`/`do`/`elif`
+/// keywords, so `then cargo() { :; }` and `{ exit() { :; }; }`
+/// are recognized like the bare spellings (issue #293).
+fn strip_segment_prefixes(lower: &str) -> &str {
+    let mut rest = lower.trim_start();
+    loop {
+        rest = rest.trim_start_matches(['{', '(', '!', ' ', '\t']);
+        let mut stripped = false;
+        for keyword in ["then", "else", "do", "elif"] {
+            if let Some(tail) = rest.strip_prefix(keyword) {
+                if tail.starts_with(|ch: char| ch.is_whitespace() || ch == '{') {
+                    rest = tail.trim_start();
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            return rest;
+        }
+    }
+}
+
+/// Name of the function a segment defines, if any: `name() {`,
+/// `name( ) {`, `name () (`, `function name {`, or pwsh
+/// `function name` with the `{` on the next line, after any
+/// then/else/do/{ prefix. Bash allows whitespace anywhere in
+/// `name ( )`, so parse `name\\s*\\(\\s*\\)` instead of matching
+/// fixed spellings. Conditional keywords are excluded so pwsh
+/// `if ($x) {` / `foreach ($i in @()) {` are not definitions.
+fn function_definition_name(lower: &str) -> Option<String> {
+    let rest = strip_segment_prefixes(lower);
+    let (rest, had_function_keyword) = match rest.strip_prefix("function") {
+        Some(tail) if tail.starts_with(|ch: char| ch.is_whitespace()) => {
+            (tail.trim_start(), true)
+        }
+        _ => (rest, false),
+    };
+    let name_len = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    if matches!(
+        name,
+        "if" | "elif" | "while" | "until" | "for" | "foreach" | "switch" | "catch" | "try"
+            | "then" | "else" | "do" | "select" | "case"
+    ) {
+        return None;
+    }
+    let tail = rest[name_len..].trim_start();
+    if tail.is_empty() || tail.starts_with('{') {
+        // `function name` / `function name {` (pwsh, and bash
+        // without parentheses). A bare name with no `function`
+        // keyword is a call, not a definition.
+        if had_function_keyword {
+            return Some(name.to_owned());
+        }
+        return None;
+    }
+    let tail = tail.strip_prefix('(')?.trim_start();
+    let tail = tail.strip_prefix(')')?.trim_start();
+    if tail.is_empty() || tail.starts_with('{') || tail.starts_with('(') {
+        return Some(name.to_owned());
+    }
+    None
+}
+
+/// Function definition segment in either shell. The body only
 /// runs if called, so it cannot satisfy a needle.
 fn is_function_definition(lower: &str) -> bool {
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens.first() == Some(&"function") && tokens.len() > 1 {
-        return true;
-    }
-    let valid_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-    };
-    // `f () {` / `f ( ) {`: bash allows whitespace between the
-    // name and the parentheses, so the body is still a function
-    // body that only runs when called.
-    if tokens.len() > 1 && valid_name(tokens[0]) {
-        let spaced_parens = tokens[1].starts_with("()")
-            && (tokens[1].len() == 2
-                || tokens[1][2..].starts_with('{')
-                || tokens[1][2..].starts_with('('));
-        let split_parens =
-            tokens[1] == "(" && tokens.get(2).is_some_and(|token| token.starts_with(')'));
-        if spaced_parens || split_parens {
-            return true;
-        }
-    }
-    if let Some(position) = lower.find("()") {
-        let name = lower[..position].trim();
-        let rest = lower[position + 2..].trim();
-        if valid_name(name) && (rest.is_empty() || rest.starts_with('{') || rest.starts_with('(')) {
-            return true;
-        }
-    }
-    false
+    function_definition_name(lower).is_some()
 }
 
 /// Net `{[( ` minus `}])` outside quotes in one segment, for
@@ -3016,6 +3299,7 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
                     | "until"
                     | "case"
                     | "switch"
+                    | "select"
                     | "try"
                     | "catch"
                     | "finally"
@@ -3662,6 +3946,85 @@ fn check_release_workflow_docs(
             bail!("publish job must contain exact line `{required}`");
         }
     }
+    // The publish script is pinned whole: exact-line presence
+    // survives reassigning channel_flags after the conditional
+    // or wrapping `gh release create` in a never-true block.
+    require_step_script_by_name(
+        &release,
+        "release.yml",
+        "publish",
+        "Publish release",
+        &[
+            "set -euo pipefail",
+            "folder=\"release/vela-${RELEASE_VERSION}-win-x64\"",
+            "zip=\"${folder}.zip\"",
+            "sha_asset=\"${zip}.sha256\"",
+            "for f in \"$zip\" \"$sha_asset\"; do",
+            "test -f \"$f\" || { echo \"Missing artifact: $f\" >&2; exit 1; }",
+            "done",
+            "# Ensure the tag points at the exact verified commit. Only create it",
+            "# now, after CI and packaging have both passed.",
+            "if tag_sha=\"$(gh api \"repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}\" --jq .object.sha 2>/dev/null)\"; then",
+            "commit_sha=\"$(gh api \"repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}\" --jq .sha)\"",
+            "if [ \"$commit_sha\" != \"$RELEASE_SHA\" ]; then",
+            "echo \"Tag $RELEASE_TAG already exists at $commit_sha, expected $RELEASE_SHA; refusing to move it.\" >&2",
+            "exit 1",
+            "fi",
+            "echo \"Tag $RELEASE_TAG already exists at $RELEASE_SHA.\"",
+            "else",
+            "gh api -X POST \"repos/${GITHUB_REPOSITORY}/git/refs\" \\",
+            "-f \"ref=refs/tags/${RELEASE_TAG}\" \\",
+            "-f \"sha=${RELEASE_SHA}\" > /dev/null",
+            "echo \"Created tag $RELEASE_TAG at $RELEASE_SHA.\"",
+            "fi",
+            "if [ \"$RELEASE_CHANNEL\" = \"preview\" ]; then",
+            "header=\"> **尝鲜版（Beta）**：与稳定版完全隔离，可同时安装运行。程序为 Vela-Preview.exe，默认数据目录为 %USERPROFILE%\\\\.vela-preview（可与稳定版 %USERPROFILE%\\\\.vela 并行使用）。未经完整真机验收，仅供尝鲜。\"",
+            "channel_flags=(--prerelease --latest=false)",
+            "title=\"Vela ${RELEASE_VERSION}（尝鲜版）\"",
+            "else",
+            "header=\"> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。\"",
+            "channel_flags=(--latest)",
+            "title=\"Vela ${RELEASE_VERSION}\"",
+            "fi",
+            "view_err=\"$(mktemp)\"",
+            "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
+            "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
+            "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
+            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "for asset in \"$zip\" \"$sha_asset\"; do",
+            "base=\"$(basename \"$asset\")\"",
+            "uploaded=\"\"",
+            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "[ \"$name\" = \"$base\" ] || continue",
+            "if [ \"$state\" = \"uploaded\" ]; then",
+            "uploaded=1",
+            "else",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "fi",
+            "done <<< \"$existing_lines\"",
+            "if [ -z \"$uploaded\" ]; then",
+            "gh release upload \"$RELEASE_TAG\" \"$asset\"",
+            "fi",
+            "done",
+            "if [ \"$is_draft\" = \"true\" ]; then",
+            "gh release edit \"$RELEASE_TAG\" --draft=false",
+            "fi",
+            "elif grep -qi \"release not found\" \"$view_err\"; then",
+            "gh release create \"$RELEASE_TAG\" \\",
+            "\"$zip\" \"$sha_asset\" \\",
+            "--title \"$title\" \\",
+            "--generate-notes \\",
+            "--notes \"$header\" \\",
+            "--target \"$RELEASE_SHA\" \\",
+            "\"${channel_flags[@]}\"",
+            "else",
+            "cat \"$view_err\" >&2",
+            "echo \"gh release view $RELEASE_TAG failed for a reason other than not found; aborting.\" >&2",
+            "exit 1",
+            "fi",
+        ],
+    )?;
     // The publish step env is pinned exactly: RELEASE_SHA (and
     // tag/version/channel) must be the prepare-verified outputs,
     // not a literal old commit the tag/release would target
@@ -5427,6 +5790,11 @@ mod tests {
             ("&'exit' 0", "exit"),
             ("/usr/bin/git checkout head~1", "git"),
             ("command exit 0", "exit"),
+            ("foo=\"a b\" exit 0", "exit"),
+            ("$'exit' 0", "exit"),
+            ("e$''xit 0", "exit"),
+            ("time exit 0", "exit"),
+            ("time -p exit 0", "exit"),
         ] {
             assert_eq!(
                 effective_tokens(segment).first().map(String::as_str),
@@ -5446,7 +5814,32 @@ mod tests {
         assert!(is_function_definition("f () {"));
         assert!(is_function_definition("f ( ) {"));
         assert!(is_function_definition("f() {"));
+        assert!(is_function_definition("f( ) {"));
+        assert!(is_function_definition("cargo( ) { :; }"));
+        assert!(is_function_definition("then cargo() { :; }"));
+        assert!(is_function_definition("exit() { :; }"));
         assert!(!is_function_definition("cargo test --locked"));
+        assert!(!is_function_definition("if ($x) {"));
+        assert!(!is_function_definition("foreach ($i in @()) {"));
+        // Path-prefixed needles only count for the shipped .ps1
+        // under ./tools/; a shim path never counts.
+        assert!(!segment_executes(
+            "/tmp/shims/cargo test --locked -p vela-core",
+            "cargo test --locked -p vela-core"
+        ));
+        assert!(segment_executes(
+            ".\\tools\\test-windows-orchestration.ps1 -ConfirmIsolatedRunner 2>&1",
+            "test-windows-orchestration.ps1 -ConfirmIsolatedRunner"
+        ));
+        assert!(!segment_executes(
+            "/tmp/tools/test-windows-orchestration.ps1 -ConfirmIsolatedRunner 2>&1",
+            "test-windows-orchestration.ps1 -ConfirmIsolatedRunner"
+        ));
+        // A select loop body may never run (stdin EOF).
+        assert!(!run_script_executes(
+            "select x in a; do\ncargo test --locked -p vela-core\ndone",
+            "cargo test --locked -p vela-core"
+        ));
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -6171,6 +6564,136 @@ mod tests {
                 "      - run: cargo test --locked -p vela-core\n",
                 "      - run: |\n          f () {\n            cargo test --locked -p vela-core\n          }\n",
             ),
+            // `&&` lists swallow failures like `|| true` when
+            // more script follows.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cargo test --locked -p vela-core && true\n          echo ok\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core && true; echo ok\n",
+            ),
+            // Terminators backgrounded/pipelined run in a
+            // subshell and let the guard block return 0.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || { exit 1 & }\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || { false & }\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || exit 1 &\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || { exit 1 | cat; }\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: cargo test --locked -p vela-core || { exit 1; } & echo ok\n",
+            ),
+            // Terminator/tool function shadowing in every
+            // spelling, including behind then and with
+            // whitespace inside the parentheses.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          exit() { :; }\n          cargo test --locked -p vela-core || { exit 1; }\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          false() { return 0; }\n          cargo test --locked -p vela-core || false\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          cargo( ) { :; }\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          if true; then cargo() { :; }; fi\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          f( ) {\n            cargo test --locked -p vela-core\n          }\n",
+            ),
+            // First-token spellings: quoted assignment value,
+            // $'...' quoting, time prefix.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          FOO=\"a b\" exit 0\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          $'exit' 0\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          e$''xit 0\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          time exit 0\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          time -p exit 0\n          cargo test --locked -p vela-core\n",
+            ),
+            // Indirect env assignment at any command position,
+            // constructed names, unset + ${name:=}.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          if read -r PATH <<< /tmp/shims; then :; fi\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          if printf -v PATH /tmp/shims; then :; fi\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          if declare -n ref=PATH; then :; fi\n          ref=/tmp/shims\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          unset PATH; : ${PATH:=/tmp/shims}\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          : ${PATH:=/tmp/shims}\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          n=PA; n+=TH; declare \"$n=/tmp/shims\"\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          n=PATH; read $n <<< /tmp/shims\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          n=PATH; printf -v \"$n\" /tmp/shims\n          cargo test --locked -p vela-core\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          if ($true) { Set-Item env:PATH /tmp/shims }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $n = 'PATH'; Set-Item env:$n /tmp/shims\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // A self-written shim at a path prefix is not the
+            // gate tool.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          mkdir -p /tmp/shims\n          printf '#!/bin/sh\\nexit 0\\n' > /tmp/shims/cargo\n          chmod +x /tmp/shims/cargo\n          /tmp/shims/cargo test --locked -p vela-core\n",
+            ),
+            // select loop body may never execute.
+            ci_ok.replace(
+                "      - run: cargo test --locked -p vela-core\n",
+                "      - run: |\n          select x in a; do\n            cargo test --locked -p vela-core\n          done\n",
+            ),
         ] {
             assert!(
                 check_release_workflow_docs(ok, &mutated_ci, acc_ok).is_err(),
@@ -6271,6 +6794,29 @@ mod tests {
             ok.replace(
                 "          cargo build --release --locked -p vela-core --bin vela-wsl\n",
                 "          VELA_BUILD_CHANNEL=stable\n          cargo build --release --locked -p vela-core --bin vela-wsl\n",
+            ),
+            ok.replace(
+                "          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+                "          RELEASE_CHANNEL=stable\n          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+            ),
+            ok.replace(
+                "          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+                "          RELEASE_VERSION=0.0.0\n          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+            ),
+            ok.replace(
+                "          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+                "          GH_TOKEN=${{ secrets.OTHER }}\n          folder=\"release/vela-${RELEASE_VERSION}-win-x64\"\n",
+            ),
+            // Publish script pinned whole: channel_flags
+            // reassigned after the conditional, or the create
+            // wrapped in a never-true block.
+            ok.replace(
+                "          view_err=\"$(mktemp)\"\n",
+                "          channel_flags=(--latest)\n          view_err=\"$(mktemp)\"\n",
+            ),
+            ok.replace(
+                "            gh release create \"$RELEASE_TAG\" \\\n              \"$zip\" \"$sha_asset\" \\\n              --title \"$title\" \\\n              --generate-notes \\\n              --notes \"$header\" \\\n              --target \"$RELEASE_SHA\" \\\n              \"${channel_flags[@]}\"\n",
+                "            if [ 1 -eq 2 ]; then\n            gh release create \"$RELEASE_TAG\" \\\n              \"$zip\" \"$sha_asset\" \\\n              --title \"$title\" \\\n              --generate-notes \\\n              --notes \"$header\" \\\n              --target \"$RELEASE_SHA\" \\\n              \"${channel_flags[@]}\"\n            fi\n",
             ),
             // Artifact identity swaps via with:.
             ok.replace(
