@@ -7,6 +7,6 @@ export default defineConfig({
     // include pattern picks them up and fails with "No test
     // suite found", which the pwsh step previously swallowed
     // behind the following build command.
-    exclude: ['**/node_modules/**', '**/dist/**', 'tests/**'],
+    exclude: ['**/node_modules/**', '**/dist/**', 'tests/**/*.test.cjs'],
   },
 });
