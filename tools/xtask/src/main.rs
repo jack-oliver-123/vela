@@ -2425,7 +2425,17 @@ fn check_step_execution_guards(
                 // path (`"$tools/.../playwright"`) reduces to
                 // its basename in effective_tokens and is not
                 // caught here.
+                // Member/index access (`$($errors[0].message)`
+                // inside a throw string) evaluates a value, it
+                // does not invoke a constructed command name.
+                let member_access = start_first.strip_prefix('$').is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+                        && rest.contains(['[', '.'])
+                });
                 let dynamic_command = start_first.contains('$')
+                    && !member_access
                     && !(matches!(start_first, "$false" | "$true") && start_effective.len() == 1)
                     && !is_assignment_prefix(start_first)
                     && !(start_first.starts_with('$') && start_first.contains('='))
@@ -6249,12 +6259,12 @@ mod tests {
         // command: `$errors` is a condition/argument, not a
         // command name.
         let parsefile_guard =
-            "if ($errors.count -gt 0) { throw \"parse errors: $($errors[0].message)\" }";
+            "if ($errors.count -gt 0) { throw \"parse errors in tools/test-windows-live-acp.ps1: $($errors[0].message)\" }";
         assert!(
             command_starts(parsefile_guard).iter().all(|start| {
                 !effective_tokens(start)
                     .first()
-                    .is_some_and(|first| first.contains('$'))
+                    .is_some_and(|first| first.contains('$') && !first.contains(['[', '.']))
             }),
             "starts: {:?}",
             command_starts(parsefile_guard)
