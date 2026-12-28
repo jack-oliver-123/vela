@@ -2507,6 +2507,17 @@ fn logical_line_runs_native(line: &str) -> bool {
     if token_is_native(first) {
         return true;
     }
+    // The raw first word counts too: `timeout` is a bash
+    // wrapper `effective_tokens` strips (with its duration,
+    // leaving nothing), but in pwsh `timeout /t 0` is the
+    // native timeout.exe and resets `$LASTEXITCODE`.
+    if let Some(raw_first) = split_shell_words(&lower).first() {
+        let raw_first = dequote_token(raw_first.trim_start_matches(['&', '(', '{', '!']));
+        let raw_base = raw_first.rsplit(['/', '\\']).next().unwrap_or(&raw_first);
+        if token_is_native(raw_base) {
+            return true;
+        }
+    }
     // Assignment right-hand side: `$x = git --version`,
     // `$x=git --version`, `$x = & 'git' --version`. Cmdlet
     // right-hand sides (`Join-Path`, `Get-Content`,
@@ -3275,12 +3286,9 @@ fn literal_string_assignments(lines: &[String]) -> Vec<(String, String)> {
             // trailing-`}` trim below eats its closing
             // brace.
             let rhs_raw = rhs.trim();
-            let chain_source = variable_reference_name(
-                &rhs_raw
-                    .to_ascii_lowercase()
-                    .trim_matches(['(', ')', ' ', '\t'])
-                    .to_owned(),
-            );
+            let rhs_raw_lower = rhs_raw.to_ascii_lowercase();
+            let chain_source =
+                variable_reference_name(rhs_raw_lower.trim_matches(['(', ')', ' ', '\t']));
             let rhs = rhs_raw.trim_end_matches(['}', ')']);
             let rhs_lower = rhs.to_ascii_lowercase();
             if let Some(source) = chain_source {
