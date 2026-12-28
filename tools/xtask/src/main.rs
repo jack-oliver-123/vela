@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::Value;
-use serde_yaml::{Mapping, Value as YamlValue};
+use serde_yaml::Value as YamlValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -1175,12 +1175,20 @@ fn job_mentions_secrets(job: &YamlValue) -> Result<bool> {
     Ok(dump.contains("secrets."))
 }
 
-fn permissions_contents_read(doc: &YamlValue) -> bool {
-    yget(doc, "permissions")
-        .and_then(YamlValue::as_mapping)
-        .and_then(|m: &Mapping| m.get(YamlValue::String("contents".to_owned())))
-        .and_then(YamlValue::as_str)
-        == Some("read")
+/// Permissions must be exactly `{contents: <level>}`: checking only
+/// that `contents: read` is present would let a top-level or job
+/// block quietly add `id-token: write` / `actions: write` beside it
+/// (PR #439 round 16), and the `read-all`/`write-all` string forms
+/// are not the shipped shape either.
+fn permissions_exactly(node: &YamlValue, level: &str) -> bool {
+    let Some(map) = yget(node, "permissions").and_then(YamlValue::as_mapping) else {
+        return false;
+    };
+    map.len() == 1
+        && map
+            .get(YamlValue::String("contents".to_owned()))
+            .and_then(YamlValue::as_str)
+            == Some(level)
 }
 
 /// The local verify gate in `.vela.yaml` must cover the same surfaces
@@ -1258,7 +1266,8 @@ fn check_verify_config_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The only step/job conditions allowed in the gated workflows: an
+/// The only step/job conditions allowed in the gated workflows, and
+/// only at their shipped positions (see check_if_allowed): an
 /// evidence upload that must run even on failure, and the optional
 /// manual-dispatch-only WSL/browser smokes. Any other `if:` — above
 /// all `if: false` in any spelling — can silently skip a gate job or
@@ -1284,15 +1293,48 @@ fn condition_text(value: Option<&YamlValue>) -> Option<String> {
 }
 
 fn check_if_allowed(label: &str, job_name: &str, node: &YamlValue, what: &str) -> Result<()> {
-    // The allowlist is positional: `always()` on a job would run it
-    // even when a needed gate job failed (release linux-core), and
-    // the dispatch-only condition outside ci.yml is simply false
-    // there, silently skipping the job/step it decorates.
+    // The allowlist is positional, not just textual (PR #439
+    // round 16): the dispatch-only condition is false on PR/push
+    // and under the release workflow_call, so allowing it on any
+    // ci.yml step let it skip a gate step (clippy, or the
+    // repo-checks checker step itself) while the job stayed
+    // green and the run-script pin still matched. Only the
+    // shipped optional positions may carry it, identified by
+    // job + step name + the step's own run/uses shape so renaming
+    // a gate step to an optional step's name does not qualify
+    // (changing its script to match would break the script pin).
+    // `always()` likewise only on evidence uploads and the
+    // checks aggregator job.
     if let Some(condition) = condition_text(yget(node, "if")) {
+        let step_name = yget(node, "name").and_then(YamlValue::as_str);
+        let uses_action = step_uses(node).split('@').next().unwrap_or("");
+        let with_value = |key: &str| {
+            yget(node, "with")
+                .and_then(|with| yget(with, key))
+                .and_then(YamlValue::as_str)
+        };
         let allowed = if condition == "always()" {
-            what == "step" || (label == "ci.yml" && job_name == "checks")
+            (what == "job" && label == "ci.yml" && job_name == "checks")
+                || (what == "step" && uses_action == "actions/upload-artifact")
         } else if condition == DISPATCH_ONLY_IF {
-            label == "ci.yml" && (what == "step" || job_name == "wsl-smoke")
+            label == "ci.yml"
+                && ((what == "job" && job_name == "wsl-smoke")
+                    || (what == "step"
+                        && ((job_name == "native-linux"
+                            && step_name
+                                == Some("Prepare isolated Ubuntu filesystem for WSL2")
+                            && step_run(node)
+                                .contains("docker export --output=ubuntu.tar vela-smoke"))
+                            || (job_name == "native-linux"
+                                && uses_action == "actions/upload-artifact"
+                                && with_value("name") == Some("wsl-smoke")
+                                && with_value("path") == Some("ubuntu.tar"))
+                            || (job_name == "native-windows"
+                                && step_name
+                                    == Some("Smoke test the optional browser MCP server")
+                                && step_run(node).contains(
+                                    "cargo test --release --locked -p vela-core --lib live_playwright",
+                                )))))
         } else {
             false
         };
@@ -8308,8 +8350,8 @@ fn check_release_workflow_docs(
         // Structural pin first: any gated script content change
         // fails here regardless of spelling (see the pin tables).
         check_pinned_run_scripts(label, doc, pinned)?;
-        if !permissions_contents_read(doc) {
-            bail!("{label} top-level permissions must be contents: read");
+        if !permissions_exactly(doc, "read") {
+            bail!("{label} top-level permissions must be exactly contents: read");
         }
         if let Some(concurrency) = yget(doc, "concurrency") {
             let serialized = serde_yaml::to_string(concurrency)?;
@@ -8335,6 +8377,20 @@ fn check_release_workflow_docs(
             .with_context(|| format!("{label} jobs must be a mapping"))?;
         for (job_key, job_val) in jobs_map {
             let job_name = job_key.as_str().unwrap_or("<non-string>");
+            // Job permissions, when present, are exact too: only
+            // release `publish` may hold contents: write, every
+            // other job at most exactly contents: read (no extra
+            // write scopes beside it, no read-all/write-all).
+            if yget(job_val, "permissions").is_some() {
+                let level = if label == "release.yml" && job_name == "publish" {
+                    "write"
+                } else {
+                    "read"
+                };
+                if !permissions_exactly(job_val, level) {
+                    bail!("{label} job `{job_name}` permissions must be exactly contents: {level}");
+                }
+            }
             check_job_execution_guards(label, job_name, job_val)?;
             check_env_guards(label, job_name, job_val, "job")?;
             // Duplicate step ids make `steps.<id>.outputs`
@@ -8975,9 +9031,50 @@ fn is_pinned_toolchain(value: &str) -> bool {
             .all(|part| part.chars().all(|ch| ch.is_ascii_digit()))
 }
 
+/// Every `uses:` value in the parsed YAML must be a local path or
+/// pinned to a full commit SHA. Walking the parsed tree (instead
+/// of scanning lines for a `uses:` prefix) also catches flow-style
+/// steps (`- {uses: actions/checkout@v4, ...}`), quoted keys
+/// (`"uses": ...`) and spaced keys (`uses : ...`), which a line
+/// scan silently missed (PR #439 round 16).
+fn check_uses_pinned(name: &str, node: &YamlValue) -> Result<()> {
+    match node {
+        YamlValue::Mapping(map) => {
+            for (key, value) in map {
+                if key.as_str() == Some("uses") {
+                    let Some(uses) = value.as_str() else {
+                        bail!("{name} uses value must be a string");
+                    };
+                    if !uses.starts_with("./") {
+                        let pinned = uses.rsplit_once('@').is_some_and(|(_, reference)| {
+                            reference.len() == 40
+                                && reference.chars().all(|ch| ch.is_ascii_hexdigit())
+                        });
+                        if !pinned {
+                            bail!("{name} action must be pinned to a full commit SHA: {uses}");
+                        }
+                    }
+                }
+                check_uses_pinned(name, value)?;
+            }
+            Ok(())
+        }
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_uses_pinned(name, item)?;
+            }
+            Ok(())
+        }
+        YamlValue::Tagged(tagged) => check_uses_pinned(name, &tagged.value),
+        _ => Ok(()),
+    }
+}
+
 /// Returns the pnpm versions the workflow pins, for cross-checking
 /// against `packageManager`.
 fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
+    let doc = parse_yaml(text, name)?;
+    check_uses_pinned(name, &doc)?;
     let mut pnpm_versions = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim().trim_start_matches("- ").trim();
@@ -10369,6 +10466,12 @@ mod tests {
     fn workflow_pins_check_rejects_floating_refs() {
         for bad in [
             "      - uses: actions/checkout@v4\n",
+            // Flow style, quoted keys and spaced keys evaded the
+            // old line scan; the parsed-tree walk must catch them.
+            "      - {uses: actions/checkout@v4, with: {persist-credentials: false}}\n",
+            "      - \"uses\": actions/checkout@v4\n",
+            "      - uses : actions/checkout@v4\n",
+            "      - uses: [actions/checkout@v4]\n",
             "    runs-on: windows-latest\n",
             "          toolchain: nightly\n",
             "      RUSTUP_TOOLCHAIN: stable\n",
@@ -11466,6 +11569,98 @@ mod tests {
             REAL_ACCEPTANCE_YML
         )
         .is_err());
+    }
+
+    #[test]
+    fn if_conditions_and_permissions_are_positional_and_exact() {
+        // PR #439 round 16 P1: the dispatch-only condition is
+        // false on PR/push and under release workflow_call, so
+        // putting it on a gate step (clippy, or the checker step
+        // itself) skipped that step while the job stayed green.
+        // Only the shipped optional positions may carry it.
+        let dispatch = "if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'";
+        for mutated_ci in [
+            REAL_CI_YML.replace(
+                "      - name: Clippy\n",
+                &format!("      - name: Clippy\n        {dispatch}\n"),
+            ),
+            REAL_CI_YML.replace(
+                "      - name: Check release workflow permissions and structure\n",
+                &format!(
+                    "      - name: Check release workflow permissions and structure\n        {dispatch}\n"
+                ),
+            ),
+            // Renaming a gate step to an optional step's name does
+            // not qualify: its run shape does not match.
+            REAL_CI_YML.replace(
+                "      - name: Clippy\n",
+                &format!(
+                    "      - name: Smoke test the optional browser MCP server\n        {dispatch}\n"
+                ),
+            ),
+            // always() only on evidence uploads / checks job.
+            REAL_CI_YML.replace(
+                "      - name: Clippy\n",
+                "      - name: Clippy\n        if: always()\n",
+            ),
+            // Dispatch condition on a whole gate job.
+            REAL_CI_YML.replace(
+                "  native-linux:\n",
+                &format!("  native-linux:\n    {dispatch}\n"),
+            ),
+        ] {
+            assert_ne!(mutated_ci, REAL_CI_YML);
+            assert!(
+                check_release_workflow_docs(REAL_RELEASE_YML, &mutated_ci, REAL_ACCEPTANCE_YML)
+                    .is_err(),
+                "non-positional if condition must be rejected"
+            );
+        }
+        // Dispatch condition outside ci.yml (acceptance evidence
+        // step) is simply false there and must be rejected too.
+        let mutated_acc = REAL_ACCEPTANCE_YML.replace("if: always()", dispatch);
+        assert_ne!(mutated_acc, REAL_ACCEPTANCE_YML);
+        assert!(check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, &mutated_acc).is_err());
+        // P3: permissions are exact mappings, so extra write
+        // scopes cannot hide beside contents: read (top-level,
+        // job-level, and beside publish's contents: write), and
+        // the read-all string form is not accepted.
+        let top_extra = REAL_CI_YML.replacen(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\n  id-token: write\n",
+            1,
+        );
+        assert_ne!(top_extra, REAL_CI_YML);
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &top_extra, REAL_ACCEPTANCE_YML).is_err()
+        );
+        let job_extra = REAL_CI_YML.replacen(
+            "  repo-checks:\n    runs-on: ubuntu-24.04\n",
+            "  repo-checks:\n    permissions:\n      contents: read\n      actions: write\n    runs-on: ubuntu-24.04\n",
+            1,
+        );
+        assert_ne!(job_extra, REAL_CI_YML);
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &job_extra, REAL_ACCEPTANCE_YML).is_err()
+        );
+        let publish_extra = REAL_RELEASE_YML.replacen(
+            "      contents: write\n",
+            "      contents: write\n      id-token: write\n",
+            1,
+        );
+        assert_ne!(publish_extra, REAL_RELEASE_YML);
+        assert!(
+            check_release_workflow_docs(&publish_extra, REAL_CI_YML, REAL_ACCEPTANCE_YML).is_err()
+        );
+        let read_all = REAL_CI_YML.replacen(
+            "permissions:\n  contents: read\n",
+            "permissions: read-all\n",
+            1,
+        );
+        assert_ne!(read_all, REAL_CI_YML);
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &read_all, REAL_ACCEPTANCE_YML).is_err()
+        );
     }
 
     #[test]
