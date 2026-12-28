@@ -191,6 +191,7 @@ impl Channel {
                 stream: self.stream,
                 key: self.key,
                 counter: self.send_counter,
+                broken: false,
             },
             ChannelReader {
                 stream: reader_stream,
@@ -220,10 +221,17 @@ struct ChannelWriter {
     stream: TcpStream,
     key: [u8; 32],
     counter: u64,
+    /// Set once a write may have left a partial frame on the wire (or
+    /// the writer lock was poisoned mid-send): the stream and its HMAC
+    /// counter can no longer be trusted, so no further frame may ever
+    /// be spliced onto it, even if shutting the socket down failed
+    /// (issue #313).
+    broken: bool,
 }
 
 impl ChannelWriter {
     fn send(&mut self, value: &Value) -> Result<()> {
+        ensure!(!self.broken, "WSL 连接已断开");
         send_frame(&mut self.stream, &self.key, &mut self.counter, value)
     }
 }
@@ -705,24 +713,58 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
         Ok(result) => json!({"id": id, "result": result}),
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
     };
-    if let Ok(mut writer) = writer.lock() {
-        if writer.send(&response).is_err() {
-            // Oversize replies fail before any byte is written; answer
-            // with a small error frame instead of leaving the caller to
-            // hang until its budget expires and disconnects everything.
-            // Any other failure may have written a partial frame, so the
-            // stream (and its HMAC counters) is desynced for good: shut
-            // the socket down so the reader loop ends and the client
-            // reconnects, instead of queueing further replies onto a
-            // corrupt stream (issue #182).
-            let oversize = serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
-            if !oversize
-                || writer
-                    .send(&json!({"id": id, "error": "核心消息过大"}))
-                    .is_err()
-            {
+    let mut writer = match writer.lock() {
+        Ok(writer) => writer,
+        Err(poisoned) => {
+            // A panic while a frame was being written poisoned the lock:
+            // the stream may hold a partial frame and the counter state
+            // is unknown. Recover the writer only to mark it broken and
+            // shut the socket down — silently dropping this and every
+            // later reply would leave the connection open but desynced,
+            // with pending calls hanging until their budgets expire
+            // (issue #313). The lock stays poisoned, so log only once.
+            let mut writer = poisoned.into_inner();
+            if !writer.broken {
+                eprintln!(
+                    "WSL 回复写入锁异常（id {id}），连接已断开、未完成操作结果未知，请重新连接后确认状态"
+                );
+            }
+            writer.broken = true;
+            let _ = writer.stream.shutdown(Shutdown::Both);
+            return;
+        }
+    };
+    if writer.broken {
+        // Already logged and shut down when the stream broke; never
+        // splice another frame onto a possibly partial one, and do not
+        // log again for every reply drained afterwards.
+        return;
+    }
+    if let Err(error) = writer.send(&response) {
+        // Oversize replies fail before any byte is written; answer
+        // with a small error frame instead of leaving the caller to
+        // hang until its budget expires and disconnects everything.
+        // Any other failure may have written a partial frame, so the
+        // stream (and its HMAC counters) is desynced for good: mark it
+        // broken and shut the socket down so the reader loop ends and
+        // the client reconnects, instead of queueing further replies
+        // onto a corrupt stream (issues #182, #313). The broken mark
+        // also covers shutdown itself failing.
+        let oversize = serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
+        if oversize {
+            if let Err(error) = writer.send(&json!({"id": id, "error": "核心消息过大"})) {
+                eprintln!(
+                    "WSL 超大回复的错误帧写入失败（id {id}）：{error:#}，连接已断开、未完成操作结果未知，请重新连接后确认状态"
+                );
+                writer.broken = true;
                 let _ = writer.stream.shutdown(Shutdown::Both);
             }
+        } else {
+            eprintln!(
+                "WSL 回复写入失败（id {id}）：{error:#}，连接已断开、未完成操作结果未知，请重新连接后确认状态"
+            );
+            writer.broken = true;
+            let _ = writer.stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -2032,6 +2074,88 @@ mod tests {
         let (writer, mut reader) = server.split()?;
         writer.stream.shutdown(Shutdown::Write)?;
         send_reply(&Mutex::new(writer), 9, Ok(json!("ok")));
+        let started = std::time::Instant::now();
+        assert!(reader.read().is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reader waited {:?} on a desynced stream",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_writer_lock_shuts_the_connection_down() -> Result<()> {
+        // Issue #313: send_reply used `if let Ok(writer) = lock()`, so a
+        // lock poisoned by a panic mid-send silently dropped this and
+        // every later reply while the connection stayed open, leaving
+        // pending calls to hang until their budgets expired. It must
+        // instead mark the writer broken and shut the socket down so
+        // the reader loop ends and the client reconnects.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, mut reader) = server.split()?;
+        let writer = Arc::new(Mutex::new(writer));
+        let poisoner = writer.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("panic while holding the writer lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        send_reply(&writer, 9, Ok(json!("ok")));
+        let started = std::time::Instant::now();
+        assert!(reader.read().is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reader waited {:?} on a desynced stream",
+            started.elapsed()
+        );
+        // A later reply on the still-poisoned lock must stay a no-op
+        // (no panic, no frame spliced onto the broken stream).
+        send_reply(&writer, 10, Ok(json!("ok")));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reply_write_marks_writer_broken_and_never_reuses_stream() -> Result<()> {
+        // Issue #313: after a non-oversize write failure the writer is
+        // marked broken, so later replies are dropped instead of being
+        // spliced onto a possibly partial frame — even if shutting the
+        // socket down had failed.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, _reader) = server.split()?;
+        writer.stream.shutdown(Shutdown::Write)?;
+        let writer = Mutex::new(writer);
+        send_reply(&writer, 9, Ok(json!("ok")));
+        {
+            let guard = writer.lock().unwrap();
+            assert!(guard.broken);
+            assert_eq!(guard.counter, 0);
+        }
+        send_reply(&writer, 10, Ok(json!("ok")));
+        let guard = writer.lock().unwrap();
+        assert!(guard.broken);
+        assert_eq!(guard.counter, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn oversize_error_frame_write_failure_shuts_the_connection_down() -> Result<()> {
+        // The small error frame answering an oversize reply can itself
+        // fail mid-write; that must break the stream exactly like any
+        // other reply write failure (issue #313).
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server = Channel::new(listener.accept()?.0, [7; 32])?;
+        let (writer, mut reader) = server.split()?;
+        writer.stream.shutdown(Shutdown::Write)?;
+        let writer = Mutex::new(writer);
+        send_reply(&writer, 9, Ok(json!("x".repeat(LIMIT + 1))));
+        assert!(writer.lock().unwrap().broken);
         let started = std::time::Instant::now();
         assert!(reader.read().is_err());
         assert!(
