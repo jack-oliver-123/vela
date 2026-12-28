@@ -2713,11 +2713,7 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
             if runs && segment_executes(segment, needle) {
                 return true;
             }
-            if segment_is_false_literal(segment) && *operator != "||" {
-                previous_false = true;
-            } else {
-                previous_false = false;
-            }
+            previous_false = segment_is_false_literal(segment) && *operator != "||";
             // A top-level exit/return/exec ends the script;
             // everything after it is dead code. Exits inside a
             // conditional block do not end the whole script.
@@ -2891,12 +2887,10 @@ fn check_release_workflow_docs(
                         "{label} job `{job_name}` step must not use a local/docker action `{uses}`"
                     );
                 }
-                if is_checkout_step(step) {
-                    if !step_persist_credentials_is_false(step) {
-                        bail!(
-                            "{label} job `{job_name}` checkout must set persist-credentials: false"
-                        );
-                    }
+                if is_checkout_step(step) && !step_persist_credentials_is_false(step) {
+                    bail!(
+                        "{label} job `{job_name}` checkout must set persist-credentials: false"
+                    );
                 }
                 for line in step_run(step).lines() {
                     let line = line.trim();
