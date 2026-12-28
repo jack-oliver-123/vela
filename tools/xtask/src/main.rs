@@ -1457,7 +1457,10 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
 /// it produced instead.
 fn logical_line_runs_native(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    let first = effective_tokens(&lower).into_iter().next().unwrap_or_default();
+    let first = effective_tokens(&lower)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     if matches!(
         first.as_str(),
         "echo"
@@ -1687,12 +1690,14 @@ fn check_step_execution_guards(
             // Loop/brace transitions first, so `for ...; do break`
             // sees the loop and `done; break` does not.
             let opens_brace = lower.matches('{').count() > lower.matches('}').count();
-            if matches!(first, "for" | "while" | "until" | "foreach" | "case" | "switch") {
+            if matches!(
+                first,
+                "for" | "while" | "until" | "foreach" | "case" | "switch"
+            ) {
                 if opens_brace {
                     brace_depth += 1;
                     loop_brace_stack.push(brace_depth);
-                } else if effective_pwsh
-                    && matches!(first, "for" | "while" | "foreach" | "switch")
+                } else if effective_pwsh && matches!(first, "for" | "while" | "foreach" | "switch")
                 {
                     pending_loop_brace = true;
                 } else {
@@ -1736,9 +1741,7 @@ fn check_step_execution_guards(
                 if segment.starts_with('{') {
                     let found = first == "throw"
                         || (matches!(first, "exit" | "return")
-                            && effective
-                                .get(1)
-                                .is_some_and(|arg| exit_arg_is_failure(arg)));
+                            && effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg)));
                     let last_false = matches!(first, "false" | "$false");
                     if segment.contains('}') {
                         if !found && !last_false {
@@ -1761,9 +1764,7 @@ fn check_step_execution_guards(
                 } else if !(first == "throw"
                     || matches!(first, "false" | "$false")
                     || (matches!(first, "exit" | "return")
-                        && effective
-                            .get(1)
-                            .is_some_and(|arg| exit_arg_is_failure(arg))))
+                        && effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg))))
                 {
                     bail!(
                         "{label} job `{job_name}` step swallows command failures (|| {segment}): {}",
@@ -1794,9 +1795,7 @@ fn check_step_execution_guards(
                         let found = found
                             || first == "throw"
                             || (matches!(first, "exit" | "return")
-                                && effective
-                                    .get(1)
-                                    .is_some_and(|arg| exit_arg_is_failure(arg)));
+                                && effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg)));
                         let last_false = matches!(first, "false" | "$false");
                         or_block = Some((depth, found, last_false));
                     }
@@ -1808,9 +1807,7 @@ fn check_step_execution_guards(
             // stripping) so the quoted `cmd.exe /c "... & exit 0"`
             // smoke is untouched.
             if matches!(first, "exit" | "return")
-                && !effective
-                    .get(1)
-                    .is_some_and(|arg| exit_arg_is_failure(arg))
+                && !effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg))
             {
                 bail!(
                     "{label} job `{job_name}` step exits without a non-zero status: {}",
@@ -1921,8 +1918,10 @@ fn check_step_execution_guards(
                         );
                     }
                 }
-                if matches!(first, "export" | "declare" | "local" | "typeset" | "readonly")
-                    && DANGEROUS_ENV_NAMES.contains(&token)
+                if matches!(
+                    first,
+                    "export" | "declare" | "local" | "typeset" | "readonly"
+                ) && DANGEROUS_ENV_NAMES.contains(&token)
                 {
                     bail!(
                         "{label} job `{job_name}` step exports dangerous env {token}: {}",
@@ -2020,12 +2019,10 @@ fn check_env_guards(label: &str, job_name: &str, node: &YamlValue, level: &str) 
             }
             "VELA_GRAPH_CHECKER" => {
                 step_in("ci.yml", &["ade-headless"])
-                    && value
-                        == "${{ github.workspace }}/target/debug/examples/task_graph_headless"
+                    && value == "${{ github.workspace }}/target/debug/examples/task_graph_headless"
             }
             "RUNNER_ENVIRONMENT" => {
-                step_in("ci.yml", &["native-windows"])
-                    && value == "${{ runner.environment }}"
+                step_in("ci.yml", &["native-windows"]) && value == "${{ runner.environment }}"
             }
             "VELA_APPROVAL_EVIDENCE" => {
                 step_in("ci.yml", &["native-windows"])
@@ -2035,12 +2032,8 @@ fn check_env_guards(label: &str, job_name: &str, node: &YamlValue, level: &str) 
                 step_in("ci.yml", &["native-windows"]) && value == "chromium"
             }
             "VELA_WSL_DISTRO" => step_in("ci.yml", &["wsl-smoke"]) && value == "VelaSmoke",
-            "VELA_WSL_HOME" => {
-                step_in("ci.yml", &["wsl-smoke"]) && value == "/root/vela-smoke"
-            }
-            "VELA_WSL_TEST_REPO" => {
-                step_in("ci.yml", &["wsl-smoke"]) && value == "/root/repo"
-            }
+            "VELA_WSL_HOME" => step_in("ci.yml", &["wsl-smoke"]) && value == "/root/vela-smoke",
+            "VELA_WSL_TEST_REPO" => step_in("ci.yml", &["wsl-smoke"]) && value == "/root/repo",
             "VELA_WSL_CORE" => {
                 step_in("ci.yml", &["wsl-smoke"]) && value == "/usr/local/bin/vela-wsl"
             }
@@ -2061,19 +2054,14 @@ fn check_env_guards(label: &str, job_name: &str, node: &YamlValue, level: &str) 
                     && value == "${{ needs.prepare.outputs.channel }}"
             }
             "RELEASE_TAG" => {
-                step_in("release.yml", &["publish"])
-                    && value == "${{ needs.prepare.outputs.tag }}"
+                step_in("release.yml", &["publish"]) && value == "${{ needs.prepare.outputs.tag }}"
             }
             "RELEASE_SHA" => {
-                step_in("release.yml", &["publish"])
-                    && value == "${{ needs.prepare.outputs.sha }}"
+                step_in("release.yml", &["publish"]) && value == "${{ needs.prepare.outputs.sha }}"
             }
-            "GH_TOKEN" => {
-                step_in("release.yml", &["publish"]) && value == "${{ github.token }}"
-            }
+            "GH_TOKEN" => step_in("release.yml", &["publish"]) && value == "${{ github.token }}",
             "GH_REPO" => {
-                step_in("release.yml", &["publish"])
-                    && value == "${{ github.repository }}"
+                step_in("release.yml", &["publish"]) && value == "${{ github.repository }}"
             }
             _ => false,
         };
@@ -2151,9 +2139,7 @@ fn check_action_with(label: &str, job_name: &str, step: &YamlValue) -> Result<()
                         && matches!(job_name, "linux-core" | "windows-portable")
                         && value == "${{ needs.prepare.outputs.sha }}");
                 if !allowed {
-                    bail!(
-                        "{label} job `{job_name}` checkout with.{key} is not allowlisted"
-                    );
+                    bail!("{label} job `{job_name}` checkout with.{key} is not allowlisted");
                 }
             }
         }
@@ -2162,8 +2148,7 @@ fn check_action_with(label: &str, job_name: &str, step: &YamlValue) -> Result<()
             let keys_ok = entries
                 .iter()
                 .all(|(key, _)| matches!(key.as_str(), "toolchain" | "components"));
-            let components_ok =
-                get("components").is_none_or(|value| value == "rustfmt, clippy");
+            let components_ok = get("components").is_none_or(|value| value == "rustfmt, clippy");
             if !toolchain_ok || !keys_ok || !components_ok {
                 bail!(
                     "{label} job `{job_name}` rust-toolchain with must pin toolchain and only add rustfmt/clippy components: {entries:?}"
@@ -2255,10 +2240,9 @@ fn check_action_with(label: &str, job_name: &str, step: &YamlValue) -> Result<()
                 ("ci.yml", "wsl-smoke") => {
                     vec![expected(&[("name", "wsl-smoke")])]
                 }
-                ("release.yml", "windows-portable") => vec![expected(&[
-                    ("name", "vela-wsl"),
-                    ("path", "target/wsl"),
-                ])],
+                ("release.yml", "windows-portable") => {
+                    vec![expected(&[("name", "vela-wsl"), ("path", "target/wsl")])]
+                }
                 ("release.yml", "publish") => vec![expected(&[
                     ("name", "windows-portable-release"),
                     ("path", "release"),
@@ -2681,8 +2665,8 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
             ) {
                 // One-liners (`if (...) { throw }`) open and close
                 // on the same segment and leave depth unchanged.
-                let balanced = lower.contains('{')
-                    && lower.matches('{').count() == lower.matches('}').count();
+                let balanced =
+                    lower.contains('{') && lower.matches('{').count() == lower.matches('}').count();
                 if !balanced {
                     block_depth += 1;
                 }
@@ -2737,9 +2721,7 @@ fn run_script_executes(run: &str, needle: &str) -> bool {
             // A top-level exit/return/exec ends the script;
             // everything after it is dead code. Exits inside a
             // conditional block do not end the whole script.
-            if block_depth == 0
-                && *operator != "||"
-                && matches!(first, "exit" | "return" | "exec")
+            if block_depth == 0 && *operator != "||" && matches!(first, "exit" | "return" | "exec")
             {
                 dead = true;
             }
