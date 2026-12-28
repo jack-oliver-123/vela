@@ -2740,8 +2740,23 @@ fn check_step_execution_guards(
     // pinned checks script's `if [ a ] && [ b ]` is a condition,
     // not a swallowed gate command.
     let mut in_condition = false;
+    // The one allowlisted heredoc (`python3 - <<'PY'` ELF stamp
+    // check in release linux-core): its `PY` terminator line is
+    // not a `py` launcher invocation. Body lines are still
+    // scanned like any other line.
+    let mut heredoc_stamp_open = false;
     for (line_index, line) in script_lines.iter().enumerate() {
         let line = line.as_str();
+        if heredoc_stamp_open && line.trim().eq_ignore_ascii_case("PY") {
+            heredoc_stamp_open = false;
+            continue;
+        }
+        if label == "release.yml"
+            && job_name == "linux-core"
+            && line.trim().eq_ignore_ascii_case("python3 - <<'PY'")
+        {
+            heredoc_stamp_open = true;
+        }
         let compact: String = line
             .chars()
             .filter(|ch| !ch.is_whitespace() && !matches!(ch, '\'' | '"' | '\\' | '`'))
@@ -3797,7 +3812,10 @@ fn check_step_execution_guards(
                             line.trim()
                         );
                     }
-                    if subcommand.as_deref().is_some_and(|token| token.contains('$')) {
+                    if subcommand
+                        .as_deref()
+                        .is_some_and(|token| token.contains('$'))
+                    {
                         bail!(
                             "{label} job `{job_name}` step uses a constructed git subcommand: {}",
                             line.trim()
