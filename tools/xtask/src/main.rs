@@ -1451,12 +1451,60 @@ fn effective_tokens(lower: &str) -> Vec<String> {
     let joined = dequote_token(&dequoted);
     let joined = joined.strip_suffix(".exe").unwrap_or(&joined);
     const KNOWN_COMMANDS: &[&str] = &[
-        "exit", "return", "exec", "trap", "hash", "eval", "source", "alias", "set", "git",
-        "break", "continue", "throw", "false", "true", "export", "declare", "local", "typeset",
-        "readonly", "printf", "read", "for", "while", "until", "foreach", "case", "switch", "if",
-        "function", "set-alias", "new-alias", "sal", "nal", "invoke-expression", "iex", "cargo",
-        "pnpm", "npm", "node", "python", "python3", "gh", "rustc", "cmd", "set-item", "new-item",
-        "remove-item", "clear-item", "set-content", "mapfile", "readarray", "getopts", "select",
+        "exit",
+        "return",
+        "exec",
+        "trap",
+        "hash",
+        "eval",
+        "source",
+        "alias",
+        "set",
+        "git",
+        "break",
+        "continue",
+        "throw",
+        "false",
+        "true",
+        "export",
+        "declare",
+        "local",
+        "typeset",
+        "readonly",
+        "printf",
+        "read",
+        "for",
+        "while",
+        "until",
+        "foreach",
+        "case",
+        "switch",
+        "if",
+        "function",
+        "set-alias",
+        "new-alias",
+        "sal",
+        "nal",
+        "invoke-expression",
+        "iex",
+        "cargo",
+        "pnpm",
+        "npm",
+        "node",
+        "python",
+        "python3",
+        "gh",
+        "rustc",
+        "cmd",
+        "set-item",
+        "new-item",
+        "remove-item",
+        "clear-item",
+        "set-content",
+        "mapfile",
+        "readarray",
+        "getopts",
+        "select",
     ];
     let first = if KNOWN_COMMANDS.contains(&joined) && !KNOWN_COMMANDS.contains(&basename) {
         joined
@@ -1802,9 +1850,9 @@ fn check_step_execution_guards(
         for name in DANGEROUS_ENV_NAMES {
             let assigned = ["=", "+="].iter().any(|op| {
                 compact_env.starts_with(&format!("{name}{op}"))
-                    || [' ', ';', '&', '|', '{', '(', '!'].iter().any(|boundary| {
-                        compact_env.contains(&format!("{boundary}{name}{op}"))
-                    })
+                    || [' ', ';', '&', '|', '{', '(', '!']
+                        .iter()
+                        .any(|boundary| compact_env.contains(&format!("{boundary}{name}{op}")))
                     || compact_env.contains(&format!("$env:{name}{op}"))
                     || compact_env.contains(&format!("$env:{name} {op}"))
                     || compact_env.contains(&format!("${{env:{name}}}{op}"))
@@ -1965,9 +2013,7 @@ fn check_step_execution_guards(
                     if top_level
                         && (first == "throw"
                             || (matches!(first, "exit" | "return")
-                                && effective
-                                    .get(1)
-                                    .is_some_and(|arg| exit_arg_is_failure(arg))))
+                                && effective.get(1).is_some_and(|arg| exit_arg_is_failure(arg))))
                     {
                         found = true;
                     }
@@ -2137,15 +2183,12 @@ fn check_step_execution_guards(
             // keeps its last value), namerefs
             // (`declare -n ref=PATH; ref=/tmp/shims`), and the
             // pwsh env provider (`Set-Item env:PATH ...`).
-            let plain: Vec<String> =
-                effective.iter().map(|token| dequote_token(token)).collect();
+            let plain: Vec<String> = effective.iter().map(|token| dequote_token(token)).collect();
             let indirect = |name: &str| DANGEROUS_ENV_NAMES.contains(&name);
             let mut indirect_assignment = false;
             if first == "printf" {
                 for (position, token) in plain.iter().enumerate() {
-                    if token == "-v"
-                        && plain.get(position + 1).is_some_and(|name| indirect(name))
-                    {
+                    if token == "-v" && plain.get(position + 1).is_some_and(|name| indirect(name)) {
                         indirect_assignment = true;
                     }
                     if token.strip_prefix("-v").is_some_and(|name| indirect(name)) {
@@ -2153,8 +2196,7 @@ fn check_step_execution_guards(
                     }
                 }
             }
-            if matches!(first, "for" | "select")
-                && plain.get(1).is_some_and(|name| indirect(name))
+            if matches!(first, "for" | "select") && plain.get(1).is_some_and(|name| indirect(name))
             {
                 indirect_assignment = true;
             }
@@ -2169,10 +2211,7 @@ fn check_step_execution_guards(
                 let command_position = position == 0 || matches!(first, "while" | "until");
                 if command_position
                     && token == "read"
-                    && plain
-                        .iter()
-                        .skip(position + 1)
-                        .any(|name| indirect(name))
+                    && plain.iter().skip(position + 1).any(|name| indirect(name))
                 {
                     indirect_assignment = true;
                 }
@@ -2787,9 +2826,7 @@ fn is_function_definition(lower: &str) -> bool {
     if let Some(position) = lower.find("()") {
         let name = lower[..position].trim();
         let rest = lower[position + 2..].trim();
-        if valid_name(name)
-            && (rest.is_empty() || rest.starts_with('{') || rest.starts_with('('))
-        {
+        if valid_name(name) && (rest.is_empty() || rest.starts_with('{') || rest.starts_with('(')) {
             return true;
         }
     }
