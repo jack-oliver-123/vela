@@ -3866,9 +3866,21 @@ fn check_step_execution_guards(
                         .rsplit(['/', '\\'])
                         .next()
                         .unwrap_or(start_first);
-                    let bracket_glob =
-                        base.contains('[') && base.contains(']') && !base.contains("::");
+                    // A bracket glob spells letters
+                    // (`[g]it`, `g[i]t`, `[a-z]it`); an
+                    // index/member access (`$errors[0]`
+                    // in the shipped ParseFile guard) is
+                    // a value and carries `$`/digits.
+                    let bracket_glob = base
+                        .split_once('[')
+                        .and_then(|(_, rest)| rest.split_once(']'))
+                        .is_some_and(|(inner, _)| {
+                            !inner.is_empty()
+                                && inner.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-')
+                        })
+                        && !base.contains("::");
                     if (base.contains(['*', '?']) || bracket_glob)
+                        && !start_first.contains('$')
                         && !is_assignment_prefix(start_first)
                         && !start_first.contains('=')
                     {
