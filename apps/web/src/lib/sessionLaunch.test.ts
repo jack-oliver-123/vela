@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canLaunchSession,
   canOfferSessionLaunch,
+  composerBlockReason,
   homepageShowsAddRepoCard,
   launchSession,
   NEED_REPO_TO_START,
@@ -37,6 +38,15 @@ describe('会话启动', () => {
     expect(canOfferSessionLaunch('先看一下现状', null, false, 'verified', true)).toBe(false);
     expect(canOfferSessionLaunch('先看一下现状', 'repo-1', false, 'verified', false)).toBe(false);
     expect(canOfferSessionLaunch('先看一下现状', 'repo-1', true, 'verified', false)).toBe(true);
+  });
+
+  it('已选仓库未信任时 composer 明示阻塞原因，信任后解除', () => {
+    expect(composerBlockReason(true, false, 'ready')).toBe('请先信任该仓库，才能开始任务。');
+    expect(composerBlockReason(true, false, 'failed')).toBe('无法读取该仓库的配置，请先重新读取。');
+    expect(composerBlockReason(true, false, 'loading')).toBe('正在读取该仓库的配置…');
+    expect(composerBlockReason(true, false, 'missing')).toBe('正在读取该仓库的配置…');
+    expect(composerBlockReason(true, true, 'ready')).toBeNull();
+    expect(composerBlockReason(false, false, 'missing')).toBeNull();
   });
 
   it('创建失败时不发送消息，调用者保留原草稿', async () => {

@@ -11,7 +11,11 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { canOfferSessionLaunch, homepageShowsAddRepoCard } from '../lib/sessionLaunch';
+import {
+  canOfferSessionLaunch,
+  composerBlockReason,
+  homepageShowsAddRepoCard,
+} from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
 import { VelaHeroLogo } from './VelaLogo';
@@ -78,6 +82,7 @@ export function HomeView({
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const wtBtnRef = useRef<HTMLButtonElement>(null);
   const engineBtnRef = useRef<HTMLButtonElement>(null);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
   const submitting = useRef(false);
   const registering = useRef(false);
 
@@ -136,6 +141,18 @@ export function HomeView({
     busy,
   );
   const showAddRepoCard = homepageShowsAddRepoCard(addingRepo);
+  const blockReason = composerBlockReason(
+    !!selectedRepo,
+    trusted,
+    preview ? 'ready' : previewError ? 'failed' : previewLoading ? 'loading' : 'missing',
+  );
+
+  // 信任完成前 composer 禁用并明示原因；信任后把主焦点交回任务框（草稿保留）。
+  const wasTrusted = useRef(trusted);
+  useEffect(() => {
+    if (trusted && !wasTrusted.current) draftRef.current?.focus();
+    wasTrusted.current = trusted;
+  }, [trusted]);
 
   useEffect(() => {
     setAddingRepo(false);
@@ -276,7 +293,7 @@ export function HomeView({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          disabled={busy}
+                          disabled={busy || !!blockReason}
                           onClick={() => setPlanOpen(true)}
                         >
                           编辑
@@ -301,7 +318,10 @@ export function HomeView({
                   </div>
                 ) : (
                   <textarea
+                    ref={draftRef}
                     value={draft}
+                    disabled={!!blockReason}
+                    aria-describedby={blockReason ? 'home-composer-block-reason' : undefined}
                     readOnly={busy}
                     rows={2}
                     onChange={(event) => setDraft(event.target.value)}
@@ -316,8 +336,8 @@ export function HomeView({
                       }
                     }}
                     aria-label="任务描述"
-                    placeholder="输入任务…"
-                    className="block min-h-[52px] w-full resize-none border-0 bg-transparent pr-1 pb-2.5 text-[14px] leading-[1.65] text-foreground outline-none"
+                    placeholder={blockReason ?? '输入任务…'}
+                    className="block min-h-[52px] w-full resize-none border-0 bg-transparent pr-1 pb-2.5 text-[14px] leading-[1.65] text-foreground outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 )}
 
@@ -349,11 +369,12 @@ export function HomeView({
                       >
                         <button
                           type="button"
+                          disabled={!!blockReason}
                           onClick={() => {
                             setPlusOpen(false);
                             setPlanOpen(true);
                           }}
-                          className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
+                          className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground disabled:opacity-40"
                         >
                           <ListTodo size={14} className="text-muted-foreground" />
                           <span>{appliedPlan ? '编辑任务计划' : '任务计划'}</span>
@@ -361,11 +382,12 @@ export function HomeView({
                         {selectedRepoId && (
                           <button
                             type="button"
+                            disabled={!!blockReason}
                             onClick={() => {
                               setPlusOpen(false);
                               setGraphOpen(true);
                             }}
-                            className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
+                            className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground disabled:opacity-40"
                           >
                             <Network size={14} className="text-muted-foreground" />
                             <span>多 Agent 任务图</span>
@@ -499,6 +521,8 @@ export function HomeView({
                       type="button"
                       onClick={submit}
                       disabled={!canSubmit}
+                      aria-describedby={blockReason ? 'home-composer-block-reason' : undefined}
+                      title={blockReason ?? undefined}
                       aria-label="开始会话"
                       className="focus-fade inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                     >
@@ -509,7 +533,15 @@ export function HomeView({
               </div>
             </div>
 
-            {selectedEngine && selectedEngine.status !== 'verified' ? (
+            {blockReason ? (
+              <p
+                id="home-composer-block-reason"
+                role="status"
+                className="mt-3 text-center text-[11px] text-amber"
+              >
+                {blockReason}
+              </p>
+            ) : selectedEngine && selectedEngine.status !== 'verified' ? (
               <p className="mt-3 text-center text-[11px] text-amber">
                 {selectedEngine.reason || '请在设置中验证当前 Agent。'}
               </p>
@@ -526,7 +558,7 @@ export function HomeView({
             <TaskPlanDialog
               draft={draft}
               applied={appliedPlan}
-              disabled={busy}
+              disabled={busy || !!blockReason}
               onApply={setAppliedPlan}
               open={planOpen}
               onOpenChange={setPlanOpen}
@@ -536,7 +568,7 @@ export function HomeView({
                 key={JSON.stringify([graphStorageScope, selectedRepoId])}
                 storageScope={graphStorageScope}
                 repoId={selectedRepoId}
-                disabled={busy}
+                disabled={busy || !!blockReason}
                 open={graphOpen}
                 onOpenChange={setGraphOpen}
               />
