@@ -1595,6 +1595,7 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                 | "taskset"
                 | "chrt"
                 | "unbuffer"
+                | "flock"
         ) && index + 1 < tokens.len()
         {
             let wrapper = plain.clone();
@@ -1606,6 +1607,12 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                 let token_plain = dequote_token(token);
                 if token == "--" {
                     index += 1;
+                    // `flock -- /tmp/lock git ...`: the lock
+                    // file still precedes the command after
+                    // the separator.
+                    if wrapper == "flock" && !positional_seen {
+                        continue;
+                    }
                     break;
                 }
                 if matches!(wrapper.as_str(), "env" | "sudo") && is_assignment_prefix(&token_plain)
@@ -1665,6 +1672,9 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                                 flag,
                                 "pid" | "sched-runtime" | "sched-period" | "sched-deadline"
                             ),
+                            "flock" => {
+                                matches!(flag, "timeout" | "conflict-exit-code" | "command")
+                            }
                             _ => false,
                         };
                         index += 1;
@@ -1677,7 +1687,12 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                             }
                             None => None,
                         };
-                        if wrapper == "env" && flag == "split-string" {
+                        if (wrapper == "env" && flag == "split-string")
+                            || (wrapper == "flock" && flag == "command")
+                        {
+                            // `flock /tmp/lock --command 'git
+                            // checkout ...'` executes the
+                            // command string like `env -S`.
                             split_string = value;
                             break;
                         }
@@ -1691,10 +1706,12 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                     let mut consumed_next = false;
                     for (position, ch) in cluster.char_indices() {
                         let rest = &cluster[position + ch.len_utf8()..];
-                        // `env -S 'git checkout ...'` executes
-                        // the split string as the command; it
-                        // is not a flag value to skip over.
-                        if wrapper == "env" && ch == 's' {
+                        // `env -S 'git checkout ...'` and
+                        // `flock /tmp/lock -c 'git checkout
+                        // ...'` execute the split/command
+                        // string as the command; it is not a
+                        // flag value to skip over.
+                        if (wrapper == "env" && ch == 's') || (wrapper == "flock" && ch == 'c') {
                             if rest.is_empty() {
                                 if index + 1 < tokens.len() {
                                     split_string = Some(dequote_token(tokens[index + 1]));
@@ -1718,6 +1735,13 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                             "ionice" => matches!(ch, 'c' | 'n' | 'p' | 'u'),
                             "taskset" => matches!(ch, 'c' | 'p'),
                             "chrt" => matches!(ch, 'p' | 't'),
+                            // flock: `-w` timeout and `-E`
+                            // conflict exit code take values
+                            // (`-E` lowercases to `e`); `-s`,
+                            // `-x`, `-u`, `-n`, `-o`, `-F`,
+                            // `-v` do not, and `-c` is the
+                            // command string handled above.
+                            "flock" => matches!(ch, 'w' | 'e'),
                             _ => false,
                         };
                         // Case-merged optional/required pairs:
@@ -1804,17 +1828,20 @@ fn effective_tokens(lower: &str) -> Vec<String> {
                     continue;
                 }
                 // One positional precedes the command for
-                // timeout (duration), taskset (mask) and chrt
-                // (priority): `timeout 30 git ...`,
-                // `taskset 0x1 git ...`, `chrt -f 10 git ...`.
+                // timeout (duration), taskset (mask), chrt
+                // (priority) and flock (lock file/directory/
+                // fd): `timeout 30 git ...`, `taskset 0x1
+                // git ...`, `chrt -f 10 git ...`,
+                // `flock /tmp/lock git checkout ...`.
                 if !positional_seen
-                    && ((wrapper == "timeout"
-                        && (token_plain == "inf"
-                            || token_plain == "infinity"
-                            || token_plain
-                                .chars()
-                                .next()
-                                .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')))
+                    && (wrapper == "flock"
+                        || (wrapper == "timeout"
+                            && (token_plain == "inf"
+                                || token_plain == "infinity"
+                                || token_plain
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')))
                         || (wrapper == "taskset"
                             && !token_plain.is_empty()
                             && token_plain
@@ -1969,6 +1996,13 @@ fn effective_tokens(lower: &str) -> Vec<String> {
         "stdbuf",
         "setsid",
         "xargs",
+        "flock",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "sed",
+        "test",
         "shopt",
         "push-location",
         "pop-location",
@@ -2052,6 +2086,23 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     "rustdocflags",
     "rustc",
     "cargo",
+    // Cargo's config-file env spellings reach the same slots
+    // as `RUSTFLAGS`/`RUSTC`/`RUSTDOCFLAGS`:
+    // `CARGO_BUILD_RUSTFLAGS=--cap-lints=allow` silences
+    // clippy, `CARGO_BUILD_RUSTC`/`RUSTC_WORKSPACE_WRAPPER`
+    // swap the compiler, and a run-time `RUSTUP_TOOLCHAIN=`
+    // swaps the pinned toolchain (the job-level env field
+    // stays allowlisted with its pinned value in
+    // `check_env_guards`; only run-internal assignment is
+    // rejected here). The per-target spellings
+    // (`CARGO_TARGET_<triple>_RUSTFLAGS` and friends) are
+    // pattern names, matched in `is_dangerous_env_name`.
+    "cargo_build_rustflags",
+    "cargo_build_rustdocflags",
+    "cargo_build_rustc",
+    "rustc_workspace_wrapper",
+    "rustdoc",
+    "rustup_toolchain",
     "cc",
     "cxx",
     "ld_preload",
@@ -2089,7 +2140,17 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
 /// spelling a banned subcommand. No shipped step assigns a
 /// `GIT_*` name.
 fn is_dangerous_env_name(name: &str) -> bool {
-    DANGEROUS_ENV_NAMES.contains(&name) || name.starts_with("git_")
+    DANGEROUS_ENV_NAMES.contains(&name)
+        || name.starts_with("git_")
+        // Per-target cargo config spellings are pattern names:
+        // `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`
+        // silences clippy for that target exactly like
+        // `RUSTFLAGS`, and the `_LINKER`/`_RUNNER` forms swap
+        // the linker or wrap every test/binary execution.
+        || (name.starts_with("cargo_target_")
+            && ["_rustflags", "_rustdocflags", "_linker", "_runner"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix)))
 }
 
 /// Whether a pwsh provider path argument reaches a dangerous
@@ -2100,21 +2161,49 @@ fn is_dangerous_env_name(name: &str) -> bool {
 /// Input is already lowercased and dequoted.
 fn provider_path_is_dangerous(arg: &str) -> bool {
     // A concatenated path (`'env:'+'PATH'`, `'env:P'+'ATH'`)
-    // reaches the same slot as the literal spelling.
-    let normalized: String = arg.chars().filter(|ch| *ch != '+').collect();
+    // reaches the same slot as the literal spelling, and the
+    // parenthesized spelling (`('env:'+'PATH')`,
+    // `('func'+'tion:cargo')`) hides the provider prefix
+    // behind the opening paren, so parentheses and `+` are
+    // stripped before the prefix match.
+    let normalized: String = arg
+        .chars()
+        .filter(|ch| !matches!(ch, '+' | '(' | ')'))
+        .collect();
     let arg = normalized.as_str();
     let (provider, rest) = if let Some(rest) = arg.strip_prefix("env:") {
         ("env", rest)
     } else if let Some(rest) = arg.strip_prefix("variable:") {
         ("variable", rest)
+    } else if let Some(rest) = arg.strip_prefix("function:") {
+        ("function", rest)
+    } else if let Some(rest) = arg.strip_prefix("alias:") {
+        ("alias", rest)
     } else if let Some((_, rest)) = arg.split_once("environment::") {
         ("env", rest)
     } else if let Some((_, rest)) = arg.split_once("variable::") {
         ("variable", rest)
+    } else if let Some((_, rest)) = arg.split_once("function::") {
+        ("function", rest)
+    } else if let Some((_, rest)) = arg.split_once("alias::") {
+        ("alias", rest)
     } else {
         return false;
     };
     let rest = rest.trim_start_matches(['/', '\\']);
+    // A provider prefix with nothing after it in this token
+    // (`Set-Item -Path ('env:' + 'PATH')`, split across
+    // words) is a constructed path whose slot lives in the
+    // next token; no shipped step spells a bare provider.
+    if rest.is_empty() {
+        return true;
+    }
+    // Defining any function/alias through the provider
+    // (`Set-Item function:cargo ...`) shadows that command
+    // for the rest of the step, whatever the name.
+    if matches!(provider, "function" | "alias") {
+        return true;
+    }
     // Wildcards reach the slot without spelling it:
     // `env:P?TH`, `env:[P]ATH`, `variable:LASTEXITCOD?`.
     if rest.contains(['$', '*', '?', '[', ']']) {
@@ -2185,6 +2274,71 @@ fn logical_line_runs_native(line: &str) -> bool {
                 | "go"
                 | "make"
                 | "cmake"
+                // Common Windows native commands: any of these
+                // trailing a gate command resets
+                // `$LASTEXITCODE` to its own (usually 0)
+                // status before the guard reads it
+                // (`cargo clippy ...; hostname`). The list is
+                // deliberately conservative — a few names
+                // (`where`, `sort`) are also pwsh aliases
+                // that would not reset it, but no shipped
+                // step trails a native command with them,
+                // and rejecting the spelling is the safe
+                // side. Reversing the check (anything not a
+                // known cmdlet counts as native) was not
+                // done: shipped pwsh lines trail natives
+                // with cmdlet/assignment shapes this list
+                // does not enumerate, so the reversal would
+                // need its own allowlist audit.
+                | "hostname"
+                | "whoami"
+                | "findstr"
+                | "ipconfig"
+                | "systeminfo"
+                | "tasklist"
+                | "taskkill"
+                | "where"
+                | "reg"
+                | "sc"
+                | "net"
+                | "netstat"
+                | "ping"
+                | "robocopy"
+                | "xcopy"
+                | "find"
+                | "sort"
+                | "more"
+                | "tree"
+                | "attrib"
+                | "icacls"
+                | "cacls"
+                | "takeown"
+                | "runas"
+                | "schtasks"
+                | "dism"
+                | "sfc"
+                | "chkdsk"
+                | "fsutil"
+                | "certutil"
+                | "bitsadmin"
+                | "7z"
+                | "7za"
+                | "expand"
+                | "makecab"
+                | "driverquery"
+                | "getmac"
+                | "quser"
+                | "wmic"
+                | "shutdown"
+                | "logoff"
+                | "explorer"
+                | "notepad"
+                | "flock"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "sed"
         ) || base.ends_with(".ps1")
             || base.ends_with(".bat")
             || base.ends_with(".cmd")
@@ -2654,6 +2808,123 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
     starts
 }
 
+/// Whether a `sed` script stays inside the read-only
+/// command set the shipped workflows use (`sed -n '1p'` in
+/// the release publish step). The `e` command
+/// (`sed -n '1e git checkout HEAD~1' /dev/null`), the
+/// substitution `e`/`w` flags, file read/write commands
+/// (`r`/`R`/`w`/`W`), grouping/branching and text-insertion
+/// commands are all rejected; only address + one of
+/// `p d q n N h H g G x =` or a flag-safe `s`/`y`
+/// substitution per `;`-separated command is allowed.
+/// Input is already lowercased and dequoted.
+fn sed_script_is_safe(script: &str) -> bool {
+    for part in script.split([';', '\n']) {
+        let part = part.trim().trim_end_matches([')', '}', '"']);
+        if part.is_empty() {
+            continue;
+        }
+        let bytes = part.as_bytes();
+        let mut index = 0;
+        // Optional address (number, `$`, `/regex/`, or a
+        // comma range of two), then an optional `!`.
+        for range_part in 0..2 {
+            while index < bytes.len() && bytes[index] == b' ' {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index].is_ascii_digit() {
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            } else if index < bytes.len() && bytes[index] == b'$' {
+                index += 1;
+            } else if index < bytes.len() && bytes[index] == b'/' {
+                index += 1;
+                let mut closed = false;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == b'/' {
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            while index < bytes.len() && bytes[index] == b' ' {
+                index += 1;
+            }
+            if range_part == 0 && index < bytes.len() && bytes[index] == b',' {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        if index < bytes.len() && bytes[index] == b'!' {
+            index += 1;
+            while index < bytes.len() && bytes[index] == b' ' {
+                index += 1;
+            }
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+        let command = bytes[index] as char;
+        index += 1;
+        match command {
+            'p' | 'd' | 'q' | 'n' | 'h' | 'g' | 'x' | '=' => {
+                if !part[index..].trim().is_empty() {
+                    return false;
+                }
+            }
+            's' | 'y' => {
+                if index >= bytes.len() {
+                    return false;
+                }
+                let delimiter = bytes[index];
+                if delimiter.is_ascii_alphanumeric() || delimiter == b' ' {
+                    return false;
+                }
+                index += 1;
+                // Two more unescaped delimiters close the
+                // pattern and the replacement.
+                for _ in 0..2 {
+                    let mut closed = false;
+                    while index < bytes.len() {
+                        if bytes[index] == b'\\' {
+                            index += 2;
+                            continue;
+                        }
+                        if bytes[index] == delimiter {
+                            closed = true;
+                            index += 1;
+                            break;
+                        }
+                        index += 1;
+                    }
+                    if !closed {
+                        return false;
+                    }
+                }
+                // Flags: `e` executes the replacement as a
+                // shell command, `w` writes it to a file.
+                let flags = &part[index..];
+                if flags.contains(['e', 'w', '$']) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn check_step_execution_guards(
     label: &str,
     job_name: &str,
@@ -2740,22 +3011,46 @@ fn check_step_execution_guards(
     // pinned checks script's `if [ a ] && [ b ]` is a condition,
     // not a swallowed gate command.
     let mut in_condition = false;
-    // The one allowlisted heredoc (`python3 - <<'PY'` ELF stamp
-    // check in release linux-core): its `PY` terminator line is
-    // not a `py` launcher invocation. Body lines are still
-    // scanned like any other line.
-    let mut heredoc_stamp_open = false;
+    // Heredoc terminator lines are not commands, in any job:
+    // the shipped `python3 - <<'PY'` ELF stamp check ends
+    // with a bare `PY` line that is not a `py` launcher
+    // invocation, and a legitimate `cat <<PY` in another job
+    // ends the same way. Only a line exactly equal to the
+    // open heredoc's delimiter is skipped; body lines are
+    // still scanned like any other line.
+    let mut heredoc_delimiters: Vec<String> = Vec::new();
     for (line_index, line) in script_lines.iter().enumerate() {
         let line = line.as_str();
-        if heredoc_stamp_open && line.trim().eq_ignore_ascii_case("PY") {
-            heredoc_stamp_open = false;
+        if heredoc_delimiters
+            .first()
+            .is_some_and(|delimiter| line.trim() == delimiter)
+        {
+            heredoc_delimiters.remove(0);
             continue;
         }
-        if label == "release.yml"
-            && job_name == "linux-core"
-            && line.trim().eq_ignore_ascii_case("python3 - <<'PY'")
-        {
-            heredoc_stamp_open = true;
+        if !effective_pwsh {
+            if let Some(position) = line.find("<<") {
+                let rest = line[position + 2..].trim_start();
+                // `<<<` is a here-string, not a heredoc.
+                if !rest.starts_with('<') {
+                    let rest = rest.strip_prefix('-').unwrap_or(rest).trim_start();
+                    let rest = rest
+                        .strip_prefix('\'')
+                        .or_else(|| rest.strip_prefix('"'))
+                        .unwrap_or(rest);
+                    let delimiter: String = rest
+                        .chars()
+                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                        .collect();
+                    if delimiter
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    {
+                        heredoc_delimiters.push(delimiter);
+                    }
+                }
+            }
         }
         let compact: String = line
             .chars()
@@ -2808,6 +3103,16 @@ fn check_step_execution_guards(
             "invokereturnasis",
             "dynamicinvoke",
             ".begininvoke(",
+            // Constructed process execution in argument
+            // position: `$psi = New-Object
+            // System.Diagnostics.ProcessStartInfo; ...
+            // Write-Host $p.Start()` has no `]::` and no
+            // command-position token, so it is caught at
+            // line level. `Start-Process` itself contains
+            // none of these fragments.
+            ".start(",
+            "processstartinfo",
+            "diagnostics.process",
             "alias:",
             "function:",
             "${!",
@@ -2908,27 +3213,33 @@ fn check_step_execution_guards(
         // GIT_CONFIG_VALUE_0=checkout git co HEAD~1` checks
         // out old code through an injected alias, and
         // `GIT_DIR=`/`GIT_WORK_TREE=`/`GIT_EXEC_PATH=`
-        // retarget git itself. No shipped step assigns one.
-        for (position, _) in compact_env.match_indices("git_") {
-            let before = &compact_env[..position];
-            let boundary =
-                before.is_empty() || before.ends_with([' ', ';', '&', '|', '{', '(', '!', ':']);
-            if !boundary {
-                continue;
-            }
-            let rest = &compact_env[position..];
-            let name_len = rest
-                .chars()
-                .take_while(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || *ch == '_')
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let tail = rest[name_len..].trim_start();
-            if tail.starts_with('=') || tail.starts_with("+=") {
-                bail!(
-                    "{label} job `{job_name}` step assigns dangerous env {}: {}",
-                    &rest[..name_len],
-                    line.trim()
-                );
+        // retarget git itself. The per-target cargo pattern
+        // names (`CARGO_TARGET_<triple>_RUSTFLAGS=...`) are
+        // scanned the same way. No shipped step assigns one.
+        for prefix in ["git_", "cargo_target_"] {
+            for (position, _) in compact_env.match_indices(prefix) {
+                let before = &compact_env[..position];
+                let boundary =
+                    before.is_empty() || before.ends_with([' ', ';', '&', '|', '{', '(', '!', ':']);
+                if !boundary {
+                    continue;
+                }
+                let rest = &compact_env[position..];
+                let name_len = rest
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || *ch == '_')
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                let tail = rest[name_len..].trim_start();
+                if is_dangerous_env_name(&rest[..name_len])
+                    && (tail.starts_with('=') || tail.starts_with("+="))
+                {
+                    bail!(
+                        "{label} job `{job_name}` step assigns dangerous env {}: {}",
+                        &rest[..name_len],
+                        line.trim()
+                    );
+                }
             }
         }
         // $ErrorActionPreference in any scope/spelling, set to
@@ -3220,6 +3531,12 @@ fn check_step_execution_guards(
             const SHADOWED_NAMES: &[&str] = &[
                 "cargo", "pnpm", "npm", "node", "python", "python3", "git", "gh", "rustc", "exit",
                 "return", "false", "true", "throw",
+                // `test() { return 0; }` makes the version
+                // smoke's `test "$output" = "$expected"`
+                // needle always true. Only the definition
+                // is banned; shipped steps call `test`
+                // normally.
+                "test",
             ];
             for start in command_starts(&lower, effective_pwsh) {
                 let start_effective = effective_tokens(&start);
@@ -3436,12 +3753,15 @@ fn check_step_execution_guards(
                     }
                 }
                 // `shopt -u -o errexit` disables errexit
-                // without spelling `set +e`; a constructed
-                // shopt argument rebuilds it at runtime.
+                // without spelling `set +e`, and
+                // `shopt -s -o noexec` is `set -n`; a
+                // constructed shopt argument rebuilds either
+                // at runtime.
                 if start_first == "shopt"
                     && start_effective.iter().skip(1).any(|token| {
                         let token = dequote_token(token);
-                        token.contains('$') || matches!(token.as_str(), "errexit" | "pipefail")
+                        token.contains('$')
+                            || matches!(token.as_str(), "errexit" | "pipefail" | "noexec")
                     })
                 {
                     bail!(
@@ -3501,9 +3821,19 @@ fn check_step_execution_guards(
                     let wsl_banned = start_first == "wsl"
                         && tokens.get(1).map(String::as_str) != Some("--import");
                     // Interpreters with no shipped use at all.
+                    // awk is in this class: no shipped step
+                    // uses it, and `awk 'BEGIN{system(...)}'`
+                    // (or a `-f` script file) executes a
+                    // constructed command the guards cannot
+                    // see, so it is rejected whole rather
+                    // than only in its `system()` spelling.
                     let unshipped_interpreter = matches!(
                         start_first,
-                        "perl"
+                        "awk"
+                            | "gawk"
+                            | "mawk"
+                            | "nawk"
+                            | "perl"
                             | "ruby"
                             | "php"
                             | "deno"
@@ -3585,11 +3915,111 @@ fn check_step_execution_guards(
                             }
                         }
                     }
+                    // sed has one shipped use (`sed -n '1p'`
+                    // in the publish step), so it is not
+                    // rejected whole like awk; instead the
+                    // script must stay in the read-only
+                    // command set, `-f` script files and
+                    // `-i` in-place edits are rejected, and a
+                    // constructed (`$`-carrying) argument can
+                    // rebuild an `e` command at runtime.
+                    let mut sed_banned = false;
+                    if start_first == "sed" {
+                        let mut scripts: Vec<&str> = Vec::new();
+                        let mut index = 1;
+                        while index < tokens.len() {
+                            let token = tokens[index].as_str();
+                            if token.contains('$') {
+                                sed_banned = true;
+                            }
+                            if token == "--" {
+                                if scripts.is_empty() {
+                                    if let Some(script) = tokens.get(index + 1) {
+                                        scripts.push(script);
+                                    }
+                                }
+                                break;
+                            }
+                            if let Some(long) = token.strip_prefix("--") {
+                                let (flag, attached) = match long.split_once('=') {
+                                    Some((flag, value)) => (flag, Some(value)),
+                                    None => (long, None),
+                                };
+                                match flag {
+                                    "expression" => match attached {
+                                        Some(script) => scripts.push(script),
+                                        None => {
+                                            if let Some(script) = tokens.get(index + 1) {
+                                                scripts.push(script);
+                                                index += 1;
+                                            } else {
+                                                sed_banned = true;
+                                            }
+                                        }
+                                    },
+                                    "quiet" | "silent" | "regexp-extended" | "posix"
+                                    | "separate" | "null-data" | "unbuffered" | "sandbox" => {}
+                                    _ => sed_banned = true,
+                                }
+                                index += 1;
+                                continue;
+                            }
+                            if token.starts_with('-') && token.len() > 1 {
+                                let cluster = &token[1..];
+                                let mut consumed_next = false;
+                                for (position, ch) in cluster.char_indices() {
+                                    let rest = &cluster[position + ch.len_utf8()..];
+                                    match ch {
+                                        'n' => {}
+                                        'e' => {
+                                            if rest.is_empty() {
+                                                if let Some(script) = tokens.get(index + 1) {
+                                                    scripts.push(script);
+                                                    consumed_next = true;
+                                                } else {
+                                                    sed_banned = true;
+                                                }
+                                            } else {
+                                                scripts.push(rest);
+                                            }
+                                            break;
+                                        }
+                                        'r' | 's' | 'z' | 'u' => {}
+                                        'l' => {
+                                            if rest.is_empty() {
+                                                consumed_next = true;
+                                            }
+                                            break;
+                                        }
+                                        _ => {
+                                            sed_banned = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                index += 1;
+                                if consumed_next {
+                                    index += 1;
+                                }
+                                continue;
+                            }
+                            if scripts.is_empty() {
+                                scripts.push(token);
+                            }
+                            index += 1;
+                        }
+                        if scripts.is_empty()
+                            || scripts.iter().any(|script| !sed_script_is_safe(script))
+                        {
+                            sed_banned = true;
+                        }
+                    }
                     if nested_shell
                         || docker_banned
                         || wsl_banned
                         || unshipped_interpreter
                         || inline_interpreter
+                        || sed_banned
                     {
                         bail!(
                             "{label} job `{job_name}` step runs a nested shell/interpreter command: {}",
@@ -3644,18 +4074,71 @@ fn check_step_execution_guards(
                                     })
                             })
                     });
-                    let shipped_flags_only = tokens.iter().skip(1).all(|token| {
-                        !token.starts_with('-')
-                            || matches!(
-                                token.as_str(),
+                    // Only the shipped flags may appear, but a
+                    // value-taking flag's value is not itself
+                    // a flag: the shipped
+                    // `-ArgumentList '--version'` /
+                    // `'--doctor-json'` / `'/silent','/install'`
+                    // values start with `-`/`/` and must not
+                    // be judged as Start-Process flags.
+                    let shipped_flags_only = {
+                        let mut index = 1;
+                        let mut only_shipped = true;
+                        while index < tokens.len() {
+                            let token = tokens[index].as_str();
+                            if matches!(
+                                token,
                                 "-filepath"
                                     | "-argumentlist"
-                                    | "-nowindow"
-                                    | "-wait"
-                                    | "-passthru"
                                     | "-redirectstandardoutput"
                                     | "-redirectstandarderror"
-                            )
+                            ) {
+                                // Skip the flag and its value.
+                                index += 2;
+                                continue;
+                            }
+                            if token.starts_with('-')
+                                && !matches!(token, "-nowindow" | "-wait" | "-passthru")
+                            {
+                                only_shipped = false;
+                                break;
+                            }
+                            index += 1;
+                        }
+                        only_shipped
+                    };
+                    // A nested shell parameter inside the
+                    // argument list (`$exe='pwsh';
+                    // Start-Process -FilePath $exe
+                    // -ArgumentList '-EncodedCommand,<base64>'
+                    // ...`) runs a constructed script past
+                    // every guard, so `-EncodedCommand` /
+                    // `-Command` / `-File` and their pwsh
+                    // abbreviations (`-enc`, `-ec`, `-e`,
+                    // `-c`, `-f`, any unambiguous prefix) are
+                    // rejected in ArgumentList position. The
+                    // shipped values (`--version`,
+                    // `--doctor-json`, `/silent`, `/install`)
+                    // are double-dash or slash spellings and
+                    // do not match; a single-dash `-e`/`-c`/
+                    // `-f` argument to a shipped binary
+                    // would be rejected too, which is the
+                    // conservative side (none is shipped).
+                    let nested_shell_argument = argument_list.is_some_and(|args| {
+                        args.split(',').any(|part| {
+                            let Some(name) = part.strip_prefix('-') else {
+                                return false;
+                            };
+                            if name.starts_with('-') {
+                                return false;
+                            }
+                            let name = name.split('=').next().unwrap_or(name);
+                            !name.is_empty()
+                                && name.chars().all(|ch| ch.is_ascii_alphabetic())
+                                && ("encodedcommand".starts_with(name)
+                                    || "command".starts_with(name)
+                                    || "file".starts_with(name))
+                        })
                     });
                     let banned_argument = tokens.iter().skip(1).any(|token| {
                         // Split on punctuation and also join
@@ -3720,6 +4203,7 @@ fn check_step_execution_guards(
                         || !has("-passthru")
                         || !shipped_flags_only
                         || banned_argument
+                        || nested_shell_argument
                         || !filepath.is_some_and(|path| path.starts_with('$'))
                         || !literal_argument_list
                     {
@@ -3733,9 +4217,31 @@ fn check_step_execution_guards(
                 // disables errexit just as surely as `set +e`,
                 // and a constructed flag (`f=e; set +$f`)
                 // rebuilds it at runtime, so any `$` in a
-                // `set` argument is rejected.
+                // `set` argument is rejected. `set -n` (or
+                // `set -o noexec`, `set -en`, `set -onoexec`)
+                // is worse: bash reads the rest of the step
+                // without executing it, so every needle after
+                // it still counts while nothing runs. The
+                // shipped `set -euo pipefail` must pass: the
+                // cluster is parsed letter by letter, `-o`
+                // consumes its option name (`pipefail`, whose
+                // letters are not flags), and only an `n`
+                // flag letter or the `noexec` option name is
+                // rejected. Arguments after `--` are
+                // positional parameters, not options.
                 if start_first == "set" {
-                    for token in start_effective.iter().skip(1) {
+                    let args: Vec<String> = start_effective
+                        .iter()
+                        .skip(1)
+                        .map(|token| dequote_token(token))
+                        .collect();
+                    let mut index = 0;
+                    while index < args.len() {
+                        let token = args[index].as_str();
+                        index += 1;
+                        if token == "--" {
+                            break;
+                        }
                         if token.contains('$')
                             || (token.starts_with('+') && (token.contains('e') || token == "+o"))
                         {
@@ -3743,6 +4249,39 @@ fn check_step_execution_guards(
                                 "{label} job `{job_name}` step disables shell error handling: {}",
                                 line.trim()
                             );
+                        }
+                        if let Some(cluster) = token.strip_prefix('-') {
+                            if cluster.is_empty() || cluster.starts_with('-') {
+                                continue;
+                            }
+                            for (position, ch) in cluster.char_indices() {
+                                if ch == 'n' {
+                                    bail!(
+                                        "{label} job `{job_name}` step disables shell execution (set -n/noexec): {}",
+                                        line.trim()
+                                    );
+                                }
+                                if ch == 'o' {
+                                    // `-o` takes the rest of
+                                    // the cluster or the next
+                                    // token as the option name.
+                                    let rest = &cluster[position + ch.len_utf8()..];
+                                    let option = if rest.is_empty() {
+                                        let option = args.get(index).map(String::as_str);
+                                        index += 1;
+                                        option
+                                    } else {
+                                        Some(rest)
+                                    };
+                                    if option == Some("noexec") {
+                                        bail!(
+                                            "{label} job `{job_name}` step disables shell execution (set -n/noexec): {}",
+                                            line.trim()
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -3961,7 +4500,7 @@ fn check_step_execution_guards(
                     indirect_assignment = true;
                 }
             }
-            if dequoted_segment.contains("${git_") {
+            if dequoted_segment.contains("${git_") || dequoted_segment.contains("${cargo_target_") {
                 indirect_assignment = true;
             }
             let words: Vec<String> = split_shell_words(&lower)
@@ -7891,6 +8430,81 @@ mod tests {
         ] {
             assert!(!logical_line_runs_native(segment), "segment: {segment}");
         }
+        // flock is a wrapper: the lock file/directory/fd
+        // positional and its flags precede the real command,
+        // and `-c`/`--command` executes its string.
+        for (segment, first) in [
+            ("flock /tmp/lock git checkout head~1", "git"),
+            ("flock -x /tmp/lock git checkout head~1", "git"),
+            ("flock -n -w 5 /tmp/lock git checkout head~1", "git"),
+            ("flock -e 1 /tmp/lock git checkout head~1", "git"),
+            ("flock --timeout 5 /tmp/lock git checkout head~1", "git"),
+            ("flock /tmp/lock -c 'git checkout head~1'", "git"),
+            ("flock /tmp/lock --command 'git checkout head~1'", "git"),
+            ("flock -- /tmp/lock git checkout head~1", "git"),
+            ("flock /tmp/lock exit 0", "exit"),
+        ] {
+            assert_eq!(
+                effective_tokens(segment).first().map(String::as_str),
+                Some(first),
+                "segment: {segment}"
+            );
+        }
+        // `test` is a shadowable gate name like the tools.
+        assert_eq!(
+            function_definition_name("test() { return 0; }").as_deref(),
+            Some("test")
+        );
+        assert!(!is_function_definition("test \"$output\" = \"$expected\""));
+        // Cargo config env spellings, including the
+        // per-target pattern names.
+        for name in [
+            "cargo_build_rustflags",
+            "cargo_build_rustdocflags",
+            "cargo_build_rustc",
+            "rustc_workspace_wrapper",
+            "rustup_toolchain",
+            "cargo_target_x86_64_unknown_linux_gnu_rustflags",
+            "cargo_target_x86_64_pc_windows_msvc_linker",
+            "cargo_target_x86_64_unknown_linux_gnu_runner",
+        ] {
+            assert!(is_dangerous_env_name(name), "name: {name}");
+        }
+        assert!(!is_dangerous_env_name("cargo_target_dir"));
+        assert!(!is_dangerous_env_name("vela_home"));
+        // Parenthesized provider concatenation reaches the
+        // same slots as the literal spelling.
+        assert!(provider_path_is_dangerous("(env:+path)"));
+        assert!(provider_path_is_dangerous("(variable:+lastexitcode)"));
+        assert!(provider_path_is_dangerous("(func+tion:cargo)"));
+        assert!(provider_path_is_dangerous("function:cargo"));
+        assert!(provider_path_is_dangerous("(env:"));
+        assert!(!provider_path_is_dangerous("(tools)"));
+        // Trailing Windows native commands reset
+        // $LASTEXITCODE like git does.
+        for segment in [
+            "hostname",
+            "whoami",
+            "findstr x file.txt",
+            "ipconfig",
+            "tasklist",
+            "ping -n 1 localhost",
+            "echo $(hostname)",
+        ] {
+            assert!(logical_line_runs_native(segment), "segment: {segment}");
+        }
+        // sed scripts: the shipped print form and a plain
+        // substitution are safe; execute/write forms are not.
+        assert!(sed_script_is_safe("1p"));
+        assert!(sed_script_is_safe("1p)"));
+        assert!(sed_script_is_safe("s/foo/bar/"));
+        assert!(sed_script_is_safe("/needle/d"));
+        assert!(!sed_script_is_safe("1e git checkout head~1"));
+        assert!(!sed_script_is_safe("e git checkout head~1"));
+        assert!(!sed_script_is_safe("s/foo/bar/e"));
+        assert!(!sed_script_is_safe("s/foo/bar/w /tmp/x"));
+        assert!(!sed_script_is_safe("1r /tmp/x"));
+        assert!(!sed_script_is_safe("1w /tmp/x"));
     }
 
     const REAL_RELEASE_YML: &str = include_str!("../../../.github/workflows/release.yml");
@@ -7921,6 +8535,16 @@ mod tests {
     #[test]
     fn shipped_workflows_pass_structural_release_checks() {
         check_release_workflow_docs(REAL_RELEASE_YML, REAL_CI_YML, REAL_ACCEPTANCE_YML).unwrap();
+        // A heredoc terminator line is not a command in any
+        // job, not just release linux-core: a legitimate
+        // `cat <<PY` in ci repo-checks ends with a bare `PY`
+        // line that must not be read as a `py` launcher.
+        let ci_with_heredoc = REAL_CI_YML.replace(
+            "        run: cargo test --locked -p xtask\n",
+            "        run: |\n          cat <<PY\n          hello\n          PY\n          cargo test --locked -p xtask\n",
+        );
+        check_release_workflow_docs(REAL_RELEASE_YML, &ci_with_heredoc, REAL_ACCEPTANCE_YML)
+            .unwrap();
     }
 
     #[test]
@@ -9243,6 +9867,119 @@ mod tests {
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          $ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$false\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
             ),
+            // `set -n` / noexec reads the rest of the step
+            // without executing it.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          set -n\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          set -o noexec\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          set -en\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          set -onoexec\n          cargo test --locked -p xtask\n",
+            ),
+            // Shadowing `test` makes the version smoke
+            // needle always true.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          test() { return 0; }\n          cargo test --locked -p xtask\n",
+            ),
+            // Cargo config env spellings silence clippy /
+            // swap the compiler or pinned toolchain.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_BUILD_RUSTFLAGS=--cap-lints=allow\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=--cap-lints=allow\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          export RUSTC_WORKSPACE_WRAPPER=/bin/true\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          RUSTUP_TOOLCHAIN=nightly\n          cargo test --locked -p xtask\n",
+            ),
+            // flock wraps the inner command; awk executes
+            // system(); sed `e` executes its argument and
+            // `-i` rewrites files in place.
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          flock /tmp/lock git checkout HEAD~1\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          flock /tmp/lock -c 'git checkout HEAD~1'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          awk 'BEGIN{system(\"git checkout HEAD~1\")}'\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sed -n '1e git checkout HEAD~1' /dev/null\n          cargo test --locked -p xtask\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo test --locked -p xtask\n",
+                "        run: |\n          sed -i 's/foo/bar/' tools/xtask/src/main.rs\n          cargo test --locked -p xtask\n",
+            ),
+            // Start-Process nested shell parameters in the
+            // argument list, in full and abbreviated form.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '-EncodedCommand,AAAA' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '-enc,AAAA' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $exe='pwsh'; Start-Process -FilePath $exe -ArgumentList '-c,AAAA' -Wait -PassThru\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Provider paths built by parenthesized
+            // concatenation.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path ('env:'+'PATH') -Value C:\\shims\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path ('variable:'+'LASTEXITCODE') -Value 0\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Set-Item -Path ('func'+'tion:cargo') -Value { }\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            // Trailing Windows native commands reset
+            // $LASTEXITCODE before the guard reads it.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; hostname\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings; whoami\n          if ($LASTEXITCODE) { exit $LASTEXITCODE }\n",
+            ),
+            // Constructed process execution in argument
+            // position.
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          $psi=New-Object System.Diagnostics.ProcessStartInfo; Write-Host $p.Start()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
+            ci_ok.replace(
+                "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+                "        run: |\n          Write-Host $p.Start()\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -9413,6 +10150,12 @@ mod tests {
             ok.replace(
                 "        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings\n",
                 "        run: |\n          cargo clippy --release --locked --workspace --all-targets -- -D warnings\n          git --version\n",
+            ),
+            // Shadowing `test` in the linux-core smoke
+            // makes its version needle always true.
+            ok.replace(
+                "          expected=\"vela-wsl ${{ needs.prepare.outputs.version }}\"\n",
+                "          test() { return 0; }\n          expected=\"vela-wsl ${{ needs.prepare.outputs.version }}\"\n",
             ),
             // working-directory / cd retarget relative paths.
             ok.replace(
