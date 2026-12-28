@@ -734,7 +734,15 @@ fn archive_recovery_mismatch_stops_retrying_and_manual_archive_forces_finish() {
     let core = Core::open(home.path().to_owned()).unwrap();
     assert_eq!(failures(&core), 1, "落了 aborted 后不得再次自动重试");
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
-    // 已被警告过，手动归档即确认强制收尾：只清资源记录，分支保留。
+    // 启动恢复落的 aborted 不算手动警告（#315）：重启后第一次手动
+    // 归档只展示原因警告并保留记录，第二次才确认强制收尾。
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 只清资源记录，分支保留。
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
@@ -755,12 +763,140 @@ fn manual_archive_warns_once_before_forcing_a_missing_worktree() {
         "{error:#}"
     );
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告绑定最近 archive_started 的 seq 与当时分支 head。
+    let events = core.events(&key, 0).unwrap();
+    let started = events
+        .iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap();
+    let warning = events.last().unwrap();
+    assert_eq!(warning.kind, "worktree.archive_aborted");
+    assert_eq!(warning.data["forceWarning"], json!(true));
+    assert_eq!(warning.data["archiveStartedSeq"], json!(started.seq));
+    assert_eq!(warning.data["mismatch"]["branchHead"], json!(moved));
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
         git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
         moved
     );
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_branch_moves_again() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 第一次手动归档警告当时的不符状态。
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告后分支再移动：旧确认针对的已不是当前状态，不得直接强制，
+    // 必须重新警告；新警告后再次归档才强制收尾。
+    fs::write(repo.path().join("moved-again.txt"), "moved again\n").unwrap();
+    git(repo.path(), &["add", "."]).unwrap();
+    git(repo.path(), &["commit", "-m", "moved again"]).unwrap();
+    git(repo.path(), &["branch", "-f", &task.branch, "HEAD"]).unwrap();
+    let moved = git(repo.path(), &["rev-parse", &task.branch]).unwrap();
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert_eq!(
+        git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
+        moved
+    );
+}
+
+#[test]
+fn archive_force_warning_expires_after_any_intervening_event() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 警告之后任务又发生了其他事件（继续工作/状态变化等），旧警告
+    // 失效：下一次手动归档重新警告而不是强制收尾。
+    core.event(
+        &key,
+        "message.delta",
+        json!({"role":"user", "chunk":"继续处理", "turnId":"later"}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_is_bound_to_the_latest_archive_started() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 新的 archive_started（同一份证据内容）使旧警告绑定的 seq
+    // 过期：即使不符状态没变，也必须重新警告。
+    let evidence = core
+        .events(&key, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap()
+        .data;
+    core.event(&key, "worktree.archive_started", evidence)
+        .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn legacy_archive_aborted_without_warning_fields_never_forces() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 旧版本落的 aborted 只有 worktreeMissing，没有警告绑定字段：
+    // 按未警告处理（fail-closed），第一次手动归档只警告。
+    core.event(
+        &key,
+        "worktree.archive_aborted",
+        json!({"reason":"工作树目录已消失但对账不符", "worktreeMissing":true}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_directory_reappears() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 目录重现后归档尝试观察到它，旧警告失效；目录再消失时必须
+    // 重新警告，不能凭旧确认直接强制收尾。
+    fs::create_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    fs::remove_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn missing_worktree_that_reconciles_archives_without_a_warning() {
+    let (_home, _repo, core, key, _task) = interrupted_archive();
+    // 对账通过的正常路径不变：直接收尾，不需要警告确认。
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert!(!core
+        .events(&key, 0)
+        .unwrap()
+        .iter()
+        .any(|event| event.data["forceWarning"] == json!(true)));
 }
 
 #[test]
