@@ -319,12 +319,7 @@ impl Remote {
         args: Value,
         execution_timeout: Duration,
     ) -> Result<T> {
-        self.call_with_budgets(
-            method,
-            args,
-            execution_timeout,
-            DISPATCH_QUEUE_TIMEOUT,
-        )
+        self.call_with_budgets(method, args, execution_timeout, DISPATCH_QUEUE_TIMEOUT)
     }
 
     fn call_with_budgets<T: serde::de::DeserializeOwned>(
@@ -874,9 +869,7 @@ impl DispatchQueue {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DispatchQueueState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn enqueue(&self, entry: QueuedDispatch) -> std::result::Result<(), EnqueueError> {
@@ -950,10 +943,14 @@ impl DispatchQueue {
                     if !expired.is_empty() {
                         break expired;
                     }
-                    state = match state.pending.front() {
-                        Some(entry) => self
+                    let wait = state
+                        .pending
+                        .front()
+                        .map(|entry| entry.deadline.saturating_duration_since(now));
+                    state = match wait {
+                        Some(wait) => self
                             .changed
-                            .wait_timeout(state, entry.deadline.saturating_duration_since(now))
+                            .wait_timeout(state, wait)
                             .unwrap_or_else(|error| error.into_inner())
                             .0,
                         None => self
@@ -1705,7 +1702,6 @@ mod tests {
         });
         Ok((client, done_rx))
     }
-
 
     #[test]
     fn client_budget_adds_queue_allowance_only_for_pooled_calls() {
