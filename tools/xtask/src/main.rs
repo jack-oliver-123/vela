@@ -2808,7 +2808,7 @@ fn check_step_execution_guards(
                             // creating the browser-mcp tools
                             // directory, is allowlisted exactly.
                             if arg.contains('$')
-                                && segment.trim() != "new-item -itemtype directory -force $tools"
+                                && lower.trim() != "new-item -itemtype directory -force $tools"
                             {
                                 indirect_assignment = true;
                             }
