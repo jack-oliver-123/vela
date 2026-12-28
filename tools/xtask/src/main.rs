@@ -2090,7 +2090,10 @@ fn is_redirection_word(word: &str) -> bool {
 /// word is the target, not a command.
 fn is_bare_redirection(word: &str) -> bool {
     let rest = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    matches!(rest, ">" | ">>" | "<" | "<<" | "<<<" | "<>" | ">&" | "<&" | "&>" | "&>>")
+    matches!(
+        rest,
+        ">" | ">>" | "<" | "<<" | "<<<" | "<>" | ">&" | "<&" | "&>" | "&>>"
+    )
 }
 
 /// Every command position inside one segment, as the substring
@@ -2170,6 +2173,12 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
             } else if is_assignment_prefix(&plain) {
                 // Still in the prefix chain; effective_tokens
                 // strips assignments from the segment start.
+                // An array assignment (`args+=(--base "$base")`)
+                // is the whole command: following words are
+                // elements, not a command after a prefix.
+                if plain.contains("=(") {
+                    prefix_chain = false;
+                }
             } else {
                 is_start = true;
                 prefix_chain = false;
@@ -2235,8 +2244,7 @@ fn command_starts(lower: &str, pwsh: bool) -> Vec<String> {
                 && !rest.chars().all(|ch| matches!(ch, ')' | '}' | ';'))
                 && !pattern.contains("$(")
                 && pattern.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric()
-                        || "_*?.[]-'\"()$=\\/{}:+,|^~%@!&#<>".contains(ch)
+                    ch.is_ascii_alphanumeric() || "_*?.[]-'\"()$=\\/{}:+,|^~%@!&#<>".contains(ch)
                 })
             {
                 starts.push(lower[offset + position + 1..].to_owned());
@@ -2765,7 +2773,8 @@ fn check_step_execution_guards(
                         && start_effective.get(1).is_none_or(|arg| {
                             matches!(
                                 arg.as_str(),
-                                "-gt" | "-lt"
+                                "-gt"
+                                    | "-lt"
                                     | "-ge"
                                     | "-le"
                                     | "-eq"
@@ -2946,8 +2955,7 @@ fn check_step_execution_guards(
                 if start_first == "shopt"
                     && start_effective.iter().skip(1).any(|token| {
                         let token = dequote_token(token);
-                        token.contains('$')
-                            || matches!(token.as_str(), "errexit" | "pipefail")
+                        token.contains('$') || matches!(token.as_str(), "errexit" | "pipefail")
                     })
                 {
                     bail!(
@@ -2970,8 +2978,7 @@ fn check_step_execution_guards(
                         .collect();
                     let docker_bootstrap = label == "ci.yml"
                         && job_name == "native-linux"
-                        && start.trim()
-                            == "docker run --name vela-smoke ubuntu:24.04 bash -ec '";
+                        && start.trim() == "docker run --name vela-smoke ubuntu:24.04 bash -ec '";
                     let cmd_smoke = label == "ci.yml"
                         && job_name == "native-windows"
                         && start.contains("vela-native.exe doctor --isolated");
