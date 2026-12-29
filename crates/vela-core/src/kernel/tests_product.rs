@@ -1040,16 +1040,21 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             "信任技能审批未生效：{error}"
         );
 
-        // checkpoint(restore)：审批详情展示检查点 ref 与将被覆盖的文件清单。
+        // checkpoint(restore)：审批详情展示检查点 ref 与相对检查点 ref 的差异文件。
         let other = core
             .tasks()?
             .into_iter()
             .find(|task| task.id != turn.task)
             .map(|task| task.id)
             .context("缺少目标任务")?;
+        let other_path = core.task(&other)?.path;
+        // 检查点前修改 README，建检查点后还原回 base：相对 base 无差异，
+        // 相对检查点 ref 有差异——旧 base 口径会漏列，新口径必须列出。
+        std::fs::write(other_path.join("README.md"), "checkpoint version\n")?;
         core.checkpoint(&other, false)?;
+        std::fs::write(other_path.join("README.md"), "base\n")?;
         std::fs::write(
-            core.task(&other)?.path.join("restore-overwrite.txt"),
+            other_path.join("restore-overwrite.txt"),
             "SENTINEL_OVERWRITE\n",
         )?;
         let error = approve_call(
@@ -1060,8 +1065,16 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
                 let preview = data["detail"]["preview"].as_str().unwrap();
                 ensure!(preview.contains("refs/vela/checkpoints/"), "缺少检查点 ref");
                 ensure!(
+                    preview.contains("README.md"),
+                    "缺少相对检查点 ref 有差异的已跟踪文件"
+                );
+                ensure!(
                     preview.contains("restore-overwrite.txt"),
-                    "缺少将被覆盖的文件清单"
+                    "缺少将被覆盖的未跟踪文件"
+                );
+                ensure!(
+                    preview.contains("安全检查点"),
+                    "缺少 restore 前会先建安全检查点的说明"
                 );
                 bail!("验证详情后拒绝回滚");
             },
@@ -1071,6 +1084,24 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
         ensure!(
             error.contains("验证详情后拒绝回滚"),
             "回滚审批未生效：{error}"
+        );
+
+        // trust_skill 预览失败不阻断撤销信任，但原因必须写入审批详情。
+        let error = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"trust_skill","task":turn.task,"name":"ghost","digest":null}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("预览失败"), "预览失败原因应写入审批详情");
+                bail!("验证详情后拒绝撤销信任");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝撤销信任"),
+            "撤销信任审批未生效：{error}"
         );
 
         // batch_action(start)：审批详情列出节点任务与快速验收命令。

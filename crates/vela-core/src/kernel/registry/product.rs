@@ -405,12 +405,16 @@ fn checkpoint_restore_detail(turn: &Turn<'_>, task: &str) -> Result<Value> {
         .with_context(|| format!("任务 {task} 没有检查点"))?;
     drop(db);
     let path = turn.core.task(task)?.path;
-    let diff = crate::workspace::git(&path, &["diff", "--name-only", &reference])
+    let diff = crate::workspace::git(&path, &["diff", "--name-only", "-z", &reference])
         .with_context(|| format!("无法计算任务 {task} 相对检查点 {reference} 的差异文件"))?;
-    let untracked = crate::workspace::git(&path, &["ls-files", "--others", "--exclude-standard"])
-        .with_context(|| format!("无法列出任务 {task} 的未跟踪文件"))?;
+    let untracked =
+        crate::workspace::git(&path, &["ls-files", "--others", "--exclude-standard", "-z"])
+            .with_context(|| format!("无法列出任务 {task} 的未跟踪文件"))?;
     let mut files: Vec<&str> = Vec::new();
-    for file in diff.lines().chain(untracked.lines()) {
+    for file in diff
+        .split_terminator('\0')
+        .chain(untracked.split_terminator('\0'))
+    {
         let file = file.trim();
         if !file.is_empty() && !files.contains(&file) {
             files.push(file);
