@@ -914,7 +914,8 @@ impl MaskedFrontend {
 }
 
 fn blank_range(out: &mut [u8], from: usize, to: usize) {
-    for byte in &mut out[from..to.min(out.len())] {
+    let end = to.min(out.len());
+    for byte in &mut out[from..end] {
         if *byte != b'\n' && *byte != b'\r' {
             *byte = b' ';
         }
@@ -942,7 +943,9 @@ fn unescape_literal(raw: &str) -> String {
             Some('0') => value.push('\0'),
             Some('\n') => {}
             Some('\r') => {
-                let _ = chars.next_if(|next| *next == '\n');
+                if chars.as_str().starts_with('\n') {
+                    chars.next();
+                }
             }
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
