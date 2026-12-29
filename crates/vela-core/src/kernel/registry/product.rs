@@ -2,6 +2,7 @@ use super::{Binding, ToolEntry};
 use crate::bridge::BatchAction;
 use crate::kernel::{commands, observability, Turn};
 use anyhow::{bail, ensure, Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -272,6 +273,187 @@ fn commit_detail(message: &str, diff: &str) -> Value {
     let mut detail = content_detail("commit", &content);
     detail["filesChanged"] = json!(files.len());
     detail["diffBytes"] = json!(diff.len());
+    detail
+}
+
+fn command_preview(
+    command: Option<&std::path::Path>,
+    args: &[String],
+    env_keys: &[String],
+) -> String {
+    format!(
+        "命令：{}\n参数：{}\n环境变量键（值不回显）：{}",
+        command
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<内置>".into()),
+        args.join(" "),
+        env_keys.join(", ")
+    )
+}
+
+fn engine_probe_detail(turn: &Turn<'_>, id: &str) -> Result<Value> {
+    let engine = turn
+        .core
+        .engines()?
+        .into_iter()
+        .find(|engine| engine.id == id)
+        .with_context(|| format!("引擎不存在：{id}"))?;
+    let env_keys: Vec<String> = engine.env.keys().cloned().collect();
+    let text = format!(
+        "引擎 {id}（{}）将执行命令：\n{}",
+        engine.name,
+        command_preview(engine.command.as_deref(), &engine.args, &env_keys)
+    );
+    let mut detail = content_detail("probe_engine", &text);
+    detail["id"] = json!(id);
+    Ok(detail)
+}
+
+fn mcp_probe_detail(turn: &Turn<'_>, id: &str) -> Result<Value> {
+    let server = turn
+        .core
+        .mcp_servers()?
+        .into_iter()
+        .find(|server| server.id == id)
+        .with_context(|| format!("MCP 服务器不存在：{id}"))?;
+    let text = format!(
+        "MCP 服务器 {id}（{}）将执行命令：\n{}",
+        server.name,
+        command_preview(Some(&server.command), &server.args, &[])
+    );
+    let mut detail = content_detail("probe_mcp", &text);
+    detail["id"] = json!(id);
+    Ok(detail)
+}
+
+fn mcp_template_detail(turn: &Turn<'_>, preset: &str) -> Result<Value> {
+    let template = turn
+        .core
+        .mcp_templates()
+        .into_iter()
+        .find(|template| template.preset == preset)
+        .with_context(|| format!("MCP 模板不存在：{preset}"))?;
+    let text = format!(
+        "MCP 模板 {preset}（{}）将注册命令：\n{}\n说明：{}",
+        template.name,
+        command_preview(template.command.as_deref(), &template.args, &[]),
+        template.note
+    );
+    let mut detail = content_detail("add_mcp_template", &text);
+    detail["preset"] = json!(preset);
+    Ok(detail)
+}
+
+fn verify_steps_detail(turn: &Turn<'_>, task: &str) -> Result<Vec<Value>> {
+    let repo = turn.core.task(task)?.repo;
+    let config = turn.core.trusted_config(&repo)?;
+    Ok(config
+        .verify
+        .get("fast")
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|step| json!({"name":step.name,"run":step.run}))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn batch_start_detail(
+    turn: &Turn<'_>,
+    nodes: &[crate::task_graph::TaskGraphNode],
+    parallel: usize,
+) -> Result<Value> {
+    let mut sections = Vec::new();
+    for node in nodes {
+        let commands = verify_steps_detail(turn, &node.id)?;
+        sections.push(format!("任务 {} 验收命令：{}", node.id, json!(commands)));
+    }
+    let mut detail = content_detail(
+        "batch_start",
+        &format!("并发 {parallel}\n{}", sections.join("\n")),
+    );
+    detail["nodes"] = json!(nodes.iter().map(|node| &node.id).collect::<Vec<_>>());
+    detail["parallel"] = json!(parallel);
+    Ok(detail)
+}
+
+fn batch_retry_detail(turn: &Turn<'_>, run: &str, revision: u64, node: &str) -> Result<Value> {
+    let commands = verify_steps_detail(turn, node)?;
+    let mut detail = content_detail(
+        "batch_retry",
+        &format!(
+            "批次 {run} 修订 {revision} 重跑任务 {node}\n验收命令：{}",
+            json!(commands)
+        ),
+    );
+    detail["run"] = json!(run);
+    detail["revision"] = json!(revision);
+    detail["node"] = json!(node);
+    Ok(detail)
+}
+
+fn checkpoint_restore_detail(turn: &Turn<'_>, task: &str) -> Result<Value> {
+    let db = turn.core.db()?;
+    let (reference, created_at) = db
+        .query_row(
+            "SELECT git_ref,created_at FROM checkpoints WHERE task_id=? ORDER BY turn_index DESC LIMIT 1",
+            [task],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("任务 {task} 没有检查点"))?;
+    drop(db);
+    let diff = turn.core.diff(task).unwrap_or_default();
+    let files: Vec<&str> = diff
+        .lines()
+        .filter_map(|line| line.strip_prefix("diff --git a/"))
+        .filter_map(|line| line.split_once(" b/").map(|(_, path)| path))
+        .collect();
+    let text = format!(
+        "回滚任务 {task} 到检查点 {reference}（创建于 {created_at}）\n将被覆盖的当前变更文件（{}）：{}",
+        files.len(),
+        files.join(", ")
+    );
+    let mut detail = content_detail("checkpoint_restore", &text);
+    detail["ref"] = json!(reference);
+    detail["createdAt"] = json!(created_at);
+    detail["filesOverwritten"] = json!(files);
+    Ok(detail)
+}
+
+fn trust_skill_detail(turn: &Turn<'_>, task: &str, name: &str, digest: Option<&str>) -> Value {
+    let effect = if digest.is_some() {
+        "信任该技能并放行其文件清单".to_owned()
+    } else {
+        "撤销该技能的信任授权".to_owned()
+    };
+    let preview = turn.core.preview_skill(name).ok();
+    let mut sections = vec![format!(
+        "任务：{task}\n技能：{name}\n操作：{effect}\n目标摘要 \"digest\":{}",
+        json!(digest)
+    )];
+    if let Some(preview) = &preview {
+        sections.push(format!(
+            "版本：{}\n来源：{}\n摘要：{}\n文件（{}）：{}",
+            preview.version,
+            preview.source,
+            preview.digest,
+            preview.files.len(),
+            preview.files.join(", ")
+        ));
+    }
+    let mut detail = content_detail("trust_skill", &sections.join("\n"));
+    detail["task"] = json!(task);
+    detail["name"] = json!(name);
+    detail["digest"] = json!(digest);
+    if let Some(preview) = preview {
+        detail["previewDigest"] = json!(preview.digest);
+        detail["version"] = json!(preview.version);
+        detail["source"] = json!(preview.source);
+        detail["files"] = json!(preview.files);
+        detail["totalBytes"] = json!(preview.total_bytes);
+    }
     detail
 }
 
@@ -547,12 +729,8 @@ fn workspace_ops(
             )?;
             let target = format!("kernel:vela_workspace_ops.checkpoint:{}", input.task);
             if input.restore {
-                turn.approve_force(
-                    call,
-                    &target,
-                    timeout,
-                    meta_detail("checkpoint", json!({"task":input.task,"restore":true})),
-                )?;
+                let detail = checkpoint_restore_detail(turn, &input.task)?;
+                turn.approve_force(call, &target, timeout, detail)?;
             } else {
                 turn.approve_force(
                     call,
@@ -729,15 +907,8 @@ fn workspace_batch(turn: &Turn<'_>, args: &Value, call: &str, timeout: Duration)
                 );
             }
             let target = "kernel:vela_workspace_ops.batch_action:start";
-            turn.approve_force(
-                call,
-                target,
-                timeout,
-                meta_detail(
-                    "batch_start",
-                    json!({"count":nodes.len(),"parallel":parallel}),
-                ),
-            )?;
+            let detail = batch_start_detail(turn, &nodes, parallel)?;
+            turn.approve_force(call, target, timeout, detail)?;
             // 批量验收执行本身同步返回结果：校验与运行失败直接抛出，
             // 不让后台线程吞掉异常后工具仍报告「已启动」。
             let batch = turn
@@ -755,15 +926,8 @@ fn workspace_batch(turn: &Turn<'_>, args: &Value, call: &str, timeout: Duration)
             let node = input.node.context("缺少 node")?;
             other_task(turn, &node, "batch_action(retry)")?;
             let target = format!("kernel:vela_workspace_ops.batch_action:retry:{run}:{node}");
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail(
-                    "batch_retry",
-                    json!({"run":run,"revision":revision,"node":node}),
-                ),
-            )?;
+            let detail = batch_retry_detail(turn, &run, revision, &node)?;
+            turn.approve_force(call, &target, timeout, detail)?;
             let batch = turn.core.batch_action(BatchAction::Retry {
                 run: run.clone(),
                 revision,
@@ -937,12 +1101,8 @@ fn catalog(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_catalog.probe_engine:{}", p.id);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail("probe_engine", json!({"id":p.id})),
-            )?;
+            let detail = engine_probe_detail(turn, &p.id)?;
+            turn.approve_force(call, &target, timeout, detail)?;
             Ok(engine_probe_value(turn.core.probe_engine(&p.id)?))
         }
         "remove_engine" => {
@@ -952,12 +1112,21 @@ fn catalog(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_catalog.remove_engine:{}", p.id);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail("remove_engine", json!({"id":p.id})),
-            )?;
+            let engine = turn
+                .core
+                .engines()?
+                .into_iter()
+                .find(|engine| engine.id == p.id);
+            let detail = meta_detail(
+                "remove_engine",
+                json!({
+                    "id":p.id,
+                    "name":engine.as_ref().map(|engine| &engine.name),
+                    "command":engine.as_ref().and_then(|engine| engine.command.as_ref()).map(|path| path.display().to_string()),
+                    "args":engine.as_ref().map(|engine| &engine.args),
+                }),
+            );
+            turn.approve_force(call, &target, timeout, detail)?;
             turn.core.remove_engine(&p.id)?;
             Ok(receipt(action, &p.id, json!({})))
         }
@@ -968,12 +1137,8 @@ fn catalog(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_catalog.add_mcp_template:{}", p.preset);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail("add_mcp_template", json!({"preset":p.preset})),
-            )?;
+            let detail = mcp_template_detail(turn, &p.preset)?;
+            turn.approve_force(call, &target, timeout, detail)?;
             let id = turn.core.add_mcp_template(&p.preset)?;
             Ok(receipt(action, &id, json!({})))
         }
@@ -984,12 +1149,8 @@ fn catalog(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_catalog.probe_mcp:{}", p.id);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail("probe_mcp", json!({"id":p.id})),
-            )?;
+            let detail = mcp_probe_detail(turn, &p.id)?;
+            turn.approve_force(call, &target, timeout, detail)?;
             Ok(mcp_probe_value(turn.core.probe_mcp(&p.id)?))
         }
         "remove_mcp" => {
@@ -999,12 +1160,21 @@ fn catalog(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_catalog.remove_mcp:{}", p.id);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail("remove_mcp", json!({"id":p.id})),
-            )?;
+            let server = turn
+                .core
+                .mcp_servers()?
+                .into_iter()
+                .find(|server| server.id == p.id);
+            let detail = meta_detail(
+                "remove_mcp",
+                json!({
+                    "id":p.id,
+                    "name":server.as_ref().map(|server| &server.name),
+                    "command":server.as_ref().map(|server| server.command.display().to_string()),
+                    "args":server.as_ref().map(|server| &server.args),
+                }),
+            );
+            turn.approve_force(call, &target, timeout, detail)?;
             turn.core.remove_mcp(&p.id)?;
             Ok(receipt(action, &p.id, json!({})))
         }
@@ -1409,15 +1579,8 @@ fn memory_skills(
             }
             let p: P = parse(args)?;
             let target = format!("kernel:vela_memory_skills.trust_skill:{}", p.name);
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail(
-                    "trust_skill",
-                    json!({"task":p.task,"name":p.name,"digest":p.digest}),
-                ),
-            )?;
+            let detail = trust_skill_detail(turn, &p.task, &p.name, p.digest.as_deref());
+            turn.approve_force(call, &target, timeout, detail)?;
             turn.core
                 .trust_skill(&p.task, &p.name, p.digest.as_deref())?;
             Ok(receipt(action, &p.name, json!({})))
@@ -1428,7 +1591,10 @@ fn memory_skills(
                 call,
                 target,
                 timeout,
-                meta_detail("generate_skill", json!({})),
+                content_detail(
+                    "generate_skill",
+                    "在 Vela 数据目录生成本地 vela 技能提示词与清单，不改变仓库工作树",
+                ),
             )?;
             turn.core.generate_skill()?;
             Ok(receipt(action, "vela", json!({})))

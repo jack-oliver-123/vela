@@ -958,3 +958,155 @@ fn batch_start_surfaces_validation_error_synchronously() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn remaining_approval_details_show_commands_and_files() -> Result<()> {
+    with_active_turn_home(|turn, home| {
+        let core = turn.core.clone();
+
+        // probe_engine：审批详情展示将执行的命令、参数与环境变量键名，不回显值。
+        let exe = std::env::current_exe()?;
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "VELA_PROBE_SECRET".to_owned(),
+            "SENTINEL_SECRET_VALUE".to_owned(),
+        );
+        let engine_id =
+            core.add_engine_with_env("detail-probe", &exe, &["--probe-arg".to_owned()], &env)?;
+        let error = approve_call(
+            turn,
+            "vela_catalog",
+            json!({"action":"probe_engine","id":engine_id}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("--probe-arg"), "缺少引擎参数");
+                ensure!(preview.contains("VELA_PROBE_SECRET"), "缺少环境变量键名");
+                ensure!(
+                    !preview.contains("SENTINEL_SECRET_VALUE"),
+                    "不得回显环境变量值"
+                );
+                bail!("验证详情后拒绝探针");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝探针"),
+            "探针审批未生效：{error}"
+        );
+
+        // add_mcp_template：审批详情展示模板将要下载执行的包/命令。
+        let error = approve_call(
+            turn,
+            "vela_catalog",
+            json!({"action":"add_mcp_template","preset":"playwright"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("@playwright/mcp"), "缺少模板包名");
+                bail!("验证详情后拒绝模板");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝模板"),
+            "模板审批未生效：{error}"
+        );
+
+        // trust_skill：审批详情展示文件清单、版本与摘要。
+        let skill_dir = home.join("skills/demo");
+        std::fs::create_dir_all(&skill_dir)?;
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo\nversion: 1.2.3\n---\nbody\n",
+        )?;
+        let error = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"trust_skill","task":turn.task,"name":"demo","digest":"sentinel-digest"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("SKILL.md"), "缺少技能文件清单");
+                ensure!(preview.contains("1.2.3"), "缺少技能版本");
+                ensure!(preview.contains("sentinel-digest"), "缺少目标摘要");
+                ensure!(data["detail"]["files"] == json!(["SKILL.md"]), "缺少文件字段");
+                bail!("验证详情后拒绝信任");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝信任"),
+            "信任技能审批未生效：{error}"
+        );
+
+        // checkpoint(restore)：审批详情展示检查点 ref 与将被覆盖的文件清单。
+        let other = core
+            .tasks()?
+            .into_iter()
+            .find(|task| task.id != turn.task)
+            .map(|task| task.id)
+            .context("缺少目标任务")?;
+        core.checkpoint(&other, false)?;
+        std::fs::write(
+            core.task(&other)?.path.join("restore-overwrite.txt"),
+            "SENTINEL_OVERWRITE\n",
+        )?;
+        let error = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"checkpoint","task":other,"restore":true}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("refs/vela/checkpoints/"), "缺少检查点 ref");
+                ensure!(
+                    preview.contains("restore-overwrite.txt"),
+                    "缺少将被覆盖的文件清单"
+                );
+                bail!("验证详情后拒绝回滚");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝回滚"),
+            "回滚审批未生效：{error}"
+        );
+
+        // batch_action(start)：审批详情列出节点任务。
+        let mut others: Vec<String> = core
+            .tasks()?
+            .into_iter()
+            .filter(|task| task.id != turn.task)
+            .map(|task| task.id)
+            .collect();
+        while others.len() < 2 {
+            let repo = core.task(turn.task)?.repo;
+            others.push(core.create_with_engine(&repo, "批量节点", false, Some(ENGINE_ID))?);
+        }
+        let first = others[0].clone();
+        let second = others[1].clone();
+        let nodes = [&first, &second]
+            .iter()
+            .map(|id| json!({"id":id,"title":"批量节点","role":"","dependsOn":[]}))
+            .collect::<Vec<_>>();
+        let error = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"batch_action","kind":"start","nodes":nodes,"parallel":1}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains(&first), "缺少第一个节点任务");
+                ensure!(preview.contains(&second), "缺少第二个节点任务");
+                bail!("验证详情后拒绝批量验收");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝批量验收"),
+            "批量审批未生效：{error}"
+        );
+        Ok(())
+    })
+}
