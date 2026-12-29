@@ -7942,7 +7942,7 @@ fn check_release_workflow() -> Result<()> {
 const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
     (
         "release.yml",
-        "4076a7f7a2de2539f391d004a4b49d83a7fdc617d810bf76d620ce9a5f27663d",
+        "8cf3721a2afa5f13d7d48f7c605f18e7ae1b0b66a69f67f93a0b2164904eaa51",
     ),
     (
         "ci.yml",
@@ -8361,18 +8361,26 @@ const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
             "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
             "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
-            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +2)\"",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
             "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
             "[ \"$name\" = \"$base\" ] || continue",
             "if [ \"$state\" = \"uploaded\" ]; then",
             "uploaded=1",
             "else",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "asset_id=\"${api_url##*/}\"",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
+            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
+            "exit 1",
+            "fi",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
             "fi",
             "done <<< \"$existing_lines\"",
             "if [ -z \"$uploaded\" ]; then",
@@ -8999,18 +9007,26 @@ fn check_release_workflow_docs(
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
             "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
             "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
-            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +2)\"",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
             "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
             "[ \"$name\" = \"$base\" ] || continue",
             "if [ \"$state\" = \"uploaded\" ]; then",
             "uploaded=1",
             "else",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "asset_id=\"${api_url##*/}\"",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
+            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
+            "exit 1",
+            "fi",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
             "fi",
             "done <<< \"$existing_lines\"",
             "if [ -z \"$uploaded\" ]; then",
@@ -9369,9 +9385,9 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
                 continue;
             }
             // A bare `+<digits>` is only a toolchain selector next
-            // to cargo/rustup; elsewhere it is `tail -n +3` or
+            // to cargo/rustup; elsewhere it is `tail -n +2` or
             // arithmetic and must not be rejected (shipped
-            // release.yml uses `tail -n +3`).
+            // release.yml uses `tail -n +2`).
             let toolchain_context = tokens.iter().any(|token| {
                 matches!(
                     shell_token_base(token).to_ascii_lowercase().as_str(),
@@ -12351,6 +12367,36 @@ mod tests {
             REAL_ACCEPTANCE_YML
         )
         .is_err());
+    }
+
+    #[test]
+    fn publish_asset_recovery_keeps_first_asset_and_deletes_by_api_id() {
+        // #359: assets_json line 1 is isDraft and assets start
+        // at line 2, so tail -n +3 silently dropped the first
+        // asset; and .url is the browser download URL (last
+        // segment is the file name), so deleting by it 404s.
+        // The recovery path must read .apiUrl and keep line 2.
+        for required in [
+            "[.state, .name, .apiUrl] | @tsv",
+            "tail -n +2",
+            "read -r state name api_url",
+            "releases/assets/${asset_id}",
+        ] {
+            assert!(
+                REAL_RELEASE_YML.contains(required),
+                "release.yml publish recovery must contain `{required}`"
+            );
+        }
+        for mutated in [
+            REAL_RELEASE_YML.replace("tail -n +2", "tail -n +3"),
+            REAL_RELEASE_YML.replace(".apiUrl", ".url"),
+        ] {
+            assert_ne!(mutated, REAL_RELEASE_YML);
+            assert!(
+                check_release_workflow_docs(&mutated, REAL_CI_YML, REAL_ACCEPTANCE_YML).is_err(),
+                "publish recovery mutation must be rejected"
+            );
+        }
     }
 
     #[test]

@@ -271,18 +271,26 @@ jobs:
           view_err="$(mktemp)"
           if gh release view "$RELEASE_TAG" > /dev/null 2>"$view_err"; then
             echo "Release $RELEASE_TAG already exists; completing missing assets only."
-            assets_json="$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')"
+            assets_json="$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .apiUrl] | @tsv)')"
             is_draft="$(printf '%s\n' "$assets_json" | sed -n '1p')"
-            existing_lines="$(printf '%s\n' "$assets_json" | tail -n +3)"
+            existing_lines="$(printf '%s\n' "$assets_json" | tail -n +2)"
             for asset in "$zip" "$sha_asset"; do
               base="$(basename "$asset")"
               uploaded=""
-              while IFS="$(printf '\t')" read -r state name url; do
+              while IFS="$(printf '\t')" read -r state name api_url; do
                 [ "$name" = "$base" ] || continue
                 if [ "$state" = "uploaded" ]; then
                   uploaded=1
                 else
-                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}"
+                  asset_id="${api_url##*/}"
+                  asset_id_bad=""
+                  if [ -z "$asset_id" ]; then asset_id_bad=1; fi
+                  if [ -n "${asset_id//[0-9]/}" ]; then asset_id_bad=1; fi
+                  if [ -n "$asset_id_bad" ]; then
+                    echo "Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url" >&2
+                    exit 1
+                  fi
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
                 fi
               done <<< "$existing_lines"
               if [ -z "$uploaded" ]; then
