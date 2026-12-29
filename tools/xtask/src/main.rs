@@ -7942,7 +7942,7 @@ fn check_release_workflow() -> Result<()> {
 const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
     (
         "release.yml",
-        "741240c9fa3324993a2a916ea72d86d1cea2d7194b1e54bc34e9f7c1a1328d99",
+        "8cf3721a2afa5f13d7d48f7c605f18e7ae1b0b66a69f67f93a0b2164904eaa51",
     ),
     (
         "ci.yml",
@@ -8373,7 +8373,10 @@ const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
             "uploaded=1",
             "else",
             "asset_id=\"${api_url##*/}\"",
-            "if [ -z \"$asset_id\" ] || [ -n \"${asset_id//[0-9]/}\" ]; then",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
             "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
             "exit 1",
             "fi",
@@ -9016,7 +9019,10 @@ fn check_release_workflow_docs(
             "uploaded=1",
             "else",
             "asset_id=\"${api_url##*/}\"",
-            "if [ -z \"$asset_id\" ] || [ -n \"${asset_id//[0-9]/}\" ]; then",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
             "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
             "exit 1",
             "fi",
