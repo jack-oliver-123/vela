@@ -283,12 +283,10 @@ jobs:
                   uploaded=1
                 else
                   asset_id="${api_url##*/}"
-                  case "$asset_id" in
-                    ''|*[!0-9]*)
-                      echo "Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url" >&2
-                      exit 1
-                      ;;
-                  esac
+                  if [ -z "$asset_id" ] || [ -n "${asset_id//[0-9]/}" ]; then
+                    echo "Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url" >&2
+                    exit 1
+                  fi
                   gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
                 fi
               done <<< "$existing_lines"
