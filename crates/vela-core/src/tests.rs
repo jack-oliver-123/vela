@@ -2172,7 +2172,15 @@ fn system_prompts_state_only_stable_contracts() {
     }
     // Per-turn facts must never enter the cache prefix or the ACP append
     // prompt; they belong in the latest user message tail via append_dynamic.
-    for marker in ["[动态上下文]\n当前时间戳:", "任务状态:", "分支:", "引擎:"] {
+    // These are the exact markers emitted by kernel::dynamic_context.
+    for marker in [
+        "[Dynamic context]",
+        "Timestamp:",
+        "Task state:",
+        "Branch:",
+        "Engine:",
+        "reasoning_effort:",
+    ] {
         assert!(
             !kernel::SYSTEM_PROMPT.contains(marker),
             "内核契约含动态字段：{marker}"
@@ -2182,14 +2190,14 @@ fn system_prompts_state_only_stable_contracts() {
             "ACP 追加契约含动态字段：{marker}"
         );
     }
-    // `[动态上下文]` is the reserved marker for the user-tail block; the
+    // `[Dynamic context]` is the reserved marker for the user-tail block; the
     // stable prefix must never mention it, or fixture guards treat it as
     // dynamic context leaking into the cache prefix.
-    assert!(!kernel::SYSTEM_PROMPT.contains("[动态上下文]"));
+    assert!(!kernel::SYSTEM_PROMPT.contains("[Dynamic context]"));
     assert!(!prefix
         .iter()
-        .any(|message| message.content.contains("[动态上下文]\n当前时间戳:")));
-    assert!(!kernel::ACP_APPEND_PROMPT.contains("[动态上下文]"));
+        .any(|message| message.content.contains("[Dynamic context]\nTimestamp:")));
+    assert!(!kernel::ACP_APPEND_PROMPT.contains("[Dynamic context]"));
 }
 
 #[test]

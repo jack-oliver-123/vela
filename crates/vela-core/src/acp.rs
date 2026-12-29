@@ -834,6 +834,7 @@ pub fn run_fixture() -> Result<()> {
     let stdin = std::io::stdin();
     let mut replies = stdin.lock().lines();
     let mut session = String::new();
+    let mut started_with_append = false;
     while let Some(line) = replies.next() {
         let message: Value = serde_json::from_str(&line?)?;
         let id = message["id"].clone();
@@ -870,6 +871,7 @@ pub fn run_fixture() -> Result<()> {
                 json!({"jsonrpc":"2.0","id":id,"result":{"state":"authenticated"}})
             ),
             Some("session/new") => {
+                started_with_append = false;
                 if message["params"].get("systemPrompt").is_none() {
                     anyhow::ensure!(
                         message["params"]["mcpServers"] == json!([]),
@@ -884,6 +886,7 @@ pub fn run_fixture() -> Result<()> {
                             }),
                         "ACP 追加的系统提示与稳定契约不一致"
                     );
+                    started_with_append = true;
                 }
                 session = crate::id();
                 println!(
@@ -908,6 +911,7 @@ pub fn run_fixture() -> Result<()> {
                         && message["params"]["mcpServers"] == json!([]),
                     "恢复上下文不完整"
                 );
+                started_with_append = true;
                 session = message["params"]["sessionId"]
                     .as_str()
                     .unwrap_or("fixture-session")
@@ -919,6 +923,14 @@ pub fn run_fixture() -> Result<()> {
                     .as_array()
                     .and_then(|blocks| blocks.iter().find_map(|block| block["text"].as_str()))
                     .unwrap_or_default();
+                // Probe's `session/new` deliberately omits systemPrompt;
+                // task sessions must send the stable append contract on
+                // either `session/new` or `session/load` when supported.
+                if prompt.contains("vela-acp-probe.txt") {
+                    ensure!(!started_with_append, "探针会话不应下发系统提示");
+                } else if supports_system {
+                    ensure!(started_with_append, "任务会话漏下发 ACP 追加的系统提示");
+                }
                 if !prompt.to_lowercase().contains("write") && !prompt.contains("写文件") {
                     println!(
                         "{}",
