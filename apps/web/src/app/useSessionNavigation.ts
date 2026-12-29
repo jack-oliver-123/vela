@@ -169,7 +169,7 @@ export function useSessionNavigation(
     }
     let created = false;
     await run(async () => {
-<<      await syncProvidersForWsl();
+      await syncProvidersForWsl();
       // 对话优先：没有绑定目录时懒建会话工作区，不拿「先加 Git 仓库」挡住第一步。
       let repoId = selectedRepoId;
       const isSessionWorkspace = !repoId;

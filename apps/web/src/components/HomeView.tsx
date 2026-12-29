@@ -18,7 +18,7 @@ import {
 } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
-<<import { ModelPicker } from './ModelPicker';
+import { ModelPicker } from './ModelPicker';
 import { WorktreePopover } from './home/WorktreePopover';
 import { TaskPlanDialog } from './TaskPlanDialog';
 import { TeamTaskGraphDialog } from './TeamTaskGraphDialog';
