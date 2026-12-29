@@ -2421,3 +2421,346 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(protected(" (1)auth.json"));
     assert!(protected("au (1)th.json"));
 }
+
+// --- PR #366 P2 回归测试：工具批次、kernel_items 重建、摘要禁工具与总超时 ---
+
+#[derive(Clone)]
+struct CapturedRequest {
+    body: Value,
+}
+
+fn serve_sse(
+    mut responder: impl FnMut(&CapturedRequest) -> String + Send + 'static,
+) -> (String, Arc<std::sync::Mutex<Vec<CapturedRequest>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = captures.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if request_line.is_empty() {
+                    request_line = line.trim().to_owned();
+                } else if line.trim().is_empty() {
+                    break;
+                } else {
+                    headers.push(line.trim().to_owned());
+                }
+            }
+            let len = headers
+                .iter()
+                .find(|header| header.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|header| {
+                    header
+                        .split_once(':')
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            if len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let captured = CapturedRequest {
+                body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+            };
+            let response = responder(&captured);
+            sink.lock().unwrap().push(captured);
+            let payload = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            );
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1/"), captures)
+}
+
+fn sse(lines: &[&str]) -> String {
+    let mut response: String = lines
+        .iter()
+        .map(|line| format!("data: {line}\n\n"))
+        .collect();
+    response.push_str("data: [DONE]\n\n");
+    response
+}
+
+fn tool_call_line(index: usize, name: &str, arguments: &str) -> String {
+    json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": index,
+                    "id": format!("call_{index}"),
+                    "function": {"name": name, "arguments": arguments}
+                }]
+            }
+        }]
+    })
+    .to_string()
+}
+
+fn provider_backend(base_url: String) -> backend::Backend {
+    use crate::provider::{ModelInfo, Provider};
+    backend::Backend::Provider {
+        provider: Box::new(Provider {
+            id: "testprov".into(),
+            name: "Test".into(),
+            base_url,
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key_configured: false,
+            auth_header: None,
+            extra_headers: Default::default(),
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![ModelInfo {
+                id: "test-model".into(),
+                context_window: Some(32_000),
+                max_output_tokens: Some(1024),
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+            }],
+            status: "verified".into(),
+            reason: String::new(),
+        }),
+        model_id: "test-model".into(),
+        api_key: None,
+        control: Arc::default(),
+    }
+}
+
+#[test]
+fn summary_disables_tools_and_provider_timeout_is_enforced() -> Result<()> {
+    let (base, captures) = serve_sse(|_| {
+        sse(&[
+            r#"{"choices":[{"delta":{"content":"Handoff summary"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#,
+        ])
+    });
+    let backend = provider_backend(base);
+    with_turn(|turn| {
+        let base = vec![
+            Message {
+                role: "system".into(),
+                content: "sys".into(),
+            },
+            Message {
+                role: "system".into(),
+                content: "[]".into(),
+            },
+            Message {
+                role: "system".into(),
+                content: String::new(),
+            },
+            Message {
+                role: "assistant".into(),
+                content: "历史".into(),
+            },
+        ];
+        let summary = turn.try_summary(&base, "摘要", &backend, &BudgetConfig::default())?;
+        assert_eq!(summary, "Handoff summary");
+        let captured = captures.lock().unwrap();
+        assert!(
+            captured[0].body.get("tools").is_none(),
+            "摘要请求仍携带工具目录：{}",
+            captured[0].body
+        );
+        assert!(captured[0].body["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("structured handoff")))));
+        Ok(())
+    })?;
+
+    let (stall_base, _) = serve_sse(|_| {
+        thread::sleep(Duration::from_secs(5));
+        sse(&[])
+    });
+    let stall_backend = provider_backend(stall_base);
+    let started = Instant::now();
+    let error = stall_backend
+        .generate(backend::GenerateOptions {
+            cwd: Path::new("."),
+            system: "sys",
+            tools: "[]",
+            agents: "",
+            items: &[history::KernelItem::User { text: "hi".into() }],
+            dynamic: None,
+            chunk: &mut |_| Ok(()),
+            reasoning: &mut |_| Ok(()),
+            idle: &mut || Ok(()),
+            timeout: Duration::from_millis(300),
+            no_tools: true,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("模型响应超时"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "总超时未生效：{:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn tool_batch_prechecks_call_limit_before_dispatch() -> Result<()> {
+    let mut lines: Vec<String> = (0..9)
+        .map(|index| tool_call_line(index, "read_file", r#"{"path":"README.md"}"#))
+        .collect();
+    lines.push(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into());
+    lines.push(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.into());
+    let (base, _) = serve_sse({
+        let lines = lines.clone();
+        move |_| sse(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+    });
+    let backend = provider_backend(base);
+    with_turn(|turn| {
+        let error = turn.run("批量超限", Some(&backend)).unwrap_err();
+        assert!(
+            error.to_string().contains("达到单轮工具调用上限"),
+            "{error}"
+        );
+        assert!(
+            turn.core
+                .events(turn.task, 0)?
+                .iter()
+                .all(|event| event.kind != "tool.call"),
+            "整批预检失败时不应执行任何工具"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn tool_batch_mid_failure_persists_executed_items() -> Result<()> {
+    let lines = vec![
+        tool_call_line(0, "read_file", r#"{"path":"README.md"}"#),
+        tool_call_line(
+            1,
+            "write_file",
+            r#"{"path":"../escape.txt","content":"bad"}"#,
+        ),
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
+        r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.into(),
+    ];
+    let (base, _) = serve_sse({
+        let lines = lines.clone();
+        move |_| sse(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+    });
+    let backend = provider_backend(base);
+    with_turn(|turn| {
+        assert!(turn.run("批次中途失败", Some(&backend)).is_err());
+        assert_pairs(
+            &turn.core.events(turn.task, 0)?,
+            turn.turn,
+            &["completed", "failed"],
+        );
+        let items = history::load_items(turn.core, turn.task)?;
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert!(matches!(&items[0], history::KernelItem::User { text } if text == "批次中途失败"));
+        match &items[1] {
+            history::KernelItem::Assistant { tool_calls, .. } => {
+                assert_eq!(tool_calls.len(), 2);
+                assert_eq!(tool_calls[0].fn_name, "read_file");
+                assert_eq!(tool_calls[1].fn_name, "write_file");
+            }
+            other => panic!("缺少助手工具调用项：{other:?}"),
+        }
+        assert!(
+            matches!(&items[2], history::KernelItem::Tool { content, .. } if content.contains("base")),
+            "已执行工具结果未落库：{:?}",
+            items[2]
+        );
+        assert!(
+            matches!(&items[3], history::KernelItem::Tool { call_id, content, .. } if call_id == "call_1" && content.contains("error")),
+            "失败工具未落库：{:?}",
+            items[3]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn kernel_items_rebuilds_structured_round_trip_and_stays_balanced() -> Result<()> {
+    let tool_lines = vec![
+        tool_call_line(0, "read_file", r#"{"path":"README.md"}"#),
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
+        r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.into(),
+    ];
+    let final_lines = vec![
+        r#"{"choices":[{"delta":{"content":"完成"}}]}"#.into(),
+        r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}"#.into(),
+    ];
+    let (base, captures) = serve_sse({
+        let tool_lines = tool_lines.clone();
+        let final_lines = final_lines.clone();
+        move |request| {
+            let has_tool_result = request.body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+            let lines = if has_tool_result {
+                &final_lines
+            } else {
+                &tool_lines
+            };
+            sse(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+    });
+    let backend = provider_backend(base);
+    with_turn(|turn| {
+        turn.run("结构化", Some(&backend))?;
+        let items = history::load_items(turn.core, turn.task)?;
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert!(matches!(&items[0], history::KernelItem::User { text } if text == "结构化"));
+        assert!(
+            matches!(&items[1], history::KernelItem::Assistant { tool_calls, .. } if tool_calls.len() == 1)
+        );
+        assert!(
+            matches!(&items[2], history::KernelItem::Tool { content, .. } if content.contains("base"))
+        );
+        assert!(matches!(&items[3], history::KernelItem::Assistant { text, .. } if text == "完成"));
+        let captured = captures.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[1].body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool")),
+            "第二轮未从 kernel_items 重建结构化工具往返：{}",
+            captured[1].body
+        );
+        drop(captured);
+
+        // 本地命令轮次写入配对的 User/Assistant，不做只增不减的半截记录。
+        turn.run("/status", None)?;
+        let items = history::load_items(turn.core, turn.task)?;
+        assert_eq!(items.len(), 6, "{items:?}");
+        assert!(matches!(&items[4], history::KernelItem::User { text } if text == "/status"));
+        assert!(
+            matches!(&items[5], history::KernelItem::Assistant { text, .. } if text.starts_with("status "))
+        );
+        assert_eq!(turn.items()?.len(), 6);
+
+        // 手动压缩同样清空 kernel_items，仅保留本轮配对项。
+        turn.run("/compact", None)?;
+        let items = history::load_items(turn.core, turn.task)?;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], history::KernelItem::User { text } if text == "/compact"));
+        assert!(
+            matches!(&items[1], history::KernelItem::Assistant { text, .. } if text.starts_with("compact "))
+        );
+        Ok(())
+    })
+}

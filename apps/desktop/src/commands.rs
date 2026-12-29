@@ -466,30 +466,11 @@ async fn vela_set_task_reasoning_effort(
 }
 
 #[tauri::command]
-async fn vela_sync_providers(
-    app: AppHandle,
-    providers: Vec<vela_core::provider::Provider>,
-    secrets: Vec<vela_core::provider::ProviderSecret>,
-    default_model: Option<vela_core::provider::ModelSelection>,
-) -> std::result::Result<(), String> {
-    let local_core = app.state::<AppState>().local.clone();
-    run(&app, move |endpoint| {
-        if !endpoint.is_wsl() {
-            return Ok(());
-        }
-        let mut resolved = Vec::with_capacity(secrets.len());
-        for secret in secrets {
-            let api_key = if secret.api_key.is_none() {
-                local_core.provider_api_key(&secret.provider_id)?
-            } else {
-                secret.api_key
-            };
-            resolved.push(vela_core::provider::ProviderSecret {
-                provider_id: secret.provider_id,
-                api_key,
-            });
-        }
-        endpoint.sync_providers_from_host(providers, resolved, default_model)
-    })
-    .await
+async fn vela_sync_providers(app: AppHandle) -> std::result::Result<(), String> {
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || push_providers_to(&endpoint, &local))
+        .await
+        .map_err(|error| format!("后台任务失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))
 }

@@ -99,10 +99,22 @@ fn auth_headers(provider: &Provider, api_key: Option<&str>) -> Result<HashMap<St
     Ok(headers)
 }
 
+fn percent_encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 fn with_query(url: &str, extra_query: &HashMap<String, String>) -> Result<String> {
     let (base, mut pairs) = reqwest_like_url(url)?;
     for (name, value) in extra_query {
-        pairs.push((name.clone(), value.clone()));
+        pairs.push((percent_encode(name), percent_encode(value)));
     }
     if pairs.is_empty() {
         return Ok(base);
@@ -184,7 +196,33 @@ fn reasoning_effort(raw: &str) -> Option<genai::chat::ReasoningEffort> {
     }
 }
 
+pub(super) fn probe_client_with_timeouts(
+    connect: Duration,
+    total: Duration,
+) -> Result<genai::Client> {
+    genai::Client::builder()
+        .with_web_config(
+            genai::WebConfig::default()
+                .with_connect_timeout(connect)
+                .with_timeout(total),
+        )
+        .build()
+        .context("无法创建 HTTP 客户端")
+}
+
+fn probe_client() -> Result<genai::Client> {
+    probe_client_with_timeouts(Duration::from_secs(10), Duration::from_secs(30))
+}
+
 pub fn probe_models(provider: &Provider, api_key: Option<&str>) -> Result<Vec<String>> {
+    probe_models_with_client(&probe_client()?, provider, api_key)
+}
+
+pub(super) fn probe_models_with_client(
+    client: &genai::Client,
+    provider: &Provider,
+    api_key: Option<&str>,
+) -> Result<Vec<String>> {
     let wire = provider.wire().context("提供商协议无效")?;
     if provider.auth_header.is_some()
         || !provider.extra_headers.is_empty()
@@ -192,7 +230,6 @@ pub fn probe_models(provider: &Provider, api_key: Option<&str>) -> Result<Vec<St
     {
         bail!("自定义鉴权或附加参数下跳过模型列表探测");
     }
-    let client = genai::Client::new().context("无法创建 HTTP 客户端")?;
     let endpoint = genai_base_url(&provider.base_url, wire, &HashMap::new())?;
     let auth = match api_key.filter(|key| !key.is_empty()) {
         Some(key) => AuthData::Key(key.to_owned()),
@@ -221,7 +258,15 @@ fn extra_query_map(provider: &Provider) -> Result<HashMap<String, String>> {
 }
 
 pub fn ping(provider: &Provider, model_id: &str, api_key: Option<&str>) -> Result<()> {
-    let client = genai::Client::new().context("无法创建 HTTP 客户端")?;
+    ping_with_client(&probe_client()?, provider, model_id, api_key)
+}
+
+pub(super) fn ping_with_client(
+    client: &genai::Client,
+    provider: &Provider,
+    model_id: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
     let spec = build_spec(provider, model_id, api_key)?;
     let headers = auth_headers(provider, api_key)?;
     let mut options = ChatOptions::default()
@@ -356,6 +401,7 @@ pub fn stream(
             };
             let mut source = stream.stream;
             let mut last_activity = Instant::now();
+            let mut done = false;
             loop {
                 if cancelled() {
                     bail!("模型已取消");
@@ -378,6 +424,7 @@ pub fn stream(
                         started = true;
                     }
                     Ok(Some(Ok(ChatStreamEvent::End(end)))) => {
+                        done = true;
                         let usage = end.captured_usage;
                         let mut signatures = Vec::new();
                         let mut custom_blocks = Vec::new();
@@ -451,6 +498,7 @@ pub fn stream(
                     }
                 }
             }
+            ensure!(done, "模型响应流提前结束，未收到完整结束帧");
             Ok(())
         });
         if cancelled() {

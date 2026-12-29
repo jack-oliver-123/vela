@@ -1,8 +1,8 @@
 use super::{
     keyring,
     model::{
-        normalize_base_url, validate_extra_json, ModelInfo, ModelSelection, Provider,
-        ProviderInput, ProviderTestResult, WireApi,
+        validate_plain_http_credentials, validate_provider_fields, ModelInfo, ModelSelection,
+        Provider, ProviderInput, ProviderTestResult,
     },
     presets, transport,
 };
@@ -67,10 +67,15 @@ impl Core {
     }
 
     pub fn save_provider(&self, input: ProviderInput) -> Result<Provider> {
-        let wire = WireApi::parse(&input.wire_api).context("不支持的提供商协议")?;
-        ensure!(!input.name.trim().is_empty(), "提供商名称不能为空");
-        let base_url = normalize_base_url(&input.base_url, wire)?;
-        validate_extra_json(&input.extra_headers, &input.extra_query, &input.extra_body)?;
+        let (wire, base_url) = validate_provider_fields(
+            &input.name,
+            &input.base_url,
+            &input.wire_api,
+            input.auth_header.as_deref(),
+            &input.extra_headers,
+            &input.extra_query,
+            &input.extra_body,
+        )?;
         let mut models = input.models;
         for model in &mut models {
             ensure!(!model.id.trim().is_empty(), "模型 ID 不能为空");
@@ -85,6 +90,7 @@ impl Core {
             .map(str::trim)
             .filter(|key| !key.is_empty());
         let has_key = key.is_some();
+        validate_plain_http_credentials(&base_url, has_key)?;
         let now = crate::now();
         if let Some(key) = key {
             keyring::set_api_key(&id, key)?;
@@ -110,7 +116,8 @@ impl Core {
         );
         if let Err(error) = inserted {
             if has_key {
-                let _ = keyring::delete_api_key(&id);
+                keyring::delete_api_key(&id)
+                    .with_context(|| format!("数据库写入失败后清理凭据失败：{id}"))?;
             }
             return Err(error.into());
         }
@@ -121,9 +128,6 @@ impl Core {
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
         self.provider(id)?;
-        // 凭据清理尽力而为：无系统凭据库（如无 Secret Service 的 Linux）时，
-        // 数据库记录仍是真相源，删除提供商不应被凭据库可用性阻断。
-        let _ = keyring::delete_api_key(id);
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM providers WHERE id=?", [id])?;
@@ -146,15 +150,18 @@ impl Core {
             }
         }
         tx.commit()?;
+        // 事务成功后才删凭据，且失败必须透传，避免密钥残留于凭据库而界面无提示。
+        keyring::delete_api_key(id)?;
         self.changed();
         Ok(())
     }
 
     pub fn set_provider_api_key(&self, id: &str, api_key: &str) -> Result<()> {
-        self.provider(id)?;
+        let provider = self.provider(id)?;
         let key = api_key.trim();
+        validate_plain_http_credentials(&provider.base_url, !key.is_empty())?;
         if key.is_empty() {
-            let _ = keyring::delete_api_key(id);
+            keyring::delete_api_key(id)?;
         } else {
             keyring::set_api_key(id, key)?;
         }

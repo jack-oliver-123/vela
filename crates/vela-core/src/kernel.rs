@@ -1851,6 +1851,29 @@ impl Turn<'_> {
         Ok(history)
     }
 
+    /// 从 `kernel_items` 重建结构化模型输入：压缩点以 `events.seq` 中的
+    /// `kernel.compacted` 为界，摘要与其余历史仍来自归一化事件流。
+    fn items(&self) -> Result<Vec<history::KernelItem>> {
+        let summary = {
+            let db = self.core.db()?;
+            event_log::latest_compaction(&db, self.task)?
+                .and_then(|(_, summary)| summary)
+                .filter(|summary| !summary.trim().is_empty())
+        };
+        let mut items = Vec::new();
+        if let Some(summary) = summary {
+            items.push(history::KernelItem::Assistant {
+                text: format!("[Handoff summary]\n{summary}"),
+                reasoning: None,
+                thought_signatures: Vec::new(),
+                custom_thought_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+            });
+        }
+        items.extend(history::load_items(self.core, self.task)?);
+        Ok(items)
+    }
+
     fn request_messages(
         &self,
         tools: &[ToolSpec],
@@ -1912,7 +1935,7 @@ impl Turn<'_> {
             reasoning: &mut |_| Ok(()),
             idle: &mut || Ok(()),
             timeout: Duration::from_secs(60),
-            no_tools: false,
+            no_tools: true,
         })?;
         self.core
             .record_compact_usage(self.task, self.turn, &reply.usage)?;
@@ -2029,6 +2052,14 @@ impl Turn<'_> {
                         "kernel.compacted",
                         json!({"turnId":turn,"mode":"truncate","summary":Value::Null,"removed":history_len,"preserved":prefix_len,"historyRetainedOnDisk":true,"reason":"manual"}),
                     )?;
+                    history::truncate_after_compact(core, task)?;
+                    history::append_items(
+                        core,
+                        task,
+                        &[history::KernelItem::User {
+                            text: text.to_owned(),
+                        }],
+                    )?;
                     json!({"preserved":prefix_len,"removedMessages":history_len,"historyRetainedOnDisk":true})
                 }
                 "skills" => match core.skills(Some(task)) {
@@ -2051,7 +2082,7 @@ impl Turn<'_> {
         } else if let Some(model) = model {
             let limits = budget_config()?;
             let mut auto_compacted = false;
-            let mut bounded_calls = 0;
+            let mut bounded_calls = 0usize;
             let mut memory_on = core.memory_enabled(task)?;
             let mut current_items: Vec<history::KernelItem> = Vec::new();
             loop {
@@ -2092,11 +2123,20 @@ impl Turn<'_> {
                     items.push(history::KernelItem::User {
                         text: text.to_owned(),
                     });
+                    let mut replay = vec![history::KernelItem::User {
+                        text: text.to_owned(),
+                    }];
+                    replay.extend(current_items.iter().cloned());
+                    history::append_items(core, task, &replay)?;
                     auto_compacted = true;
                     continue;
                 }
                 let request_items: Vec<history::KernelItem> =
-                    items.iter().chain(current_items.iter()).cloned().collect();
+                    if matches!(model, backend::Backend::Provider { .. }) {
+                        self.items()?
+                    } else {
+                        items.iter().chain(current_items.iter()).cloned().collect()
+                    };
                 let prefix = context_prefix(self.cwd, &tools)?;
                 let generated = model.generate(backend::GenerateOptions {
                     cwd: self.cwd,
@@ -2130,7 +2170,15 @@ impl Turn<'_> {
                     return Ok(());
                 }
                 let calls = reply.tools.clone();
+                // 整批预检调用上限，避免前几个工具已落盘副作用后才发现超限。
+                let batch_calls = calls
+                    .iter()
+                    .filter(|call| registry::counts_toward_call_limit(&call.fn_name))
+                    .count();
+                ensure!(bounded_calls + batch_calls <= 8, "达到单轮工具调用上限");
+                bounded_calls += batch_calls;
                 let mut batch = Vec::new();
+                let mut failure = None;
                 for call in reply.tools {
                     let name = call.fn_name;
                     let args = match call.fn_arguments {
@@ -2140,22 +2188,28 @@ impl Turn<'_> {
                         other => other,
                     };
                     let valid = tools.iter().any(|tool| tool.name == name);
-                    if registry::counts_toward_call_limit(&name) {
-                        ensure!(bounded_calls < 8, "达到单轮工具调用上限");
-                        bounded_calls += 1;
-                    }
                     let content = if !valid {
                         json!({"error":format!("未知或未启用的内置工具：{name}")}).to_string()
                     } else if !args.is_object() {
                         json!({"error":"工具参数必须是 JSON 对象"}).to_string()
                     } else {
-                        self.tool(&name, &args)?.to_string()
+                        match self.tool(&name, &args) {
+                            Ok(value) => value.to_string(),
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                failure = Some(error);
+                                json!({"error":message}).to_string()
+                            }
+                        }
                     };
                     batch.push(history::KernelItem::Tool {
                         call_id: call.call_id.clone(),
                         fn_name: Some(name.clone()),
                         content,
                     });
+                    if failure.is_some() {
+                        break;
+                    }
                 }
                 let assistant = history::KernelItem::Assistant {
                     text: reply.text,
@@ -2170,6 +2224,9 @@ impl Turn<'_> {
                 history::append_items(core, task, &committed)?;
                 current_items.push(assistant);
                 current_items.extend(batch);
+                if let Some(error) = failure {
+                    return Err(error);
+                }
                 messages = self.request_messages(&tools, text, Some(&dynamic))?.0;
                 messages.extend(history::legacy_messages(&current_items));
             }
@@ -2183,6 +2240,19 @@ impl Turn<'_> {
             "未配置模型。请在 设置 → 提供商 中添加并选择一个模型，或直接使用本地文件工具、/status、/compact、/skills、/hooks、/agents 或 /memory。"
                 .into()
         };
+        if local.is_some() || model.is_none() {
+            history::append_items(
+                core,
+                task,
+                &[history::KernelItem::Assistant {
+                    text: answer.clone(),
+                    reasoning: None,
+                    thought_signatures: Vec::new(),
+                    custom_thought_blocks: Vec::new(),
+                    tool_calls: Vec::new(),
+                }],
+            )?;
+        }
         self.chunk(&answer)?;
         budget.output = estimate_tokens(&answer);
         core.record_usage(task, turn, &budget)
@@ -2422,7 +2492,7 @@ impl Turn<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct TurnBudget {
     pub input: u64,
     pub output: u64,

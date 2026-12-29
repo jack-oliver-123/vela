@@ -140,18 +140,49 @@ pub(crate) fn sync_providers_from_host(
     secrets: Vec<provider::ProviderSecret>,
     default_model: Option<provider::ModelSelection>,
 ) -> Result<()> {
-    {
+    let mut validated = Vec::with_capacity(providers.len());
+    for item in &providers {
+        let (_, base_url) = provider::model::validate_provider_fields(
+            &item.name,
+            &item.base_url,
+            &item.wire_api,
+            item.auth_header.as_deref(),
+            &item.extra_headers,
+            &item.extra_query,
+            &item.extra_body,
+        )?;
+        provider::model::validate_plain_http_credentials(&base_url, item.api_key_configured)?;
+        for model in &item.models {
+            anyhow::ensure!(!model.id.trim().is_empty(), "模型 ID 不能为空");
+        }
+        validated.push(base_url);
+    }
+    // 先取缓存锁再写库：锁异常时 DB 不变；先替换缓存、提交失败则恢复缓存，
+    // 避免新 provider 配旧密钥或 DB 与缓存不一致。
+    let mut cache = provider_secrets()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("提供商密钥缓存锁异常"))?;
+    let previous = cache.clone();
+    cache.clear();
+    for secret in secrets {
+        if let Some(key) = secret.api_key.filter(|key| !key.is_empty()) {
+            cache.insert(secret.provider_id, Some(key));
+        } else {
+            cache.insert(secret.provider_id, None);
+        }
+    }
+    let result = (|| -> Result<()> {
         let mut db = core.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM providers", [])?;
-        for item in &providers {
+        for (item, base_url) in providers.iter().zip(&validated) {
             tx.execute(
                 "INSERT INTO providers(id,name,base_url,wire_api,preset,api_key_configured,auth_header,extra_headers_json,extra_query_json,extra_body_json,send_reasoning,models_json,status,reason,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 rusqlite::params![
                     item.id,
                     item.name,
-                    item.base_url,
+                    base_url,
                     item.wire_api,
                     item.preset,
                     item.api_key_configured as i64,
@@ -177,18 +208,13 @@ pub(crate) fn sync_providers_from_host(
             tx.execute("DELETE FROM app_settings WHERE key='default_model'", [])?;
         }
         tx.commit()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        *cache = previous;
+        return result;
     }
-    let mut cache = provider_secrets()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("提供商密钥缓存锁异常"))?;
-    cache.clear();
-    for secret in secrets {
-        if let Some(key) = secret.api_key.filter(|key| !key.is_empty()) {
-            cache.insert(secret.provider_id, Some(key));
-        } else {
-            cache.insert(secret.provider_id, None);
-        }
-    }
+    drop(cache);
     core.changed();
     Ok(())
 }

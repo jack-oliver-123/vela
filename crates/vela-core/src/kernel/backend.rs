@@ -1,12 +1,20 @@
 use super::{history::KernelItem, ModelConfig, TurnBudget};
 use crate::provider::transport::{ProviderRequest, StreamEvent};
 use crate::provider::{self, Provider};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use genai::chat::ToolCall;
 use serde_json::Value;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(in crate::kernel) struct Reply {
     pub text: String,
     pub tools: Vec<ToolCall>,
@@ -131,19 +139,50 @@ impl Backend {
                     }
                 }
                 let messages = super::history::build_chat_messages(&items, wire, send_reasoning);
-                let selection = self::resolve_selection(provider, model_id);
                 let effort = self::resolve_effort(options.dynamic);
-                let request = ProviderRequest {
-                    provider,
-                    model_id,
-                    api_key: api_key.as_deref(),
-                    system: &system,
-                    tools_json: options.tools,
-                    messages: &messages,
-                    reasoning_effort: effort.as_deref(),
-                    max_tokens: selection.max_output_tokens,
-                    no_tools: options.no_tools,
-                };
+                // transport::stream 只按空闲间隔判超时，这里用工作线程 +
+                // 截止时间为 Provider 分支贯通总超时（摘要 60s 上限）。
+                let deadline = Instant::now() + options.timeout;
+                let aborted = Arc::new(AtomicBool::new(false));
+                let _abort = AbortOnDrop(aborted.clone());
+                let (sender, receiver) = mpsc::channel::<WorkerEvent>();
+                let worker_provider = provider.clone();
+                let worker_model_id = model_id.clone();
+                let worker_api_key = api_key.clone();
+                let worker_system = system;
+                let worker_tools = options.tools.to_owned();
+                let worker_control = control.clone();
+                let worker_aborted = aborted.clone();
+                thread::spawn(move || {
+                    let selection = self::resolve_selection(&worker_provider, &worker_model_id);
+                    let worker_request = ProviderRequest {
+                        provider: &worker_provider,
+                        model_id: &worker_model_id,
+                        api_key: worker_api_key.as_deref(),
+                        system: &worker_system,
+                        tools_json: &worker_tools,
+                        messages: &messages,
+                        reasoning_effort: effort.as_deref(),
+                        max_tokens: selection.max_output_tokens,
+                        no_tools: options.no_tools,
+                    };
+                    let result = provider::transport::stream(
+                        &worker_request,
+                        |event| {
+                            ensure!(!worker_control.cancelled(), "模型已取消");
+                            sender
+                                .send(WorkerEvent::Event(event))
+                                .map_err(|_| anyhow!("模型已取消"))?;
+                            Ok(())
+                        },
+                        || worker_control.cancelled() || worker_aborted.load(Ordering::Acquire),
+                        || Ok(()),
+                    );
+                    let _ = match result {
+                        Ok(()) => sender.send(WorkerEvent::Done),
+                        Err(error) => sender.send(WorkerEvent::Failed(error.to_string())),
+                    };
+                });
                 let mut reply = Reply::default();
                 let mut input = 0u64;
                 let mut cached = 0u64;
@@ -153,52 +192,60 @@ impl Backend {
                 let mut signatures = Vec::new();
                 let mut custom_blocks = Vec::new();
                 let mut final_tools = Vec::new();
-                let result = provider::transport::stream(
-                    &request,
-                    |event| {
-                        ensure!(!control.cancelled(), "模型已取消");
-                        match event {
-                            StreamEvent::Chunk(text) => {
-                                text_chunks.push_str(&text);
-                                (options.chunk)(&text)?;
-                            }
-                            StreamEvent::Reasoning(text) => {
-                                reasoning_chunks.push_str(&text);
-                                (options.reasoning)(&text)?;
-                            }
-                            StreamEvent::Done {
+                loop {
+                    ensure!(!control.cancelled(), "模型已取消");
+                    ensure!(Instant::now() < deadline, "模型响应超时");
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50));
+                    let message = match receiver.recv_timeout(wait) {
+                        Ok(message) => message,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            ensure!(Instant::now() < deadline, "模型响应超时");
+                            (options.idle)()?;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            bail!("模型请求失败：后台任务已退出")
+                        }
+                    };
+                    match message {
+                        WorkerEvent::Event(StreamEvent::Chunk(text)) => {
+                            text_chunks.push_str(&text);
+                            (options.chunk)(&text)?;
+                        }
+                        WorkerEvent::Event(StreamEvent::Reasoning(text)) => {
+                            reasoning_chunks.push_str(&text);
+                            (options.reasoning)(&text)?;
+                        }
+                        WorkerEvent::Event(StreamEvent::Done {
+                            input: i,
+                            cached: c,
+                            output,
+                            cache_creation,
+                            tools: calls,
+                            thought_signatures: sigs,
+                            custom_thought_blocks: custom,
+                        }) => {
+                            input = i;
+                            cached = c;
+                            signatures = sigs;
+                            custom_blocks = custom;
+                            final_tools = calls;
+                            reply.usage = TurnBudget {
                                 input: i,
                                 cached: c,
                                 output,
+                                measured: true,
                                 cache_creation,
-                                tools: calls,
-                                thought_signatures: sigs,
-                                custom_thought_blocks: custom,
-                            } => {
-                                input = i;
-                                cached = c;
-                                signatures.clear();
-                                custom_blocks.clear();
-                                final_tools = calls;
-                                signatures.extend(sigs);
-                                custom_blocks.extend(custom);
-                                reply.usage = TurnBudget {
-                                    input: i,
-                                    cached: c,
-                                    output,
-                                    measured: true,
-                                    cache_creation,
-                                    ..Default::default()
-                                };
-                                usage_seen = true;
-                            }
+                                ..Default::default()
+                            };
+                            usage_seen = true;
                         }
-                        Ok(())
-                    },
-                    || control.cancelled(),
-                    || (options.idle)(),
-                );
-                result?;
+                        WorkerEvent::Done => break,
+                        WorkerEvent::Failed(error) => bail!("{}", error),
+                    }
+                }
                 (options.idle)()?;
                 ensure!(!usage_seen || input >= cached, "模型用量无效");
                 reply.text = text_chunks;
@@ -211,6 +258,20 @@ impl Backend {
                 Ok(reply)
             }
         }
+    }
+}
+
+enum WorkerEvent {
+    Event(StreamEvent),
+    Done,
+    Failed(String),
+}
+
+struct AbortOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 

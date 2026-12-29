@@ -135,11 +135,7 @@ export const api = {
     invoke<string | null>('vela_task_reasoning_effort', { task }),
   setTaskReasoningEffort: (task: string, effort: string | null) =>
     invoke<void>('vela_set_task_reasoning_effort', { task, effort }),
-  syncProviders: (
-    providers: Provider[],
-    secrets: { providerId: string; apiKey: string | null }[],
-    defaultModel: ModelSelection | null,
-  ) => invoke<void>('vela_sync_providers', { providers, secrets, defaultModel }),
+  syncProviders: () => invoke<void>('vela_sync_providers'),
   addMcpTemplate: (preset: string) => invoke<string>('vela_add_mcp_template', { preset }),
   probeMcp: (id: string) => invoke<McpServer>('vela_probe_mcp', { id }),
   removeMcp: (id: string) => invoke<void>('vela_remove_mcp', { id }),

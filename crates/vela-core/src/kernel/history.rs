@@ -61,6 +61,18 @@ pub fn append_items(core: &Core, task: &str, items: &[KernelItem]) -> Result<()>
     Ok(())
 }
 
+pub fn load_items(core: &Core, task: &str) -> Result<Vec<KernelItem>> {
+    let db = core.db()?;
+    let mut stmt =
+        db.prepare("SELECT payload_json FROM kernel_items WHERE task_id=?1 ORDER BY seq")?;
+    let rows = stmt.query_map([task], |row| row.get::<_, String>(0))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(serde_json::from_str(&row?)?);
+    }
+    Ok(items)
+}
+
 pub fn truncate_after_compact(core: &Core, task: &str) -> Result<()> {
     core.db()?
         .execute("DELETE FROM kernel_items WHERE task_id=?1", [task])?;

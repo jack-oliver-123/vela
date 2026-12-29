@@ -10,6 +10,7 @@ use std::{
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -570,4 +571,240 @@ fn agent_turn_converses_through_http_provider_end_to_end() {
 #[cfg(windows)]
 fn repo_id(core: &crate::Core, repo: &tempfile::TempDir) -> String {
     core.register(repo.path()).unwrap()
+}
+
+#[test]
+fn query_values_are_percent_encoded() {
+    let (base, captures) = serve(|_| {
+        sse(&[
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        ])
+    });
+    let mut provider = provider(base, "openai_chat");
+    provider
+        .extra_query
+        .insert("api-version".into(), json!("2024-10-21&x=1"));
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "test-model",
+        api_key: Some("secret-key"),
+        system: "You are Vela",
+        tools_json: "[]",
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: None,
+        no_tools: true,
+    };
+    transport::stream(&request, |_| Ok(()), || false, || Ok(())).unwrap();
+    let captures = captures.lock().unwrap();
+    assert_eq!(
+        captures[0].path,
+        "/v1/chat/completions?api-version=2024-10-21%26x%3D1"
+    );
+}
+
+#[test]
+fn probe_models_and_ping_respect_timeouts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().take(2).flatten() {
+            held.push(stream);
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
+    let base = format!("http://{addr}/v1/");
+    let client = transport::probe_client_with_timeouts(
+        Duration::from_millis(200),
+        Duration::from_millis(600),
+    )
+    .unwrap();
+    let provider = provider(base, "openai_chat");
+    let started = Instant::now();
+    assert!(transport::probe_models_with_client(&client, &provider, Some("key")).is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(transport::ping_with_client(&client, &provider, "test-model", Some("key")).is_err());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    server.join().unwrap();
+}
+
+#[test]
+fn truncated_stream_without_done_is_rejected() {
+    let (base, _captures) =
+        serve(|_| r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#.to_owned() + "\n\n");
+    let provider = provider(base, "openai_chat");
+    let request = ProviderRequest {
+        provider: &provider,
+        model_id: "test-model",
+        api_key: Some("secret-key"),
+        system: "You are Vela",
+        tools_json: "[]",
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: None,
+        no_tools: true,
+    };
+    let mut done = false;
+    let result = transport::stream(
+        &request,
+        |event| {
+            if matches!(event, StreamEvent::Done { .. }) {
+                done = true;
+            }
+            Ok(())
+        },
+        || false,
+        || Ok(()),
+    );
+    assert!(result.is_err(), "缺少 Done 帧不能按成功返回");
+    assert!(!done);
+}
+
+#[test]
+fn sync_providers_from_host_validates_and_keeps_cache_consistent() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let mut initial = provider("https://api.example.com/v1/".into(), "openai_chat");
+    initial.id = "syncprov1".into();
+    core.sync_providers_from_host(
+        vec![initial.clone()],
+        vec![ProviderSecret {
+            provider_id: "syncprov1".into(),
+            api_key: Some("first-key".into()),
+        }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        core.provider_api_key("syncprov1").unwrap().as_deref(),
+        Some("first-key")
+    );
+
+    let mut bad = initial.clone();
+    bad.base_url = "https://api.example.com/v1?api_key=leak".into();
+    assert!(core
+        .sync_providers_from_host(vec![bad], vec![], None)
+        .is_err());
+    assert_eq!(core.providers().unwrap().len(), 1);
+    assert_eq!(
+        core.provider_api_key("syncprov1").unwrap().as_deref(),
+        Some("first-key")
+    );
+
+    let mut bad = initial.clone();
+    bad.extra_headers
+        .insert("X-Org".into(), json!("Bearer leaked"));
+    assert!(core
+        .sync_providers_from_host(vec![bad], vec![], None)
+        .is_err());
+    assert_eq!(core.providers().unwrap().len(), 1);
+
+    let mut updated = initial.clone();
+    updated.base_url = "https://api.updated.example.com/v1/".into();
+    assert!(core
+        .sync_providers_from_host(
+            vec![updated.clone(), updated],
+            vec![ProviderSecret {
+                provider_id: "syncprov1".into(),
+                api_key: Some("second-key".into()),
+            }],
+            None,
+        )
+        .is_err());
+    assert_eq!(
+        core.provider("syncprov1").unwrap().base_url,
+        "https://api.example.com/v1/"
+    );
+    assert_eq!(
+        core.provider_api_key("syncprov1").unwrap().as_deref(),
+        Some("first-key")
+    );
+
+    let mut valid = initial;
+    valid.base_url = "https://api.updated.example.com/v1/".into();
+    core.sync_providers_from_host(
+        vec![valid],
+        vec![ProviderSecret {
+            provider_id: "syncprov1".into(),
+            api_key: Some("second-key".into()),
+        }],
+        Some(ModelSelection {
+            provider_id: "syncprov1".into(),
+            model_id: "test-model".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        core.provider("syncprov1").unwrap().base_url,
+        "https://api.updated.example.com/v1/"
+    );
+    assert_eq!(
+        core.provider_api_key("syncprov1").unwrap().as_deref(),
+        Some("second-key")
+    );
+    assert_eq!(
+        core.default_model().unwrap().unwrap().provider_id,
+        "syncprov1"
+    );
+}
+
+#[test]
+fn save_provider_rejects_plaintext_http_with_api_key() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let mut input = ProviderInput {
+        name: "LAN".into(),
+        base_url: "http://192.168.1.8:11434/v1".into(),
+        wire_api: "openai_chat".into(),
+        preset: None,
+        api_key: Some("leak".into()),
+        auth_header: None,
+        extra_headers: Default::default(),
+        extra_query: Default::default(),
+        extra_body: Value::Null,
+        send_reasoning: false,
+        models: vec![],
+    };
+    assert!(core.save_provider(input.clone()).is_err());
+    input.api_key = None;
+    assert!(core.save_provider(input).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn delete_provider_and_clear_api_key_remove_keyring_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let created = core
+        .save_provider(ProviderInput {
+            name: "Keyring".into(),
+            base_url: "https://api.example.com/v1".into(),
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key: Some("first-key".into()),
+            auth_header: None,
+            extra_headers: Default::default(),
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        super::keyring::get_api_key(&created.id).unwrap().as_deref(),
+        Some("first-key")
+    );
+    core.set_provider_api_key(&created.id, "").unwrap();
+    assert!(!core.provider(&created.id).unwrap().api_key_configured);
+    assert_eq!(super::keyring::get_api_key(&created.id).unwrap(), None);
+    core.set_provider_api_key(&created.id, "second-key")
+        .unwrap();
+    assert_eq!(
+        super::keyring::get_api_key(&created.id).unwrap().as_deref(),
+        Some("second-key")
+    );
+    core.delete_provider(&created.id).unwrap();
+    assert_eq!(super::keyring::get_api_key(&created.id).unwrap(), None);
 }
