@@ -127,7 +127,7 @@ impl Core {
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
-        self.provider(id)?;
+        let provider = self.provider(id)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM providers WHERE id=?", [id])?;
@@ -151,7 +151,10 @@ impl Core {
         }
         tx.commit()?;
         // 事务成功后才删凭据，且失败必须透传，避免密钥残留于凭据库而界面无提示。
-        keyring::delete_api_key(id)?;
+        // 从未配置密钥的提供商不触碰凭据库：无凭据后端时删除也应成功。
+        if provider.api_key_configured {
+            keyring::delete_api_key(id)?;
+        }
         self.changed();
         Ok(())
     }
