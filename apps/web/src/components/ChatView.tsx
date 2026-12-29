@@ -390,7 +390,9 @@ function useComposer({
 
   const view = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
   const eligible = view.eligibleApprovals;
-  const card = eligible.length === 1 ? eligible[0] : null;
+  // 多卡守卫按可见待审批总数（issue #361）：1 张合格卡 + 1 张不合格卡
+  // 时用户看到两张，整句指令指代不明，不得只绑合格卡盲批。
+  const card = view.pendingApprovalCount === 1 && eligible.length === 1 ? eligible[0] : null;
   const cardKey = approvalCardKey(card);
   const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
   // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡后，
@@ -406,7 +408,7 @@ function useComposer({
     ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
     : null;
   const approvalError =
-    eligible.length > 1
+    view.pendingApprovalCount > 1
       ? '多个待审批，请在卡片上逐条处理'
       : !bound
         ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
