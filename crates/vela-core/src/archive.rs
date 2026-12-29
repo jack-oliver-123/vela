@@ -193,14 +193,7 @@ impl Core {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "请先停止任务");
-        ensure!(
-            !self
-                .terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .contains_key(key),
-            "请先关闭终端"
-        );
+        ensure!(!self.has_live_terminal(key)?, "请先关闭终端");
         if !task.managed {
             return self.finish_archive(key);
         }

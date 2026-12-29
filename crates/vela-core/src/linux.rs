@@ -11,6 +11,12 @@ use std::{
 
 pub(crate) enum Terminal {}
 
+impl Terminal {
+    pub fn is_exited(&self) -> bool {
+        match *self {}
+    }
+}
+
 pub fn native_path(path: &Path) -> Result<()> {
     ensure!(
         !path.as_os_str().as_encoded_bytes().starts_with(b"//"),
