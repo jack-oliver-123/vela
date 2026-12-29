@@ -249,7 +249,7 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {(syncError || error) && (
+      {(syncError || (error && selectedTaskId)) && (
         <div className="pointer-events-none fixed right-4 bottom-4 z-40 flex max-w-[420px] flex-col gap-2">
           {syncError && (
             <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
@@ -265,7 +265,7 @@ export default function App() {
               </Button>
             </div>
           )}
-          {error && (
+          {error && selectedTaskId && (
             <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
               <span className="min-w-0 flex-1 break-words">{error}</span>
               <Button
