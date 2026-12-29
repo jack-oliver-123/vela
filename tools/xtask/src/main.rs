@@ -2588,6 +2588,14 @@ fn check_callee_occurrence(
     }
     let prev = prev_significant(masked, start);
     let member = prev.is_some_and(|prev| bytes[prev] == b'.');
+    // Member assignment left-hand side: `api.call = invoke`.
+    if member
+        && next_significant(masked, end).is_some_and(|next| {
+            bytes[next] == b'=' && !matches!(bytes.get(next + 1), Some(b'=' | b'>'))
+        })
+    {
+        return Ok(None);
+    }
     if !member {
         let next = next_significant(masked, end);
         // Object/interface key or label: `{ invoke: ... }`.
