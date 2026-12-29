@@ -35,7 +35,7 @@ export interface TaskProjection extends TranscriptState {
   /** 最近一次 state_changed 的原始 reason（仅展示/诊断，不作枚举）。 */
   reason: string;
   reasonKind: ReasonKind;
-  /** 待审批 reqId 队列（到达顺序）；离开「需要你」时清空（收件箱语义）。 */
+  /** 待审批 reqId 队列（到达顺序）；只由 permission.decision 按 reqId 清除。 */
   requests: string[];
 }
 
@@ -226,9 +226,13 @@ function reduceTaskEvents(
       next.state = str(data, 'nextState');
       next.reason = str(data, 'reason');
       next.reasonKind = normalizeReasonKind(next.reason, data.reasonCode);
-      // 离开「需要你」后收件箱不再把旧请求算作待审批；聊天审批卡
-      // 仍等 permission.decision 逐条清除（原两套语义在此并存注明）。
-      if (!taskState(next.state).needsYou) next.requests = [];
+      // state_changed 只更新 state/reason，不动待审批队列（issue #362）：
+      // 同任务可多条 pending，决定其中一条后 core 可能先发 WORKING，
+      // 整队清空会把其余仍 pending 的 reqId 一并丢掉，之后回到
+      // NEEDS_YOU/等待批准时无新 request 事件，收件箱徽章永久消失。
+      // 队列与聊天审批卡一致，只由 permission.decision 按 reqId 清除
+      // （正常裁决/超时/取消结算都落 decision）；任务不在「需要你」
+      // 时 inboxKind 本就不给 approval，保留队列不会误报。
     }
 
     if (buildRows && event.kind === 'permission.request') {
