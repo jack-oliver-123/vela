@@ -3889,267 +3889,287 @@ fn bearing_groups(
             .chain(bearing_brackets.iter())
             .any(|group| *group >= start && *group < end)
     };
-    for &(open, close) in &braces {
-        if bindings.in_clause(open) {
-            continue;
-        }
-        let mut bearing = false;
-        if class_by_open.contains_key(&open) {
-            for &(word_start, word_end) in &identifiers {
-                if word_start <= open || word_start >= close {
-                    continue;
-                }
-                if &masked[word_start..word_end] == "this" {
-                    let member = next_significant(masked, word_end)
-                        .filter(|dot| bytes[*dot] == b'.')
-                        .and_then(|dot| next_word(masked, dot + 1))
-                        .and_then(|(prop_start, prop_end)| {
-                            let operator = next_significant(masked, prop_end)?;
-                            let (length, op_kind) = assign_op_at(masked, operator)?;
-                            (op_kind != AssignOp::Compound).then_some((
-                                prop_start,
-                                prop_end,
-                                operator + length,
-                            ))
-                        });
-                    if let Some((prop_start, prop_end, rhs_start)) = member {
-                        let rhs_end = expression_end(masked, rhs_start);
-                        if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some() {
-                            bearing = true;
-                        } else if nested_bearing(
-                            &bearing_braces,
-                            &bearing_brackets,
-                            rhs_start,
-                            rhs_end,
-                        ) || contains_tainted_value(
+    loop {
+        let bearing_before = (
+            bearing_braces.len(),
+            bearing_brackets.len(),
+            container_keys.len(),
+        );
+        for &(open, close) in &braces {
+            if bindings.in_clause(open) {
+                continue;
+            }
+            let mut bearing = false;
+            if class_by_open.contains_key(&open) {
+                for &(word_start, word_end) in &identifiers {
+                    if word_start <= open || word_start >= close {
+                        continue;
+                    }
+                    if &masked[word_start..word_end] == "this" {
+                        let member = next_significant(masked, word_end)
+                            .filter(|dot| bytes[*dot] == b'.')
+                            .and_then(|dot| next_word(masked, dot + 1))
+                            .and_then(|(prop_start, prop_end)| {
+                                let operator = next_significant(masked, prop_end)?;
+                                let (length, op_kind) = assign_op_at(masked, operator)?;
+                                (op_kind != AssignOp::Compound).then_some((
+                                    prop_start,
+                                    prop_end,
+                                    operator + length,
+                                ))
+                            });
+                        if let Some((prop_start, prop_end, rhs_start)) = member {
+                            let rhs_end = expression_end(masked, rhs_start);
+                            if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some()
+                            {
+                                bearing = true;
+                            } else if nested_bearing(
+                                &bearing_braces,
+                                &bearing_brackets,
+                                rhs_start,
+                                rhs_end,
+                            ) || contains_tainted_value(
+                                frontend,
+                                bindings,
+                                tainted,
+                                container_props,
+                                rhs_start,
+                                rhs_end,
+                            ) {
+                                bearing = true;
+                                container_keys.insert(masked[prop_start..prop_end].to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    if depths[word_start] != depths[open + 1] {
+                        continue;
+                    }
+                    let Some((equals, length, op_kind)) =
+                        plain_assignment_equals(masked, word_start, word_end, bindings)
+                    else {
+                        continue;
+                    };
+                    if op_kind == AssignOp::Compound {
+                        continue;
+                    }
+                    let rhs_start = equals + length;
+                    let rhs_end = expression_end(masked, rhs_start);
+                    if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some() {
+                        bearing = true;
+                    } else if nested_bearing(&bearing_braces, &bearing_brackets, rhs_start, rhs_end)
+                        || contains_tainted_value(
                             frontend,
                             bindings,
                             tainted,
                             container_props,
                             rhs_start,
                             rhs_end,
-                        ) {
+                        )
+                    {
+                        bearing = true;
+                        container_keys.insert(masked[word_start..word_end].to_string());
+                    }
+                }
+            } else {
+                for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close])
+                {
+                    let (segment_start, segment_end) =
+                        trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
+                    if segment_start >= segment_end {
+                        continue;
+                    }
+                    if masked[segment_start..segment_end].starts_with("...") {
+                        let rest = segment_start + 3;
+                        let spreads_namespace =
+                            next_word(masked, rest).is_some_and(|(word_start, word_end)| {
+                                bindings.namespaces.contains(&masked[word_start..word_end])
+                            });
+                        if spreads_namespace
+                            || nested_bearing(&bearing_braces, &bearing_brackets, rest, segment_end)
+                            || contains_tainted_value(
+                                frontend,
+                                bindings,
+                                tainted,
+                                container_props,
+                                rest,
+                                segment_end,
+                            )
+                        {
                             bearing = true;
-                            container_keys.insert(masked[prop_start..prop_end].to_string());
+                        }
+                        continue;
+                    }
+                    // An object method storing on `this`
+                    // (`{ m() { this.call = invoke; } }`) makes the
+                    // object carry invoke exactly like a class field;
+                    // without this the assembled object could be
+                    // exported with the property name unseen.
+                    for (word_start, word_end) in
+                        frontend_identifiers(&masked[segment_start..segment_end])
+                    {
+                        let (word_start, word_end) =
+                            (segment_start + word_start, segment_start + word_end);
+                        if &masked[word_start..word_end] != "this" {
+                            continue;
+                        }
+                        let member = next_significant(masked, word_end)
+                            .filter(|dot| bytes[*dot] == b'.')
+                            .and_then(|dot| next_word(masked, dot + 1))
+                            .and_then(|(prop_start, prop_end)| {
+                                let operator = next_significant(masked, prop_end)?;
+                                let (length, op_kind) = assign_op_at(masked, operator)?;
+                                (op_kind != AssignOp::Compound).then_some((
+                                    prop_start,
+                                    prop_end,
+                                    operator + length,
+                                ))
+                            });
+                        if let Some((prop_start, prop_end, rhs_start)) = member {
+                            let rhs_end = expression_end(masked, rhs_start);
+                            if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some()
+                            {
+                                bearing = true;
+                            } else if nested_bearing(
+                                &bearing_braces,
+                                &bearing_brackets,
+                                rhs_start,
+                                rhs_end,
+                            ) || contains_tainted_value(
+                                frontend,
+                                bindings,
+                                tainted,
+                                container_props,
+                                rhs_start,
+                                rhs_end,
+                            ) {
+                                bearing = true;
+                                container_keys.insert(masked[prop_start..prop_end].to_string());
+                            }
                         }
                     }
-                    continue;
-                }
-                if depths[word_start] != depths[open + 1] {
-                    continue;
-                }
-                let Some((equals, length, op_kind)) =
-                    plain_assignment_equals(masked, word_start, word_end, bindings)
-                else {
-                    continue;
-                };
-                if op_kind == AssignOp::Compound {
-                    continue;
-                }
-                let rhs_start = equals + length;
-                let rhs_end = expression_end(masked, rhs_start);
-                if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some() {
-                    bearing = true;
-                } else if nested_bearing(&bearing_braces, &bearing_brackets, rhs_start, rhs_end)
-                    || contains_tainted_value(
-                        frontend,
-                        bindings,
-                        tainted,
-                        container_props,
-                        rhs_start,
-                        rhs_end,
-                    )
-                {
-                    bearing = true;
-                    container_keys.insert(masked[word_start..word_end].to_string());
+                    match segment_key_separator(masked, segment_start, segment_end) {
+                        Some((separator, true)) => {
+                            let value_start = separator + 1;
+                            if classify_alias_rhs(frontend, value_start, segment_end, bindings)
+                                .is_some()
+                            {
+                                bearing = true;
+                            } else if nested_bearing(
+                                &bearing_braces,
+                                &bearing_brackets,
+                                value_start,
+                                segment_end,
+                            ) || contains_tainted_value(
+                                frontend,
+                                bindings,
+                                tainted,
+                                container_props,
+                                value_start,
+                                segment_end,
+                            ) {
+                                bearing = true;
+                                if let Some(key) =
+                                    segment_key_name(frontend, segment_start, separator)
+                                {
+                                    container_keys.insert(key);
+                                }
+                            }
+                        }
+                        Some((separator, false)) => {
+                            if let Some((word_start, word_end)) = next_word(masked, segment_start)
+                                .filter(|(_, word_end)| *word_end <= separator)
+                            {
+                                let name = &masked[word_start..word_end];
+                                if bindings.callees.contains(name)
+                                    || bindings.namespaces.contains(name)
+                                    || bindings.member_props.contains(name)
+                                    || bindings.namespace_props.contains(name)
+                                    || tainted.contains(name)
+                                {
+                                    bearing = true;
+                                    if tainted.contains(name) {
+                                        container_keys.insert(name.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some((word_start, word_end)) = next_word(masked, segment_start)
+                                .filter(|(_, word_end)| *word_end == segment_end)
+                            {
+                                let name = &masked[word_start..word_end];
+                                if bindings.callees.contains(name)
+                                    || bindings.namespaces.contains(name)
+                                    || bindings.member_props.contains(name)
+                                    || bindings.namespace_props.contains(name)
+                                    || tainted.contains(name)
+                                {
+                                    bearing = true;
+                                    if tainted.contains(name) {
+                                        container_keys.insert(name.to_string());
+                                    }
+                                }
+                            } else if contains_tainted_value(
+                                frontend,
+                                bindings,
+                                tainted,
+                                container_props,
+                                segment_start,
+                                segment_end,
+                            ) {
+                                bearing = true;
+                            }
+                        }
+                    }
                 }
             }
-        } else {
+            if bearing {
+                bearing_braces.insert(open);
+            }
+        }
+        for &(open, close) in &brackets {
+            if bindings.in_clause(open) || !bracket_is_array_like(masked, open) {
+                continue;
+            }
+            let mut bearing = false;
             for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close]) {
                 let (segment_start, segment_end) =
                     trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
                 if segment_start >= segment_end {
                     continue;
                 }
-                if masked[segment_start..segment_end].starts_with("...") {
-                    let rest = segment_start + 3;
-                    let spreads_namespace =
-                        next_word(masked, rest).is_some_and(|(word_start, word_end)| {
-                            bindings.namespaces.contains(&masked[word_start..word_end])
-                        });
-                    if spreads_namespace
-                        || nested_bearing(&bearing_braces, &bearing_brackets, rest, segment_end)
-                        || contains_tainted_value(
-                            frontend,
-                            bindings,
-                            tainted,
-                            container_props,
-                            rest,
-                            segment_end,
-                        )
-                    {
-                        bearing = true;
-                    }
-                    continue;
-                }
-                // An object method storing on `this`
-                // (`{ m() { this.call = invoke; } }`) makes the
-                // object carry invoke exactly like a class field;
-                // without this the assembled object could be
-                // exported with the property name unseen.
-                for (word_start, word_end) in
-                    frontend_identifiers(&masked[segment_start..segment_end])
+                if classify_alias_rhs(frontend, segment_start, segment_end, bindings).is_some()
+                    || nested_bearing(
+                        &bearing_braces,
+                        &bearing_brackets,
+                        segment_start,
+                        segment_end,
+                    )
+                    || contains_tainted_value(
+                        frontend,
+                        bindings,
+                        tainted,
+                        container_props,
+                        segment_start,
+                        segment_end,
+                    )
                 {
-                    let (word_start, word_end) =
-                        (segment_start + word_start, segment_start + word_end);
-                    if &masked[word_start..word_end] != "this" {
-                        continue;
-                    }
-                    let member = next_significant(masked, word_end)
-                        .filter(|dot| bytes[*dot] == b'.')
-                        .and_then(|dot| next_word(masked, dot + 1))
-                        .and_then(|(prop_start, prop_end)| {
-                            let operator = next_significant(masked, prop_end)?;
-                            let (length, op_kind) = assign_op_at(masked, operator)?;
-                            (op_kind != AssignOp::Compound).then_some((
-                                prop_start,
-                                prop_end,
-                                operator + length,
-                            ))
-                        });
-                    if let Some((prop_start, prop_end, rhs_start)) = member {
-                        let rhs_end = expression_end(masked, rhs_start);
-                        if classify_alias_rhs(frontend, rhs_start, rhs_end, bindings).is_some() {
-                            bearing = true;
-                        } else if nested_bearing(
-                            &bearing_braces,
-                            &bearing_brackets,
-                            rhs_start,
-                            rhs_end,
-                        ) || contains_tainted_value(
-                            frontend,
-                            bindings,
-                            tainted,
-                            container_props,
-                            rhs_start,
-                            rhs_end,
-                        ) {
-                            bearing = true;
-                            container_keys.insert(masked[prop_start..prop_end].to_string());
-                        }
-                    }
-                }
-                match segment_key_separator(masked, segment_start, segment_end) {
-                    Some((separator, true)) => {
-                        let value_start = separator + 1;
-                        if classify_alias_rhs(frontend, value_start, segment_end, bindings)
-                            .is_some()
-                        {
-                            bearing = true;
-                        } else if nested_bearing(
-                            &bearing_braces,
-                            &bearing_brackets,
-                            value_start,
-                            segment_end,
-                        ) || contains_tainted_value(
-                            frontend,
-                            bindings,
-                            tainted,
-                            container_props,
-                            value_start,
-                            segment_end,
-                        ) {
-                            bearing = true;
-                            if let Some(key) = segment_key_name(frontend, segment_start, separator)
-                            {
-                                container_keys.insert(key);
-                            }
-                        }
-                    }
-                    Some((separator, false)) => {
-                        if let Some((word_start, word_end)) = next_word(masked, segment_start)
-                            .filter(|(_, word_end)| *word_end <= separator)
-                        {
-                            let name = &masked[word_start..word_end];
-                            if bindings.callees.contains(name)
-                                || bindings.namespaces.contains(name)
-                                || bindings.member_props.contains(name)
-                                || bindings.namespace_props.contains(name)
-                                || tainted.contains(name)
-                            {
-                                bearing = true;
-                                if tainted.contains(name) {
-                                    container_keys.insert(name.to_string());
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        if let Some((word_start, word_end)) = next_word(masked, segment_start)
-                            .filter(|(_, word_end)| *word_end == segment_end)
-                        {
-                            let name = &masked[word_start..word_end];
-                            if bindings.callees.contains(name)
-                                || bindings.namespaces.contains(name)
-                                || bindings.member_props.contains(name)
-                                || bindings.namespace_props.contains(name)
-                                || tainted.contains(name)
-                            {
-                                bearing = true;
-                                if tainted.contains(name) {
-                                    container_keys.insert(name.to_string());
-                                }
-                            }
-                        } else if contains_tainted_value(
-                            frontend,
-                            bindings,
-                            tainted,
-                            container_props,
-                            segment_start,
-                            segment_end,
-                        ) {
-                            bearing = true;
-                        }
-                    }
+                    bearing = true;
                 }
             }
-        }
-        if bearing {
-            bearing_braces.insert(open);
-        }
-    }
-    for &(open, close) in &brackets {
-        if bindings.in_clause(open) || !bracket_is_array_like(masked, open) {
-            continue;
-        }
-        let mut bearing = false;
-        for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close]) {
-            let (segment_start, segment_end) =
-                trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
-            if segment_start >= segment_end {
-                continue;
-            }
-            if classify_alias_rhs(frontend, segment_start, segment_end, bindings).is_some()
-                || nested_bearing(
-                    &bearing_braces,
-                    &bearing_brackets,
-                    segment_start,
-                    segment_end,
-                )
-                || contains_tainted_value(
-                    frontend,
-                    bindings,
-                    tainted,
-                    container_props,
-                    segment_start,
-                    segment_end,
-                )
-            {
-                bearing = true;
+            if bearing {
+                bearing_brackets.insert(open);
             }
         }
-        if bearing {
-            bearing_brackets.insert(open);
+        if bearing_before
+            == (
+                bearing_braces.len(),
+                bearing_brackets.len(),
+                container_keys.len(),
+            )
+        {
+            break;
         }
     }
     (bearing_braces, bearing_brackets, container_keys)
@@ -18376,16 +18396,17 @@ mod tests {
             "const arr = [invoke]; const c = arr[0];\n\
              c('vela_alpha', { task, runId });\nc('vela_beta', { count });",
         ] {
+            let result = ipc_contract(
+                IPC_CATALOG_OK,
+                IPC_COMMANDS_OK,
+                frontend,
+                "",
+                &["vela_retained"],
+            );
             assert!(
-                ipc_contract(
-                    IPC_CATALOG_OK,
-                    IPC_COMMANDS_OK,
-                    frontend,
-                    "",
-                    &["vela_retained"],
-                )
-                .is_ok(),
-                "extracted call must be accepted: {frontend}"
+                result.is_ok(),
+                "extracted call must be accepted: {frontend} error: {:?}",
+                result.err()
             );
             let renamed = frontend.replace("vela_alpha", "vela_alpah");
             assert!(
@@ -18606,7 +18627,7 @@ mod tests {
             "const m = await import('./' + '../../shared');",
             "import { call } from './evil.TEST';",
             "import { call } from './evil.Test.ts';",
-            "const mods = import.meta.glob('./{../shared,x}/*.ts');",
+            "const mods = import.meta.glob('./{../../shared,x}/*.ts');",
             "new window.Worker('../../worker.ts');",
             "const W = Worker; new W('../../worker.ts');",
             "new Worker(new URL('../../worker.ts?worker', import.meta.url));",
