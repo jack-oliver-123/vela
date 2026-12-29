@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 use vela_core::provider::{
     ModelSelection, Provider, ProviderInput, ProviderSecret, ProviderTestResult,
 };
-use vela_core::{bridge::Endpoint, Engine, McpServer, McpTemplate, Repository, Task};
+use vela_core::{bridge::Endpoint, Bot, BotTask, Engine, McpServer, McpTemplate, Repository, Task};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +35,8 @@ struct Snapshot {
     engines: Vec<Engine>,
     mcp_servers: Vec<McpServer>,
     mcp_templates: Vec<McpTemplate>,
+    bots: Vec<Bot>,
+    bot_tasks: Vec<BotTask>,
 }
 
 async fn run<T, F>(app: &AppHandle, f: F) -> std::result::Result<T, String>
@@ -117,6 +119,8 @@ async fn vela_snapshot(app: AppHandle) -> std::result::Result<Snapshot, String> 
             engines: endpoint.engines()?,
             mcp_servers: endpoint.mcp_servers()?,
             mcp_templates: endpoint.mcp_templates()?,
+            bots: endpoint.bots()?,
+            bot_tasks: endpoint.bot_tasks()?,
         })
     })
     .await

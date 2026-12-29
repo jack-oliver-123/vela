@@ -18,15 +18,18 @@ import type { TaskStream } from '../app/taskStream';
 import {
   Archive,
   ArrowUp,
+  AtSign,
   CheckCircle2,
   ChevronRight,
   Circle,
   Loader2,
   Moon,
   Sun,
+  X,
   XCircle,
 } from 'lucide-react';
-import type { Approval, MemorySave, Task, TranscriptRow } from '../lib/types';
+import { botMentionCandidates, botMentionQuery, isComposingKey, stripBotMentionQuery } from '../lib/bots';
+import type { Approval, Bot, MemorySave, Task, TranscriptRow } from '../lib/types';
 import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
@@ -48,6 +51,8 @@ interface ChatViewProps {
   approvals: Approval[] | null;
   busy: boolean;
   reviewOpen: boolean;
+  bots?: Bot[];
+  onDelegate?: (botId: string, text: string) => Promise<string | null>;
   onStop: () => void;
   onArchive: () => void;
   onToggleReview: () => void;
@@ -323,13 +328,66 @@ const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
 });
 
 function useComposer({
-  task, approvals, busy, draft, approval, stickRef,
-}: Pick<ChatViewProps, 'task' | 'approvals' | 'busy' | 'draft' | 'approval'> & { stickRef: React.RefObject<boolean> }) {
+  task, approvals, busy, draft, approval, bots = [], onDelegate, stickRef,
+}: Pick<PanelProps, 'task' | 'approvals' | 'busy' | 'draft' | 'approval' | 'bots' | 'onDelegate' | 'stickRef'>) {
   const { text, revision: draftRevision, approvalReply, beforeHandoff, beforeReview } =
     useSyncExternalStore(draft.subscribe, draft.read);
-  const { draftAvailable, onSend } = draft;
+  const { draftAvailable, onChangeText, onSend } = draft;
   const { approvalPreview, approvalPreviewFetch, onApprovalText } = approval;
   const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
+  const [mention, setMention] = useState<{ query: string; cursor?: number } | null>(null);
+  const [pickerIndex, setPickerIndex] = useState(0);
+  const [delegations, setDelegations] = useState<Bot[]>([]);
+  const [delegateError, setDelegateError] = useState('');
+  const [delegating, setDelegating] = useState(false);
+  const composingRef = useRef(false);
+  const candidates = mention
+    ? botMentionCandidates(bots, mention.query, delegations.map((entry) => entry.id))
+    : [];
+  const closePicker = () => {
+    setMention(null);
+    setPickerIndex(0);
+  };
+  const updateMention = (element: HTMLTextAreaElement) => {
+    if (composingRef.current || !bots.length) return;
+    const cursor = element.selectionStart;
+    const found = botMentionQuery(element.value, cursor);
+    setMention(found ? { query: found.query, cursor } : null);
+    setPickerIndex(0);
+  };
+  const toggleQuick = (bot: Bot) => {
+    setDelegations((current) => current.some((entry) => entry.id === bot.id)
+      ? current.filter((entry) => entry.id !== bot.id)
+      : [...current, bot]);
+    setDelegateError('');
+    closePicker();
+  };
+  const selectCandidate = (bot: Bot) => {
+    // 仅键入 @ 打开的候选有光标位置，按钮打开的选择器保留原文。
+    if (mention?.cursor !== undefined) onChangeText(stripBotMentionQuery(text, mention.cursor), false);
+    toggleQuick(bot);
+  };
+  const sendDelegation = async (value: string) => {
+    if (!onDelegate) return;
+    setDelegating(true);
+    setDelegateError('');
+    closePicker();
+    stickRef.current = true;
+    try {
+      for (const bot of delegations) {
+        const failure = await onDelegate(bot.id, value).catch(String);
+        if (failure) {
+          setDelegateError('委派给 ' + bot.name + ' 失败：' + failure);
+          return;
+        }
+      }
+      setDelegations([]);
+      if (draft.read().revision === draftRevision) onChangeText('', false);
+    } finally {
+      setDelegating(false);
+    }
+  };
+
   const view = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
   const eligible = view.eligibleApprovals;
   const card = eligible.length === 1 ? eligible[0] : null;
@@ -366,10 +424,17 @@ function useComposer({
   const skillCommand = view.builtin && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_steers === true && !skillCommand;
   const canSend = !!approvals && (!running || steerAllowed || task.accepting_prompts);
+  const readOnly = busy || !draftAvailable || delegating;
+  const sendDisabled = !text.trim() || readOnly || !approvals ||
+    (delegations.length > 0 ? !onDelegate : choice ? Boolean(approvalError) : !canSend);
 
   const submit = (mode?: 'prompt' | 'steer' | 'queue') => {
+    if (sendDisabled) return;
     const value = text.trim();
-    if (!value || busy || !draftAvailable || !approvals) return;
+    if (delegations.length > 0) {
+      void sendDelegation(value);
+      return;
+    }
     if (choice) {
       if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text, draftRevision);
       return;
@@ -385,7 +450,9 @@ function useComposer({
     onSend(value, resolved);
   };
   return {
-    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, canSend,
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, sendDisabled, readOnly,
+    bots, delegations, delegateError, toggleQuick, composingRef, updateMention,
+    mention, setMention, candidates, pickerIndex, setPickerIndex, closePicker, selectCandidate,
     undoHandoffAvailable: beforeHandoff !== undefined, undoReviewAvailable: beforeReview !== undefined,
   };
 }
@@ -563,14 +630,77 @@ function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, row
 
 function Composer(props: PanelProps) {
   const { task, busy, onStop, draft } = props;
-  const { draftAvailable, onUndoReview, onUndoHandoff, onChangeText } = draft;
+  const { onUndoReview, onUndoHandoff, onChangeText } = draft;
   const {
-    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, canSend,
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, sendDisabled, readOnly,
+    bots, delegations, delegateError, toggleQuick, composingRef, updateMention,
+    mention, setMention, candidates, pickerIndex, setPickerIndex, closePicker, selectCandidate,
     undoHandoffAvailable, undoReviewAvailable,
   } = useComposer(props);
   return (
       <div className="composer-dock px-5 pt-1 pb-4">
         <div className="mx-auto w-full max-w-[720px]">
+          {delegateError && (
+            <div role="alert" className="mb-1.5 px-1 text-xs text-danger">{delegateError}</div>
+          )}
+          {bots.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
+              <span className="text-[11px] text-faint">快捷委派</span>
+              {bots.filter((entry) => entry.enabled).map((entry) => {
+                const selected = delegations.some((item) => item.id === entry.id);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    disabled={readOnly}
+                    onClick={() => toggleQuick(entry)}
+                    aria-label={'快捷委派给 ' + entry.name}
+                    aria-pressed={selected}
+                    title={entry.name}
+                    className={cn(
+                      'inline-flex size-6 items-center justify-center rounded-[var(--radius-xs)] border text-[11px] font-semibold transition-colors duration-150 ease-[var(--ease-out)]',
+                      selected
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {entry.name.slice(0, 1)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {mention && (
+            <div
+              role="listbox"
+              aria-label="选择要委派的 Bot"
+              className="glass-popover absolute bottom-full right-5 left-5 z-20 mb-2 max-h-56 overflow-y-auto p-1.5"
+            >
+              {candidates.length === 0 ? (
+                <div className="px-2.5 py-2 text-xs text-muted-foreground">没有匹配的可用 Bot</div>
+              ) : candidates.map((entry, index) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="option"
+                  disabled={readOnly}
+                  aria-selected={index === pickerIndex}
+                  onMouseEnter={() => setPickerIndex(index)}
+                  onClick={() => selectCandidate(entry)}
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px]',
+                    index === pickerIndex ? 'bg-active text-foreground' : 'hover-surface text-foreground',
+                  )}
+                >
+                  <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-border bg-subtle text-[11px] font-semibold text-muted-foreground">
+                    {entry.name.slice(0, 1)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                  {entry.permission === 'discuss' && <span className="text-[11px] text-faint">仅讨论</span>}
+                </button>
+              ))}
+            </div>
+          )}
           {undoReviewAvailable && (
             <div className="mb-1.5 flex items-center justify-between gap-2 px-2 text-xs text-muted-foreground">
               <span role="status">已加入审查反馈，尚未发送。</span>
@@ -578,7 +708,7 @@ function Composer(props: PanelProps) {
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={busy || !draftAvailable}
+                disabled={readOnly}
                 onClick={onUndoReview}
               >
                 撤销审查附加
@@ -592,7 +722,7 @@ function Composer(props: PanelProps) {
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={busy || !draftAvailable}
+                disabled={readOnly}
                 onClick={onUndoHandoff}
               >
                 撤销交接
@@ -601,11 +731,33 @@ function Composer(props: PanelProps) {
           )}
 
           <div className="glass-composer px-4 pt-3 pb-2.5 pr-3">
+            {delegations.length > 0 && (
+              <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                {delegations.map((entry) => (
+                  <span
+                    key={entry.id}
+                    className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[11px] font-medium text-accent-foreground"
+                  >
+                    <span>@{entry.name}</span>
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() => toggleQuick(entry)}
+                      aria-label={'取消委派给 ' + entry.name}
+                      className="inline-flex size-3.5 items-center justify-center rounded-full hover:bg-[rgb(124_74_11/12%)]"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                <span className="text-[11px] text-muted-foreground">将发送到独立私聊</span>
+              </div>
+            )}
             <textarea
               value={text}
               rows={1}
               aria-label="消息草稿"
-              readOnly={busy || !draftAvailable}
+              readOnly={readOnly}
               onChange={(event) => {
                 const next = event.currentTarget.value;
                 const reply = card && approvalTextChoice(next);
@@ -619,30 +771,78 @@ function Composer(props: PanelProps) {
                     revision,
                   }),
                 );
+                updateMention(event.currentTarget);
+              }}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                closePicker();
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false;
+                updateMention(event.currentTarget);
               }}
               onKeyDown={(event) => {
-                if (
-                  event.key === 'Enter' &&
-                  !event.shiftKey &&
-                  !event.nativeEvent.isComposing &&
-                  event.keyCode !== 229
-                ) {
+                if (readOnly || isComposingKey(event.nativeEvent, composingRef.current)) return;
+                if (mention && event.key === 'Escape') {
+                  event.preventDefault();
+                  closePicker();
+                  return;
+                }
+                if (mention && candidates.length > 0) {
+                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    setPickerIndex((current) =>
+                      (current + (event.key === 'ArrowDown' ? 1 : -1) + candidates.length) % candidates.length,
+                    );
+                    return;
+                  }
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    if (!event.repeat) selectCandidate(candidates[pickerIndex] ?? candidates[0]);
+                    return;
+                  }
+                }
+                if (event.key === 'Enter' && !event.shiftKey) {
                   event.preventDefault();
                   if (!event.repeat) submit();
                 }
               }}
               placeholder={
-                running
-                  ? !steerAllowed && task.accepting_prompts
+                delegations.length > 0
+                  ? '描述要委派的任务，Enter 发送到 Bot 私聊…'
+                  : running && !steerAllowed && task.accepting_prompts
                     ? '排队发送…'
-                    : '继续对话，Enter 发送…'
-                  : '继续对话…'
+                    : bots.length > 0
+                      ? '继续对话，输入 @ 选择 Bot…'
+                      : running ? '继续对话，Enter 发送…' : '继续对话…'
               }
               className="block min-h-[28px] w-full resize-none border-0 bg-transparent pb-2 text-[14px] leading-[1.6] text-foreground outline-none"
             />
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
-                {choice ? (
+                {delegations.length === 0 && bots.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={readOnly}
+                    aria-label="选择 Bot"
+                    onClick={() => {
+                      if (mention) closePicker();
+                      else {
+                        setMention({ query: '' });
+                        setPickerIndex(0);
+                      }
+                    }}
+                    className="h-7 gap-1 rounded-full px-2 text-[12px]"
+                  >
+                    <AtSign size={13} />
+                    选择 Bot
+                  </Button>
+                )}
+                {delegations.length > 0 ? (
+                  <span className="text-[12px] text-muted-foreground">委派到独立私聊，不插话或排队</span>
+                ) : choice ? (
                   approvalError ? (
                     <span role="alert" className="text-xs text-danger">
                       {approvalError}
@@ -650,7 +850,7 @@ function Composer(props: PanelProps) {
                   ) : (
                     <Button
                       size="sm"
-                      disabled={busy || !draftAvailable}
+                      disabled={readOnly}
                       onClick={() => submit()}
                     >
                       {text.trim()}
@@ -663,7 +863,7 @@ function Composer(props: PanelProps) {
                         size="sm"
                         variant="soft"
                         onClick={() => submit('steer')}
-                        disabled={!text.trim() || busy || !draftAvailable}
+                        disabled={sendDisabled}
                         className="h-7 rounded-full px-2.5 text-[12px]"
                       >
                         插话
@@ -673,7 +873,7 @@ function Composer(props: PanelProps) {
                       size="sm"
                       variant="ghost"
                       onClick={() => submit('queue')}
-                      disabled={!text.trim() || busy || !draftAvailable || !canSend}
+                      disabled={sendDisabled}
                       className="h-7 rounded-full px-2.5 text-[12px]"
                     >
                       排队
@@ -717,8 +917,8 @@ function Composer(props: PanelProps) {
                     <button
                       type="button"
                       onClick={() => submit()}
-                      disabled={!text.trim() || busy || !draftAvailable || (!choice && !canSend) || Boolean(choice && approvalError)}
-                      aria-label="发送"
+                      disabled={sendDisabled}
+                      aria-label={delegations.length > 0 ? '委派发送' : '发送'}
                       className="focus-fade inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                     >
                       <ArrowUp size={15} strokeWidth={1.8} />

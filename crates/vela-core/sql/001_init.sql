@@ -162,3 +162,22 @@ CREATE TABLE IF NOT EXISTS verification_batch (
   phase TEXT NOT NULL CHECK (phase IN ('running','settled','interrupted')),
   journal BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bots (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL DEFAULT '',
+  model TEXT,
+  permission TEXT NOT NULL DEFAULT 'ask' CHECK (permission IN ('discuss', 'ask')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_tasks (
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  repo_id TEXT NOT NULL REFERENCES repositories(id),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_tasks_bot_repo ON bot_tasks(bot_id, repo_id);

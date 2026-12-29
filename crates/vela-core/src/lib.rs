@@ -4,6 +4,7 @@ pub use approvals::Approval;
 pub(crate) use approvals::{content_approval_detail, DecisionSource};
 mod agent;
 mod archive;
+mod bots;
 pub mod bridge;
 mod catalog;
 mod core_context;
@@ -233,6 +234,25 @@ fn json_column<T: serde::de::DeserializeOwned>(
             Box::new(error),
         )
     })
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub permission: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BotTask {
+    pub bot_id: String,
+    pub task_id: String,
+    pub repo_id: String,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

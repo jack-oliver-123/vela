@@ -19,6 +19,17 @@ macro_rules! operation_catalog {
                     [vela_trust] trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
                     [vela_local_branch_refs] local_branch_refs(repo: &str => String; borrow) -> Vec<String>;
                 }
+                bots {
+                    [vela_bots] bots() -> Vec<$crate::Bot>;
+                    [vela_bot_tasks] bot_tasks() -> Vec<$crate::BotTask>;
+                    [vela_bot_create] bot_create(name: &str => String; borrow, role: &str => String; borrow, model: Option<&str> => Option<String>; as_deref, permission: &str => String; borrow) -> $crate::Bot;
+                    [vela_bot_update] bot_update(id: &str => String; borrow, name: &str => String; borrow, role: &str => String; borrow, model: Option<&str> => Option<String>; as_deref, permission: &str => String; borrow, enabled: bool => bool) -> $crate::Bot;
+                    [vela_bot_delete] bot_delete(id: &str => String; borrow) -> ();
+                    [vela_bot_chat] bot_chat(bot_id: &str => String; borrow, repo: &str => String; borrow) -> String;
+                    [vela_bot_memory_status] bot_memory_status(bot_id: &str => String; borrow, repo: &str => String; borrow) -> $crate::MemoryStatus;
+                    [vela_bot_memory] bot_memory(bot_id: &str => String; borrow, repo: &str => String; borrow) -> String;
+                    [vela_bot_save_memory] bot_save_memory(bot_id: &str => String; borrow, repo: &str => String; borrow, expected: &str => String; borrow, content: &str => String; borrow) -> ();
+                }
                 tasks {
                     [vela_tasks] tasks() -> Vec<$crate::Task>;
                     [vela_events] events_page(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
