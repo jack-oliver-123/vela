@@ -9229,7 +9229,19 @@ fn check_runs_on(name: &str, value: &YamlValue) -> Result<()> {
             let Some(runner) = yaml_scalar_string(value) else {
                 bail!("{name} runs-on value must be a string or label sequence");
             };
-            if runner.trim().ends_with("-latest") {
+            let runner = runner.trim();
+            // An expression (`${{ matrix.os }}`, reusable-workflow
+            // inputs) hides the actual label from this check, and
+            // runner labels are case-insensitive, so `WINDOWS-LATEST`
+            // floats just as surely as `windows-latest` (PR #471
+            // review). Shipped workflows use literal labels.
+            if runner.contains("${{") {
+                bail!(
+                    "{name} runs-on must be a literal pinned label, \
+                     not an expression: {runner}"
+                );
+            }
+            if runner.to_ascii_lowercase().ends_with("-latest") {
                 bail!("{name} runner must be pinned, not floating: {runner}");
             }
             Ok(())
@@ -9254,9 +9266,23 @@ fn is_floating_toolchain(value: &str) -> bool {
         }
         return true;
     }
-    matches!(value, "nightly" | "stable" | "beta")
+    if matches!(value, "nightly" | "stable" | "beta")
         || value.starts_with("stable-")
         || value.starts_with("beta-")
+    {
+        return true;
+    }
+    // Version channels float too: `1` and `1.100` track the newest
+    // matching release (optionally with a target suffix), unlike an
+    // exact `1.100.1`. The assignment path already rejected these;
+    // `cargo +1.100` / `rustup run 1.100` slipped through (PR #471
+    // review).
+    let channel = value.split('-').next().unwrap_or(value);
+    let parts: Vec<&str> = channel.split('.').collect();
+    (parts.len() == 1 || parts.len() == 2)
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 fn shell_token_base(token: &str) -> &str {
@@ -9299,7 +9325,29 @@ fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
 /// and no command may select a floating toolchain via `+nightly`,
 /// `rustup run nightly`, or a `RUSTUP_TOOLCHAIN=` assignment.
 fn check_run_script(name: &str, script: &str) -> Result<()> {
-    for line in script.lines() {
+    // Join `\` (POSIX) and backtick (PowerShell) line continuations
+    // first: checking physical lines let `cargo \` / `clippy ...`
+    // split the tokens this check looks for across lines (PR #471
+    // review). A comment line never continues, so joining must not
+    // swallow the line after a comment that ends in a backslash.
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for physical in script.lines() {
+        let trimmed_end = physical.trim_end();
+        let continues = !trimmed_end.trim_start().starts_with('#')
+            && (trimmed_end.ends_with('\\') || trimmed_end.ends_with('`'));
+        if continues {
+            pending.push_str(&trimmed_end[..trimmed_end.len() - 1]);
+            pending.push(' ');
+        } else {
+            pending.push_str(physical);
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+    for line in &logical_lines {
         let line = strip_shell_comment(line);
         check_rustup_assignment(name, line)?;
         for segment in line.split([';', '|', '&']) {
@@ -9320,9 +9368,23 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
             ) {
                 continue;
             }
+            // A bare `+<digits>` is only a toolchain selector next
+            // to cargo/rustup; elsewhere it is `tail -n +3` or
+            // arithmetic and must not be rejected (shipped
+            // release.yml uses `tail -n +3`).
+            let toolchain_context = tokens.iter().any(|token| {
+                matches!(
+                    shell_token_base(token).to_ascii_lowercase().as_str(),
+                    "cargo" | "cargo.exe" | "rustup" | "rustup.exe"
+                )
+            });
             for token in &tokens {
                 if let Some(toolchain) = token.strip_prefix('+') {
-                    if is_floating_toolchain(toolchain) {
+                    let named_channel = toolchain
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic());
+                    if is_floating_toolchain(toolchain) && (named_channel || toolchain_context) {
                         bail!(
                             "{name} bare +{toolchain} overrides the pinned \
                              RUSTUP_TOOLCHAIN; use plain cargo"
@@ -9330,10 +9392,10 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
                     }
                 }
             }
-            if tokens
-                .iter()
-                .any(|token| shell_token_base(token).eq_ignore_ascii_case("rustup"))
-                && tokens.iter().any(|token| is_floating_toolchain(token))
+            if tokens.iter().any(|token| {
+                let base = shell_token_base(token);
+                base.eq_ignore_ascii_case("rustup") || base.eq_ignore_ascii_case("rustup.exe")
+            }) && tokens.iter().any(|token| is_floating_toolchain(token))
             {
                 bail!(
                     "{name} rustup command selects a floating toolchain; \
@@ -9505,11 +9567,22 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
                         );
                     }
                 }
-                "pnpm/action-setup" if with_value("version").is_none() => {
+                "pnpm/action-setup"
+                    if !with_value("version")
+                        .is_some_and(|version| is_exact_version(version.trim())) =>
+                {
+                    // Presence alone is not a pin: `latest`, an
+                    // expression or an empty string float just like a
+                    // deleted version, and the generic `version:`
+                    // scan only collects digit-led values, so the
+                    // packageManager cross-check passed vacuously
+                    // (PR #471 review). Scoped to this step so
+                    // release.yml's `version: ${{ ... }}` output,
+                    // which is not a tool pin, stays allowed.
                     bail!(
                         "{name} job `{job_name}` pnpm/action-setup step \
-                         must pin with.version; without it the pnpm \
-                         version floats"
+                         must pin with.version to an exact x.y.z; \
+                         without it the pnpm version floats"
                     );
                 }
                 "actions/setup-node"
@@ -10953,6 +11026,13 @@ mod tests {
             .replace("runs-on: windows-2025", "runs-on: [windows-2025]")
             .replace("node-version-file: .nvmrc", "node-version: 24.24.0");
         assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
+        // `chmod +x`, `tail -n +3` and an exact `+x.y.z` selector
+        // are not floating toolchains.
+        let ok = WORKFLOW_PINS_OK.replace(
+            "cargo clippy --release --locked --workspace -- -D warnings",
+            "chmod +x tool; tail -n +3 log; cargo +1.100.1 clippy --locked",
+        );
+        assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
     }
 
     #[test]
@@ -11063,6 +11143,72 @@ mod tests {
                 WORKFLOW_PINS_OK.replace(
                     "cargo clippy --release --locked --workspace -- -D warnings",
                     "RUSTUP_TOOLCHAIN=nightly cargo build --locked",
+                ),
+            ),
+            (
+                "pnpm version latest",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: latest"),
+            ),
+            (
+                "pnpm version expression",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ${{ vars.pnpm }}"),
+            ),
+            (
+                "pnpm version empty",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ''"),
+            ),
+            (
+                "cargo +1.100 version channel",
+                WORKFLOW_PINS_OK.replace("cargo clippy", "cargo +1.100 clippy"),
+            ),
+            (
+                "rustup run 1.100 version channel",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup run 1.100 cargo build --locked",
+                ),
+            ),
+            (
+                "rustup.exe run nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup.exe run nightly cargo build --locked",
+                ),
+            ),
+            (
+                "clippy split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo \\\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "rustup split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          rustup \\\n          run nightly cargo build --locked\n",
+                ),
+            ),
+            (
+                "clippy split by PowerShell backtick continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo `\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "runs-on matrix expression",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: ${{ matrix.os }}"),
+            ),
+            (
+                "runs-on uppercase floating",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: WINDOWS-LATEST"),
+            ),
+            (
+                "runs-on uppercase floating in label sequence",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on: [self-hosted, Windows-Latest]",
                 ),
             ),
             (
