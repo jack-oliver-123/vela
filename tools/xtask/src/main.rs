@@ -1709,10 +1709,7 @@ fn discover_static_bindings(frontend: &MaskedFrontend, bindings: &mut InvokeBind
                 } else {
                     continue;
                 }
-                loop {
-                    let Some(next) = next_significant(masked, cursor) else {
-                        break;
-                    };
+                while let Some(next) = next_significant(masked, cursor) {
                     if bytes[next] == b'.'
                         || (bytes[next] == b'?' && bytes.get(next + 1) == Some(&b'.'))
                     {
@@ -1880,10 +1877,7 @@ fn classify_alias_rhs(
         BaseAlias::Other
     };
     // Member / computed / call chain on the base value.
-    loop {
-        let Some(next) = next_significant(masked, cursor) else {
-            break;
-        };
+    while let Some(next) = next_significant(masked, cursor) {
         if next >= end {
             break;
         }
