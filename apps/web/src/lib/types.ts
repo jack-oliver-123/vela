@@ -3,6 +3,7 @@ export interface Repository {
   name: string;
   root: string;
   trusted: string | null;
+  isGit: boolean;
 }
 
 export interface Task {

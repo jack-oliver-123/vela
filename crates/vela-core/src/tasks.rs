@@ -12,6 +12,8 @@ use workspace::{git, Config, Ports};
 
 impl Core {
     pub fn diff(&self, task: &str) -> Result<String> {
+        let entry = self.repo(&self.task(task)?.repo)?;
+        ensure!(entry.is_git, "当前目录不是 Git 仓库，不支持 Diff");
         let (path, base) = projection::diff_target(&*self.db()?, task)?;
         workspace::diff(&path, &base)
     }
@@ -24,6 +26,13 @@ impl Core {
             .terminals
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        // helper 已退出的终端不算打开（issue #327），清理上报由
+        // 下一次终端操作完成，这里只读投影不落事件。
+        let live_terminals: std::collections::HashSet<String> = terminals
+            .iter()
+            .filter(|(_, (_, terminal))| !terminal.is_exited())
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut states: HashMap<String, projection::RuntimeState> = HashMap::new();
         for (key, entry) in active.iter() {
             states.insert(
@@ -33,13 +42,13 @@ impl Core {
                         .work
                         .as_ref()
                         .is_some_and(|work| work.accepts_follow_up()),
-                    terminals.contains_key(key),
+                    live_terminals.contains(key),
                 ),
             );
         }
-        for key in terminals.keys() {
+        for key in live_terminals {
             states
-                .entry(key.clone())
+                .entry(key)
                 .or_insert_with(|| projection::RuntimeState::live(false, true));
         }
         Ok(states)
@@ -121,7 +130,9 @@ impl Core {
     }
 
     pub fn local_branch_refs(&self, repo: &str) -> Result<Vec<String>> {
-        workspace::local_branch_refs(&self.repo(repo)?.root)
+        let entry = self.repo(repo)?;
+        ensure!(entry.is_git, "当前目录不是 Git 仓库，不支持分支操作");
+        workspace::local_branch_refs(&entry.root)
     }
 
     pub fn create_at_branch(
@@ -167,16 +178,26 @@ impl Core {
             }
             None => agent::engine()?,
         };
-        let root = self.repo(repo)?.root;
+        let entry = self.repo(repo)?;
+        ensure!(
+            !managed || entry.is_git,
+            "普通文件夹不支持受管 Git 工作树，请关闭隔离模式"
+        );
+        let root = entry.root;
         let config = if managed {
             self.trusted(repo)?
         } else {
             Config::default()
         };
-        let base = workspace::worktree_base(&root, managed, base_ref)?;
+        // 普通文件夹没有 Git 工作树与分支；仅在 Git 仓库上启用隔离与基线分支。
+        let base = if entry.is_git {
+            workspace::worktree_base(&root, managed, base_ref)?
+        } else {
+            String::new()
+        };
         let (slot, ports) = self.allocate(&config)?;
         let key = id()[..8].to_owned();
-        let (path, branch, mode, exec) = if managed {
+        let (path, branch, mode, exec) = if entry.is_git && managed {
             let target = workspace::safe_path(&self.home, &format!("wt/{key}"))?;
             ensure!(
                 !target.try_exists()? && target.to_string_lossy().len() < 100,
@@ -206,9 +227,15 @@ impl Core {
                 return Err(Self::with_create_cleanup(error, &root, &target, &branch));
             }
             (target, branch, "agents", "worktree")
-        } else {
+        } else if entry.is_git {
             let branch = git(&root, &["branch", "--show-current"])?;
             (root.clone(), branch, "vela", "local")
+        } else {
+            ensure!(
+                root.is_dir() && !workspace::linked(&root.symlink_metadata()?),
+                "任务目录已丢失或被替换为链接"
+            );
+            (root.clone(), String::new(), "vela", "local")
         };
         let result = (|| -> Result<()> {
             // prepare 跳过的 copyFiles/sharedDirectories 必须可见
@@ -349,6 +376,10 @@ impl Core {
     }
 
     pub(crate) fn check_worktree(&self, task: &Task) -> Result<()> {
+        ensure!(
+            self.repo(&task.repo)?.is_git,
+            "当前目录不是 Git 仓库，不支持工作树操作"
+        );
         ensure!(task.managed, "仅支持受管工作树");
         ensure!(task.path.try_exists()?, "工作树目录已丢失");
         ensure!(
@@ -371,24 +402,32 @@ impl Core {
         Ok(())
     }
 
+    /// 休眠/唤醒只校验任务目录本身，普通文件夹不要求 Git 工作树。
+    pub(crate) fn check_task_directory(&self, task: &Task) -> Result<()> {
+        let entry = self.repo(&task.repo)?;
+        if entry.is_git {
+            return self.check_worktree(task);
+        }
+        ensure!(
+            task.path == entry.root
+                && task.path.is_dir()
+                && !workspace::linked(&task.path.symlink_metadata()?),
+            "任务目录已丢失或被替换为链接"
+        );
+        Ok(())
+    }
+
     pub fn sleep(&self, key: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "请先停止任务");
-        ensure!(
-            !self
-                .terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .contains_key(key),
-            "请先关闭终端"
-        );
+        ensure!(!self.has_live_terminal(key)?, "请先关闭终端");
         ensure!(task.state != "SLEEPING_DONE", "任务已休眠或归档");
         ensure!(
             !task.ports.values().any(port_open),
             "任务端口仍被占用，未休眠"
         );
-        self.check_worktree(&task)?;
+        self.check_task_directory(&task)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         transition(&tx, key, "SLEEPING_DONE", "已休眠")?;
@@ -409,7 +448,7 @@ impl Core {
             "任务不可唤醒"
         );
         ensure!(!self.active()?.contains_key(key), "任务正在运行");
-        self.check_worktree(&task)?;
+        self.check_task_directory(&task)?;
         let config = self.trusted(&task.repo)?;
         let (slot, ports) = self.allocate(&config)?;
         let mut db = self.db()?;
@@ -466,7 +505,12 @@ impl Core {
         if task.managed {
             return self.check_worktree(task);
         }
-        let root = self.repo(&task.repo)?.root;
+        let entry = self.repo(&task.repo)?;
+        ensure!(
+            entry.is_git,
+            "当前目录不是 Git 仓库，不支持 Checkpoint 与提交"
+        );
+        let root = entry.root;
         ensure!(
             task.path == root
                 && task
@@ -493,14 +537,7 @@ impl Core {
         // 与回滚 read-tree -m -u 期间并发写，造成快照撕裂或覆盖未入
         // 快照的改动。终端注册同样需要 workspace_lock，持锁期间不会有
         // 新终端插入。
-        ensure!(
-            !self
-                .terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .contains_key(key),
-            "请先关闭终端"
-        );
+        ensure!(!self.has_live_terminal(key)?, "请先关闭终端");
         ensure!(task.slot.is_some(), "请先唤醒任务");
         self.check_checkpoint_worktree(&task)?;
         self.trusted(&task.repo)?;

@@ -3748,3 +3748,131 @@ fn config_hash_changes_with_trusted_bytes_and_rejects_unsafe_paths() {
     assert!(workspace::safe_path(repo.path(), "../outside").is_err());
     assert!(workspace::safe_path(repo.path(), "src/file").is_ok());
 }
+
+#[test]
+fn plain_folder_can_register_and_create_task_without_git() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("note.txt"), "hello\n")?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert_eq!(registered.root, super::catalog::canonical_root(dir.path())?);
+
+    let task = core.create_with_engine(&repo_id, "普通目录", false, None)?;
+    let created = core.task(&task)?;
+    assert_eq!(created.path, registered.root);
+    assert!(created.branch.is_empty());
+    assert!(!created.managed);
+    let error = core
+        .check_checkpoint_worktree(&created)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("不是 Git 仓库"),
+        " unexpected error: {error}"
+    );
+    let managed_error = core
+        .create_with_engine(&repo_id, "受管", true, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        managed_error.contains("不支持受管 Git 工作树"),
+        " unexpected error: {managed_error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn session_workspace_scaffolds_plain_folder_on_first_message() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("修复登录")?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(home.path())?.join("sessions")));
+    for sub in ["outputs", "work", "tmp"] {
+        assert!(registered.root.join(sub).is_dir());
+    }
+    let task = core.create_with_engine(&repo_id, "首轮", false, None)?;
+    assert_eq!(core.task(&task)?.path, registered.root);
+    Ok(())
+}
+
+#[test]
+fn git_repo_still_registers_as_git() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(git_repo.path())?;
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    let (hash, _) = core.preview(&repo_id)?;
+    core.trust(&repo_id, &hash)?;
+    let task = core.create_with_engine(&repo_id, "隔离", true, None)?;
+    assert!(core.task(&task)?.managed);
+    Ok(())
+}
+
+#[test]
+fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    // 有 .git 但内容损坏：git rev-parse 必然失败，不能因此降级成普通文件夹。
+    fs::create_dir(dir.path().join(".git"))?;
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
+    let git_repo = repo();
+    let home = git_repo.path().join(".vela-home");
+    let core = Core::open(home.clone())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(&home)?.join("sessions")));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_canonical_root_normalizes_verbatim_prefixes() {
+    use super::catalog::normalize_windows_canonical;
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\UNC\server\share\project"),
+        Path::new(r"\\server\share\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
+}
