@@ -2,7 +2,7 @@
 
 use super::Core;
 #[cfg(windows)]
-use super::{terminal, TerminalFrame};
+use super::{id, terminal, TerminalFrame};
 use anyhow::Result;
 #[cfg(windows)]
 use anyhow::{ensure, Context};
@@ -51,7 +51,7 @@ impl Core {
             "terminal.opened",
             json!({"pid":pid,"rows":rows,"cols":cols}),
         )?;
-        terminals.insert(key.to_owned(), terminal);
+        terminals.insert(key.to_owned(), (id(), terminal));
         drop(terminals);
         self.changed();
         Ok(pid)
@@ -63,6 +63,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .get(key)
+            .map(|(_, terminal)| terminal)
             .context("终端未打开")?
             .write(bytes)
     }
@@ -73,6 +74,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .get(key)
+            .map(|(_, terminal)| terminal)
             .context("终端未打开")?
             .resize(rows, cols)
     }
@@ -83,6 +85,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .get(key)
+            .map(|(_, terminal)| terminal)
             .context("终端未打开")?
             .snapshot()
     }
@@ -93,6 +96,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .get(key)
+            .map(|(_, terminal)| terminal)
             .context("终端未打开")?
             .frame()
     }
@@ -103,6 +107,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
             .get(key)
+            .map(|(_, terminal)| terminal)
             .context("终端未打开")?
             .size()
     }
@@ -112,13 +117,58 @@ impl Core {
         Ok(false)
     }
 
+    /// 当前终端代次（无终端为 None）：stop 在 teardown 前捕获，
+    /// 之后只关这一代（issue #271）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn terminal_generation(&self, _key: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     #[cfg(windows)]
-    pub fn terminal_close(&self, key: &str, reason: &str) -> Result<bool> {
-        let terminal = self
+    pub(crate) fn terminal_generation(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
             .terminals
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-            .remove(key);
+            .get(key)
+            .map(|(generation, _)| generation.clone()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn terminal_close_generation(
+        &self,
+        _key: &str,
+        _generation: Option<&str>,
+        _reason: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// 只关闭指定代次的终端：代次已变（窗口内新开）或本无终端
+    /// 时不关任何终端。
+    #[cfg(windows)]
+    pub(crate) fn terminal_close_generation(
+        &self,
+        key: &str,
+        generation: Option<&str>,
+        reason: &str,
+    ) -> Result<bool> {
+        let Some(generation) = generation else {
+            return Ok(false);
+        };
+        let terminal = {
+            let mut terminals = self
+                .terminals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+            if terminals
+                .get(key)
+                .is_none_or(|(current, _)| current != generation)
+            {
+                return Ok(false);
+            }
+            terminals.remove(key).map(|(_, terminal)| terminal)
+        };
         let Some(terminal) = terminal else {
             return Ok(false);
         };
@@ -127,5 +177,11 @@ impl Core {
         self.event(key, "terminal.closed", json!({"pid":pid,"reason":reason}))?;
         self.changed();
         Ok(true)
+    }
+
+    #[cfg(windows)]
+    pub fn terminal_close(&self, key: &str, reason: &str) -> Result<bool> {
+        let generation = self.terminal_generation(key)?;
+        self.terminal_close_generation(key, generation.as_deref(), reason)
     }
 }

@@ -109,7 +109,7 @@ impl Core {
     pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务已停止")?;
-        ensure!(entry.turn == turn, "回复轮次已失效");
+        ensure!(entry.turn == turn && !entry.cancelled, "回复轮次已失效");
         match message["type"].as_str() {
             Some("reasoning") => {
                 let text = message["text"].as_str().context("缺少思考内容")?;
@@ -168,7 +168,7 @@ impl Core {
         let mut active = self.active()?;
         let Some(entry) = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn && entry.coalescer.is_some())
+            .filter(|entry| entry.turn == turn && !entry.cancelled && entry.coalescer.is_some())
         else {
             return Ok(());
         };
@@ -211,7 +211,7 @@ impl Core {
         let mut active = self.active()?;
         let Some(entry) = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
         else {
             return Ok(());
         };

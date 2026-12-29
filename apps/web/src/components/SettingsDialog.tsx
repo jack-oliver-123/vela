@@ -486,6 +486,11 @@ export function SettingsDialog({
                   </Badge>
                   <span className="font-mono">{policy.pattern}</span>
                   <span className="truncate text-muted-foreground">{policy.reason}</span>
+                  {policy.legacyReview && (
+                    <span className="shrink-0 text-danger">
+                      旧版策略待复核：已改为每次确认，确认无误后删除并重新添加即可恢复免审
+                    </span>
+                  )}
                   <Button
                     size="sm"
                     variant="ghost"

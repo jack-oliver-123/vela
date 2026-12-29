@@ -734,7 +734,15 @@ fn archive_recovery_mismatch_stops_retrying_and_manual_archive_forces_finish() {
     let core = Core::open(home.path().to_owned()).unwrap();
     assert_eq!(failures(&core), 1, "落了 aborted 后不得再次自动重试");
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
-    // 已被警告过，手动归档即确认强制收尾：只清资源记录，分支保留。
+    // 启动恢复落的 aborted 不算手动警告（#315）：重启后第一次手动
+    // 归档只展示原因警告并保留记录，第二次才确认强制收尾。
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 只清资源记录，分支保留。
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
@@ -755,12 +763,140 @@ fn manual_archive_warns_once_before_forcing_a_missing_worktree() {
         "{error:#}"
     );
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告绑定最近 archive_started 的 seq 与当时分支 head。
+    let events = core.events(&key, 0).unwrap();
+    let started = events
+        .iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap();
+    let warning = events.last().unwrap();
+    assert_eq!(warning.kind, "worktree.archive_aborted");
+    assert_eq!(warning.data["forceWarning"], json!(true));
+    assert_eq!(warning.data["archiveStartedSeq"], json!(started.seq));
+    assert_eq!(warning.data["mismatch"]["branchHead"], json!(moved));
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
         git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
         moved
     );
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_branch_moves_again() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 第一次手动归档警告当时的不符状态。
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告后分支再移动：旧确认针对的已不是当前状态，不得直接强制，
+    // 必须重新警告；新警告后再次归档才强制收尾。
+    fs::write(repo.path().join("moved-again.txt"), "moved again\n").unwrap();
+    git(repo.path(), &["add", "."]).unwrap();
+    git(repo.path(), &["commit", "-m", "moved again"]).unwrap();
+    git(repo.path(), &["branch", "-f", &task.branch, "HEAD"]).unwrap();
+    let moved = git(repo.path(), &["rev-parse", &task.branch]).unwrap();
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert_eq!(
+        git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
+        moved
+    );
+}
+
+#[test]
+fn archive_force_warning_expires_after_any_intervening_event() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 警告之后任务又发生了其他事件（继续工作/状态变化等），旧警告
+    // 失效：下一次手动归档重新警告而不是强制收尾。
+    core.event(
+        &key,
+        "message.delta",
+        json!({"role":"user", "chunk":"继续处理", "turnId":"later"}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_is_bound_to_the_latest_archive_started() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 新的 archive_started（同一份证据内容）使旧警告绑定的 seq
+    // 过期：即使不符状态没变，也必须重新警告。
+    let evidence = core
+        .events(&key, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap()
+        .data;
+    core.event(&key, "worktree.archive_started", evidence)
+        .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn legacy_archive_aborted_without_warning_fields_never_forces() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 旧版本落的 aborted 只有 worktreeMissing，没有警告绑定字段：
+    // 按未警告处理（fail-closed），第一次手动归档只警告。
+    core.event(
+        &key,
+        "worktree.archive_aborted",
+        json!({"reason":"工作树目录已消失但对账不符", "worktreeMissing":true}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_directory_reappears() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 目录重现后归档尝试观察到它，旧警告失效；目录再消失时必须
+    // 重新警告，不能凭旧确认直接强制收尾。
+    fs::create_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    fs::remove_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn missing_worktree_that_reconciles_archives_without_a_warning() {
+    let (_home, _repo, core, key, _task) = interrupted_archive();
+    // 对账通过的正常路径不变：直接收尾，不需要警告确认。
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert!(!core
+        .events(&key, 0)
+        .unwrap()
+        .iter()
+        .any(|event| event.data["forceWarning"] == json!(true)));
 }
 
 #[test]
@@ -2811,6 +2947,119 @@ fn legacy_uppercase_policy_migration_keeps_ascii_case_insensitive() {
     assert!(approvals::evaluate(&db, "ACP:prompt_send:task-1")
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn beta1_migrated_policies_are_remediated_on_open() {
+    // v0.2.0-beta.1 已把旧 LIKE 规则迁移为 pattern_syntax=1：字面 `*`
+    // 被写成通配、ASCII 大小写不敏感丢失，与当时新建规则不可区分
+    // （issue #409）。经 Core::open 重开后：Deny/Ask 恢复不敏感，
+    // 含未转义 `*` 的 Allow 降级为 Ask 待复核，无 `*`/已转义的 Allow
+    // 不受影响；新建规则标 3，通配与大小写敏感都不被误伤。
+    let home = tempfile::tempdir().unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    {
+        let db = core.db().unwrap();
+        for (id, pattern, decision) in [
+            ("beta-deny", "MCP:*", "Deny"),
+            ("beta-ask", "Kernel:Ask:*", "Ask"),
+            ("beta-allow-star", "kernel:write?file:*", "Allow"),
+            ("beta-allow-plain", "file:read:notes.txt", "Allow"),
+            ("beta-allow-escaped", "file:read:\\*", "Allow"),
+        ] {
+            db.execute(
+                "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,'beta.1 已迁移规则',1,1)",
+                params![id, pattern, decision],
+            )
+            .unwrap();
+        }
+    }
+    drop(core);
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let db = core.db().unwrap();
+    let syntax = |id: &str| {
+        db.query_row(
+            "SELECT pattern_syntax FROM operator_policies WHERE id=?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(syntax("beta-deny"), 2);
+    assert_eq!(syntax("beta-ask"), 2);
+    assert_eq!(syntax("beta-allow-star"), 1);
+    // 含大写的旧 Deny/Ask 恢复命中小写 target，不再静默失效
+    assert_eq!(
+        approvals::evaluate(&db, "mcp:prompt_send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Deny"
+    );
+    assert_eq!(
+        approvals::evaluate(&db, "kernel:ask:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Ask"
+    );
+    // 被放大的 Allow 不再免审：降级 Ask 且原因说明复核方式
+    let downgraded = approvals::evaluate(&db, "kernel:write_file:AGENTS.md")
+        .unwrap()
+        .unwrap();
+    assert_eq!(downgraded.0, "beta-allow-star");
+    assert_eq!(downgraded.1, "Ask");
+    assert!(downgraded.2.contains("旧版策略待复核"));
+    // 无通配与字面转义的存量 Allow 保持免审
+    assert_eq!(
+        approvals::evaluate(&db, "file:read:notes.txt")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Allow"
+    );
+    assert_eq!(
+        approvals::evaluate(&db, "file:read:*").unwrap().unwrap().1,
+        "Allow"
+    );
+    assert!(approvals::evaluate(&db, "file:read:other.txt")
+        .unwrap()
+        .is_none());
+    drop(db);
+    // 策略列表只给待复核的存量 Allow 打标记
+    let policies = core.policies().unwrap();
+    let review = |id: &str| {
+        policies.iter().find(|policy| policy["id"] == id).unwrap()["legacyReview"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(review("beta-allow-star"));
+    assert!(!review("beta-allow-plain"));
+    assert!(!review("beta-deny"));
+    // 新建规则标 3：有意写的 Allow 通配正常免审、Deny 大小写敏感，
+    // 且重开后不被补救逻辑改写
+    core.set_policy("shell:send:*", "Allow", "新规则").unwrap();
+    core.set_policy("ACP:*", "Deny", "新规则").unwrap();
+    drop(core);
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let db = core.db().unwrap();
+    assert_eq!(
+        approvals::evaluate(&db, "shell:send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Allow"
+    );
+    assert!(approvals::evaluate(&db, "acp:prompt_send:task-1")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        approvals::evaluate(&db, "ACP:prompt_send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Deny"
+    );
 }
 
 #[test]

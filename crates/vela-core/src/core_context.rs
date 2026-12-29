@@ -152,7 +152,7 @@ impl Core {
         let mut active = self.active()?;
         let Some(entry) = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
         else {
             return Ok(());
         };
@@ -231,7 +231,7 @@ impl Core {
             let mut active = self.active()?;
             let entry = active
                 .get_mut(task)
-                .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+                .filter(|entry| entry.turn == turn && entry.is_live())
                 .context("轮次已结束")?;
             if !entry.skills.contains_key(name) {
                 append(
@@ -263,7 +263,7 @@ impl Core {
         let active = self.active()?;
         Ok(active
             .get(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
             .and_then(|entry| entry.skills.get(name).cloned()))
     }
     pub(crate) fn set_skill_disclosed(
@@ -275,7 +275,7 @@ impl Core {
         let mut active = self.active()?;
         if let Some(entry) = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
         {
             entry.skill_disclosed = names;
         }
@@ -285,7 +285,7 @@ impl Core {
         Ok(self
             .active()?
             .get(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
             .is_some_and(|entry| entry.skill_disclosed.contains(name)))
     }
     pub(crate) fn set_pending_skill(
@@ -297,7 +297,7 @@ impl Core {
         let mut active = self.active()?;
         if let Some(entry) = active
             .get_mut(task)
-            .filter(|entry| entry.turn == turn && entry.idle_state.is_none())
+            .filter(|entry| entry.turn == turn && entry.is_live())
         {
             entry.pending_skill = name;
         }
@@ -310,7 +310,9 @@ impl Core {
             let snapshot = core.active().ok().and_then(|active| {
                 active
                     .get(&task)
-                    .filter(|entry| entry.turn == turn && !entry.skills.is_empty())
+                    .filter(|entry| {
+                        entry.turn == turn && !entry.cancelled && !entry.skills.is_empty()
+                    })
                     .map(|entry| entry.skills.clone())
             });
             let Some(snapshot) = snapshot else { break };
