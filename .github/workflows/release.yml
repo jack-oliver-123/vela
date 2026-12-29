@@ -264,16 +264,15 @@ jobs:
             title="Vela ${RELEASE_VERSION}（尝鲜版）"
           else
             header="> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。"
-            channel_flags=(--latest)
+            channel_flags=(--prerelease=false --latest)
             title="Vela ${RELEASE_VERSION}"
           fi
 
           view_err="$(mktemp)"
           if gh release view "$RELEASE_TAG" > /dev/null 2>"$view_err"; then
-            echo "Release $RELEASE_TAG already exists; completing missing assets only."
-            assets_json="$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .apiUrl] | @tsv)')"
-            is_draft="$(printf '%s\n' "$assets_json" | sed -n '1p')"
-            existing_lines="$(printf '%s\n' "$assets_json" | tail -n +2)"
+            echo "Release $RELEASE_TAG already exists; completing assets and forcing channel markers."
+            assets_json="$(gh release view "$RELEASE_TAG" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')"
+            existing_lines="$assets_json"
             for asset in "$zip" "$sha_asset"; do
               base="$(basename "$asset")"
               uploaded=""
@@ -297,9 +296,11 @@ jobs:
                 gh release upload "$RELEASE_TAG" "$asset"
               fi
             done
-            if [ "$is_draft" = "true" ]; then
-              gh release edit "$RELEASE_TAG" --draft=false
-            fi
+            # An existing release may have been created by hand or
+            # edited after a previous run, so force the channel
+            # markers (and title) to match this run instead of
+            # trusting its current prerelease/latest state.
+            gh release edit "$RELEASE_TAG" --draft=false --title "$title" "${channel_flags[@]}"
           elif grep -qi "release not found" "$view_err"; then
             gh release create "$RELEASE_TAG" \
               "$zip" "$sha_asset" \
