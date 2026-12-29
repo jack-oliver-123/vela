@@ -235,7 +235,7 @@ const MCP_CALL: ToolEntry = ToolEntry {
     availability: ToolAvailability::TrustedMcpServers,
     ..ToolEntry::new(
         "mcp_call",
-        "调用已启用的 MCP 工具，每次由 Vela 校验授权。",
+        "Invoke an enabled MCP tool. Vela verifies authorization for each call.",
         |servers| {
             let servers: &[String] = servers.unwrap_or_default();
             json!({"type":"object","properties":{"server":{"enum":servers},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool","arguments"]})

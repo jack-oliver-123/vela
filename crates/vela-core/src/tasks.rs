@@ -249,7 +249,17 @@ impl Core {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             tx.execute("INSERT INTO tasks(id,repo_id,mode,exec_mode,sandbox_tier,engine_id,title,branch_name,base_ref,worktree_path,owns_worktree,slot,ports_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'workspaceWrite',?5,?6,?7,?8,?9,?10,?11,?12,'WORKING',?13,?13)",params![key,repo,mode,exec,engine,title,branch,base,path.to_string_lossy(),managed,slot,serde_json::to_string(&ports)?,now()])?;
-            tx.execute("INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-'||?1,?1,?2,?3)",params![key,engine,now()])?;
+            let selection = Self::default_model_in(&tx)?;
+            tx.execute(
+                "INSERT INTO sessions(id,task_id,engine_id,provider_id,model_id,created_at) VALUES('session-'||?1,?1,?2,?3,?4,?5)",
+                params![
+                    key,
+                    engine,
+                    selection.as_ref().map(|model| &model.provider_id),
+                    selection.as_ref().map(|model| &model.model_id),
+                    now()
+                ],
+            )?;
             if !skipped.is_empty() {
                 append(
                     &tx,

@@ -35,7 +35,7 @@ impl Core {
     pub fn engines(&self) -> Result<Vec<Engine>> {
         let mut engines = vec![Engine {
             id: "mock-acp".into(),
-            name: "Vela 模拟引擎".into(),
+            name: "Vela Mock".into(),
             command: None,
             args: vec![],
             status: "verified".into(),
@@ -49,7 +49,7 @@ impl Core {
             0,
             Engine {
                 id: kernel::ENGINE_ID.into(),
-                name: "Vela 自研内核".into(),
+                name: "Vela".into(),
                 command: None,
                 args: vec![],
                 env: BTreeMap::new(),
@@ -57,7 +57,7 @@ impl Core {
                 protocol: None,
                 version: Some(VERSION.into()),
                 digest: "builtin".into(),
-                reason: "内置内核：稳定前缀、工具目录与任务工作区工具。".into(),
+                reason: "内置 Agent：稳定前缀、工具目录与任务工作区工具。".into(),
             },
         );
         let db = self.db()?;

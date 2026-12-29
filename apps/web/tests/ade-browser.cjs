@@ -327,6 +327,19 @@ async function main() {
           });
         }
         case 'vela_engines': return liveEngines;
+        case 'vela_providers': return [];
+        case 'vela_default_model':
+        case 'vela_task_model': return null;
+        case 'vela_set_default_model':
+        case 'vela_set_task_model':
+        case 'vela_set_task_reasoning_effort':
+        case 'vela_set_provider_api_key':
+        case 'vela_save_provider':
+        case 'vela_delete_provider':
+        case 'vela_create_preset_provider':
+        case 'vela_test_provider':
+        case 'vela_sync_providers': return null;
+        case 'vela_task_reasoning_effort': return null;
         case 'vela_add_engine':
           liveEngines = [...liveEngines, {...args, id:'saved-engine',status:'unverified',protocol:null,version:null,digest:'',reason:''}];
           return 'saved-engine';
@@ -982,6 +995,7 @@ async function main() {
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
       'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies','vela_pending_approval',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
+      'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
     ]);
     const reviewCallsBefore = calls.length;
     const reviewComposer = page.getByRole('textbox',{name:'消息草稿',exact:true});
@@ -1228,6 +1242,7 @@ async function main() {
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines',...personalReads,
       'vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
+      'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
     ]);
     assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
       'the rehearsal does not create a task/worktree, prompt an agent, or otherwise mutate Vela state');
@@ -1636,6 +1651,7 @@ async function main() {
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
+        'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
       ]);
       assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
       console.log('PASS quick switch records only successfully opened sessions, preserves priority, hides recent badges when filtered or unavailable, and isolates environments');
@@ -2066,6 +2082,7 @@ async function main() {
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_integration_preflight','vela_terminal_frame',
         'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
+        'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
       ]);
       assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
         'preflight cannot request review, start integration, prompt an agent or send writes');

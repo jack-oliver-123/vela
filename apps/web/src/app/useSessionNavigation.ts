@@ -5,6 +5,7 @@ import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type
 import { inboxTasks, type InboxDestination } from '../lib/taskInbox';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from '../lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from '../lib/quickSwitch';
+import { syncProvidersForWsl } from '../lib/providerSync';
 import { DEFAULT_SIDEBAR_WIDTH, nextNarrowCollapse } from '../lib/sidebarLayout';
 import type { Workspace } from './useSnapshot';
 import type { OperationChannel } from './useOperationChannel';
@@ -168,6 +169,7 @@ export function useSessionNavigation(
     }
     let created = false;
     await run(async () => {
+      await syncProvidersForWsl();
       // 对话优先：没有绑定目录时懒建会话工作区，不拿「先加 Git 仓库」挡住第一步。
       let repoId = selectedRepoId;
       const isSessionWorkspace = !repoId;
@@ -202,6 +204,7 @@ export function useSessionNavigation(
   const retryInitialPrompt = (id: string, text: string) =>
     run(async () => {
       try {
+        await syncProvidersForWsl();
         await api.prompt(id, text);
         setInitialPromptFailures(({ [id]: _removed, ...rest }) => rest);
       } catch (cause) {

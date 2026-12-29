@@ -39,6 +39,7 @@ import {
 import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { SettingsMemoryPanel, useMemorySettings } from './SettingsMemoryPanel';
+import { SettingsProvidersPanel } from './SettingsProvidersPanel';
 import { SettingsSkillsPanel, useSkillsSettings } from './SettingsSkillsPanel';
 
 interface SettingsDialogProps {
@@ -251,7 +252,7 @@ export function SettingsDialog({
       <DialogContent className="h-[min(82vh,680px)] w-[min(92vw,780px)] grid-rows-[auto_1fr]">
         <DialogHeader>
           <DialogTitle>设置</DialogTitle>
-          <DialogDescription>引擎、MCP、审批策略、记忆、技能与环境。</DialogDescription>
+          <DialogDescription>提供商、引擎、MCP、审批策略、记忆、技能与环境。</DialogDescription>
           {errorMessage && (
             <div role="alert" className="max-h-20 overflow-auto break-words text-xs text-danger">
               {errorMessage}
@@ -260,6 +261,7 @@ export function SettingsDialog({
         </DialogHeader>
         <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-col">
           <TabsList className="self-start">
+            <TabsTrigger value="providers">提供商</TabsTrigger>
             <TabsTrigger value="engines">引擎</TabsTrigger>
             <TabsTrigger value="mcp">MCP</TabsTrigger>
             <TabsTrigger value="policies">审批策略</TabsTrigger>
@@ -269,9 +271,17 @@ export function SettingsDialog({
             <TabsTrigger value="about">关于</TabsTrigger>
           </TabsList>
 
+          <TabsContent value="providers" className="scrollbar-thin overflow-auto">
+            <SettingsProvidersPanel
+              busy={busy}
+              onBusy={setBusy}
+              onChanged={onChanged}
+            />
+          </TabsContent>
+
           <TabsContent value="engines" className="scrollbar-thin overflow-auto">
             <div className="space-y-2">
-              {engines.map((engine) => (
+              {engines.filter((engine) => engine.id !== 'mock-acp').map((engine) => (
                 <div key={engine.id} className="rounded-[var(--radius-md)] border border-border bg-card p-3 text-xs">
                   <div className="flex items-center gap-2">
                     <span className="font-medium">{engine.name}</span>
