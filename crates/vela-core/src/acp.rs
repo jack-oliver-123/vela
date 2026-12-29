@@ -1482,6 +1482,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 None,
                 target.detail,
                 target.session_allowed,
+                false,
             )?;
             let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
                 ApprovalWait::Decision(decision) => decision,

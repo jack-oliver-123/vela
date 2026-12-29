@@ -49,11 +49,14 @@ pub(crate) struct TaskRow {
     pub ports_json: String,
     pub managed: bool,
     pub engine: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
     pub updated: i64,
 }
 
-const TASK_COLUMNS: &str = "SELECT t.id,t.repo_id,r.name,t.title,t.state,t.worktree_path,t.branch_name,t.base_ref,t.slot,t.ports_json,t.owns_worktree,t.engine_id,t.updated_at \
+const TASK_COLUMNS: &str = "SELECT t.id,t.repo_id,r.name,t.title,t.state,t.worktree_path,t.branch_name,t.base_ref,t.slot,t.ports_json,t.owns_worktree,t.engine_id,t.updated_at,s.provider_id,s.model_id \
     FROM tasks t LEFT JOIN repositories r ON r.id=t.repo_id \
+    LEFT JOIN sessions s ON s.task_id=t.id AND s.id=('session-'||t.id) \
     WHERE t.worktree_path IS NOT NULL";
 
 fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
@@ -71,6 +74,8 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         managed: row.get(10)?,
         engine: row.get(11)?,
         updated: row.get(12)?,
+        provider_id: row.get(13)?,
+        model_id: row.get(14)?,
     })
 }
 
@@ -124,6 +129,8 @@ impl TaskRow {
             ports: serde_json::from_str(&self.ports_json)?,
             managed: self.managed,
             engine: self.engine,
+            provider_id: self.provider_id,
+            model_id: self.model_id,
             updated: self.updated,
             accepting_prompts: runtime.accepting_prompts.unwrap_or(false),
             terminal_open: runtime.terminal_open.unwrap_or(false),
@@ -250,6 +257,9 @@ mod tests {
                  state TEXT NOT NULL, worktree_path TEXT, branch_name TEXT, base_ref TEXT NOT NULL,
                  slot INTEGER, ports_json TEXT NOT NULL, owns_worktree INTEGER NOT NULL,
                  engine_id TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE sessions(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, provider_id TEXT, model_id TEXT);
+             INSERT INTO sessions VALUES('session-task-a','task-a','provider-1','model-1');
+             INSERT INTO sessions VALUES('other-session','task-a','other','other');
              CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  task_id TEXT NOT NULL, session_id TEXT NOT NULL,
                  kind TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -261,6 +271,23 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn task_models_use_the_bound_session_only() -> Result<()> {
+        let db = fixture();
+        let mut rows = task_rows(&db)?.into_iter();
+        let bound = rows
+            .next()
+            .unwrap()
+            .into_task(RuntimeState::live(false, false))?;
+        assert_eq!(bound.provider_id.as_deref(), Some("provider-1"));
+        assert_eq!(bound.model_id.as_deref(), Some("model-1"));
+        let unbound = rows.next().unwrap();
+        assert_eq!(unbound.id, "task-b");
+        assert!(unbound.provider_id.is_none() && unbound.model_id.is_none());
+        assert!(rows.next().is_none());
+        Ok(())
     }
 
     #[test]
