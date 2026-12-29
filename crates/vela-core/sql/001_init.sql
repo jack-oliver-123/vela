@@ -161,3 +161,11 @@ CREATE TABLE IF NOT EXISTS verification_batch (
   phase TEXT NOT NULL CHECK (phase IN ('running','settled','interrupted')),
   journal BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  repo_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  enqueued_at INTEGER NOT NULL,
+  PRIMARY KEY (repo_id, branch)
+);

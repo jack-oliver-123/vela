@@ -6,6 +6,7 @@ import type {
   EnvironmentInfo,
   Event,
   EvidenceEntry,
+  MergeQueueSnapshot,
   McpServer,
   McpTemplate,
   MemorySave,
@@ -114,4 +115,8 @@ export const api = {
     invoke<string>('vela_terminal_snapshot', { task }),
   terminalClose: (task: string, reason: string) =>
     invoke<boolean>('vela_terminal_close', { task, reason }),
+  mergeQueue: (repo: string) => invoke<MergeQueueSnapshot>('vela_merge_queue', { repo }),
+  mergeQueueEnqueue: (task: string) => invoke<void>('vela_merge_queue_enqueue', { task }),
+  mergeQueueDequeue: (task: string) => invoke<void>('vela_merge_queue_dequeue', { task }),
+  mergeQueueRun: (repo: string) => invoke<void>('vela_merge_queue_run', { repo }),
 };

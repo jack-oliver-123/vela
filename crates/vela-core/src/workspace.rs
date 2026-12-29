@@ -1429,17 +1429,20 @@ fn git_impl_bytes(
     index: Option<&Path>,
     readonly: bool,
 ) -> Result<Vec<u8>> {
-    // `config` only reads/writes config values and `init` may run before a
-    // repository exists; neither executes configured commands. Every other
-    // command first neutralizes the repository-local execution surface so
-    // status/add/checkout/rebase/push cannot run repository commands
-    // before the user approves anything.
-    let neutralizers = if matches!(args.first(), Some(&"config" | &"init")) {
-        Vec::new()
+    git_raw_bytes(path, args, index, readonly, &git_neutralizers(path, args)?)
+}
+
+/// `config` only reads/writes config values and `init` may run before a
+/// repository exists; neither executes configured commands. Every other
+/// command first neutralizes the repository-local execution surface so
+/// status/add/checkout/rebase/push cannot run repository commands
+/// before the user approves anything.
+fn git_neutralizers(path: &Path, args: &[&str]) -> Result<Vec<String>> {
+    if matches!(args.first(), Some(&"config" | &"init")) {
+        Ok(Vec::new())
     } else {
-        local_config_neutralizers(path)?
-    };
-    git_raw_bytes(path, args, index, readonly, &neutralizers)
+        local_config_neutralizers(path)
+    }
 }
 
 fn git_raw(
@@ -1456,13 +1459,13 @@ fn git_raw(
     )
 }
 
-fn git_raw_bytes(
+fn git_command(
     path: &Path,
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
     neutralizers: &[String],
-) -> Result<Vec<u8>> {
+) -> Result<Command> {
     // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
     // credential helpers find their config; the execution-surface
     // variables below are still removed explicitly.
@@ -1551,10 +1554,14 @@ fn git_raw_bytes(
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
     }
-    // Bounded run: a hung git (network push, credential helper) or an
-    // unbounded diff must not hold `workspace_lock` — and thereby starve
-    // stop — forever, nor buffer output without limit. Network
-    // subcommands get a longer deadline than local ones.
+    Ok(child)
+}
+
+/// Bounded run: a hung git (network push, credential helper) or an
+/// unbounded diff must not hold `workspace_lock` — and thereby starve
+/// stop — forever, nor buffer output without limit. Network
+/// subcommands get a longer deadline than local ones.
+fn git_bounded(command: &mut Command, args: &[&str]) -> Result<BoundedOutput> {
     let timeout = if matches!(
         args.first(),
         Some(&"push" | &"fetch" | &"pull" | &"clone" | &"ls-remote")
@@ -1563,8 +1570,19 @@ fn git_raw_bytes(
     } else {
         Duration::from_secs(180)
     };
-    let output = run_bounded(&mut child, timeout, 64 * 1024 * 1024, 1024 * 1024)
-        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))?;
+    run_bounded(command, timeout, 64 * 1024 * 1024, 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))
+}
+
+fn git_raw_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+) -> Result<Vec<u8>> {
+    let mut child = git_command(path, args, index, readonly, neutralizers)?;
+    let output = git_bounded(&mut child, args)?;
     if !output.status.success() {
         bail!(
             "Git {}：{}",
@@ -1573,6 +1591,22 @@ fn git_raw_bytes(
         );
     }
     Ok(output.stdout)
+}
+
+/// Variant for Git commands whose non-zero exit carries meaningful stdout
+/// (e.g. `merge-tree --write-tree --name-only` exits 1 and prints conflicted
+/// paths). Uses the same command construction, config neutralizers and bounded
+/// run as `git`, but lets the caller inspect the exit status; timeouts and
+/// output overflow remain loud errors.
+pub(crate) fn git_raw_output(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let neutralizers = git_neutralizers(path, args)?;
+    let mut child = git_command(path, args, None, false, &neutralizers)?;
+    let output = git_bounded(&mut child, args)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {

@@ -22,6 +22,7 @@ pub mod mcp;
 #[cfg(windows)]
 pub mod mcp_pipe;
 pub mod mcp_server;
+pub mod merge_queue;
 mod operations;
 mod personal;
 mod projection;
@@ -250,6 +251,8 @@ pub struct Core {
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,
     verification_batch_executing: AtomicBool,
+    // 合并队列当前正在集成的 (repo_id, branch)，仅用于快照展示与并发互斥。
+    merge_merging: Mutex<Option<(String, String)>>,
 }
 
 /// 事件追加的唯一入口在 event_log module（issue #238），此处转发
@@ -318,6 +321,7 @@ impl Core {
             workspace_lock: Mutex::new(()),
             verification_batch: Mutex::new(()),
             verification_batch_executing: AtomicBool::new(false),
+            merge_merging: Mutex::default(),
         });
         core.recover_archives()?;
         let mut db = core.db()?;

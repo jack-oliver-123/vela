@@ -38,7 +38,7 @@ pub struct IntegrationPreflight {
     pub ready: bool,
 }
 
-fn integration_steps(config: &workspace::Config) -> Result<&[workspace::Step]> {
+pub(crate) fn integration_steps(config: &workspace::Config) -> Result<&[workspace::Step]> {
     let steps = config
         .verify
         .get("integration")
