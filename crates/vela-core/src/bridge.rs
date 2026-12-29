@@ -489,7 +489,7 @@ pub enum BatchAction {
 }
 
 impl Core {
-    fn batch_action(
+    pub(crate) fn batch_action(
         self: &Arc<Self>,
         action: BatchAction,
     ) -> Result<Option<crate::verification_batch::VerificationBatch>> {
@@ -1315,6 +1315,7 @@ mod tests {
                 Some(call),
                 None,
                 true,
+                false,
             )?;
             if call == "local" {
                 local.decide_builtin_chat(&task, &turn, &request, text)?;
