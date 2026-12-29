@@ -245,7 +245,7 @@ pub struct Core {
     skill_headers: Mutex<skills::SkillHeaders>,
     // 值带代次 id：stop 只关它捕获的那一代终端，teardown 窗口内
     // 新开的终端代次不同，不会被误关（issue #271）。
-    terminals: Mutex<HashMap<String, (String, terminal::Terminal)>>,
+    terminals: Mutex<HashMap<String, (String, Arc<terminal::Terminal>)>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,

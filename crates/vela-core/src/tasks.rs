@@ -24,6 +24,13 @@ impl Core {
             .terminals
             .lock()
             .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        // helper 已退出的终端不算打开（issue #327），清理上报由
+        // 下一次终端操作完成，这里只读投影不落事件。
+        let live_terminals: std::collections::HashSet<String> = terminals
+            .iter()
+            .filter(|(_, (_, terminal))| !terminal.is_exited())
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut states: HashMap<String, projection::RuntimeState> = HashMap::new();
         for (key, entry) in active.iter() {
             states.insert(
@@ -33,13 +40,13 @@ impl Core {
                         .work
                         .as_ref()
                         .is_some_and(|work| work.accepts_follow_up()),
-                    terminals.contains_key(key),
+                    live_terminals.contains(key),
                 ),
             );
         }
-        for key in terminals.keys() {
+        for key in live_terminals {
             states
-                .entry(key.clone())
+                .entry(key)
                 .or_insert_with(|| projection::RuntimeState::live(false, true));
         }
         Ok(states)
@@ -365,14 +372,7 @@ impl Core {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
         ensure!(!self.active()?.contains_key(key), "请先停止任务");
-        ensure!(
-            !self
-                .terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .contains_key(key),
-            "请先关闭终端"
-        );
+        ensure!(!self.has_live_terminal(key)?, "请先关闭终端");
         ensure!(task.state != "SLEEPING_DONE", "任务已休眠或归档");
         ensure!(
             !task.ports.values().any(port_open),
@@ -483,14 +483,7 @@ impl Core {
         // 与回滚 read-tree -m -u 期间并发写，造成快照撕裂或覆盖未入
         // 快照的改动。终端注册同样需要 workspace_lock，持锁期间不会有
         // 新终端插入。
-        ensure!(
-            !self
-                .terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .contains_key(key),
-            "请先关闭终端"
-        );
+        ensure!(!self.has_live_terminal(key)?, "请先关闭终端");
         ensure!(task.slot.is_some(), "请先唤醒任务");
         self.check_checkpoint_worktree(&task)?;
         self.trusted(&task.repo)?;
