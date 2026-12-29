@@ -3316,6 +3316,15 @@ fn assignment_lhs_start(frontend: &MaskedFrontend, equals: usize) -> Option<usiz
             }
             b']' => {
                 let open = matching_open_bracket(masked, cursor, b'[', b']')?;
+                // A declaration pattern (`const [c] = arr`) starts
+                // at the bracket, not at the keyword: walking to
+                // `const` hides the pattern from pattern_lhs checks
+                // and the source reads as stored on a member.
+                if prev_word(masked, open).is_some_and(|(word_start, word_end)| {
+                    matches!(&masked[word_start..word_end], "const" | "let" | "var")
+                }) {
+                    break open;
+                }
                 match prev_significant(masked, open) {
                     Some(before)
                         if is_ident_char(bytes[before])
