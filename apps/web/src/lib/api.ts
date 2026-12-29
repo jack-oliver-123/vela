@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   Approval,
+  Bot,
+  BotTask,
   CommitPreview,
   Engine,
   EnvironmentInfo,
@@ -42,6 +44,28 @@ function providerMutation<T>(action: Promise<T>): Promise<T> {
 export const api = {
   // 刷新只走单次快照：环境与全部列表同代，切换瞬间不会拼出跨环境数据。
   snapshot: () => invoke<Snapshot>('vela_snapshot'),
+  bots: () => invoke<Bot[]>('vela_bots'),
+  botTasks: () => invoke<BotTask[]>('vela_bot_tasks'),
+  botCreate: (name: string, role: string, model: string | null, permission: string) =>
+    invoke<Bot>('vela_bot_create', { name, role, model, permission }),
+  botUpdate: (
+    id: string,
+    name: string,
+    role: string,
+    model: string | null,
+    permission: string,
+    enabled: boolean,
+  ) =>
+    invoke<Bot>('vela_bot_update', { id, name, role, model, permission, enabled }),
+  botDelete: (id: string) => invoke<void>('vela_bot_delete', { id }),
+  botChat: (botId: string, repo: string) =>
+    invoke<string>('vela_bot_chat', { botId, repo }),
+  botMemoryStatus: (botId: string, repo: string) =>
+    invoke<MemoryStatus>('vela_bot_memory_status', { botId, repo }),
+  botMemory: (botId: string, repo: string) =>
+    invoke<string>('vela_bot_memory', { botId, repo }),
+  botSaveMemory: (botId: string, repo: string, expected: string, content: string) =>
+    invoke<void>('vela_bot_save_memory', { botId, repo, expected, content }),
   engines: () => invoke<Engine[]>('vela_engines'),
   revision: () => invoke<number>('vela_revision'),
   register: (path: string) => invoke<string>('vela_register', { path }),

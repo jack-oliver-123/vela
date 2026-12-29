@@ -24,6 +24,26 @@ impl Core {
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.has_active_turn(task)?, "任务正在运行");
+        // Bot 权限模式不能覆盖 operator_policies 全局裁决：命中 Deny/Ask 时
+        // 显式透传规则名与原因，Bot 侧没有写策略或自批入口。
+        let bot_id = {
+            let db = self.db()?;
+            crate::bots::bot_for_task(&db, task)?
+        };
+        if let Some(bot_id) = bot_id {
+            let target = ["bot:prompt:", bot_id.as_str()].concat();
+            let policy = {
+                let db = self.db()?;
+                crate::approvals::evaluate(&db, &target)?
+            };
+            if let Some((rule, decision, reason)) = policy {
+                if decision != "Allow" {
+                    anyhow::bail!(
+                        "全局策略优先于 Bot 权限模式：{decision}（规则 {rule}：{reason}）"
+                    );
+                }
+            }
+        }
         Ok(current)
     }
 

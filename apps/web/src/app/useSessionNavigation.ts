@@ -7,6 +7,7 @@ import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, 
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from '../lib/quickSwitch';
 import { syncProvidersForWsl } from '../lib/providerSync';
 import { DEFAULT_SIDEBAR_WIDTH, nextNarrowCollapse } from '../lib/sidebarLayout';
+import type { Bot } from '../lib/types';
 import type { Workspace } from './useSnapshot';
 import type { OperationChannel } from './useOperationChannel';
 
@@ -24,6 +25,7 @@ export function useSessionNavigation(
   const [previewReload, setPreviewReload] = useState(0);
   const [initialPromptFailures, setInitialPromptFailures] = useState<Record<string, { text: string; error: string }>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [botDialog, setBotDialog] = useState<{ open: boolean; bot: Bot | null }>({ open: false, bot: null });
   const [todayOpen, setTodayOpen] = useState(false);
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
   const [recentTrail, setRecentTrail] = useState<readonly SessionVisit[]>([]);
@@ -273,6 +275,36 @@ export function useSessionNavigation(
       onOpenSettings: () => setSettingsOpen(true),
       onOpenToday: openToday,
     }), [inboxStatus, tasks, reloadInbox, sidebarCollapsed, navigateSession, openQuickSwitch, openToday]),
+    bots: {
+      openBotChat: (botId: string) => {
+        const repo = selectedTask?.repo ?? selectedRepoId;
+        if (!repo) {
+          setError('请先选择工作目录，再打开 Bot 私聊。');
+          return;
+        }
+        if (busy) return;
+        void run(async () => {
+          const taskId = await api.botChat(botId, repo);
+          navigateSession(taskId, repo);
+          setReviewOpen(false);
+        });
+      },
+      delegate: async (botId: string, text: string): Promise<string | null> => {
+        const repo = selectedTask?.repo ?? selectedRepoId;
+        if (!repo) return '请先选择工作目录，再委派给 Bot。';
+        try {
+          const taskId = await api.botChat(botId, repo);
+          await api.prompt(taskId, text);
+          void refreshAll();
+          return null;
+        } catch (cause) {
+          return String(cause);
+        }
+      },
+      openCreate: () => setBotDialog({ open: true, bot: null }),
+      openEdit: (bot: Bot) => setBotDialog({ open: true, bot }),
+    },
+    botDialog: { ...botDialog, onOpenChange: (open: boolean) => setBotDialog((current) => ({ ...current, open })) },
     settings: { open: settingsOpen, onOpenChange: setSettingsOpen },
     today: { open: todayOpen, onOpenChange: setTodayOpen, text: todayText },
     quickSwitch: {

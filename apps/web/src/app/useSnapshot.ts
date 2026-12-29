@@ -125,6 +125,7 @@ export function useSnapshot() {
   return {
     env, tasks, repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
     mcps: snapshot?.mcpServers ?? [], templates: snapshot?.mcpTemplates ?? [],
+    bots: snapshot?.bots ?? [], botTasks: snapshot?.botTasks ?? [],
     selectedRepoId, setSelectedRepoId, selectedEngineId, setSelectedEngineId,
     selectedTaskId, setSelectedTaskId, selectedTask: tasks.find((task) => task.id === selectedTaskId) ?? null,
     draftScope: sessionDraftScope(env), revisions, snapshotStatus, inboxStatus, reloadInbox,

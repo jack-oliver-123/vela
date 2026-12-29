@@ -21,6 +21,7 @@ import { HomeView } from './components/HomeView';
 import { ReviewView } from './components/ReviewView';
 import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
+import { BotSettingsDialog } from './components/BotSettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { TaskInbox } from './components/TaskInbox';
 import { QuickSwitch } from './components/QuickSwitch';
@@ -44,7 +45,7 @@ export default function App() {
   const [isDark, setIsDark] = useState(false);
 
   const {
-    env, repos, tasks, engines, mcps, templates, selectedTaskId, selectedTask,
+    env, repos, tasks, engines, mcps, templates, bots, botTasks, selectedTaskId, selectedTask,
     selectedRepoId, selectedEngineId, setSelectedRepoId, setSelectedEngineId,
     refreshAll, inboxStatus, snapshotStatus, revisions, error, setError, syncError, setSyncError,
   } = workspace;
@@ -99,6 +100,12 @@ export default function App() {
           env={env}
           repos={repos}
           tasks={tasks}
+          bots={bots}
+          botTasks={botTasks}
+          currentRepo={selectedTask?.repo ?? selectedRepoId ?? ''}
+          onOpenBotChat={navigation.bots.openBotChat}
+          onCreateBot={navigation.bots.openCreate}
+          onEditBot={navigation.bots.openEdit}
           selectedTaskId={selectedTaskId}
         />
 
@@ -131,6 +138,8 @@ export default function App() {
                     approval={actions.approval}
                     lifecycle={channel.lifecycle}
                     rows={projection.rows}
+                    bots={bots}
+                    onDelegate={navigation.bots.delegate}
                     onStop={actions.onStop}
                     onArchive={actions.onArchive}
                     reviewOpen={reviewOpen}
@@ -186,6 +195,16 @@ export default function App() {
         </main>
       </div>
 
+      <BotSettingsDialog
+        {...navigation.botDialog}
+        bots={bots}
+        repos={repos}
+        selectedRepoId={selectedRepoId}
+        onChanged={() => {
+          void refreshAll();
+        }}
+      />
+
       <SettingsDialog
         {...navigation.settings}
         env={env}
@@ -230,7 +249,7 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {(syncError || (error && selectedTaskId)) && (
+      {(syncError || error) && (
         <div className="pointer-events-none fixed right-4 bottom-4 z-40 flex max-w-[420px] flex-col gap-2">
           {syncError && (
             <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
@@ -246,7 +265,7 @@ export default function App() {
               </Button>
             </div>
           )}
-          {error && selectedTaskId && (
+          {error && (
             <div className="pointer-events-auto flex items-start gap-2 rounded-[var(--radius-md)] border border-danger-border bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger shadow-[0_8px_24px_-12px_rgba(120,40,30,0.4)]">
               <span className="min-w-0 flex-1 break-words">{error}</span>
               <Button

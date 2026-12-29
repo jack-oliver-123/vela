@@ -224,6 +224,23 @@ export interface EnvironmentInfo {
   channel?: 'stable' | 'preview';
 }
 
+export interface Bot {
+  id: string;
+  name: string;
+  role: string;
+  model: string | null;
+  permission: string;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotTask {
+  bot_id: string;
+  task_id: string;
+  repo_id: string;
+}
+
 /** 单次刷新快照：环境与全部列表同属一个环境代次，不会跨环境拼接。 */
 export interface Snapshot {
   environment: EnvironmentInfo;
@@ -232,6 +249,8 @@ export interface Snapshot {
   engines: Engine[];
   mcpServers: McpServer[];
   mcpTemplates: McpTemplate[];
+  bots: Bot[];
+  botTasks: BotTask[];
 }
 
 export type TranscriptRow =

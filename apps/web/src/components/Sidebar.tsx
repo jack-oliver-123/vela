@@ -1,6 +1,7 @@
 import { memo, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import { Archive, ChevronDown, Inbox, Settings, Star } from 'lucide-react';
-import type { EnvironmentInfo, Repository, Task } from '../lib/types';
+import { Archive, ChevronDown, Inbox, Plus, Settings, Star } from 'lucide-react';
+import { botRepoTasks, botSidebarStatus } from '../lib/bots';
+import type { Bot, BotTask, EnvironmentInfo, Repository, Task } from '../lib/types';
 import { organizedTasks, organizerKey, readFavorites, toggleFavorite } from '../lib/sessionOrganizer';
 import {
   clampSidebarWidth,
@@ -33,6 +34,12 @@ interface SidebarProps {
   onOpenInbox?: () => void;
   onOpenQuickSwitch?: () => void;
   inboxCount?: number;
+  bots?: Bot[];
+  botTasks?: BotTask[];
+  currentRepo?: string;
+  onOpenBotChat?: (botId: string) => void;
+  onCreateBot?: () => void;
+  onEditBot?: (bot: Bot) => void;
 }
 
 function SessionRow({
@@ -91,6 +98,135 @@ function SessionRow({
         >
           <Star size={12} fill={starred ? 'currentColor' : 'none'} />
         </button>
+      )}
+    </div>
+  );
+}
+
+function BotSection({
+  bots,
+  botTasks,
+  tasks,
+  repoId,
+  selectedTaskId,
+  closed,
+  onToggle,
+  onOpenBotChat,
+  onCreateBot,
+  onEditBot,
+}: {
+  bots: Bot[];
+  botTasks: BotTask[];
+  tasks: Task[];
+  repoId: string;
+  selectedTaskId: string | null;
+  closed: boolean;
+  onToggle: () => void;
+  onOpenBotChat: (botId: string) => void;
+  onCreateBot: () => void;
+  onEditBot: (bot: Bot) => void;
+}) {
+  const botTaskIds = new Set(
+    botTasks.filter((link) => link.repo_id === repoId).map((link) => link.task_id),
+  );
+  return (
+    <div className="mb-2.5" data-sidebar-group="bots">
+      <div className="flex items-center gap-1 pr-2">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={!closed}
+          className="flex min-w-0 flex-1 items-center gap-1.5 px-3.5 py-1.5 text-left text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground"
+        >
+          <ChevronDown
+            size={12}
+            className={cn(
+              'text-faint transition-transform duration-150 ease-[var(--ease-out)]',
+              closed && '-rotate-90',
+            )}
+          />
+          <span className="truncate">Bots</span>
+          {bots.length > 0 && (
+            <span className="text-[11px] tabular-nums text-faint">{bots.length}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={onCreateBot}
+          aria-label="创建 Bot"
+          title="创建 Bot"
+          className="hover-surface-strong inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-muted-foreground hover:text-foreground"
+        >
+          <Plus size={13} />
+        </button>
+      </div>
+      {!closed && (
+        <div className="space-y-px">
+          {bots.length === 0 ? (
+            <button
+              type="button"
+              onClick={onCreateBot}
+              className="hover-surface mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-left text-[12.5px] text-faint hover:text-foreground"
+            >
+              <Plus size={13} />
+              <span>还没有 Bot，点这里创建</span>
+            </button>
+          ) : (
+            bots.map((bot) => {
+              const linked = tasks.filter((task) => botTaskIds.has(task.id));
+              const own = botRepoTasks(bot.id, repoId, botTasks, tasks);
+              const { running, unread } = botSidebarStatus(own.length > 0 ? own : linked);
+              const active = linked.some((task) => task.id === selectedTaskId);
+              return (
+                <div
+                  key={bot.id}
+                  className={cn(
+                    'group row-press relative mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-[13px] leading-[1.35] transition-colors duration-150 ease-[var(--ease-out)]',
+                    active ? 'bg-active font-medium text-foreground' : 'hover-surface text-foreground',
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenBotChat(bot.id)}
+                    aria-current={active ? true : undefined}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-border bg-subtle text-[11px] font-semibold text-muted-foreground"
+                    >
+                      {bot.name.slice(0, 1)}
+                    </span>
+                    <span className={cn('min-w-0 flex-1 truncate', !bot.enabled && 'text-faint')}>
+                      {bot.name}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {!bot.enabled ? (
+                        <span className="text-[11px] text-faint">已暂停</span>
+                      ) : running ? (
+                        <span className="status-dot bg-info" aria-label="处理中" />
+                      ) : null}
+                      {unread > 0 && (
+                        <span className="rounded-full bg-amber-soft px-1.5 py-0.5 text-[10px] leading-none font-semibold text-amber tabular-nums">
+                          {unread}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onEditBot(bot)}
+                    aria-label={'设置 ' + bot.name}
+                    title={'设置 ' + bot.name}
+                    className="hover-surface-strong inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] text-faint opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                  >
+                    <Settings size={12} />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
       )}
     </div>
   );
@@ -169,6 +305,12 @@ function ScopedSidebar({
   onOpenToday,
   onOpenInbox,
   inboxCount,
+  bots = [],
+  botTasks = [],
+  currentRepo = '',
+  onOpenBotChat,
+  onCreateBot,
+  onEditBot,
   storageKey,
 }: SidebarProps & { storageKey: string | null }) {
   const [mode, setMode] = useState<SidebarMode>('vela');
@@ -288,6 +430,18 @@ function ScopedSidebar({
         <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-2">
           {mode === 'vela' ? (
             <>
+              <BotSection
+                bots={bots}
+                botTasks={botTasks}
+                tasks={tasks}
+                repoId={currentRepo}
+                selectedTaskId={selectedTaskId}
+                closed={sectionClosed('bots')}
+                onToggle={() => toggleSection('bots')}
+                onOpenBotChat={(botId) => onOpenBotChat?.(botId)}
+                onCreateBot={() => onCreateBot?.()}
+                onEditBot={(bot) => onEditBot?.(bot)}
+              />
               {byRepo.urgent.length > 0 && (
                 <RepoSection
                   key={`${mode}-urgent`}
