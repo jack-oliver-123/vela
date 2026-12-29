@@ -2000,6 +2000,63 @@ fn kernel_interrupt_is_isolated_to_builtin_engine() -> Result<()> {
 }
 
 #[test]
+fn system_prompts_state_only_stable_contracts() {
+    let repo = repo();
+    let prefix = kernel::context_prefix(repo.path(), &kernel::tools()).unwrap();
+    assert_eq!(prefix.len(), 3);
+    assert!(prefix.iter().all(|message| message.role == "system"));
+    assert_eq!(prefix[0].content, kernel::SYSTEM_PROMPT);
+    assert_eq!(
+        kernel::context_prefix(repo.path(), &kernel::tools()).unwrap()[0].content,
+        kernel::SYSTEM_PROMPT
+    );
+    for phrase in [
+        "工作区边界",
+        "审批被拒绝",
+        "没有终端工具",
+        "一次只提一个调用",
+        "自动附加的状态、记忆和技能块",
+        "AGENTS.md",
+    ] {
+        assert!(
+            kernel::SYSTEM_PROMPT.contains(phrase),
+            "内核契约缺少：{phrase}"
+        );
+    }
+    for phrase in [
+        "AGENTS.md",
+        "worktree",
+        "approval",
+        "never claim unverified results",
+    ] {
+        assert!(
+            kernel::ACP_APPEND_PROMPT.contains(phrase),
+            "ACP 追加契约缺少：{phrase}"
+        );
+    }
+    // Per-turn facts must never enter the cache prefix or the ACP append
+    // prompt; they belong in the latest user message tail via append_dynamic.
+    for marker in ["[动态上下文]\n当前时间戳:", "任务状态:", "分支:", "引擎:"] {
+        assert!(
+            !kernel::SYSTEM_PROMPT.contains(marker),
+            "内核契约含动态字段：{marker}"
+        );
+        assert!(
+            !kernel::ACP_APPEND_PROMPT.contains(marker),
+            "ACP 追加契约含动态字段：{marker}"
+        );
+    }
+    // `[动态上下文]` is the reserved marker for the user-tail block; the
+    // stable prefix must never mention it, or fixture guards treat it as
+    // dynamic context leaking into the cache prefix.
+    assert!(!kernel::SYSTEM_PROMPT.contains("[动态上下文]"));
+    assert!(!prefix
+        .iter()
+        .any(|message| message.content.contains("[动态上下文]\n当前时间戳:")));
+    assert!(!kernel::ACP_APPEND_PROMPT.contains("[动态上下文]"));
+}
+
+#[test]
 fn builtin_kernel_keeps_a_stable_prefix_and_runs_workspace_tools() {
     let repo = repo();
     fs::write(

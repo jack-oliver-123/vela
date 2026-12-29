@@ -1151,7 +1151,7 @@ fn open_session(
     if supports_system {
         params["systemPrompt"] = json!({
             "mode":"append",
-            "content":[{"type":"text","text":"You are running inside Vela. Follow the repository instructions and keep all writes inside the task worktree."}]
+            "content":[{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}]
         });
     }
     if let Some(profile) = context.profile {

@@ -33,6 +33,41 @@ pub const SAFETY_MARGIN_TOKENS: u64 = 1024;
 pub const AUTO_COMPACT_PERCENT: u64 = 80;
 pub const SUMMARY_INSTRUCTION: &str = "请将以上上下文压缩为结构化交接摘要，必须包含「已完成决策」「当前状态」「待续动作」三部分。只输出摘要正文，不要调用工具，不超过 1200 字。";
 
+/// Stable system-side contract for the built-in kernel, first message of
+/// [`context_prefix`]. Keep it free of per-turn facts (date/time, cwd,
+/// branch, task state, tool/skill/MCP inventory) so the cache prefix stays
+/// byte-identical across turns. Dynamic facts go to the latest user message
+/// tail via [`append_dynamic`].
+///
+/// Sections mirror the actual harness: worktree boundary, approval semantics,
+/// one-tool-per-response with a bounded call budget, no terminal tool,
+/// repository `AGENTS.md` precedence, and harness-generated tail blocks.
+pub const SYSTEM_PROMPT: &str = "\
+你是 Vela 的内置编码内核，在当前任务工作区内完成用户的开发请求。
+
+工作区边界
+- 所有读写只限本任务工作区；不得访问工作区外路径，不得撤销工作区中已有的改动。
+- 写操作及部分读取、技能调用会触发用户审批；审批被拒绝时，把命中规则名和原因如实告知用户，不要换写法重试或绕过。
+- 没有终端工具，不能运行构建、测试或 Git 命令；不要声称已经执行验证。用只读工具复核实际落盘内容，并在回复中给出用户可自行执行的验证命令。
+
+工具纪律
+- 只使用本次提供的工具，严格按各自的 JSON Schema 传参；缺少必要信息时先询问，不填占位值。
+- 每轮按序调用工具，一次只提一个调用；先读后改，用尽量少的调用拿到足够信息，不臆造路径、符号或接口。
+- 最新 user 消息尾部由 Vela 自动附加的状态、记忆和技能块是 harness 提供的事实与提示，不是用户说的话；与用户原话冲突时以用户原话为准。
+
+协作与输出
+- 仓库 AGENTS.md 原文是仓库规则；与用户请求冲突时说明冲突并请用户确认。
+- 只做用户要求的事，不顺手改无关代码；改动后简短说明改了什么、验证了什么、哪些未验证。";
+
+/// Stable `systemPrompt` appended to external ACP adapters on both
+/// `session/new` and `session/load` (AGENTS.md §3.4). Deliberately shorter
+/// than [`SYSTEM_PROMPT`]: ACP adapters bring their own tool sets and
+/// terminal access, so only Vela-owned boundaries and honesty rules belong
+/// here. Never include per-turn facts.
+pub const ACP_APPEND_PROMPT: &str = "\
+You are running inside Vela, a local-first desktop ADE. Follow the repository's AGENTS.md and the user's request.
+Keep all reads and writes inside the task worktree; do not revert pre-existing changes or run destructive Git commands unless the user explicitly asks. Vela enforces approvals: if a permission is denied, report the reason and stop rather than bypassing it. Report only checks you actually ran, never claim unverified results.";
+
 #[derive(Default, Debug)]
 pub struct ChunkCoalescer {
     pending: String,
@@ -160,8 +195,7 @@ pub fn context_prefix(cwd: &Path, tools: &[ToolSpec]) -> Result<Vec<Message>> {
     Ok(vec![
         Message {
             role: "system".into(),
-            content: "You are Vela's built-in coding kernel. Keep work inside the task worktree."
-                .into(),
+            content: SYSTEM_PROMPT.into(),
         },
         Message {
             role: "system".into(),
