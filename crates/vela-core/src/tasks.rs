@@ -12,6 +12,8 @@ use workspace::{git, Config, Ports};
 
 impl Core {
     pub fn diff(&self, task: &str) -> Result<String> {
+        let entry = self.repo(&self.task(task)?.repo)?;
+        ensure!(entry.is_git, "当前目录不是 Git 仓库，不支持 Diff");
         let (path, base) = projection::diff_target(&*self.db()?, task)?;
         workspace::diff(&path, &base)
     }
@@ -121,7 +123,9 @@ impl Core {
     }
 
     pub fn local_branch_refs(&self, repo: &str) -> Result<Vec<String>> {
-        workspace::local_branch_refs(&self.repo(repo)?.root)
+        let entry = self.repo(repo)?;
+        ensure!(entry.is_git, "当前目录不是 Git 仓库，不支持分支操作");
+        workspace::local_branch_refs(&entry.root)
     }
 
     pub fn create_at_branch(
@@ -220,6 +224,10 @@ impl Core {
             let branch = git(&root, &["branch", "--show-current"])?;
             (root.clone(), branch, "vela", "local")
         } else {
+            ensure!(
+                root.is_dir() && !workspace::linked(&root.symlink_metadata()?),
+                "任务目录已丢失或被替换为链接"
+            );
             (root.clone(), String::new(), "vela", "local")
         };
         let result = (|| -> Result<()> {
@@ -377,6 +385,21 @@ impl Core {
         Ok(())
     }
 
+    /// 休眠/唤醒只校验任务目录本身，普通文件夹不要求 Git 工作树。
+    pub(crate) fn check_task_directory(&self, task: &Task) -> Result<()> {
+        let entry = self.repo(&task.repo)?;
+        if entry.is_git {
+            return self.check_worktree(task);
+        }
+        ensure!(
+            task.path == entry.root
+                && task.path.is_dir()
+                && !workspace::linked(&task.path.symlink_metadata()?),
+            "任务目录已丢失或被替换为链接"
+        );
+        Ok(())
+    }
+
     pub fn sleep(&self, key: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         let task = self.task(key)?;
@@ -394,7 +417,7 @@ impl Core {
             !task.ports.values().any(port_open),
             "任务端口仍被占用，未休眠"
         );
-        self.check_worktree(&task)?;
+        self.check_task_directory(&task)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         transition(&tx, key, "SLEEPING_DONE", "已休眠")?;
@@ -415,7 +438,7 @@ impl Core {
             "任务不可唤醒"
         );
         ensure!(!self.active()?.contains_key(key), "任务正在运行");
-        self.check_worktree(&task)?;
+        self.check_task_directory(&task)?;
         let config = self.trusted(&task.repo)?;
         let (slot, ports) = self.allocate(&config)?;
         let mut db = self.db()?;

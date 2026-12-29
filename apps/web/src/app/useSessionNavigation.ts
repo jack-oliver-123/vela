@@ -15,7 +15,7 @@ export function useSessionNavigation(
   loadedKey: string | null,
 ) {
   const {
-    env, tasks, repos, selectedTaskId, selectedTask, setSelectedTaskId, selectedRepoId, setSelectedRepoId,
+    env, tasks, repos, engines, selectedTaskId, selectedTask, setSelectedTaskId, selectedRepoId, setSelectedRepoId,
     selectedEngineId, draftScope, inboxStatus, reloadInbox, refreshAll, setError,
   } = workspace;
   const [preview, setPreview] = useState<ConfigPreviewState | null>(null);
@@ -58,7 +58,8 @@ export function useSessionNavigation(
   }, []);
   useEffect(() => {
     const repoId = previewRepoId;
-    if (!repoId) {
+    const repo = repos.find((entry) => entry.id === repoId) ?? null;
+    if (!repoId || repo?.isGit === false) {
       setPreview(null);
       setPreviewLoading(false);
       return;
@@ -74,7 +75,7 @@ export function useSessionNavigation(
     return () => {
       cancelled = true;
     };
-  }, [previewRepoId, previewReload, env?.home, env?.environment]);
+  }, [previewRepoId, previewReload, env?.home, env?.environment, repos]);
 
   const rememberScope = inboxStatus === 'ready' ? draftScope : null;
   const recentProject = selectedTask?.repo ?? selectedRepoId;
@@ -160,15 +161,24 @@ export function useSessionNavigation(
   };
 
   const createTask = async (text: string, managed: boolean, baseRef?: string) => {
+    const currentEngine = engines.find((entry) => entry.id === selectedEngineId);
+    if (!selectedRepoId && currentEngine?.status !== 'verified') {
+      setError('引擎未通过准入探针，无法开始任务');
+      return false;
+    }
     let created = false;
     await run(async () => {
       // 对话优先：没有绑定目录时懒建会话工作区，不拿「先加 Git 仓库」挡住第一步。
       let repoId = selectedRepoId;
+      const isSessionWorkspace = !repoId;
       if (!repoId) {
         repoId = await api.sessionWorkspace(text.trim().slice(0, 36));
       }
       const selectedRepo = repos.find((repo) => repo.id === repoId) ?? null;
-      const effectiveManaged = !!selectedRepo?.isGit && managed;
+      // 隔离是安全边界：只有明确为普通文件夹（isGit === false）或新建会话工作区才关闭，
+      // 仓库查不到或字段缺失一律按 Git 处理，不静默降级为本地执行。
+      const effectiveManaged =
+        isSessionWorkspace || selectedRepo?.isGit === false ? false : managed;
       const outcome = await launchSession(
         () => api.createTask(repoId!, text.slice(0, 36), effectiveManaged, selectedEngineId, effectiveManaged ? baseRef : undefined),
         (id) => api.prompt(id, text),

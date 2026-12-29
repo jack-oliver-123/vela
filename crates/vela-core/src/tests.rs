@@ -3663,7 +3663,9 @@ fn session_workspace_scaffolds_plain_folder_on_first_message() -> Result<()> {
         .find(|entry| entry.id == repo_id)
         .unwrap();
     assert!(!registered.is_git);
-    assert!(registered.root.starts_with(home.path().join("sessions")));
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(home.path())?.join("sessions")));
     for sub in ["outputs", "work", "tmp"] {
         assert!(registered.root.join(sub).is_dir());
     }
@@ -3690,4 +3692,51 @@ fn git_repo_still_registers_as_git() -> Result<()> {
     let task = core.create_with_engine(&repo_id, "隔离", true, None)?;
     assert!(core.task(&task)?.managed);
     Ok(())
+}
+
+#[test]
+fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    // 有 .git 但内容损坏：git rev-parse 必然失败，不能因此降级成普通文件夹。
+    fs::create_dir(dir.path().join(".git"))?;
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
+    let git_repo = repo();
+    let home = git_repo.path().join(".vela-home");
+    let core = Core::open(home.clone())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(&home)?.join("sessions")));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_canonical_root_normalizes_verbatim_prefixes() {
+    use super::catalog::normalize_windows_canonical;
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\UNC\server\share\project"),
+        Path::new(r"\\server\share\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
 }

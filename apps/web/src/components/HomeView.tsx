@@ -82,11 +82,11 @@ export function HomeView({
 
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
   // 普通文件夹没有仓库配置与钩子，不需要信任预览；Git 仓库沿用原信任门禁。
-  const trusted = !!selectedRepo && (!selectedRepo.isGit || (!!preview && selectedRepo.trusted === preview.hash));
+  const trusted = !!selectedRepo && (selectedRepo.isGit === false || (!!preview && selectedRepo.trusted === preview.hash));
   const effectiveManaged = managed && selectedRepo?.isGit !== false;
 
   useEffect(() => {
-    if (!effectiveManaged || !trusted || !selectedRepoId || !selectedRepo?.isGit) return;
+    if (!effectiveManaged || !trusted || !selectedRepoId || selectedRepo?.isGit === false) return;
     const repo = selectedRepoId;
     let active = true;
     api.localBranchRefs(repo).then(
@@ -212,7 +212,7 @@ export function HomeView({
 
         {!showAddRepoCard && (
           <div className="w-full">
-            {selectedRepo && !preview && previewError && (
+            {selectedRepo && selectedRepo.isGit !== false && !preview && previewError && (
               <div className="glass-approval mb-4 p-4">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
@@ -232,7 +232,7 @@ export function HomeView({
               </div>
             )}
 
-            {selectedRepo?.isGit && preview && !trusted && (
+            {selectedRepo && selectedRepo.isGit !== false && preview && !trusted && (
               <div className="glass-approval mb-4 p-4">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
@@ -426,7 +426,7 @@ export function HomeView({
                         }}
                         repos={repos}
                         selectedRepoId={selectedRepoId}
-                        selectedIsGit={selectedRepo?.isGit ?? true}
+                        selectedIsGit={selectedRepo?.isGit !== false}
                         onSelectRepo={(id) => {
                           if (id === selectedRepoId) return;
                           setBranch('');

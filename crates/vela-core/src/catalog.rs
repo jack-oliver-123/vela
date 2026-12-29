@@ -694,26 +694,26 @@ impl Core {
             .context("仓库不存在")
     }
 
-    /// 注册一个工作目录：Git 仓库走原有根目录识别，普通文件夹也允许接入（is_git=0）。
+    /// 注册一个工作目录：Git 仓库走原有根目录识别，非仓库目录按普通文件夹接入（is_git=0）。
+    /// Git 探测失败但目录树上存在 .git 时必须响亮报错，绝不把真实仓库降级成普通文件夹。
     pub fn register(&self, path: &Path) -> Result<String> {
         ensure!(path.is_dir(), "目录不存在或不是文件夹：{}", path.display());
-        // 探测不到 Git 仓库不是错误：工作目录与 Git 解耦，Git 能力按需启用。
         let (root, is_git) = match git(path, &["rev-parse", "--show-toplevel"]) {
             Ok(top) => (PathBuf::from(top), true),
-            Err(_) => (
-                canonical_root(path)
-                    .with_context(|| format!("无法访问目录：{}", path.display()))?,
-                false,
-            ),
+            Err(error) => {
+                ensure!(!has_git_dir_ancestor(path), "Git 仓库探测失败：{error:#}");
+                let root = canonical_root(path)
+                    .with_context(|| format!("无法访问目录：{}", path.display()))?;
+                ensure_writable_dir(&root)?;
+                (root, false)
+            }
         };
+        self.insert_repository(&root, is_git)
+    }
+
+    fn insert_repository(&self, root: &Path, is_git: bool) -> Result<String> {
         #[cfg(target_os = "linux")]
-        if is_git {
-            crate::linux::native_path(&root)?;
-            crate::linux::native_path(Path::new(&git(
-                &root,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?))?;
-        }
+        crate::linux::native_path(root)?;
         let environment = if cfg!(windows) { "windows" } else { "wsl" };
         let name = root.file_name().context("无效目录")?.to_string_lossy();
         let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,is_git=excluded.is_git RETURNING id",params![id(),name,root.to_string_lossy(),environment,i64::from(is_git),now()],|row|row.get(0))?;
@@ -741,12 +741,18 @@ impl Core {
         for sub in ["outputs", "work", "tmp"] {
             fs::create_dir_all(dir.join(sub))?;
         }
-        self.register(&dir)
+        // 跳过 Git 探测，避免数据目录位于祖先 Git 仓库内时被劫持成无关仓库根。
+        let root = canonical_root(&dir)?;
+        self.insert_repository(&root, false)
     }
 
     pub fn trust(&self, repo: &str, hash: &str) -> Result<()> {
-        let root = self.repo(repo)?.root;
-        ensure!(workspace::load(&root)?.1 == hash, "配置已变化，请重新核对");
+        let entry = self.repo(repo)?;
+        ensure!(entry.is_git, "普通文件夹没有仓库配置，无需信任");
+        ensure!(
+            workspace::load(&entry.root)?.1 == hash,
+            "配置已变化，请重新核对"
+        );
         self.db()?.execute(
             "UPDATE repositories SET trusted_config_hash=?,trusted_at=? WHERE id=?",
             params![hash, now(), repo],
@@ -757,6 +763,10 @@ impl Core {
 
     pub(crate) fn trusted(&self, repo: &str) -> Result<Config> {
         let entry = self.repo(repo)?;
+        if !entry.is_git {
+            // 普通文件夹不加载 .vela.yaml 与钩子，一律使用空配置（fail-closed）。
+            return Ok(Config::default());
+        }
         let (config, hash) = workspace::load(&entry.root)?;
         ensure!(
             entry.trusted.as_deref() == Some(&hash),
@@ -771,21 +781,51 @@ impl Core {
 
     pub fn preview(&self, repo: &str) -> Result<(String, String)> {
         let entry = self.repo(repo)?;
+        ensure!(entry.is_git, "普通文件夹没有仓库配置预览");
         let (_, hash) = workspace::load(&entry.root)?;
         Ok((hash, entry.trusted.unwrap_or_default()))
     }
 }
 
-/// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致，统一剥掉。
+/// 目录树上是否存在 .git；存在但探测失败必须报错，防止降级成普通文件夹。
+fn has_git_dir_ancestor(path: &Path) -> bool {
+    path.ancestors()
+        .any(|dir| dir.join(".git").try_exists().unwrap_or(false))
+}
+
+/// 写探针：只创建并立即删除一个隐藏临时文件，读得见不代表能写。
+fn ensure_writable_dir(path: &Path) -> Result<()> {
+    let probe = tempfile::Builder::new()
+        .prefix(".vela-probe-")
+        .tempfile_in(path)
+        .with_context(|| format!("目录不可写：{}", path.display()))?;
+    drop(probe);
+    Ok(())
+}
+
+/// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致；
+/// 只剥盘符形式，UNC 转回 `\\server\share`，不破坏长路径语义。
 pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(path)?;
     #[cfg(windows)]
     if let Some(text) = canonical.to_str() {
-        if let Some(stripped) = text.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(stripped));
-        }
+        return Ok(normalize_windows_canonical(text));
     }
     Ok(canonical)
+}
+
+#[cfg(windows)]
+pub(crate) fn normalize_windows_canonical(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    PathBuf::from(text)
 }
 
 pub(crate) fn port_open(port: &u16) -> bool {
