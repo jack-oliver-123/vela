@@ -875,6 +875,15 @@ pub fn run_fixture() -> Result<()> {
                         message["params"]["mcpServers"] == json!([]),
                         "未受控的 MCP 下发"
                     );
+                } else {
+                    anyhow::ensure!(
+                        message["params"]["systemPrompt"]
+                            == json!({
+                                "mode":"append",
+                                "content":[{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}]
+                            }),
+                        "ACP 追加的系统提示与稳定契约不一致"
+                    );
                 }
                 session = crate::id();
                 println!(
@@ -893,6 +902,8 @@ pub fn run_fixture() -> Result<()> {
                 }
                 ensure!(
                     message["params"]["systemPrompt"]["mode"] == "append"
+                        && message["params"]["systemPrompt"]["content"]
+                            == json!([{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}])
                         && message["params"]["additionalDirectories"] == json!([])
                         && message["params"]["mcpServers"] == json!([]),
                     "恢复上下文不完整"
