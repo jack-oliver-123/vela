@@ -662,6 +662,10 @@ export function chatTaskView(
   const current = projection.task === task.id;
   const builtin = task.engine === 'vela-builtin';
   const hasPendingApproval = current && projection.approvals.length > 0;
+  // 可见待审批总数与卡片渲染口径一致：approvals 全部逐条渲染，decision
+  // 才移除（含无 turnId/callId 的非 kernel 卡）。文字审批的多卡守卫必须
+  // 按这个总数判断，只数合格卡会在混合队列里盲批（issue #361）。
+  const pendingApprovalCount = current ? projection.approvals.length : 0;
   // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
   // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
   const eligibleApprovals =
@@ -672,5 +676,12 @@ export function chatTaskView(
         )
       : [];
   const meta = taskCapabilities(task, hasPendingApproval);
-  return { meta, running: meta.running, builtin, hasPendingApproval, eligibleApprovals };
+  return {
+    meta,
+    running: meta.running,
+    builtin,
+    hasPendingApproval,
+    pendingApprovalCount,
+    eligibleApprovals,
+  };
 }

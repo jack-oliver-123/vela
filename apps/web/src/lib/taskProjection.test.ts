@@ -170,6 +170,34 @@ describe('task projection (issue #241)', () => {
     });
   });
 
+  it('counts every visible pending card for the text-approval guard (issue #361)', () => {
+    // 1 张合格卡（带 turnId/callId）+ 1 张不合格卡（无 turnId/callId，
+    // 如 ACP/MCP/legacy）：界面渲染两张，守卫计数必须是 2 而非合格数 1，
+    // 否则「允许这一次」会盲批合格卡。
+    const mixed = applyTaskEvents(emptyTaskProjection(), 'task', [
+      e(1, 'permission.request', { reqId: 'kernel', turnId: 'turn', callId: 'call' }),
+      e(2, 'permission.request', { reqId: 'legacy' }),
+      state(3, 'NEEDS_YOU', '等待批准'),
+    ]);
+    const mixedView = chatTaskView(task(), mixed);
+    expect(mixedView.eligibleApprovals.map((approval) => approval.request)).toEqual(['kernel']);
+    expect(mixedView.pendingApprovalCount).toBe(2);
+    // 不合格卡被决定移除后只剩合格卡，计数回到 1，不误拒正常单卡文字审批。
+    const decided = applyTaskEvents(mixed, 'task', [
+      e(4, 'permission.decision', { reqId: 'legacy' }),
+    ]);
+    const decidedView = chatTaskView(task(), decided);
+    expect(decidedView.pendingApprovalCount).toBe(1);
+    expect(decidedView.eligibleApprovals).toHaveLength(1);
+    // 两张合格卡同样计 2；别的任务的投影不计入本任务。
+    const twoEligible = applyTaskEvents(emptyTaskProjection(), 'task', [
+      e(1, 'permission.request', { reqId: 'a', turnId: 't', callId: 'c1' }),
+      e(2, 'permission.request', { reqId: 'b', turnId: 't', callId: 'c2' }),
+    ]);
+    expect(chatTaskView(task(), twoEligible).pendingApprovalCount).toBe(2);
+    expect(chatTaskView(task({ id: 'other' }), mixed).pendingApprovalCount).toBe(0);
+  });
+
   it('chat view ignores approvals from another task or a non-builtin engine', () => {
     const full = applyTaskEvents(emptyTaskProjection(), 'task', [
       e(1, 'permission.request', { reqId: 'req', turnId: 'turn', callId: 'call' }),
