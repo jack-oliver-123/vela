@@ -73,4 +73,42 @@ describe('task stream', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps confirmed approvals during incremental catch-up and failures', async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: (events: Event[]) => void;
+      const read = vi.fn<(_task: string, cursor: number) => Promise<Event[]>>()
+        .mockResolvedValueOnce([event(1, 'permission.request', { reqId: 'req' })])
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+        .mockResolvedValueOnce([]);
+      const stream = new TaskStream('a', read);
+      const report = vi.fn();
+      await stream.refresh(report);
+      const approvals = stream.approvals();
+      const candidates = stream.candidates();
+      expect(approvals?.length).toBe(1);
+      expect(stream.loaded()).toBe(true);
+      const seen: (ReturnType<TaskStream['approvals']>)[] = [];
+      stream.subscribe(() => seen.push(stream.approvals()));
+
+      await stream.refresh(report);
+      expect(report).toHaveBeenLastCalledWith(expect.stringContaining('offline'));
+      expect(stream.approvals()).toBe(approvals);
+      expect(stream.candidates()).toBe(candidates);
+
+      await vi.advanceTimersByTimeAsync(300);
+      void stream.refresh(report);
+      expect(stream.approvals()).toBe(approvals);
+      release([event(2)]);
+      await vi.runAllTimersAsync();
+      expect(stream.approvals()).toBe(approvals);
+      expect(stream.loaded()).toBe(true);
+      expect(report).toHaveBeenLastCalledWith('');
+      expect(seen.every(item => item === approvals)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -3,8 +3,8 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const MAX_STEPS: usize = 32;
-const MAX_TOOLS: usize = 8;
+const MAX_STEPS: usize = 40;
+pub(super) const MAX_TOOLS: usize = 32;
 const MAX_REPEATS: usize = 3;
 
 #[derive(Debug)]
@@ -33,14 +33,14 @@ impl Guard {
         if self.steps >= MAX_STEPS {
             bail!(Stop {
                 kind: "budget_exhausted",
-                reason: "本轮已达到 32 个模型步骤，请确认进度后继续",
+                reason: "本轮已达到 40 个模型步骤，请确认进度后继续",
             });
         }
         self.steps += 1;
         Ok(())
     }
 
-    fn check_progress(&mut self, name: &str, args: &Value, result: &Value) -> Result<()> {
+    pub fn check_progress(&mut self, name: &str, args: &Value, result: &Value) -> Result<()> {
         let mut current = json!([name, args, result]);
         if let Some(fields) = current[2].as_object_mut() {
             for key in ["durationMs", "startedAt", "finishedAt"] {
@@ -88,7 +88,7 @@ impl Guard {
             let active = turn.core.active()?;
             if !active
                 .get(turn.task)
-                .is_some_and(|entry| entry.turn == turn.turn && entry.work.is_some())
+                .is_some_and(|entry| entry.turn == turn.turn)
             {
                 bail!("工具轮次已结束");
             }
@@ -125,7 +125,6 @@ impl Guard {
                 }
             }
         };
-        self.check_progress(name, args, &result)?;
         Ok(result)
     }
 }

@@ -78,6 +78,25 @@ pub(crate) fn latest(db: &Connection, task: &str, kinds: &[&str]) -> Result<Opti
         .optional()?)
 }
 
+/// 某任务最新一条事件（任意类型，seq 最大）。
+pub(crate) fn latest_any(db: &Connection, task: &str) -> Result<Option<Event>> {
+    Ok(db
+        .query_row(
+            "SELECT seq,kind,payload_json FROM events WHERE task_id=?1 \
+             ORDER BY seq DESC LIMIT 1",
+            [task],
+            |row| {
+                Ok(Event {
+                    seq: row.get(0)?,
+                    task: task.to_string(),
+                    kind: row.get(1)?,
+                    data: json_column(row, 2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// 某任务是否存在某类事件。
 pub(crate) fn exists(db: &Connection, task: &str, kind: &str) -> Result<bool> {
     Ok(db.query_row(

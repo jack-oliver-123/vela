@@ -465,6 +465,7 @@ pub(crate) fn verify_attempt(
                         None,
                         Some(detail),
                         true,
+                        false,
                     )?;
                     let decision = reply.blocking_recv().context("钩子审批已取消")?;
                     ensure!(

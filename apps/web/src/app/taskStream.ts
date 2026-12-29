@@ -12,7 +12,7 @@ export class TaskStream {
   private loading = false;
   private replacedInitial = false;
   private dirty = false;
-  private ready = false;
+  private loadedOnce = false;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private delay = 300;
 
@@ -27,9 +27,9 @@ export class TaskStream {
   };
 
   snapshot = () => this.state;
-  loaded = () => this.ready;
-  approvals = () => this.ready ? this.state.approvals : null;
-  candidates = () => this.ready ? this.memoryTurns : null;
+  loaded = () => this.loadedOnce;
+  approvals = () => this.loadedOnce ? this.state.approvals : null;
+  candidates = () => this.loadedOnce ? this.memoryTurns : null;
   reviewSnapshot = () => this.review;
 
   private publish() {
@@ -48,6 +48,7 @@ export class TaskStream {
     this.generation++;
     this.loading = this.dirty = false;
     this.replacedInitial = false;
+    this.loadedOnce = false;
     clearTimeout(this.retry);
   }
 
@@ -81,9 +82,9 @@ export class TaskStream {
           this.memoryTurns = next.rows.flatMap(row => row.kind === 'memory' ? [row.turnId] : []);
         }
         const more = events.length === PAGE_SIZE || this.dirty;
-        const changed = next !== this.state || !this.ready;
+        const changed = next !== this.state || !this.loadedOnce;
         this.state = next;
-        this.ready = !more;
+        if (!more) this.loadedOnce = true;
         if (changed || more) this.publish();
         if (!more) break;
       }
@@ -91,8 +92,6 @@ export class TaskStream {
       report('');
     } catch (cause) {
       if (generation !== this.generation) return;
-      this.ready = false;
-      this.publish();
       report(`会话历史读取失败，正在重试。${String(cause)}`);
       this.retry = setTimeout(() => void this.refresh(report), this.delay);
       this.delay = Math.min(this.delay * 2, 10_000);

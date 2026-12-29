@@ -178,6 +178,7 @@ export default function App() {
               {...navigation.home}
               busy={busy}
               error={error}
+              onError={setError}
               onSelectRepo={setSelectedRepoId}
               onSelectEngine={setSelectedEngineId}
             />

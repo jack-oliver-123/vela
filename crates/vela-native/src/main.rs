@@ -80,10 +80,32 @@ fn run(shell: bool) -> Result<i32> {
     Ok(child.wait()?.code().unwrap_or(1))
 }
 
+/// resize 确认帧（经 stderr 回 core，stdout 是终端原始输出不能混入
+/// 控制帧）：成功 `{"resize_ack":<id>,"ok":true}`，失败带 error。
+/// 无 id 的旧请求不回帧。core 收到成功确认后才改 parser 尺寸
+/// （issue #327）。
+fn resize_ack_line(id: Option<u64>, error: Option<&str>) -> Option<String> {
+    let id = id?;
+    Some(match error {
+        None => serde_json::json!({"resize_ack": id, "ok": true}).to_string(),
+        Some(error) => {
+            serde_json::json!({"resize_ack": id, "ok": false, "error": error}).to_string()
+        }
+    })
+}
+
+fn send_resize_ack(id: Option<u64>, error: Option<&str>) {
+    if let Some(line) = resize_ack_line(id, error) {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+        let _ = stderr.flush();
+    }
+}
+
 fn terminal() -> Result<i32> {
     enum Message {
         Data(Vec<u8>),
-        Resize(u16, u16),
+        Resize(u64, u64, Option<u64>),
     }
     let mut args = std::env::args_os().skip(2);
     let pid = args
@@ -242,9 +264,12 @@ fn terminal() -> Result<i32> {
                 continue;
             };
             if message["resize"] == true {
-                let rows = message["rows"].as_u64().unwrap_or_default() as u16;
-                let cols = message["cols"].as_u64().unwrap_or_default() as u16;
-                if rows > 0 && cols > 0 && sender.send(Message::Resize(rows, cols)).is_err() {
+                // 不在此截断尺寸：越界值也要送到主循环回错误确认，
+                // 不能静默丢弃让 core 等到超时（issue #327）。
+                let rows = message["rows"].as_u64().unwrap_or_default();
+                let cols = message["cols"].as_u64().unwrap_or_default();
+                let id = message["id"].as_u64();
+                if sender.send(Message::Resize(rows, cols, id)).is_err() {
                     break;
                 }
                 continue;
@@ -273,16 +298,27 @@ fn terminal() -> Result<i32> {
                 writer.write_all(&bytes)?;
                 writer.flush()?;
             }
-            Ok(Message::Resize(rows, cols)) => {
-                unsafe {
+            Ok(Message::Resize(rows, cols, id)) => {
+                // resize 失败只回错误确认、绝不退出进程：此前 `?`
+                // 直接返回会连带 job kill-on-close 杀掉整个 shell，
+                // 而 core 已假成功（issue #327）。
+                if !(2..=500).contains(&rows) || !(2..=500).contains(&cols) {
+                    send_resize_ack(id, Some("终端尺寸无效"));
+                    continue;
+                }
+                let resized = unsafe {
                     ResizePseudoConsole(
                         console,
                         COORD {
                             X: cols as i16,
                             Y: rows as i16,
                         },
-                    )?
+                    )
                 };
+                match resized {
+                    Ok(()) => send_resize_ack(id, None),
+                    Err(error) => send_resize_ack(id, Some(&format!("终端尺寸调整失败：{error}"))),
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = unsafe { TerminateProcess(process.hProcess, 1) };
@@ -762,6 +798,20 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_ack_frames_carry_id_and_error() {
+        let success: serde_json::Value =
+            serde_json::from_str(&resize_ack_line(Some(7), None).unwrap()).unwrap();
+        assert_eq!(success["resize_ack"], 7);
+        assert_eq!(success["ok"], true);
+        let failure: serde_json::Value =
+            serde_json::from_str(&resize_ack_line(Some(8), Some("boom")).unwrap()).unwrap();
+        assert_eq!(failure["resize_ack"], 8);
+        assert_eq!(failure["ok"], false);
+        assert_eq!(failure["error"], "boom");
+        assert!(resize_ack_line(None, None).is_none());
+    }
 
     #[test]
     fn isolated_skips_are_labelled_not_failures() {
