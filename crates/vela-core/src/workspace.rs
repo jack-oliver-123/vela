@@ -2413,20 +2413,35 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
     base: &str,
     is_protected: fn(&str) -> bool,
 ) -> Result<Vec<SourcePrint>> {
+    source_prints_from_entries(run, run_bytes, &tree_entries(run, base)?, is_protected)
+}
+
+/// Same fingerprinting over explicit (mode, oid, path) entries, so the
+/// staged index can be checked without first writing a tree that
+/// references protected blobs (issue #363).
+fn source_prints_from_entries<
+    F: Fn(&[&str]) -> Result<String>,
+    G: Fn(&[&str]) -> Result<Vec<u8>>,
+>(
+    run: &F,
+    run_bytes: &G,
+    entries: &[(String, String, String)],
+    is_protected: fn(&str) -> bool,
+) -> Result<Vec<SourcePrint>> {
     let mut prints = Vec::new();
     let mut seen_oids: BTreeSet<String> = BTreeSet::new();
     let mut total_lines = 0usize;
     let mut total_bytes = 0usize;
-    for (mode, oid, path) in tree_entries(run, base)? {
+    for (mode, oid, path) in entries {
         // Symlink blobs hold a target path, gitlinks a commit; neither
         // carries secret content a copy could be compared against.
-        if !is_protected(&path) || mode == "120000" || mode == "160000" {
+        if !is_protected(path) || mode == "120000" || mode == "160000" {
             continue;
         }
         if !seen_oids.insert(oid.clone()) {
             continue;
         }
-        let size: u64 = run(&["cat-file", "-s", &oid])?
+        let size: u64 = run(&["cat-file", "-s", oid])?
             .parse()
             .with_context(|| format!("无法读取基准中受保护文件 {path} 的大小"))?;
         if size == 0 {
@@ -2442,7 +2457,7 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
             "基准中受保护文件过多（超过 {} 个），无法可靠核对副本，拒绝继续；未指纹的包括 {path}",
             COPY_SOURCE_LIMIT
         );
-        let content = run_bytes(&["cat-file", "-p", &oid])
+        let content = run_bytes(&["cat-file", "-p", oid])
             .with_context(|| format!("无法读取基准中受保护文件 {path} 以核对副本，拒绝继续"))?;
         let lines = significant_lines(&content);
         total_lines += lines.len();
@@ -2456,9 +2471,9 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
         );
         prints.push(SourcePrint {
             size,
-            path,
+            path: path.clone(),
             lines,
-            oid: Some(oid),
+            oid: Some(oid.clone()),
         });
     }
     Ok(prints)
@@ -2495,21 +2510,38 @@ fn protected_base_copy_paths<
     }
     let prints = source_prints(root, run, is_protected)?;
     let base_prints = base_source_prints(run, run_bytes, base, is_protected)?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for candidate in candidates {
+        let spec = format!("{base}:{candidate}");
+        if let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) {
+            pairs.push((candidate.clone(), oid));
+        }
+    }
+    protected_copy_oids(run, run_bytes, &pairs, &prints, &base_prints)
+}
+
+/// Copy check over explicit (path, oid) candidate blobs against
+/// already-fingerprinted sources, so staged blobs can be checked by
+/// the oid the user's own `git add` created — no new object is
+/// written for a protected or copied blob (issue #363).
+fn protected_copy_oids<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    run: &F,
+    run_bytes: &G,
+    candidates: &[(String, String)],
+    prints: &[SourcePrint],
+    base_prints: &[SourcePrint],
+) -> Result<BTreeSet<String>> {
     if prints.is_empty() && base_prints.is_empty() {
         return Ok(BTreeSet::new());
     }
     let mut flagged = BTreeSet::new();
-    for candidate in candidates {
-        let spec = format!("{base}:{candidate}");
-        let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) else {
-            continue;
-        };
-        let kind = run(&["cat-file", "-t", &oid])
+    for (candidate, oid) in candidates {
+        let kind = run(&["cat-file", "-t", oid])
             .with_context(|| format!("无法核对 {candidate} 在基准中的类型，拒绝继续"))?;
         if kind != "blob" {
             continue;
         }
-        let size: u64 = run(&["cat-file", "-s", &oid])?
+        let size: u64 = run(&["cat-file", "-s", oid])?
             .parse()
             .with_context(|| format!("无法读取 {candidate} 在基准中的大小"))?;
         if size == 0 {
@@ -2526,7 +2558,7 @@ fn protected_base_copy_paths<
             .any(|print| print.oid.as_deref() == Some(oid.as_str()));
         if !exact {
             for print in prints.iter().filter(|print| print.size == size) {
-                if run(&["hash-object", "--", &print.path])? == oid {
+                if run(&["hash-object", "--", &print.path])? == *oid {
                     exact = true;
                     break;
                 }
@@ -2536,7 +2568,7 @@ fn protected_base_copy_paths<
             flagged.insert(candidate.clone());
             continue;
         }
-        let content = run_bytes(&["cat-file", "-p", &oid])
+        let content = run_bytes(&["cat-file", "-p", oid])
             .with_context(|| format!("无法读取 {candidate} 在基准中的内容以核对副本，拒绝继续"))?;
         let lines = significant_lines(&content);
         if prints
@@ -2657,9 +2689,28 @@ fn tree_entries<F: Fn(&[&str]) -> Result<String>>(
     Ok(entries)
 }
 
+/// Remove `remove` entries from the index, then re-add `keep` by oid.
+/// Worktree files are never touched.
+fn replace_index_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    remove: &[String],
+    keep: &[(String, String, String)],
+) -> Result<()> {
+    run_literal_paths(run, &["rm", "--cached", "-f", "-q"], remove)?;
+    for chunk in keep.chunks(50) {
+        let mut args: Vec<&str> = vec!["update-index", "--add"];
+        for (mode, oid, path) in chunk {
+            args.extend(["--cacheinfo", mode, oid, path]);
+        }
+        run(&args)?;
+    }
+    Ok(())
+}
+
 /// Replace the index's protected entries with exactly `keep`: remove every
 /// protected entry, then re-add the kept ones by oid. Worktree files are
-/// never touched (temp index only).
+/// never touched (temp index only, except when syncing the real index
+/// after a restore).
 fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     keep: &[(String, String, String)],
@@ -2669,15 +2720,119 @@ fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
         .map(|(_, _, path)| path)
         .filter(|path| protected_path(path))
         .collect();
-    run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
-    for chunk in keep.chunks(50) {
-        let mut args: Vec<&str> = vec!["update-index", "--add"];
-        for (mode, oid, path) in chunk {
-            args.extend(["--cacheinfo", mode, oid, path]);
-        }
-        run(&args)?;
+    replace_index_entries(run, &current, keep)
+}
+
+/// Restore resets the real index, which would silently clear merge
+/// conflict stages that no snapshot can represent (write-tree refuses
+/// unmerged entries). Reject before anything is touched (issue #363).
+fn ensure_no_unmerged_index(path: &Path) -> Result<()> {
+    let unmerged = git(path, &["ls-files", "-u", "-z"])?;
+    if let Some(first) = unmerged.split_terminator('\0').next() {
+        let conflicted = first.split_once('\t').map_or(first, |(_, path)| path);
+        bail!(
+            "存在未合并的暂存冲突（{conflicted}），恢复会清除冲突状态，请先解决冲突或取消暂存后再恢复"
+        );
     }
     Ok(())
+}
+
+/// Real index entries, or `None` when the index is unmerged: a plain
+/// checkpoint still snapshots the worktree, it just cannot record the
+/// conflict stages (restore rejects that state up front instead).
+fn real_index_entries(path: &Path) -> Result<Option<Vec<(String, String, String)>>> {
+    if !git(path, &["ls-files", "-u", "-z"])?.is_empty() {
+        return Ok(None);
+    }
+    let run = |args: &[&str]| git(path, args);
+    Ok(Some(index_entries(&run)?))
+}
+
+/// Build the sanitized staged-index tree for a checkpoint (issue
+/// #363): the safety snapshot only captured worktree content, so a
+/// staged version differing from the worktree (MM) was lost when
+/// restore reset the real index. Recording the index tree alongside
+/// the worktree tree makes the staged state recoverable. Protected
+/// paths and copies of protected files are pinned to their HEAD
+/// version exactly like the worktree snapshot, so no protected blob
+/// becomes reachable from the checkpoint; only oids the user's own
+/// staging already created are referenced, nothing new is hashed.
+/// Returns `None` when nothing is staged beyond HEAD.
+fn staged_index_tree<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    path: &Path,
+    run: &F,
+    run_bytes: &G,
+    entries: &[(String, String, String)],
+    snapshot_tree: &str,
+) -> Result<Option<String>> {
+    let head_entries = tree_entries(run, "HEAD")?;
+    if entries == head_entries.as_slice() {
+        return Ok(None);
+    }
+    let head_oids: BTreeMap<&str, &str> = head_entries
+        .iter()
+        .map(|(_, oid, path)| (path.as_str(), oid.as_str()))
+        .collect();
+    let snapshot_oids: BTreeMap<String, String> = tree_entries(run, snapshot_tree)?
+        .into_iter()
+        .map(|(_, oid, path)| (path, oid))
+        .collect();
+    // Only staged blobs that would newly become reachable need the
+    // copy check: equal to the snapshot means the worktree route
+    // already vetted that content, equal to HEAD means it is already
+    // in history.
+    let candidates: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(_, oid, path)| {
+            !protected_path(path)
+                && snapshot_oids.get(path) != Some(oid)
+                && head_oids.get(path.as_str()) != Some(&oid.as_str())
+        })
+        .map(|(_, oid, path)| (path.clone(), oid.clone()))
+        .collect();
+    let mut copies = BTreeSet::new();
+    if !candidates.is_empty() {
+        let prints = source_prints(path, run, protected_path)?;
+        let staged_prints = source_prints_from_entries(run, run_bytes, entries, protected_path)?;
+        if !prints.is_empty() || !staged_prints.is_empty() {
+            // A staged blob too large to compare would be flagged as
+            // a copy and silently dropped from the snapshot; refuse
+            // loudly instead so the user can unstage it first.
+            let candidate_paths: BTreeSet<&str> =
+                candidates.iter().map(|(path, _)| path.as_str()).collect();
+            for (mode, oid, candidate) in entries
+                .iter()
+                .filter(|(_, _, path)| candidate_paths.contains(path.as_str()))
+            {
+                if mode == "100644" || mode == "100755" {
+                    let size: u64 = run(&["cat-file", "-s", oid])?
+                        .parse()
+                        .with_context(|| format!("无法读取暂存文件 {candidate} 的大小"))?;
+                    ensure!(
+                        size <= COPY_BASE_BLOB_LIMIT,
+                        "暂存文件 {candidate} 过大（{size} 字节，上限 {} MiB），无法核对是否为受保护文件副本，拒绝创建 Checkpoint，请先取消暂存该文件",
+                        COPY_BASE_BLOB_LIMIT / (1024 * 1024)
+                    );
+                }
+            }
+            copies = protected_copy_oids(run, run_bytes, &candidates, &prints, &staged_prints)?;
+        }
+    }
+    run(&["read-tree", "--empty"])?;
+    replace_index_entries(run, &[], entries)?;
+    let remove: Vec<String> = entries
+        .iter()
+        .map(|(_, _, path)| path.clone())
+        .filter(|path| protected_path(path) || copies.contains(path))
+        .collect();
+    let keep: Vec<(String, String, String)> = head_entries
+        .into_iter()
+        .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+        .collect();
+    replace_index_entries(run, &remove, &keep)?;
+    let tree = run(&["write-tree"])?;
+    let head_tree = run(&["rev-parse", "--verify", "HEAD^{tree}"])?;
+    Ok((tree != head_tree).then_some(tree))
 }
 
 fn checked_restore_tree(
@@ -2718,12 +2873,37 @@ fn checked_restore_tree(
 pub(crate) fn check_checkpoint_restore(path: &Path, reference: &str) -> Result<()> {
     // Read-only against the user's worktree and real index. Reject before the
     // safety snapshot changes which checkpoint is the most recent one.
+    ensure_no_unmerged_index(path)?;
     let directory = index_directory(path)?;
     let index = directory.path().join("index");
     let run = |args: &[&str]| git_env(path, args, Some(&index));
     run(&["read-tree", "HEAD"])?;
     checked_restore_tree(reference, run)?;
     Ok(())
+}
+
+/// The staged-index tree recorded in a checkpoint's second parent
+/// (issue #363), or `None` for checkpoints created before staged
+/// content was recorded. The marker message ties the parent to this
+/// exact checkpoint reference; anything else is not treated as a
+/// staged snapshot.
+fn checkpoint_staged_tree<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    reference: &str,
+) -> Result<Option<String>> {
+    let parents = run(&["rev-list", "--parents", "-n", "1", reference])?;
+    let Some(second) = parents.split_whitespace().nth(2) else {
+        return Ok(None);
+    };
+    let message = run(&["log", "-1", "--format=%B", second])?;
+    if message.trim() != format!("{reference} index") {
+        return Ok(None);
+    }
+    Ok(Some(run(&[
+        "rev-parse",
+        "--verify",
+        &format!("{second}^{{tree}}"),
+    ])?))
 }
 
 pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
@@ -2736,6 +2916,14 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     let run = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
+        // Defense in depth: check_checkpoint_restore already rejected
+        // this before the safety snapshot, but never clear conflict
+        // stages even if the index changed in between (issue #363).
+        ensure_no_unmerged_index(path)?;
+        // A checkpoint that recorded staged content carries it as a
+        // second parent (issue #363); resolve it before touching the
+        // worktree so a malformed snapshot fails with staging intact.
+        let staged_tree = checkpoint_staged_tree(&run, reference)?;
         run(&["add", "-A"])?;
         // Protected files are not checkpoint-managed (issue #120): build
         // the effective tree from the checkpoint but with the current
@@ -2772,21 +2960,41 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         run(&["read-tree", "HEAD"])?;
         run(&["add", "-A"])?;
         run(&["read-tree", "-m", "-u", &effective])?;
-        // Sync the real index to HEAD (issue #162): the restore above
-        // only touches the temp index, so anything staged before the
+        // Sync the real index (issue #162): the restore above only
+        // touches the temp index, so anything staged before the
         // restore would survive it — the worktree shows the checkpoint
         // while a terminal `git commit` still commits the pre-restore
         // staged content, and preview_commit keeps refusing over the
-        // leftover staging. Resetting the real index to HEAD (mixed
-        // reset semantics, worktree untouched) makes the restored
-        // content purely unstaged, matching how the rest of Vela treats
-        // the worktree. Protected files keep their current worktree
-        // content and simply become unstaged changes. Done after the
-        // worktree update so a failed restore never clears staging.
-        git(path, &["read-tree", "HEAD"]).context(
+        // leftover staging. When the checkpoint recorded its own
+        // staged state (issue #363) the index becomes exactly that,
+        // with protected entries re-pinned to the current HEAD so a
+        // stale secret version is never staged back; older checkpoints
+        // reset to HEAD (mixed reset semantics, worktree untouched),
+        // making the restored content purely unstaged. Protected files
+        // keep their current worktree content either way. Done after
+        // the worktree update so a failed restore never clears staging.
+        let sync_index = || -> Result<()> {
+            match &staged_tree {
+                Some(tree) => {
+                    git(path, &["read-tree", tree])?;
+                    let real_run = |args: &[&str]| git(path, args);
+                    let head_protected: Vec<_> = tree_entries(&real_run, "HEAD")?
+                        .into_iter()
+                        .filter(|(_, _, path)| protected_path(path))
+                        .collect();
+                    set_protected_index_entries(&real_run, &head_protected)
+                }
+                None => git(path, &["read-tree", "HEAD"]).map(|_| ()),
+            }
+        };
+        sync_index().context(
             "工作树已回退，但同步真实 index 失败：恢复前的暂存内容可能仍在，请在终端执行 git reset 后再提交",
         )?;
     } else {
+        // Capture the staged state alongside the worktree snapshot
+        // (issue #363) before the temp-index add below; an unmerged
+        // index simply records no staged snapshot.
+        let staged_entries = real_index_entries(path)?;
         // Never store protected content in a checkpoint (issue #120):
         // exclude protected paths from the add itself so their blobs are
         // not even written as dangling objects. The index starts at
@@ -2827,7 +3035,31 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
             .collect();
         set_protected_index_entries(&run, &head_protected)?;
         let tree = run(&["write-tree"])?;
-        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        // Record the staged index as a second parent when anything
+        // is staged beyond HEAD (issue #363), so restoring this
+        // checkpoint — above all a pre-restore safety snapshot —
+        // brings the staged state back instead of dropping it.
+        let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+        let staged_commit = match &staged_entries {
+            Some(entries) => match staged_index_tree(path, &run, &run_bytes, entries, &tree)? {
+                Some(index_tree) => Some(run(&[
+                    "commit-tree",
+                    &index_tree,
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    &format!("{reference} index"),
+                ])?),
+                None => None,
+            },
+            None => None,
+        };
+        let mut commit_args: Vec<&str> = vec!["commit-tree", &tree, "-p", "HEAD"];
+        if let Some(staged) = &staged_commit {
+            commit_args.extend(["-p", staged.as_str()]);
+        }
+        commit_args.extend(["-m", reference]);
+        let commit = run(&commit_args)?;
         // Old-value guard (issue #137): an all-zero old value requires the
         // ref to not exist yet, so creating a checkpoint can never
         // silently overwrite an earlier snapshot — e.g. an unregistered
