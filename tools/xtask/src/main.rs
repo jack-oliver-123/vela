@@ -412,7 +412,15 @@ fn check_versions() -> Result<()> {
 ///   and unknown keys are rejected; a required argument only counts
 ///   as sent when every branch of a conditional spread provides it
 ///   (issue #329), so `...(cond ? { task } : {})` does not satisfy
-///   a required `task`;
+///   a required `task`; member calls (`core.invoke(...)`,
+///   `core?.['invoke'](...)`), import aliases
+///   (`import { invoke as call }`), namespace imports, dynamic
+///   import / `require` destructuring and local alias assignments
+///   (`const call = invoke`) are checked the same way, while forms
+///   the text scanner cannot follow (passing, storing, returning or
+///   exporting `invoke` itself, `invoke.call` / `.apply` / `.bind`,
+///   dynamic computed access on the Tauri namespace) are rejected
+///   instead of skipped (issue #330);
 /// - the command names the ade-browser fixture mocks, which must all
 ///   still exist on the desktop side.
 ///
@@ -462,6 +470,48 @@ fn check_ipc_contract() -> Result<()> {
     Ok(())
 }
 
+/// Source extensions the IPC contract scanner reads. Every
+/// JavaScript/TypeScript flavour a bundler would happily ship is
+/// covered, case-insensitively, so renaming a file to `.js` or
+/// `.mts` cannot move its invokes out of the check (issue #330).
+const FRONTEND_SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs"];
+
+/// Extensions that cannot issue an invoke: styles, data and binary
+/// assets. Anything else under `apps/web/src` is read and rejected
+/// when it contains an invoke call shape, instead of being skipped
+/// silently (issue #330).
+const FRONTEND_IGNORED_EXTENSIONS: &[&str] = &[
+    "css", "scss", "sass", "less", "json", "jsonc", "png", "jpg", "jpeg", "gif", "svg", "ico",
+    "webp", "avif", "bmp", "woff", "woff2", "ttf", "otf", "eot", "mp3", "wav", "ogg", "mp4",
+    "webm", "mov", "pdf", "zip", "gz", "wasm", "map",
+];
+
+fn frontend_extension(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, extension)) => extension.to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn is_frontend_test_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".test.") || lower.contains(".spec.")
+}
+
+/// Whether `name` is a shipped frontend source the IPC contract
+/// scanner must read. Test files may quote command names in
+/// fixtures and error strings; only shipped sources issue real
+/// invokes.
+fn is_frontend_source_file(name: &str) -> bool {
+    !is_frontend_test_file(name)
+        && FRONTEND_SOURCE_EXTENSIONS.contains(&frontend_extension(name).as_str())
+}
+
+fn is_frontend_ignored_file(name: &str) -> bool {
+    is_frontend_test_file(name)
+        || FRONTEND_IGNORED_EXTENSIONS.contains(&frontend_extension(name).as_str())
+}
+
 fn collect_frontend_sources(
     root: &Path,
     dir: &Path,
@@ -481,13 +531,30 @@ fn collect_frontend_sources(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Test files may quote command names in fixtures and error
-        // strings; only shipped sources issue real invokes.
-        if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.contains(".test.") {
+        if is_frontend_source_file(&name) {
             let label = relative_slash(root, &path);
             let text =
                 fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             out.push((label, text));
+        } else if !is_frontend_ignored_file(&name) {
+            // An uncovered extension (`.vue`, `.html`, no extension,
+            // ...) must not become a hiding place for invokes: if
+            // the file contains an invoke call shape, fail loudly
+            // instead of skipping it (issue #330).
+            let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            if contains_invoke_call_shape(&text) {
+                bail!(
+                    "ipc contract: {} contains an invoke call but its extension \
+                     is not scanned; rename it to one of {} or remove the call",
+                    relative_slash(root, &path),
+                    FRONTEND_SOURCE_EXTENSIONS
+                        .iter()
+                        .map(|extension| format!(".{extension}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                );
+            }
         }
     }
     Ok(())
@@ -641,6 +708,14 @@ fn balanced_inner(text: &str, start: usize, open: u8, close: u8) -> Option<(&str
 
 /// Split on commas that are not nested in brackets or strings.
 fn split_top_level(text: &str) -> Vec<String> {
+    split_top_level_spans(text)
+        .into_iter()
+        .map(|(start, end)| text[start..end].to_string())
+        .collect()
+}
+
+/// Byte spans of the top-level comma-separated segments of `text`.
+fn split_top_level_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0i32;
@@ -665,7 +740,7 @@ fn split_top_level(text: &str) -> Vec<String> {
                 b'(' | b'[' | b'{' | b'<' => depth += 1,
                 b')' | b']' | b'}' | b'>' => depth -= 1,
                 b',' if depth == 0 => {
-                    parts.push(text[start..index].to_string());
+                    parts.push((start, index));
                     start = index + 1;
                 }
                 _ => {}
@@ -673,7 +748,7 @@ fn split_top_level(text: &str) -> Vec<String> {
         }
         index += 1;
     }
-    parts.push(text[start..].to_string());
+    parts.push((start, text.len()));
     parts
 }
 
@@ -817,101 +892,2063 @@ fn parse_registered_explicit(commands_rs: &str) -> BTreeSet<String> {
     registered
 }
 
-fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, IpcKeys)>> {
-    let bytes = text.as_bytes();
-    let mut invokes = Vec::new();
-    let mut index = 0usize;
-    while let Some(found) = text[index..].find("invoke") {
-        let at = index + found;
-        index = at + "invoke".len();
-        let before_ok = at == 0
-            || !(bytes[at - 1].is_ascii_alphanumeric()
-                || bytes[at - 1] == b'_'
-                || bytes[at - 1] == b'.');
-        if !before_ok {
+/// Frontend source with comments, string/template contents and
+/// regex literals blanked to spaces (newlines and delimiters kept,
+/// byte length unchanged), plus the value of every plain string or
+/// interpolation-free template literal. The invoke scanner works on
+/// the masked text so `invoke('vela_gone')` quoted in a string or
+/// comment is not mistaken for a call, and reads command names and
+/// module specifiers back from the literal table (issue #330).
+/// (start, end, value) of a plain string/template literal.
+type FrontendLiteral = (usize, usize, String);
+
+struct MaskedFrontend {
+    masked: String,
+    literals: Vec<FrontendLiteral>,
+}
+
+impl MaskedFrontend {
+    fn literal_at(&self, start: usize) -> Option<&FrontendLiteral> {
+        self.literals.iter().find(|(at, _, _)| *at == start)
+    }
+}
+
+fn blank_range(out: &mut [u8], from: usize, to: usize) {
+    for byte in &mut out[from..to.min(out.len())] {
+        if *byte != b'\n' && *byte != b'\r' {
+            *byte = b' ';
+        }
+    }
+}
+
+/// Value of a string/template literal body with escapes resolved, so
+/// `'inv\x6fke'` and `'invoke'` compare equal.
+fn unescape_literal(raw: &str) -> String {
+    let mut value = String::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            value.push(ch);
             continue;
         }
-        let mut cursor = index;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+        match chars.next() {
+            None => value.push('\\'),
+            Some('n') => value.push('\n'),
+            Some('r') => value.push('\r'),
+            Some('t') => value.push('\t'),
+            Some('b') => value.push('\u{8}'),
+            Some('f') => value.push('\u{c}'),
+            Some('v') => value.push('\u{b}'),
+            Some('0') => value.push('\0'),
+            Some('\n') => {}
+            Some('\r') => {
+                let _ = chars.next_if(|next| *next == '\n');
+            }
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(decoded) => value.push(decoded),
+                    None => {
+                        value.push('x');
+                        value.push_str(&hex);
+                    }
+                }
+            }
+            Some('u') => {
+                let mut rest = chars.as_str();
+                let decoded = if let Some(braced) = rest.strip_prefix('{') {
+                    braced.split_once('}').and_then(|(hex, tail)| {
+                        rest = tail;
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    })
+                } else {
+                    let hex: String = rest.chars().take(4).collect();
+                    let parsed = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                    if parsed.is_some() {
+                        rest = &rest[hex.len()..];
+                    }
+                    parsed
+                };
+                match decoded {
+                    Some(decoded) => {
+                        value.push(decoded);
+                        chars = rest.chars();
+                    }
+                    None => value.push('u'),
+                }
+            }
+            Some(other) => value.push(other),
         }
-        if bytes.get(cursor) == Some(&b'<') {
-            let Some((_, after)) = balanced_inner(text, cursor, b'<', b'>') else {
-                bail!("{source}: cannot parse invoke type arguments");
+    }
+    value
+}
+
+const FRONTEND_KEYWORDS: &[&str] = &[
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "of",
+    "return",
+    "switch",
+    "throw",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "yield",
+];
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+fn is_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn frontend_identifiers(masked: &str) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut identifiers = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if is_ident_start(bytes[index]) && (index == 0 || !is_ident_char(bytes[index - 1])) {
+            let start = index;
+            while index < bytes.len() && is_ident_char(bytes[index]) {
+                index += 1;
+            }
+            identifiers.push((start, index));
+        } else {
+            index += 1;
+        }
+    }
+    identifiers
+}
+
+fn skip_ws(masked: &str, mut at: usize) -> usize {
+    let bytes = masked.as_bytes();
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+fn next_significant(masked: &str, at: usize) -> Option<usize> {
+    let at = skip_ws(masked, at);
+    (at < masked.len()).then_some(at)
+}
+
+fn prev_significant(masked: &str, at: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut index = at;
+    while index > 0 {
+        index -= 1;
+        if !bytes[index].is_ascii_whitespace() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Identifier immediately before `at` (only whitespace between).
+fn prev_word(masked: &str, at: usize) -> Option<(usize, usize)> {
+    let end = prev_significant(masked, at)? + 1;
+    let bytes = masked.as_bytes();
+    if !is_ident_char(bytes[end - 1]) {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    is_ident_start(bytes[start]).then_some((start, end))
+}
+
+/// Identifier immediately at or after `at` (only whitespace before).
+fn next_word(masked: &str, at: usize) -> Option<(usize, usize)> {
+    let start = next_significant(masked, at)?;
+    let bytes = masked.as_bytes();
+    if !is_ident_start(bytes[start]) {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_ident_char(bytes[end]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+fn word_is(masked: &str, span: Option<(usize, usize)>, word: &str) -> bool {
+    span.is_some_and(|(start, end)| &masked[start..end] == word)
+}
+
+/// Whether a `/` at `at` can start a regex literal rather than a
+/// division, from the previous significant token. `<` is excluded
+/// so JSX closing tags (`</div>`) are never read as regexes.
+fn regex_allowed(text: &str, at: usize) -> bool {
+    let Some(prev) = prev_significant(text, at) else {
+        return true;
+    };
+    let byte = text.as_bytes()[prev];
+    if is_ident_char(byte) {
+        return prev_word(text, at).is_some_and(|(start, end)| {
+            matches!(
+                &text[start..end],
+                "return"
+                    | "typeof"
+                    | "case"
+                    | "delete"
+                    | "void"
+                    | "in"
+                    | "of"
+                    | "instanceof"
+                    | "new"
+                    | "yield"
+                    | "await"
+                    | "else"
+                    | "do"
+                    | "throw"
+            )
+        });
+    }
+    if matches!(byte, b')' | b']' | b'}' | b'\'' | b'"' | b'`' | b'<') {
+        return false;
+    }
+    if (byte == b'+' || byte == b'-') && prev > 0 && text.as_bytes()[prev - 1] == byte {
+        return false;
+    }
+    true
+}
+
+/// Closing slash index and end of flags for a regex literal opening
+/// at `at`, when it closes on the same line.
+fn scan_regex(text: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = at + 1;
+    let mut in_class = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => return None,
+            b'\\' => index += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => {
+                let mut end = index + 1;
+                while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                return Some((index, end));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+enum MaskFrame {
+    Template { start: usize, interpolated: bool },
+    Interpolation { braces: usize },
+}
+
+fn mask_frontend_code(text: &str) -> MaskedFrontend {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut literals = Vec::new();
+    let mut stack: Vec<MaskFrame> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if matches!(stack.last(), Some(MaskFrame::Template { .. })) {
+            match bytes[index] {
+                b'\\' => {
+                    blank_range(&mut out, index, index + 2);
+                    index += 2;
+                }
+                b'`' => {
+                    if let Some(MaskFrame::Template {
+                        start,
+                        interpolated: false,
+                    }) = stack.pop()
+                    {
+                        literals.push((
+                            start,
+                            index + 1,
+                            unescape_literal(&text[start + 1..index]),
+                        ));
+                    }
+                    index += 1;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                    if let Some(MaskFrame::Template { interpolated, .. }) = stack.last_mut() {
+                        *interpolated = true;
+                    }
+                    stack.push(MaskFrame::Interpolation { braces: 1 });
+                    index += 2;
+                }
+                _ => {
+                    blank_range(&mut out, index, index + 1);
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'{' if matches!(stack.last(), Some(MaskFrame::Interpolation { .. })) => {
+                if let Some(MaskFrame::Interpolation { braces }) = stack.last_mut() {
+                    *braces += 1;
+                }
+                index += 1;
+            }
+            b'}' if matches!(stack.last(), Some(MaskFrame::Interpolation { .. })) => {
+                if let Some(MaskFrame::Interpolation { braces }) = stack.last_mut() {
+                    *braces -= 1;
+                    if *braces == 0 {
+                        stack.pop();
+                    }
+                }
+                index += 1;
+            }
+            // A `//` right after `:` is a URL in JSX text, not a
+            // comment; real comments there have whitespace before.
+            b'/' if bytes.get(index + 1) == Some(&b'/')
+                && (index == 0 || bytes[index - 1] != b':') =>
+            {
+                let mut end = index;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                blank_range(&mut out, index, end);
+                index = end;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                let mut end = index + 2;
+                while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
+                    end += 1;
+                }
+                let end = (end + 2).min(bytes.len());
+                blank_range(&mut out, index, end);
+                index = end;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[index];
+                // An apostrophe inside a JSX text word ("don't") is
+                // not a string opener; a real string after a keyword
+                // (`return'x'`) still is.
+                let apostrophe = quote == b'\''
+                    && index > 0
+                    && is_ident_char(bytes[index - 1])
+                    && !prev_word(text, index)
+                        .is_some_and(|(start, end)| FRONTEND_KEYWORDS.contains(&&text[start..end]));
+                if apostrophe {
+                    index += 1;
+                    continue;
+                }
+                let mut end = index + 1;
+                let mut closed = false;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    if bytes[end] == b'\\' {
+                        end += 1;
+                    } else if bytes[end] == quote {
+                        closed = true;
+                        break;
+                    }
+                    end += 1;
+                }
+                if closed {
+                    blank_range(&mut out, index + 1, end);
+                    literals.push((index, end + 1, unescape_literal(&text[index + 1..end])));
+                    index = end + 1;
+                } else {
+                    // Unterminated on this line: JSX text quoting,
+                    // not a string; leave the text visible.
+                    index += 1;
+                }
+            }
+            b'`' => {
+                stack.push(MaskFrame::Template {
+                    start: index,
+                    interpolated: false,
+                });
+                index += 1;
+            }
+            b'/' if regex_allowed(text, index) => {
+                if let Some((close, end)) = scan_regex(text, index) {
+                    blank_range(&mut out, index + 1, close);
+                    blank_range(&mut out, close + 1, end);
+                    index = end;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    MaskedFrontend {
+        masked: String::from_utf8(out).unwrap_or_else(|_| text.to_string()),
+        literals,
+    }
+}
+
+fn is_tauri_core_module(module: &str) -> bool {
+    module == "@tauri-apps/api/core"
+        || module == "@tauri-apps/api/tauri"
+        || module.starts_with("@tauri-apps/api/core/")
+}
+
+/// Whether `text` contains an invoke call shape or imports the
+/// Tauri core module; used to reject invoke-bearing files whose
+/// extension the scanner does not cover (issue #330).
+fn contains_invoke_call_shape(text: &str) -> bool {
+    let frontend = mask_frontend_code(text);
+    if frontend
+        .literals
+        .iter()
+        .any(|(_, _, value)| is_tauri_core_module(value))
+    {
+        return true;
+    }
+    let masked = &frontend.masked;
+    for (start, end) in frontend_identifiers(masked) {
+        if &masked[start..end] != "invoke" {
+            continue;
+        }
+        let Some(next) = next_significant(masked, end) else {
+            continue;
+        };
+        if matches!(masked.as_bytes()[next], b'(' | b'<') || masked[next..].starts_with("?.") {
+            return true;
+        }
+    }
+    frontend.literals.iter().any(|(start, end, value)| {
+        value == "invoke"
+            && prev_significant(masked, *start).is_some_and(|prev| masked.as_bytes()[prev] == b'[')
+            && next_significant(masked, *end).is_some_and(|next| masked.as_bytes()[next] == b']')
+    })
+}
+
+/// Names in one frontend file that can reach the Tauri `invoke`
+/// function, discovered by text scanning (issue #330):
+///
+/// - `callees`: plain identifiers that are `invoke` or an alias of
+///   it (import alias, destructuring, local assignment chain);
+/// - `namespaces`: identifiers bound to the Tauri core module
+///   (namespace/default import, `await import(...)`, `require(...)`);
+/// - `member_props`: property names that hold `invoke`
+///   (`invoke` itself, plus `{ call: invoke }` / `obj.call = invoke`);
+/// - `allowed_spans`: occurrences that may mention a callee without
+///   calling it (import clause, destructuring binding, pure alias
+///   assignment right-hand side, `typeof`, parameter name);
+/// - `clause_spans`: import/export clauses, skipped by the call
+///   scan and checked through `exported_locals` instead;
+/// - `errors`: forms found during discovery that must be rejected.
+#[derive(Default)]
+struct InvokeBindings {
+    callees: BTreeSet<String>,
+    namespaces: BTreeSet<String>,
+    member_props: BTreeSet<String>,
+    allowed_spans: Vec<(usize, usize)>,
+    clause_spans: Vec<(usize, usize)>,
+    exported_locals: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl InvokeBindings {
+    fn allow(&mut self, span: (usize, usize)) {
+        if !self.allowed_spans.contains(&span) {
+            self.allowed_spans.push(span);
+        }
+    }
+
+    fn is_allowed(&self, at: usize) -> bool {
+        self.allowed_spans
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&at))
+    }
+
+    fn in_clause(&self, at: usize) -> bool {
+        self.clause_spans
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&at))
+    }
+}
+
+/// Matching close bracket index for the bracket opening at `start`
+/// in masked text (string contents already blanked).
+fn matching_bracket(masked: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    balanced_inner(masked, start, open, close).map(|(_, after)| after - 1)
+}
+
+/// Trimmed span of `masked[start..end]`.
+fn trimmed_span(masked: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = masked.as_bytes();
+    let mut start = start;
+    let mut end = end;
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// End of the statement starting at `start`: the first top-level
+/// `;`, or the end of the text.
+fn statement_end(masked: &str, start: usize) -> usize {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut index = start;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth <= 0 => return index,
+            _ => {}
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// Parse one import/export specifier segment, returning
+/// (original name, local name). Handles `invoke`, `invoke as call`,
+/// `type invoke as call` and `'invoke' as call`.
+fn parse_specifier(
+    frontend: &MaskedFrontend,
+    start: usize,
+    end: usize,
+) -> Option<(String, String)> {
+    let masked = &frontend.masked;
+    let (start, end) = trimmed_span(masked, start, end);
+    if start >= end {
+        return None;
+    }
+    if matches!(masked.as_bytes()[start], b'\'' | b'"') {
+        let (_, literal_end, value) = frontend.literal_at(start)?;
+        let alias = next_word(masked, *literal_end)
+            .filter(|span| word_is(masked, Some(*span), "as"))
+            .and_then(|(_, as_end)| next_word(masked, as_end))
+            .map(|(alias_start, alias_end)| masked[alias_start..alias_end].to_string())
+            .unwrap_or_else(|| value.clone());
+        return Some((value.clone(), alias));
+    }
+    let words: Vec<(usize, usize)> = frontend_identifiers(&masked[start..end])
+        .into_iter()
+        .map(|(word_start, word_end)| (start + word_start, start + word_end))
+        .collect();
+    let mut words = words.as_slice();
+    // `type invoke as call` is a type-only import of the name; a
+    // value import literally named `type` keeps its `as`.
+    if words.len() > 1
+        && word_is(masked, Some(words[0]), "type")
+        && !word_is(masked, Some(words[1]), "as")
+    {
+        words = &words[1..];
+    }
+    let (name_start, name_end) = *words.first()?;
+    let name = masked[name_start..name_end].to_string();
+    let alias = if words.len() >= 3 && word_is(masked, Some(words[1]), "as") {
+        masked[words[2].0..words[2].1].to_string()
+    } else {
+        name.clone()
+    };
+    Some((name, alias))
+}
+
+/// Specifiers inside the brace group opening at `open`.
+fn brace_specifiers(frontend: &MaskedFrontend, open: usize) -> Vec<(String, String)> {
+    let masked = &frontend.masked;
+    let Some(close) = matching_bracket(masked, open, b'{', b'}') else {
+        return Vec::new();
+    };
+    split_top_level_spans(&masked[open + 1..close])
+        .into_iter()
+        .filter_map(|(start, end)| parse_specifier(frontend, open + 1 + start, open + 1 + end))
+        .collect()
+}
+
+/// Record parameter-name occurrences in a parameter list span so a
+/// parameter shadowing an alias name is not read as a bare
+/// reference to the alias. Destructuring parameters are left to
+/// the destructuring pass.
+fn record_param_names(masked: &str, start: usize, end: usize, bindings: &mut InvokeBindings) {
+    for (segment_start, segment_end) in split_top_level_spans(&masked[start..end]) {
+        let (segment_start, segment_end) =
+            trimmed_span(masked, start + segment_start, start + segment_end);
+        if segment_start >= segment_end || matches!(masked.as_bytes()[segment_start], b'{' | b'[') {
+            continue;
+        }
+        // Names and modifiers sit before the type annotation or
+        // default value; identifiers after `:`/`=` are types or
+        // values, not bindings.
+        let mut limit = segment_end;
+        let bytes = masked.as_bytes();
+        let mut depth = 0i32;
+        let mut index = segment_start;
+        while index < segment_end {
+            match bytes[index] {
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                b')' | b']' | b'}' | b'>' => depth -= 1,
+                b':' | b'=' if depth == 0 => {
+                    limit = index;
+                    break;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        for (word_start, word_end) in frontend_identifiers(&masked[segment_start..limit]) {
+            bindings.allow((segment_start + word_start, segment_start + word_end));
+        }
+    }
+}
+
+/// `import core = require('...')` after the `import` keyword
+/// ending at `end`: (local name, clause end, is Tauri core).
+fn import_equals_binding(frontend: &MaskedFrontend, end: usize) -> Option<(String, usize, bool)> {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let (name_start, name_end) = next_word(masked, end)?;
+    let equals = next_significant(masked, name_end).filter(|equals| bytes[*equals] == b'=')?;
+    let (_, require_end) =
+        next_word(masked, equals + 1).filter(|span| word_is(masked, Some(*span), "require"))?;
+    let open = next_significant(masked, require_end).filter(|open| bytes[*open] == b'(')?;
+    let literal = next_significant(masked, open + 1)?;
+    let (_, literal_end, value) = frontend.literal_at(literal)?;
+    Some((
+        masked[name_start..name_end].to_string(),
+        *literal_end,
+        is_tauri_core_module(value),
+    ))
+}
+
+/// Static discovery: import/export clauses, `typeof` expressions
+/// and parameter names. Import aliases and namespaces found here
+/// seed the fixpoint passes.
+fn discover_static_bindings(frontend: &MaskedFrontend, bindings: &mut InvokeBindings) {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    for (start, end) in frontend_identifiers(masked) {
+        let word = &masked[start..end];
+        let member = prev_significant(masked, start).is_some_and(|prev| bytes[prev] == b'.');
+        if member {
+            continue;
+        }
+        match word {
+            "import" => {
+                let Some(next) = next_significant(masked, end) else {
+                    continue;
+                };
+                if bytes[next] == b'(' || bytes[next] == b'.' {
+                    continue;
+                }
+                if matches!(bytes[next], b'\'' | b'"') {
+                    if let Some((_, literal_end, _)) = frontend.literal_at(next) {
+                        bindings.clause_spans.push((start, *literal_end));
+                    }
+                    continue;
+                }
+                // `import core = require('@tauri-apps/api/core')`
+                let import_equals = import_equals_binding(frontend, end);
+                if let Some((name, literal_end, tauri)) = import_equals {
+                    if tauri {
+                        bindings.namespaces.insert(name);
+                    }
+                    bindings.clause_spans.push((start, literal_end));
+                    continue;
+                }
+                // Find the `from` that introduces the module literal.
+                let mut from = None;
+                for (word_start, word_end) in frontend_identifiers(&masked[end..]) {
+                    let (word_start, word_end) = (end + word_start, end + word_end);
+                    if masked[end..word_start].contains(';') {
+                        break;
+                    }
+                    if &masked[word_start..word_end] == "from"
+                        && next_significant(masked, word_end)
+                            .is_some_and(|next| matches!(bytes[next], b'\'' | b'"'))
+                    {
+                        from = Some((word_start, word_end));
+                        break;
+                    }
+                }
+                let Some((from_start, from_end)) = from else {
+                    continue;
+                };
+                let Some(literal) = next_significant(masked, from_end) else {
+                    continue;
+                };
+                let Some((_, literal_end, module)) = frontend.literal_at(literal) else {
+                    continue;
+                };
+                let tauri = is_tauri_core_module(module);
+                let clause = &masked[end..from_start];
+                if let Some(open) = clause.find('{') {
+                    for (name, alias) in brace_specifiers(frontend, end + open) {
+                        if name == "invoke" {
+                            bindings.callees.insert(alias);
+                        }
+                    }
+                }
+                if let Some(star) = clause.find('*') {
+                    let alias = next_word(masked, end + star + 1)
+                        .filter(|span| word_is(masked, Some(*span), "as"))
+                        .and_then(|(_, as_end)| next_word(masked, as_end))
+                        .filter(|_| tauri);
+                    if let Some((alias_start, alias_end)) = alias {
+                        bindings
+                            .namespaces
+                            .insert(masked[alias_start..alias_end].to_string());
+                    }
+                }
+                // Default import: first identifier of the clause,
+                // when the clause does not open with `{` or `*`.
+                let (clause_start, _) = trimmed_span(masked, end, from_start);
+                let default_name = next_word(masked, end).filter(|_| {
+                    clause_start < from_start && is_ident_start(bytes[clause_start]) && tauri
+                });
+                if let Some((name_start, name_end)) = default_name {
+                    bindings
+                        .namespaces
+                        .insert(masked[name_start..name_end].to_string());
+                }
+                bindings.clause_spans.push((start, *literal_end));
+            }
+            "export" => {
+                let Some(next) = next_significant(masked, end) else {
+                    continue;
+                };
+                if bytes[next] == b'{' {
+                    for (local, _) in brace_specifiers(frontend, next) {
+                        bindings.exported_locals.push(local);
+                    }
+                    if let Some(close) = matching_bracket(masked, next, b'{', b'}') {
+                        bindings.clause_spans.push((start, close + 1));
+                    }
+                } else if bytes[next] == b'*' {
+                    bindings
+                        .clause_spans
+                        .push((start, statement_end(masked, end)));
+                } else if let Some((word_start, word_end)) = next_word(masked, end) {
+                    match &masked[word_start..word_end] {
+                        "const" | "let" | "var" => {
+                            let limit = statement_end(masked, word_end);
+                            for (segment_start, segment_end) in
+                                split_top_level_spans(&masked[word_end..limit])
+                            {
+                                let name = next_word(masked, word_end + segment_start)
+                                    .filter(|(_, name_end)| *name_end <= word_end + segment_end);
+                                if let Some((name_start, name_end)) = name {
+                                    bindings
+                                        .exported_locals
+                                        .push(masked[name_start..name_end].to_string());
+                                }
+                            }
+                        }
+                        "function" | "class" | "async" | "default" => {
+                            let mut cursor = word_end;
+                            if let Some((_, function_end)) =
+                                next_word(masked, cursor).filter(|span| {
+                                    &masked[word_start..word_end] == "async"
+                                        && word_is(masked, Some(*span), "function")
+                                })
+                            {
+                                cursor = function_end;
+                            }
+                            if let Some(star) =
+                                next_significant(masked, cursor).filter(|star| bytes[*star] == b'*')
+                            {
+                                cursor = star + 1;
+                            }
+                            if let Some((name_start, name_end)) = next_word(masked, cursor) {
+                                bindings
+                                    .exported_locals
+                                    .push(masked[name_start..name_end].to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "typeof" => {
+                // `typeof invoke` / `typeof core.invoke` mention the
+                // function as a type, not a value.
+                let Some(expr_start) = next_significant(masked, end) else {
+                    continue;
+                };
+                let mut cursor = expr_start;
+                if bytes[cursor] == b'(' {
+                    if let Some(close) = matching_bracket(masked, cursor, b'(', b')') {
+                        cursor = close + 1;
+                    }
+                } else if let Some((_, word_end)) = next_word(masked, cursor) {
+                    cursor = word_end;
+                } else {
+                    continue;
+                }
+                loop {
+                    let Some(next) = next_significant(masked, cursor) else {
+                        break;
+                    };
+                    if bytes[next] == b'.'
+                        || (bytes[next] == b'?' && bytes.get(next + 1) == Some(&b'.'))
+                    {
+                        let dot = if bytes[next] == b'?' { next + 1 } else { next };
+                        if let Some((_, prop_end)) = next_word(masked, dot + 1) {
+                            cursor = prop_end;
+                            continue;
+                        }
+                        let computed = next_significant(masked, dot + 1)
+                            .filter(|open| bytes[*open] == b'[')
+                            .and_then(|open| matching_bracket(masked, open, b'[', b']'));
+                        if let Some(close) = computed {
+                            cursor = close + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(close) = (bytes[next] == b'[')
+                        .then(|| matching_bracket(masked, next, b'[', b']'))
+                        .flatten()
+                    {
+                        cursor = close + 1;
+                        continue;
+                    }
+                    break;
+                }
+                bindings.allow((expr_start, cursor));
+            }
+            "function" => {
+                let mut cursor = end;
+                if let Some(star) =
+                    next_significant(masked, cursor).filter(|star| bytes[*star] == b'*')
+                {
+                    cursor = star + 1;
+                }
+                if let Some((_, name_end)) = next_word(masked, cursor) {
+                    cursor = name_end;
+                }
+                let params = next_significant(masked, cursor)
+                    .filter(|open| bytes[*open] == b'(')
+                    .and_then(|open| {
+                        matching_bracket(masked, open, b'(', b')').map(|close| (open, close))
+                    });
+                if let Some((open, close)) = params {
+                    record_param_names(masked, open + 1, close, bindings);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Arrow parameter lists, method parameter lists and bare arrow
+    // parameters.
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'(' {
+            continue;
+        }
+        let Some(close) = matching_bracket(masked, index, b'(', b')') else {
+            continue;
+        };
+        let after = next_significant(masked, close + 1);
+        let arrow = after.is_some_and(|next| masked[next..].starts_with("=>"));
+        let method = after.is_some_and(|next| matches!(bytes[next], b'{' | b':'))
+            && prev_word(masked, index).is_some_and(|(word_start, word_end)| {
+                !matches!(
+                    &masked[word_start..word_end],
+                    "if" | "for" | "while" | "switch" | "catch" | "with"
+                ) && (prev_significant(masked, word_start)
+                    .is_some_and(|prev| matches!(bytes[prev], b'{' | b';' | b'}' | b','))
+                    || prev_word(masked, word_start).is_some_and(
+                        |(modifier_start, modifier_end)| {
+                            matches!(
+                                &masked[modifier_start..modifier_end],
+                                "get"
+                                    | "set"
+                                    | "async"
+                                    | "static"
+                                    | "public"
+                                    | "private"
+                                    | "protected"
+                                    | "readonly"
+                                    | "abstract"
+                                    | "override"
+                            )
+                        },
+                    ))
+            });
+        if arrow || method {
+            record_param_names(masked, index + 1, close, bindings);
+        }
+    }
+    for (start, end) in frontend_identifiers(masked) {
+        if prev_significant(masked, start).is_some_and(|prev| bytes[prev] == b'.') {
+            continue;
+        }
+        if next_significant(masked, end).is_some_and(|next| masked[next..].starts_with("=>")) {
+            bindings.allow((start, end));
+        }
+    }
+}
+
+enum AliasKind {
+    Callee,
+    Namespace,
+}
+
+/// Classify a right-hand-side expression as a pure alias of
+/// `invoke` or of the Tauri namespace: `invoke`, `core.invoke`,
+/// `core['invoke']`, `(await import('@tauri-apps/api/core')).invoke`,
+/// `require('@tauri-apps/api/core')`, each optionally parenthesised,
+/// non-null asserted, generically instantiated or type-asserted.
+/// Returns the kind and the occurrence span that may mention the
+/// callee. Anything that transforms the value (`invoke || fallback`,
+/// `cond ? invoke : other`, `invoke.bind(...)`) is not a pure
+/// alias and returns `None`, so the bare-reference check rejects it.
+fn classify_alias_rhs(
+    frontend: &MaskedFrontend,
+    start: usize,
+    end: usize,
+    bindings: &InvokeBindings,
+) -> Option<(AliasKind, (usize, usize))> {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let mut cursor = skip_ws(masked, start);
+    let mut awaited = false;
+    if word_is(masked, next_word(masked, cursor), "await") {
+        awaited = true;
+        cursor = skip_ws(masked, next_word(masked, cursor)?.1);
+    }
+    let mut parens = 0usize;
+    while cursor < end && bytes[cursor] == b'(' {
+        parens += 1;
+        cursor = skip_ws(masked, cursor + 1);
+        if word_is(masked, next_word(masked, cursor), "await") {
+            awaited = true;
+            cursor = skip_ws(masked, next_word(masked, cursor)?.1);
+        }
+    }
+    let (word_start, word_end) = next_word(masked, cursor)?;
+    let word = &masked[word_start..word_end];
+    let mut base = if word == "import" || word == "require" {
+        let open = next_significant(masked, word_end)?;
+        if bytes[open] != b'(' {
+            return None;
+        }
+        let literal = next_significant(masked, open + 1)?;
+        let (_, literal_end, module) = frontend.literal_at(literal)?;
+        let close = next_significant(masked, *literal_end)?;
+        if bytes[close] != b')' {
+            return None;
+        }
+        cursor = close + 1;
+        if is_tauri_core_module(module) && (word == "require" || awaited) {
+            BaseAlias::Namespace((word_start, word_end))
+        } else {
+            BaseAlias::Other
+        }
+    } else if bindings.callees.contains(word) {
+        cursor = word_end;
+        BaseAlias::Callee((word_start, word_end))
+    } else if bindings.namespaces.contains(word) {
+        cursor = word_end;
+        BaseAlias::Namespace((word_start, word_end))
+    } else {
+        cursor = word_end;
+        BaseAlias::Other
+    };
+    // Member / computed / call chain on the base value.
+    loop {
+        let Some(next) = next_significant(masked, cursor) else {
+            break;
+        };
+        if next >= end {
+            break;
+        }
+        let optional_dot = bytes[next] == b'?' && bytes.get(next + 1) == Some(&b'.');
+        if bytes[next] == b'.' || optional_dot {
+            let dot = if optional_dot { next + 1 } else { next };
+            if let Some((prop_start, prop_end)) = next_word(masked, dot + 1) {
+                let prop = &masked[prop_start..prop_end];
+                base = if bindings.member_props.contains(prop) {
+                    BaseAlias::Callee((prop_start, prop_end))
+                } else {
+                    BaseAlias::Other
+                };
+                cursor = prop_end;
+                continue;
+            }
+            if let Some(open) =
+                next_significant(masked, dot + 1).filter(|open| bytes[*open] == b'[')
+            {
+                let close = matching_bracket(masked, open, b'[', b']')?;
+                base = computed_member_base(frontend, open, close, bindings);
+                cursor = close + 1;
+                continue;
+            }
+            break;
+        }
+        if bytes[next] == b'[' {
+            let close = matching_bracket(masked, next, b'[', b']')?;
+            base = computed_member_base(frontend, next, close, bindings);
+            cursor = close + 1;
+            continue;
+        }
+        if bytes[next] == b'(' {
+            // A call result: only a following `.invoke` chain can
+            // still make this an alias (`getCore().invoke`).
+            let close = matching_bracket(masked, next, b'(', b')')?;
+            base = BaseAlias::Other;
+            cursor = close + 1;
+            continue;
+        }
+        if bytes[next] == b'<' && matches!(base, BaseAlias::Callee(_)) {
+            // Generic instantiation `invoke<T>` without a call.
+            let close = matching_angle_bracket(masked, next)?;
+            cursor = close + 1;
+            continue;
+        }
+        if bytes[next] == b'!' && bytes.get(next + 1) != Some(&b'=') {
+            cursor = next + 1;
+            continue;
+        }
+        break;
+    }
+    // Trailing tokens must end the expression: grouping parens, a
+    // type assertion, a terminator, or a new statement after a
+    // newline (ASI). An operator means the value is transformed.
+    let primary_end = cursor;
+    cursor = skip_ws(masked, cursor);
+    for _ in 0..parens {
+        if cursor < bytes.len() && bytes[cursor] == b')' {
+            cursor = skip_ws(masked, cursor + 1);
+        } else {
+            break;
+        }
+    }
+    let trailing_ok = cursor >= end
+        // Type assertion: the alias value is unchanged.
+        || word_is(masked, next_word(masked, cursor), "as")
+        || word_is(masked, next_word(masked, cursor), "satisfies")
+        // Terminator inside a larger span.
+        || matches!(bytes[cursor], b';' | b',' | b')' | b']' | b'}')
+        // Next statement after ASI.
+        || (masked[primary_end..cursor].contains('\n') && is_ident_start(bytes[cursor]));
+    if !trailing_ok {
+        return None;
+    }
+    match base {
+        BaseAlias::Callee(span) => Some((AliasKind::Callee, span)),
+        BaseAlias::Namespace(span) => Some((AliasKind::Namespace, span)),
+        BaseAlias::Other => None,
+    }
+}
+
+/// Base kind after a computed member access `['invoke']`.
+fn computed_member_base(
+    frontend: &MaskedFrontend,
+    open: usize,
+    close: usize,
+    bindings: &InvokeBindings,
+) -> BaseAlias {
+    let masked = &frontend.masked;
+    let (inner_start, inner_end) = trimmed_span(masked, open + 1, close);
+    let literal = frontend
+        .literal_at(inner_start)
+        .filter(|(_, literal_end, value)| {
+            *literal_end == inner_end && bindings.member_props.contains(value)
+        });
+    match literal {
+        Some(_) => BaseAlias::Callee((open, close + 1)),
+        None => BaseAlias::Other,
+    }
+}
+
+enum BaseAlias {
+    Callee((usize, usize)),
+    Namespace((usize, usize)),
+    Other,
+}
+
+/// First top-level `:` or `=` in a brace-group segment, as
+/// (index, is_colon). `=>`, `==`, `>=`, `<=`, `!=` and ternary
+/// colons after an `=` do not count.
+fn segment_key_separator(masked: &str, start: usize, end: usize) -> Option<(usize, bool)> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut index = start;
+    while index < end {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => return Some((index, true)),
+            b'=' if depth == 0
+                && !matches!(bytes.get(index + 1), Some(b'=' | b'>'))
+                && (index == start || !matches!(bytes[index - 1], b'=' | b'!' | b'<' | b'>')) =>
+            {
+                return Some((index, false));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Key name of a brace-group segment key span: an identifier, a
+/// quoted literal, or a computed literal `['invoke']`. `None` for
+/// dynamic computed keys and anything else.
+fn segment_key_name(frontend: &MaskedFrontend, start: usize, end: usize) -> Option<String> {
+    let masked = &frontend.masked;
+    let (start, end) = trimmed_span(masked, start, end);
+    if start >= end {
+        return None;
+    }
+    match masked.as_bytes()[start] {
+        b'\'' | b'"' | b'`' => {
+            let (_, literal_end, value) = frontend.literal_at(start)?;
+            (*literal_end == end).then(|| value.clone())
+        }
+        b'[' => {
+            let close = matching_bracket(masked, start, b'[', b']')?;
+            if close + 1 != end {
+                return None;
+            }
+            let (inner_start, inner_end) = trimmed_span(masked, start + 1, close);
+            let (_, literal_end, value) = frontend.literal_at(inner_start)?;
+            (*literal_end == inner_end).then(|| value.clone())
+        }
+        _ => {
+            let (word_start, word_end) = next_word(masked, start)?;
+            (word_start == start && word_end == end)
+                .then(|| masked[word_start..word_end].to_string())
+        }
+    }
+}
+
+/// Brace groups in the file as (open, close) spans.
+fn brace_groups(masked: &str) -> Vec<(usize, usize)> {
+    masked
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == b'{')
+        .filter_map(|(open, _)| {
+            matching_bracket(masked, open, b'{', b'}').map(|close| (open, close))
+        })
+        .collect()
+}
+
+/// Destructuring pass: `{ invoke: call }`, `{ 'invoke': call }`,
+/// `{ ['invoke']: call }` bind `call` to `invoke` wherever the
+/// pattern appears (declaration, assignment, parameter, nested
+/// pattern, dynamic-import / `require` result). A computed key
+/// destructured from the Tauri namespace cannot be checked and is
+/// recorded as an error instead of skipped.
+fn discover_destructuring(frontend: &MaskedFrontend, bindings: &mut InvokeBindings) -> bool {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let mut changed = false;
+    for (open, close) in brace_groups(masked) {
+        if bindings.in_clause(open) {
+            continue;
+        }
+        // Pattern contexts only: after `(`, `=`, `,`, `:`, `{`, `[`
+        // or a declaration keyword, and followed by `=`, `)`, `,`,
+        // `:`, `}` or `]`. Object literals in argument position
+        // match too and are treated fail-closed (the bound name
+        // becomes a callee name whose calls are checked).
+        let prev_ok = match prev_significant(masked, open) {
+            None => true,
+            Some(prev) => {
+                matches!(bytes[prev], b'(' | b'=' | b',' | b':' | b'{' | b'[')
+                    || prev_word(masked, open).is_some_and(|(word_start, word_end)| {
+                        matches!(
+                            &masked[word_start..word_end],
+                            "const" | "let" | "var" | "return"
+                        )
+                    })
+            }
+        };
+        let next_ok = match next_significant(masked, close + 1) {
+            None => true,
+            Some(next) => matches!(bytes[next], b'=' | b')' | b',' | b':' | b'}' | b']'),
+        };
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        // Destructuring directly from the namespace: a dynamic
+        // computed key could be 'invoke' at runtime.
+        let from_namespace = next_significant(masked, close + 1).is_some_and(|equals| {
+            bytes[equals] == b'='
+                && bytes.get(equals + 1) != Some(&b'=')
+                && classify_alias_rhs(
+                    frontend,
+                    equals + 1,
+                    statement_end(masked, equals + 1),
+                    bindings,
+                )
+                .is_some_and(|(kind, _)| matches!(kind, AliasKind::Namespace))
+        });
+        for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close]) {
+            let (segment_start, segment_end) =
+                trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
+            if segment_start >= segment_end || masked[segment_start..segment_end].starts_with("...")
+            {
+                continue;
+            }
+            let Some((separator, is_colon)) =
+                segment_key_separator(masked, segment_start, segment_end)
+            else {
+                // Shorthand `{ call }`: storing a callee under its
+                // own name, or binding it in a pattern.
+                let shorthand =
+                    next_word(masked, segment_start).filter(|(word_start, word_end)| {
+                        *word_end == segment_end
+                            && bindings.callees.contains(&masked[*word_start..*word_end])
+                    });
+                if let Some((word_start, word_end)) = shorthand {
+                    changed |= bindings
+                        .member_props
+                        .insert(masked[word_start..word_end].to_string());
+                    bindings.allow((word_start, word_end));
+                }
+                continue;
             };
-            cursor = after;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+            if !is_colon {
+                // Shorthand with default `{ call = fallback }`.
+                let shorthand =
+                    next_word(masked, segment_start).filter(|(word_start, word_end)| {
+                        *word_end <= separator
+                            && bindings.callees.contains(&masked[*word_start..*word_end])
+                    });
+                if let Some((word_start, word_end)) = shorthand {
+                    changed |= bindings
+                        .member_props
+                        .insert(masked[word_start..word_end].to_string());
+                    bindings.allow((word_start, word_end));
+                }
+                continue;
+            }
+            let key = segment_key_name(frontend, segment_start, separator);
+            if key.is_none() && from_namespace {
+                let message = "destructuring the Tauri namespace with a dynamic \
+                     computed key cannot be contract-checked; destructure \
+                     'invoke' by name"
+                    .to_string();
+                if !bindings.errors.contains(&message) {
+                    bindings.errors.push(message);
+                }
+                continue;
+            }
+            if key.as_deref() != Some("invoke") {
+                continue;
+            }
+            // Binding name after the colon, optionally with a
+            // default value. Nested patterns are handled when
+            // their own brace group is visited.
+            let (value_start, value_end) = trimmed_span(masked, separator + 1, segment_end);
+            if let Some((name_start, name_end)) = next_word(masked, value_start) {
+                let rest = trimmed_span(masked, name_end, value_end);
+                let rest_ok = rest.0 >= rest.1 || bytes[rest.0] == b'=';
+                if name_start == value_start
+                    && rest_ok
+                    && !FRONTEND_KEYWORDS.contains(&&masked[name_start..name_end])
+                {
+                    changed |= bindings
+                        .callees
+                        .insert(masked[name_start..name_end].to_string());
+                    bindings.allow((name_start, name_end));
+                }
             }
         }
-        if bytes.get(cursor) != Some(&b'(') {
+    }
+    changed
+}
+
+/// Object-property pass: `{ call: invoke }` / `{ call: core.invoke }`
+/// store `invoke` under `call`, so `obj.call(...)` is checked.
+fn discover_object_properties(frontend: &MaskedFrontend, bindings: &mut InvokeBindings) -> bool {
+    let masked = &frontend.masked;
+    let mut changed = false;
+    for (open, close) in brace_groups(masked) {
+        if bindings.in_clause(open) {
             continue;
         }
-        let Some((args, after)) = balanced_inner(text, cursor, b'(', b')') else {
-            bail!("{source}: cannot parse invoke arguments");
+        for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close]) {
+            let (segment_start, segment_end) =
+                trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
+            if segment_start >= segment_end {
+                continue;
+            }
+            let Some((separator, true)) = segment_key_separator(masked, segment_start, segment_end)
+            else {
+                continue;
+            };
+            let Some(key) = segment_key_name(frontend, segment_start, separator) else {
+                continue;
+            };
+            if let Some((AliasKind::Callee, span)) =
+                classify_alias_rhs(frontend, separator + 1, segment_end, bindings)
+            {
+                changed |= bindings.member_props.insert(key);
+                bindings.allow(span);
+            }
+        }
+    }
+    changed
+}
+
+/// Assignment operator after a plain identifier ending at `end`:
+/// `name = ...` or a typed declaration/field `name: Type = ...`.
+fn assignment_operator(masked: &str, end: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let next = next_significant(masked, end)?;
+    if bytes[next] == b'=' && !matches!(bytes.get(next + 1), Some(b'=' | b'>')) {
+        return Some(next);
+    }
+    if bytes[next] != b':' {
+        return None;
+    }
+    // Type annotation: find the top-level `=` before the
+    // declaration ends. Bracket depth covers object/function/
+    // generic types; `=>` inside a function type is skipped.
+    let mut depth = 0i32;
+    let mut index = next + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'>' => depth -= 1,
+            b';' | b',' if depth <= 0 => return None,
+            b'=' if depth <= 0
+                && !matches!(bytes.get(index + 1), Some(b'=' | b'>'))
+                && !matches!(bytes[index - 1], b'=' | b'!' | b'<' | b'>') =>
+            {
+                return Some(index);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Assignment pass: `const call = invoke`, `call = core.invoke`,
+/// `const core = await import('@tauri-apps/api/core')`,
+/// `obj.call = invoke`, class fields, default parameters and
+/// alias chains (through the fixpoint).
+fn discover_assignments(frontend: &MaskedFrontend, bindings: &mut InvokeBindings) -> bool {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let mut changed = false;
+    for (start, end) in frontend_identifiers(masked) {
+        if bindings.in_clause(start) {
+            continue;
+        }
+        let word = &masked[start..end];
+        let prev = prev_significant(masked, start);
+        if prev.is_some_and(|prev| bytes[prev] == b'.') {
+            continue;
+        }
+        // Member assignment `receiver.prop = <alias>`.
+        if let Some(next) = next_significant(masked, end) {
+            let optional_dot = bytes[next] == b'?' && bytes.get(next + 1) == Some(&b'.');
+            if bytes[next] == b'.' || optional_dot {
+                let dot = if optional_dot { next + 1 } else { next };
+                let member_alias = next_word(masked, dot + 1).and_then(|(prop_start, prop_end)| {
+                    let equals = next_significant(masked, prop_end).filter(|equals| {
+                        bytes[*equals] == b'='
+                            && !matches!(bytes.get(equals + 1), Some(b'=' | b'>'))
+                    })?;
+                    classify_alias_rhs(
+                        frontend,
+                        equals + 1,
+                        statement_end(masked, equals + 1),
+                        bindings,
+                    )
+                    .and_then(|(kind, span)| match kind {
+                        AliasKind::Callee => Some((prop_start, prop_end, span)),
+                        AliasKind::Namespace => None,
+                    })
+                });
+                if let Some((prop_start, prop_end, span)) = member_alias {
+                    changed |= bindings
+                        .member_props
+                        .insert(masked[prop_start..prop_end].to_string());
+                    bindings.allow(span);
+                }
+                continue;
+            }
+        }
+        // Plain assignment / declaration. A typed left-hand side
+        // only counts in declaration position, so object values
+        // and ternary branches are not read as declarations.
+        let Some(equals) = assignment_operator(masked, end) else {
+            continue;
         };
-        index = after;
-        let args = args.trim_start();
-        let quote = args.as_bytes().first().copied();
-        if quote != Some(b'\'') && quote != Some(b'"') {
+        let typed = next_significant(masked, end).is_some_and(|next| bytes[next] == b':');
+        if typed {
+            let declaration = prev
+                .is_some_and(|prev| matches!(bytes[prev], b'(' | b',' | b';' | b'{' | b'}'))
+                || prev_word(masked, start).is_some_and(|(word_start, word_end)| {
+                    matches!(
+                        &masked[word_start..word_end],
+                        "const"
+                            | "let"
+                            | "var"
+                            | "private"
+                            | "public"
+                            | "protected"
+                            | "readonly"
+                            | "static"
+                            | "declare"
+                            | "abstract"
+                            | "override"
+                            | "accessor"
+                    )
+                });
+            if !declaration {
+                continue;
+            }
+        }
+        let Some((kind, span)) = classify_alias_rhs(
+            frontend,
+            equals + 1,
+            statement_end(masked, equals + 1),
+            bindings,
+        ) else {
+            continue;
+        };
+        match kind {
+            AliasKind::Callee => {
+                changed |= bindings.callees.insert(word.to_string());
+                // A class field `call = invoke` (or with a modifier)
+                // is reached as `this.call(...)`; a plain statement
+                // assignment at block level gets the same treatment
+                // fail-closed.
+                let field_like = prev.is_some_and(|prev| matches!(bytes[prev], b'{' | b';' | b'}'))
+                    || prev_word(masked, start).is_some_and(|(word_start, word_end)| {
+                        matches!(
+                            &masked[word_start..word_end],
+                            "private"
+                                | "public"
+                                | "protected"
+                                | "readonly"
+                                | "static"
+                                | "declare"
+                                | "abstract"
+                                | "override"
+                                | "accessor"
+                        )
+                    });
+                if field_like {
+                    changed |= bindings.member_props.insert(word.to_string());
+                }
+            }
+            AliasKind::Namespace => {
+                changed |= bindings.namespaces.insert(word.to_string());
+            }
+        }
+        bindings.allow(span);
+    }
+    changed
+}
+
+/// Computed property assignment pass: `obj['call'] = invoke`.
+fn discover_computed_assignments(frontend: &MaskedFrontend, bindings: &mut InvokeBindings) -> bool {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let mut changed = false;
+    for (open, byte) in bytes.iter().enumerate() {
+        if *byte != b'[' || bindings.in_clause(open) {
+            continue;
+        }
+        let member = prev_significant(masked, open).is_some_and(|prev| {
+            is_ident_char(bytes[prev])
+                || matches!(bytes[prev], b')' | b']' | b'\'' | b'"' | b'`' | b'.')
+        });
+        if !member {
+            continue;
+        }
+        let Some(close) = matching_bracket(masked, open, b'[', b']') else {
+            continue;
+        };
+        let (inner_start, inner_end) = trimmed_span(masked, open + 1, close);
+        let Some((_, literal_end, prop)) = frontend.literal_at(inner_start) else {
+            continue;
+        };
+        if *literal_end != inner_end {
+            continue;
+        }
+        let prop = prop.clone();
+        let Some(equals) = next_significant(masked, close + 1) else {
+            continue;
+        };
+        if bytes[equals] != b'=' || matches!(bytes.get(equals + 1), Some(b'=' | b'>')) {
+            continue;
+        }
+        if let Some((AliasKind::Callee, span)) = classify_alias_rhs(
+            frontend,
+            equals + 1,
+            statement_end(masked, equals + 1),
+            bindings,
+        ) {
+            changed |= bindings.member_props.insert(prop);
+            bindings.allow(span);
+        }
+    }
+    changed
+}
+
+fn discover_invoke_bindings(frontend: &MaskedFrontend) -> InvokeBindings {
+    let mut bindings = InvokeBindings::default();
+    bindings.callees.insert("invoke".to_string());
+    bindings.member_props.insert("invoke".to_string());
+    discover_static_bindings(frontend, &mut bindings);
+    // Alias chains (`const a = invoke; const b = a;`) and
+    // member-property aliases feed each other; iterate to a
+    // fixpoint. Each pass only grows the name sets.
+    loop {
+        let mut changed = false;
+        changed |= discover_destructuring(frontend, &mut bindings);
+        changed |= discover_object_properties(frontend, &mut bindings);
+        changed |= discover_assignments(frontend, &mut bindings);
+        changed |= discover_computed_assignments(frontend, &mut bindings);
+        if !changed {
+            break;
+        }
+    }
+    bindings
+}
+
+/// Parse the argument list of an invoke call whose opening paren
+/// is at `open` in masked text. The command name must be a plain
+/// string or interpolation-free template literal and the argument
+/// object a literal, exactly as for a direct `invoke(...)` call.
+fn parse_invoke_call(
+    source: &str,
+    frontend: &MaskedFrontend,
+    text: &str,
+    open: usize,
+) -> Result<(String, IpcKeys)> {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let Some(close) = matching_bracket(masked, open, b'(', b')') else {
+        bail!("{source}: cannot parse invoke arguments");
+    };
+    let (args_start, args_end) = trimmed_span(masked, open + 1, close);
+    let Some(first) = next_significant(masked, args_start) else {
+        bail!(
+            "{source}: invoke with a non-literal command name cannot be \
+             contract-checked; use a string literal"
+        );
+    };
+    if first >= args_end || !matches!(bytes[first], b'\'' | b'"' | b'`') {
+        bail!(
+            "{source}: invoke with a non-literal command name cannot be \
+             contract-checked; use a string literal"
+        );
+    }
+    let Some((_, literal_end, name)) = frontend.literal_at(first) else {
+        bail!(
+            "{source}: invoke with a non-literal command name cannot be \
+             contract-checked; use a string literal"
+        );
+    };
+    let name = name.clone();
+    let (rest_start, rest_end) = trimmed_span(masked, *literal_end, args_end);
+    if rest_start >= rest_end {
+        return Ok((name, (Vec::new(), Vec::new())));
+    }
+    if bytes[rest_start] != b',' {
+        bail!("{source}: cannot parse invoke('{name}') call");
+    }
+    let (object_start, object_end) = trimmed_span(masked, rest_start + 1, rest_end);
+    if object_start >= object_end {
+        return Ok((name, (Vec::new(), Vec::new())));
+    }
+    if bytes[object_start] != b'{' {
+        bail!(
+            "{source}: invoke('{name}') passes a non-literal argument \
+             object that cannot be contract-checked"
+        );
+    }
+    let Some(object_close) = matching_bracket(masked, object_start, b'{', b'}') else {
+        bail!("{source}: cannot parse invoke('{name}') arguments");
+    };
+    let keys = parse_object_keys(
+        source,
+        &name,
+        &masked[object_start + 1..object_close],
+        &text[object_start + 1..object_close],
+    )?;
+    Ok((name, keys))
+}
+
+/// Matching `>` for a type-argument list opening at `open`; the
+/// `>` of a function type (`() => void`) does not close it.
+fn matching_angle_bracket(masked: &str, open: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'<' => depth += 1,
+            b'>' if index == open || bytes[index - 1] != b'=' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Opening paren of a call on the callee ending at `end`, allowing
+/// optional chaining, type arguments and grouping parens:
+/// `invoke(...)`, `invoke<T>(...)`, `invoke?.(...)`,
+/// `(core.invoke)(...)`.
+fn call_open_after(masked: &str, end: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut cursor = end;
+    loop {
+        let next = next_significant(masked, cursor)?;
+        if bytes[next] == b'(' {
+            return Some(next);
+        }
+        if masked[next..].starts_with("?.")
+            && bytes.get(next + 2) != Some(&b'[')
+            && next_word(masked, next + 2).is_none()
+        {
+            cursor = next + 2;
+            continue;
+        }
+        if bytes[next] == b'<' {
+            cursor = matching_angle_bracket(masked, next)? + 1;
+            continue;
+        }
+        if bytes[next] == b')' {
+            cursor = next + 1;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Check one occurrence of a callee name (`invoke`, an alias, or a
+/// member property holding `invoke`) spanning `start..end`.
+/// Returns the parsed call when the occurrence calls it; allowed
+/// mentions (binding, alias right-hand side, `typeof`, key,
+/// declaration) return `None`; every other mention is rejected
+/// rather than skipped, because the scanner cannot follow the
+/// function value from there (issue #330).
+fn check_callee_occurrence(
+    source: &str,
+    frontend: &MaskedFrontend,
+    text: &str,
+    bindings: &InvokeBindings,
+    name: &str,
+    start: usize,
+    end: usize,
+) -> Result<Option<(String, IpcKeys)>> {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    if bindings.is_allowed(start) {
+        return Ok(None);
+    }
+    let prev = prev_significant(masked, start);
+    let member = prev.is_some_and(|prev| bytes[prev] == b'.');
+    if !member {
+        let next = next_significant(masked, end);
+        // Object/interface key or label: `{ invoke: ... }`.
+        if next.is_some_and(|next| bytes[next] == b':')
+            && (prev.is_some_and(|prev| matches!(bytes[prev], b'{' | b',' | b';' | b'}'))
+                || word_is(masked, prev_word(masked, start), "case"))
+        {
+            return Ok(None);
+        }
+        // Declaration name: `const call = ...`, `function invoke()`.
+        if prev_word(masked, start).is_some_and(|(word_start, word_end)| {
+            matches!(
+                &masked[word_start..word_end],
+                "const" | "let" | "var" | "function" | "class"
+            )
+        }) {
+            return Ok(None);
+        }
+        // Assignment left-hand side: `call = invoke`.
+        if next.is_some_and(|next| {
+            bytes[next] == b'=' && !matches!(bytes.get(next + 1), Some(b'=' | b'>'))
+        }) {
+            return Ok(None);
+        }
+    }
+    if !member {
+        // JSX text mentioning the word (`<p>invoke the command</p>`,
+        // `<p>Please invoke.</p>`) is prose, not a reference: in
+        // valid code a callee name is never followed on the same
+        // line by an ordinary word, and prose punctuation after a
+        // tag or a plain word is not an operator.
+        let prose_word = next_word(masked, end).filter(|(word_start, word_end)| {
+            masked[end..*word_start].trim().is_empty()
+                && !masked[end..*word_start].contains('\n')
+                && !matches!(
+                    &masked[*word_start..*word_end],
+                    "as" | "satisfies" | "instanceof" | "in" | "of"
+                )
+        });
+        if prose_word.is_some() {
+            return Ok(None);
+        }
+        if let Some(next) = next_significant(masked, end) {
+            let prose_prev = prev.is_some_and(|prev| bytes[prev] == b'>')
+                || prev_word(masked, start).is_some_and(|(word_start, word_end)| {
+                    !FRONTEND_KEYWORDS.contains(&&masked[word_start..word_end])
+                });
+            if prose_prev
+                && (matches!(bytes[next], b',' | b'.' | b'!')
+                    || (bytes[next] == b'?' && bytes.get(next + 1) != Some(&b'.')))
+            {
+                return Ok(None);
+            }
+            if prev.is_some_and(|prev| bytes[prev] == b'>')
+                && bytes[next] == b'<'
+                && bytes.get(next + 1) == Some(&b'/')
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(open) = call_open_after(masked, end) {
+        return parse_invoke_call(source, frontend, text, open).map(Some);
+    }
+    // Not a call: reject with the specific shape where possible.
+    if let Some(next) = next_significant(masked, end) {
+        if bytes[next] == b'`' {
             bail!(
-                "{source}: invoke with a non-literal command name cannot be \
-                 contract-checked; use a string literal"
+                "{source}: {name} used as a tagged template cannot be \
+                 contract-checked; call it with a string literal command name"
             );
         }
-        let quote = quote.unwrap() as char;
-        let Some(name_end) = args[1..].find(quote) else {
-            bail!("{source}: unterminated invoke command name");
+        let dot = if bytes[next] == b'.' {
+            Some(next)
+        } else if masked[next..].starts_with("?.") {
+            Some(next + 1)
+        } else {
+            None
         };
-        let name = &args[1..1 + name_end];
-        let rest = args[1 + name_end + 1..].trim_start();
-        let keys = if rest.is_empty() {
-            (Vec::new(), Vec::new())
-        } else if let Some(object) = rest.strip_prefix(',') {
-            let object = object.trim_start();
-            if object.is_empty() {
-                (Vec::new(), Vec::new())
-            } else if object.starts_with('{') {
-                let Some((inner, _)) = balanced_inner(object, 0, b'{', b'}') else {
-                    bail!("{source}: cannot parse invoke('{name}') arguments");
-                };
-                parse_object_keys(source, name, inner)?
-            } else {
+        if let Some((prop_start, prop_end)) = dot.and_then(|dot| next_word(masked, dot + 1)) {
+            let prop = &masked[prop_start..prop_end];
+            if matches!(prop, "call" | "apply" | "bind") {
                 bail!(
-                    "{source}: invoke('{name}') passes a non-literal argument \
-                     object that cannot be contract-checked"
+                    "{source}: {name}.{prop}(...) cannot be contract-checked; \
+                     call {name} directly with a string literal command name"
                 );
             }
-        } else {
-            bail!("{source}: cannot parse invoke('{name}') call");
+            bail!(
+                "{source}: {name}.{prop} cannot be contract-checked; \
+                 call {name} directly or assign it to a local alias"
+            );
+        }
+        if bytes[next] == b'[' {
+            bail!(
+                "{source}: indexing {name} cannot be contract-checked; \
+                 call it directly or assign it to a local alias"
+            );
+        }
+    }
+    bail!(
+        "{source}: {name} must be called directly or assigned to a local \
+         alias; passing, storing, returning or exporting it cannot be \
+         contract-checked"
+    )
+}
+
+/// Matching opening paren for the `)` at `close` in masked text.
+fn matching_open_paren(masked: &str, close: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut index = close + 1;
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every invoke call in one frontend file, with its argument keys.
+/// Member calls, import aliases, namespace imports, dynamic-import
+/// destructuring and local alias assignments are checked like a
+/// direct `invoke(...)`; forms the scanner cannot follow are
+/// rejected instead of skipped (issue #330).
+fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, IpcKeys)>> {
+    let frontend = mask_frontend_code(text);
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let bindings = discover_invoke_bindings(&frontend);
+    if let Some(error) = bindings.errors.first() {
+        bail!("{source}: {error}");
+    }
+    for exported in &bindings.exported_locals {
+        if bindings.callees.contains(exported) || bindings.namespaces.contains(exported) {
+            bail!(
+                "{source}: {exported} must not be exported; import invoke \
+                 in the file that calls it so the IPC contract can be checked"
+            );
+        }
+    }
+    let mut invokes = Vec::new();
+    for (start, end) in frontend_identifiers(masked) {
+        if bindings.in_clause(start) {
+            continue;
+        }
+        let word = &masked[start..end];
+        let prev = prev_significant(masked, start);
+        if prev.is_some_and(|prev| bytes[prev] == b'.') {
+            if matches!(word, "defineProperty" | "defineProperties") {
+                // `Object.defineProperty(obj, 'call', { value: invoke })`
+                // stores invoke under a name the scanner cannot see.
+                let args = next_significant(masked, end)
+                    .filter(|open| bytes[*open] == b'(')
+                    .and_then(|open| {
+                        matching_bracket(masked, open, b'(', b')').map(|close| (open, close))
+                    });
+                if let Some((open, close)) = args {
+                    let mentions_invoke = frontend_identifiers(&masked[open..close])
+                        .into_iter()
+                        .any(|(word_start, word_end)| {
+                            let inner = &masked[open + word_start..open + word_end];
+                            bindings.callees.contains(inner)
+                                || bindings.member_props.contains(inner)
+                        });
+                    if mentions_invoke {
+                        bail!(
+                            "{source}: storing invoke through {word} \
+                             cannot be contract-checked; call it \
+                             directly or assign it to a local alias"
+                        );
+                    }
+                }
+                continue;
+            }
+            if bindings.member_props.contains(word) {
+                if let Some(call) =
+                    check_callee_occurrence(source, &frontend, text, &bindings, word, start, end)?
+                {
+                    invokes.push(call);
+                }
+            }
+            continue;
+        }
+        if bindings.callees.contains(word) {
+            if let Some(call) =
+                check_callee_occurrence(source, &frontend, text, &bindings, word, start, end)?
+            {
+                invokes.push(call);
+            }
+        } else if bindings.namespaces.contains(word) {
+            // Dynamic computed access on the namespace could be
+            // `core[method]('vela_gone')`; a literal key is handled
+            // by the computed-member scan below.
+            let bracket = next_significant(masked, end).and_then(|next| {
+                if bytes[next] == b'[' {
+                    Some(next)
+                } else if masked[next..].starts_with("?.") && bytes.get(next + 2) == Some(&b'[') {
+                    Some(next + 2)
+                } else {
+                    None
+                }
+            });
+            let computed = bracket.and_then(|open| {
+                matching_bracket(masked, open, b'[', b']').map(|close| (open, close))
+            });
+            if let Some((open, close)) = computed {
+                let (inner_start, inner_end) = trimmed_span(masked, open + 1, close);
+                let literal = frontend
+                    .literal_at(inner_start)
+                    .is_some_and(|(_, literal_end, _)| *literal_end == inner_end);
+                if !literal {
+                    bail!(
+                        "{source}: dynamic computed access on {word} cannot \
+                         be contract-checked; use {word}.invoke(...) with a \
+                         string literal command name"
+                    );
+                }
+            }
+        }
+    }
+    // Computed member calls: `core['invoke'](...)`,
+    // `core?.["invoke"](...)`, `(await import(...))['invoke'](...)`.
+    for (open, byte) in bytes.iter().enumerate() {
+        if *byte != b'[' || bindings.in_clause(open) {
+            continue;
+        }
+        let Some(prev) = prev_significant(masked, open) else {
+            continue;
         };
-        invokes.push((name.to_string(), keys));
+        if !(is_ident_char(bytes[prev])
+            || matches!(bytes[prev], b')' | b']' | b'\'' | b'"' | b'`' | b'.'))
+        {
+            continue;
+        }
+        let Some(close) = matching_bracket(masked, open, b'[', b']') else {
+            continue;
+        };
+        let (inner_start, inner_end) = trimmed_span(masked, open + 1, close);
+        let literal = frontend
+            .literal_at(inner_start)
+            .filter(|(_, literal_end, _)| *literal_end == inner_end);
+        match literal {
+            Some((_, _, value)) if bindings.member_props.contains(value) => {
+                let name = value.clone();
+                if let Some(call) = check_callee_occurrence(
+                    source,
+                    &frontend,
+                    text,
+                    &bindings,
+                    &name,
+                    open,
+                    close + 1,
+                )? {
+                    invokes.push(call);
+                }
+            }
+            Some(_) => {}
+            None => {
+                // Dynamic computed access on an import/require
+                // result or a parenthesised namespace.
+                let paren_open = (bytes[prev] == b')')
+                    .then(|| matching_open_paren(masked, prev))
+                    .flatten();
+                if let Some(paren_open) = paren_open {
+                    let receiver = &masked[paren_open..=prev];
+                    let dynamic_receiver =
+                        frontend_identifiers(receiver)
+                            .into_iter()
+                            .any(|(word_start, word_end)| {
+                                let inner = &receiver[word_start..word_end];
+                                matches!(inner, "import" | "require")
+                                    || bindings.namespaces.contains(inner)
+                            });
+                    if dynamic_receiver {
+                        bail!(
+                            "{source}: dynamic computed access on the Tauri \
+                             namespace cannot be contract-checked; use \
+                             .invoke(...) with a string literal command name"
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(invokes)
 }
 
-fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<IpcKeys> {
+/// Argument keys of an invoke object literal. `masked` and
+/// `original` are the same span of the masked and original source:
+/// structure is read from the masked text (comments and string
+/// contents cannot fake keys), quoted key values from the original.
+fn parse_object_keys(source: &str, command: &str, masked: &str, original: &str) -> Result<IpcKeys> {
     let mut possible = Vec::new();
     let mut guaranteed = Vec::new();
-    for segment in split_top_level(inner) {
-        let segment = segment.trim();
-        if segment.is_empty() {
+    for (segment_start, segment_end) in split_top_level_spans(masked) {
+        let (segment_start, segment_end) = trimmed_span(masked, segment_start, segment_end);
+        if segment_start >= segment_end {
             continue;
         }
+        let segment = &masked[segment_start..segment_end];
         if let Some(spread) = segment.strip_prefix("...") {
-            let (spread_possible, spread_guaranteed) = parse_spread_keys(source, command, spread)?;
+            let spread_start = segment_start + (segment.len() - spread.len());
+            let (spread_possible, spread_guaranteed) = parse_spread_keys(
+                source,
+                command,
+                &masked[spread_start..segment_end],
+                &original[spread_start..segment_end],
+            )?;
             possible.extend(spread_possible);
             guaranteed.extend(spread_guaranteed);
             continue;
         }
         let first = segment.as_bytes()[0];
         if first == b'\'' || first == b'"' {
-            let quote = first as char;
-            let Some(end) = segment[1..].find(quote) else {
+            // Quoted key: value from the original text, escapes
+            // resolved so `'run\x49d'` reads as `runId`.
+            let original_segment = &original[segment_start..segment_end];
+            let mut end = 1usize;
+            let original_bytes = original_segment.as_bytes();
+            while end < original_bytes.len() {
+                if original_bytes[end] == b'\\' {
+                    end += 1;
+                } else if original_bytes[end] == first {
+                    break;
+                }
+                end += 1;
+            }
+            if end >= original_bytes.len() {
                 bail!("{source}: unterminated key in invoke('{command}')");
+            }
+            let key = unescape_literal(&original_segment[1..end]);
+            possible.push(key.clone());
+            guaranteed.push(key);
+            continue;
+        }
+        if first == b'[' {
+            // Computed literal key `['task']`; a dynamic computed
+            // key cannot be checked.
+            let Some(close) = matching_bracket(segment, 0, b'[', b']') else {
+                bail!("{source}: cannot parse argument '{segment}' in invoke('{command}')");
             };
-            possible.push(segment[1..1 + end].to_string());
-            guaranteed.push(segment[1..1 + end].to_string());
+            let (inner_start, inner_end) = trimmed_span(segment, 1, close);
+            let inner = &segment[inner_start..inner_end];
+            let original_inner = &original[segment_start + inner_start..segment_start + inner_end];
+            if inner.len() < 2
+                || !matches!(inner.as_bytes()[0], b'\'' | b'"' | b'`')
+                || inner.as_bytes()[inner.len() - 1] != inner.as_bytes()[0]
+            {
+                bail!(
+                    "{source}: invoke('{command}') uses a dynamic computed \
+                     argument key that cannot be contract-checked"
+                );
+            }
+            let key = unescape_literal(&original_inner[1..original_inner.len() - 1]);
+            possible.push(key.clone());
+            guaranteed.push(key);
             continue;
         }
         let ident_len = segment
@@ -959,26 +2996,36 @@ fn either_branch_keys(left: IpcKeys, right: IpcKeys) -> IpcKeys {
 /// nested conditional of literals) cannot be checked and is
 /// rejected, as is `cond || { ... }`, where the truthy side would
 /// be spread.
-fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<IpcKeys> {
-    let mut expr = expr.trim();
-    while expr.starts_with('(') {
-        let Some((inner, after)) = balanced_inner(expr, 0, b'(', b')') else {
+fn parse_spread_keys(source: &str, command: &str, masked: &str, original: &str) -> Result<IpcKeys> {
+    let (mut start, mut end) = trimmed_span(masked, 0, masked.len());
+    while masked[start..end].starts_with('(') {
+        let Some(close) = matching_bracket(masked, start, b'(', b')') else {
             bail!("{source}: cannot parse invoke('{command}') spread");
         };
-        if after != expr.len() {
+        if close + 1 != end {
             break;
         }
-        expr = inner.trim();
+        let trimmed = trimmed_span(masked, start + 1, close);
+        start = trimmed.0;
+        end = trimmed.1;
     }
+    let expr = &masked[start..end];
+    let slice = |from: usize, to: usize| (&masked[from..to], &original[from..to]);
     if let Some((then_branch, else_branch)) = split_top_level_ternary(expr) {
-        let then_keys = parse_spread_keys(source, command, then_branch)?;
-        let else_keys = parse_spread_keys(source, command, else_branch)?;
+        let then_start = start + (then_branch.as_ptr() as usize - expr.as_ptr() as usize);
+        let else_start = start + (else_branch.as_ptr() as usize - expr.as_ptr() as usize);
+        let (then_masked, then_original) = slice(then_start, then_start + then_branch.len());
+        let (else_masked, else_original) = slice(else_start, else_start + else_branch.len());
+        let then_keys = parse_spread_keys(source, command, then_masked, then_original)?;
+        let else_keys = parse_spread_keys(source, command, else_masked, else_original)?;
         return Ok(either_branch_keys(then_keys, else_keys));
     }
     for operator in ["||", "??"] {
         if let Some(at) = find_top_level_operator(expr, operator) {
-            let left_keys = parse_spread_keys(source, command, &expr[..at])?;
-            let right_keys = parse_spread_keys(source, command, &expr[at + 2..])?;
+            let (left_masked, left_original) = slice(start, start + at);
+            let (right_masked, right_original) = slice(start + at + 2, end);
+            let left_keys = parse_spread_keys(source, command, left_masked, left_original)?;
+            let right_keys = parse_spread_keys(source, command, right_masked, right_original)?;
             return Ok(either_branch_keys(left_keys, right_keys));
         }
     }
@@ -986,15 +3033,21 @@ fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<IpcKeys>
         // `cond && { ... }` spreads the literal or a falsy value,
         // which contributes no keys, so nothing it carries is
         // guaranteed even though every key must still be known.
-        let (possible, _) = parse_spread_keys(source, command, &expr[at + 2..])?;
+        let (right_masked, right_original) = slice(start + at + 2, end);
+        let (possible, _) = parse_spread_keys(source, command, right_masked, right_original)?;
         return Ok((possible, Vec::new()));
     }
     if expr.starts_with('{') {
-        let Some((inner, after)) = balanced_inner(expr, 0, b'{', b'}') else {
+        let Some(close) = matching_bracket(masked, start, b'{', b'}') else {
             bail!("{source}: cannot parse invoke('{command}') spread");
         };
-        if after == expr.len() {
-            return parse_object_keys(source, command, inner);
+        if close + 1 == end {
+            return parse_object_keys(
+                source,
+                command,
+                &masked[start + 1..close],
+                &original[start + 1..close],
+            );
         }
     }
     bail!(
@@ -10651,6 +12704,278 @@ mod tests {
             &["vela_retained"],
         )
         .is_err());
+    }
+
+    #[test]
+    fn ipc_contract_checks_member_invoke_calls() {
+        // Issue #330: member calls used to be skipped entirely, so a
+        // renamed command behind `core.invoke(...)` passed.
+        for callee in [
+            "core.invoke",
+            "core?.invoke",
+            "core . invoke",
+            "core['invoke']",
+            "core[\"invoke\"]",
+            "core?.['invoke']",
+            "core[`invoke`]",
+            "(core.invoke)",
+            "core.invoke?.",
+        ] {
+            let frontend = format!(
+                "{callee}('vela_alpha', {{ task, runId }});\n\
+                 {callee}('vela_beta', {{ count }});"
+            );
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "member call must be accepted: {frontend}"
+            );
+            for renamed in [
+                frontend.replace("vela_alpha", "vela_alpah"),
+                frontend.replace("runId", "run"),
+            ] {
+                assert!(
+                    ipc_contract(
+                        IPC_CATALOG_OK,
+                        IPC_COMMANDS_OK,
+                        &renamed,
+                        "",
+                        &["vela_retained"],
+                    )
+                    .is_err(),
+                    "member call must be checked: {renamed}"
+                );
+            }
+        }
+        // Dynamic computed access on the namespace cannot be
+        // checked and is rejected instead of skipped.
+        let frontend = format!(
+            "import * as core from '@tauri-apps/api/core';\n{IPC_FRONTEND_OK}\n\
+             core[method]('vela_alpha', {{ task, runId }});"
+        );
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ipc_contract_checks_invoke_aliases() {
+        // Issue #330: import aliases, destructuring and local alias
+        // assignments are checked like a direct `invoke(...)`.
+        for (setup, callee) in [
+            (
+                "import { invoke as tauriInvoke } from '@tauri-apps/api/core';",
+                "tauriInvoke",
+            ),
+            ("const tauriInvoke = invoke;", "tauriInvoke"),
+            (
+                "const first = invoke; const tauriInvoke = first;",
+                "tauriInvoke",
+            ),
+            ("const { invoke: tauriInvoke } = core;", "tauriInvoke"),
+            (
+                "const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');",
+                "tauriInvoke",
+            ),
+            (
+                "const { invoke } = await import('@tauri-apps/api/core');",
+                "invoke",
+            ),
+            (
+                "const core = await import('@tauri-apps/api/core');\n\
+                 const { invoke: tauriInvoke } = core;",
+                "tauriInvoke",
+            ),
+            ("const tauriInvoke = core.invoke;", "tauriInvoke"),
+            ("const tauriInvoke = core['invoke'];", "tauriInvoke"),
+            ("const api = { call: invoke };", "api.call"),
+            ("api.call = invoke;", "api.call"),
+            ("api['call'] = invoke;", "api['call']"),
+        ] {
+            let frontend = format!(
+                "{setup}\n{callee}('vela_alpha', {{ task, runId }});\n\
+                 {callee}('vela_beta', {{ count }});"
+            );
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "alias call must be accepted: {frontend}"
+            );
+            let renamed = frontend.replace("vela_alpha", "vela_alpah");
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &renamed,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "alias call must be checked: {renamed}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_contract_rejects_uncheckable_invoke_forms() {
+        // Issue #330: forms the scanner cannot follow are rejected
+        // rather than silently skipped.
+        for frontend in [
+            format!("{IPC_FRONTEND_OK}\nregister(invoke);"),
+            format!("{IPC_FRONTEND_OK}\ninvoke.call(null, 'vela_alpha', {{ task, runId }});"),
+            format!("{IPC_FRONTEND_OK}\ninvoke.apply(null, ['vela_alpha']);"),
+            format!("{IPC_FRONTEND_OK}\nconst call = invoke.bind(null, 'vela_alpha');"),
+            format!("{IPC_FRONTEND_OK}\nconst call = invoke || fallback;"),
+            format!("{IPC_FRONTEND_OK}\nexport {{ invoke }};"),
+            format!("{IPC_FRONTEND_OK}\nexport const call = invoke;"),
+            format!("{IPC_FRONTEND_OK}\ninvoke`vela_alpha`;"),
+            "invoke(`vela_${name}`, { task, runId });\n\
+             invoke('vela_beta', { count });"
+                .to_string(),
+            format!(
+                "import * as core from '@tauri-apps/api/core';\n{IPC_FRONTEND_OK}\n\
+                 const {{ [key]: call }} = core;"
+            ),
+        ] {
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "uncheckable form must be rejected: {frontend}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_contract_ignores_invoke_in_strings_comments_and_jsx_text() {
+        let frontend = format!(
+            "const quoted = \"invoke('vela_gone')\";\n\
+             // core.invoke('vela_gone')\n\
+             /* tauriInvoke('vela_gone') */\n\
+             const label = <p>Don't invoke the command.</p>;\n\
+             {IPC_FRONTEND_OK}"
+        );
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .is_ok());
+        // A real call after a JSX apostrophe is still checked.
+        let frontend = "const label = <p>Don't</p>;\n\
+                        invoke('vela_alpah', { task, runId });\n\
+                        invoke('vela_beta', { count });";
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            frontend,
+            "",
+            &["vela_retained"],
+        )
+        .is_err());
+        // Interpolation-free template command names, function-type
+        // type arguments and quoted/computed literal keys are
+        // checked like their plain forms.
+        for frontend in [
+            IPC_FRONTEND_OK.replace("'vela_alpha'", "`vela_alpha`"),
+            IPC_FRONTEND_OK.replace("invoke<void>", "invoke<() => void>"),
+            IPC_FRONTEND_OK.replace("{ task, runId }", "{ 'task': task, ['runId']: runId }"),
+        ] {
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "frontend must be accepted: {frontend}"
+            );
+        }
+        let frontend = IPC_FRONTEND_OK.replace("{ task, runId }", "{ [key]: task, runId }");
+        assert!(ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ipc_contract_frontend_source_extensions() {
+        // Issue #330: every JS/TS flavour is scanned, test files
+        // and assets are not, and uncovered extensions carrying an
+        // invoke call are rejected by the collector.
+        for name in [
+            "api.ts",
+            "App.tsx",
+            "util.js",
+            "Widget.jsx",
+            "mod.mts",
+            "mod.mjs",
+            "mod.cts",
+            "mod.cjs",
+            "UPPER.TS",
+            "Mixed.JsX",
+        ] {
+            assert!(is_frontend_source_file(name), "{name} must be scanned");
+        }
+        for name in [
+            "api.test.ts",
+            "api.spec.tsx",
+            "index.css",
+            "data.json",
+            "logo.png",
+            "Component.vue",
+            "index.html",
+            "README.md",
+        ] {
+            assert!(!is_frontend_source_file(name), "{name} must not be scanned");
+        }
+        for name in ["index.css", "data.json", "logo.png", "api.test.ts"] {
+            assert!(is_frontend_ignored_file(name), "{name} must be ignored");
+        }
+        for name in ["Component.vue", "index.html", "README.md", "script"] {
+            assert!(
+                !is_frontend_ignored_file(name),
+                "{name} must be checked for invoke calls"
+            );
+        }
+        assert!(contains_invoke_call_shape("core.invoke('vela_alpha')"));
+        assert!(contains_invoke_call_shape(
+            "import { invoke as call } from '@tauri-apps/api/core';\ncall('x');"
+        ));
+        assert!(!contains_invoke_call_shape(
+            "const s = \"invoke('vela_alpha')\";\n// invoke('vela_alpha')"
+        ));
+        assert!(!contains_invoke_call_shape(".a { content: 'invoke'; }"));
     }
 
     #[test]
