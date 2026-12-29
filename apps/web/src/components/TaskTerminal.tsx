@@ -10,7 +10,7 @@ import {
   type TerminalSpan,
 } from '../lib/terminalFrame';
 import { terminalKey, terminalTextRejection } from '../lib/terminalInput';
-import { TerminalResizeTracker } from '../lib/terminalResize';
+import { TerminalResizeSync, TerminalResizeTracker } from '../lib/terminalResize';
 import {
   FALLBACK_TERMINAL_SIZE,
   terminalSizeForBox,
@@ -40,7 +40,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   // recaptures the generation that closing incremented, instead of every
   // later resize being skipped as stale while the terminal stays open.
   const [resizeEpoch, setResizeEpoch] = useState(0);
-  const resizeLane = useRef<Promise<void>>(Promise.resolve());
+  const resizeSync = useRef<TerminalResizeSync | null>(null);
   const composing = useRef(false);
   const writeLane = useRef<Promise<void>>(Promise.resolve());
   const generation = useRef(0);
@@ -142,45 +142,48 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
   // draggable, so a fixed 30x120 makes vim/htop lay out for the wrong size
   // and narrow panels scroll horizontally. The first observation after
   // mounting syncs immediately (correcting the opening estimate); later
-  // changes are debounced so dragging does not flood resize calls.
+  // changes are debounced so dragging does not flood resize calls. A
+  // failed resize retries on a bounded backoff inside TerminalResizeSync:
+  // the pane size may never change again, so waiting for the next
+  // ResizeObserver callback would leave ConPTY at the old size (#328).
   useEffect(() => {
     if (!open || !output.current || typeof ResizeObserver === 'undefined') return;
     const element = output.current;
     const expected = generation.current;
     let first = true;
     let timer: number | undefined;
-    const sync = () => {
-      const size = measureSize(element);
-      if (!size) return;
-      const attempt = sizeTracker.tryBegin(size);
-      if (!attempt) return;
-      resizeLane.current = resizeLane.current.then(async () => {
-        if (expected !== generation.current) {
-          sizeTracker.fail(attempt);
-          return;
-        }
-        try {
-          await api.terminalResize(taskId, size.rows, size.cols);
-          sizeTracker.succeed(attempt);
-        } catch (error) {
-          sizeTracker.fail(attempt);
-          if (expected === generation.current) setActionError(String(error));
-        }
-      });
-    };
+    let resizeError = '';
+    const sync = new TerminalResizeSync({
+      tracker: sizeTracker,
+      measure: () => measureSize(element),
+      send: (size) => api.terminalResize(taskId, size.rows, size.cols),
+      isCurrent: () => expected === generation.current,
+      onError: (error, willRetry) => {
+        resizeError = willRetry ? `${String(error)}（将自动重试）` : String(error);
+        setActionError(resizeError);
+      },
+      onSuccess: () => {
+        // Only clear the error this sync set, not a newer send/close error.
+        if (resizeError) setActionError((current) => (current === resizeError ? '' : current));
+        resizeError = '';
+      },
+    });
+    resizeSync.current = sync;
     const observer = new ResizeObserver(() => {
       if (first) {
         first = false;
-        sync();
+        sync.syncNow();
         return;
       }
       window.clearTimeout(timer);
-      timer = window.setTimeout(sync, 150);
+      timer = window.setTimeout(() => sync.syncNow(), 150);
     });
     observer.observe(element);
     return () => {
       observer.disconnect();
       window.clearTimeout(timer);
+      sync.dispose();
+      if (resizeSync.current === sync) resizeSync.current = null;
     };
   }, [open, taskId, resizeEpoch, sizeTracker]);
 
@@ -223,7 +226,7 @@ export function TaskTerminal({ taskId, serverOpen, onChanged }: {
       if (open) {
         generation.current += 1;
         await writeLane.current;
-        await resizeLane.current;
+        await resizeSync.current?.whenIdle();
         try {
           await api.terminalClose(taskId, '用户关闭');
         } catch (error) {

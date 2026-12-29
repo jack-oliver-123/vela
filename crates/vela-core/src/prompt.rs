@@ -43,7 +43,7 @@ impl Core {
     }
 
     pub(crate) fn work_for(
-        &self,
+        self: &Arc<Self>,
         engine_id: &str,
         text: &str,
         cwd: &Path,
@@ -53,6 +53,7 @@ impl Core {
         }
         if engine_id == kernel::ENGINE_ID {
             return Ok(Box::new(kernel::KernelWork::new(
+                self,
                 text.to_owned(),
                 cwd.to_owned(),
             )?));
@@ -110,6 +111,14 @@ impl Core {
         let entry = active.get_mut(task).context("任务已停止")?;
         ensure!(entry.turn == turn && !entry.cancelled, "回复轮次已失效");
         match message["type"].as_str() {
+            Some("reasoning") => {
+                let text = message["text"].as_str().context("缺少思考内容")?;
+                self.event(
+                    task,
+                    "message.delta",
+                    json!({"role":"thinking","chunk":text,"turnId":turn}),
+                )?;
+            }
             Some("chunk") => {
                 let text = message["text"].as_str().context("缺少消息内容")?;
                 if let Some(coalescer) = entry.coalescer.as_mut() {

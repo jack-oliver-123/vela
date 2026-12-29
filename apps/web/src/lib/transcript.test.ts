@@ -115,7 +115,7 @@ describe('applyEvents', () => {
     expect(state.rows).toEqual([
       { kind: 'tool', call: 'ok', label: 'vela_task', status: 'completed · 0ms' },
       { kind: 'tool', call: 'no', label: 'vela_create', status: 'failed · 0ms' },
-      { kind: 'system', text: `模型中断：${reason}` },
+      { kind: 'system', text: `Vela：${reason}` },
     ]);
   });
 
