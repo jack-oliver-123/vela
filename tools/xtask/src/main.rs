@@ -9259,30 +9259,6 @@ fn is_floating_toolchain(value: &str) -> bool {
         || value.starts_with("beta-")
 }
 
-/// Strip a shell/PowerShell `#` comment from one script line,
-/// honoring single/double quotes so a `#` inside a string stays.
-/// Without this, `cargo clippy # --locked` satisfied the old
-/// substring check while clippy ran unlocked (issue #331).
-fn strip_shell_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    for (index, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single
-                && !in_double
-                && (index == 0 || bytes[index - 1].is_ascii_whitespace()) =>
-            {
-                return &line[..index];
-            }
-            _ => {}
-        }
-    }
-    line
-}
-
 fn shell_token_base(token: &str) -> &str {
     token.rsplit(['/', '\\']).next().unwrap_or(token)
 }
