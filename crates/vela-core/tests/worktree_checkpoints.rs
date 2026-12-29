@@ -476,3 +476,38 @@ fn restore_rejects_unmerged_index_without_touching_anything() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn checkpoint_with_staged_gitlink_and_protected_file_succeeds() -> Result<()> {
+    // PR #483 review: a staged gitlink (submodule) differing from
+    // HEAD and the worktree snapshot entered the protected-copy
+    // check, where cat-file on an oid that lives only in the
+    // submodule repository failed and refused the whole checkpoint
+    // whenever a protected source existed.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    fs::write(task.path.join(".env"), "TOKEN=secret\n")?;
+    fs::write(task.path.join("tracked.txt"), "staged version\n")?;
+    git_task(&["add", "tracked.txt"])?;
+    fs::write(task.path.join("tracked.txt"), "worktree version\n")?;
+    let gitlink = "1".repeat(40);
+    git_task(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{gitlink},submod"),
+    ])?;
+
+    let reference = core.checkpoint(&id, false)?;
+    assert_eq!(
+        git_task(&["show", &format!("{reference}^2:tracked.txt")])?,
+        "staged version"
+    );
+    let staged = git_task(&["ls-tree", &format!("{reference}^2"), "submod"])?;
+    assert!(
+        staged.starts_with(&format!("160000 commit {gitlink}")),
+        "{staged}"
+    );
+    Ok(())
+}

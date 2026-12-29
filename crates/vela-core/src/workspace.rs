@@ -2697,14 +2697,34 @@ fn replace_index_entries<F: Fn(&[&str]) -> Result<String>>(
     keep: &[(String, String, String)],
 ) -> Result<()> {
     run_literal_paths(run, &["rm", "--cached", "-f", "-q"], remove)?;
-    for chunk in keep.chunks(50) {
+    // Chunk by cumulative argument length like `run_literal_paths`:
+    // this now rewrites the whole index, so a fixed entry count with
+    // long paths could exceed the Windows command-line limit.
+    let flush = |chunk: &mut Vec<&(String, String, String)>| -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
         let mut args: Vec<&str> = vec!["update-index", "--add"];
-        for (mode, oid, path) in chunk {
+        for (mode, oid, path) in chunk.iter() {
             args.extend(["--cacheinfo", mode, oid, path]);
         }
         run(&args)?;
+        chunk.clear();
+        Ok(())
+    };
+    let mut chunk: Vec<&(String, String, String)> = Vec::new();
+    let mut chunk_len = 0usize;
+    for entry in keep {
+        // "--cacheinfo" plus mode/oid/path and separator margin.
+        let entry_len = 16 + entry.0.len() + entry.1.len() + entry.2.len();
+        if !chunk.is_empty() && (chunk.len() >= 100 || chunk_len + entry_len > 6000) {
+            flush(&mut chunk)?;
+            chunk_len = 0;
+        }
+        chunk_len += entry_len;
+        chunk.push(entry);
     }
-    Ok(())
+    flush(&mut chunk)
 }
 
 /// Replace the index's protected entries with exactly `keep`: remove every
@@ -2783,8 +2803,14 @@ fn staged_index_tree<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<
     // in history.
     let candidates: Vec<(String, String)> = entries
         .iter()
-        .filter(|(_, oid, path)| {
-            !protected_path(path)
+        .filter(|(mode, oid, path)| {
+            // Gitlinks and sparse directory entries carry no file
+            // content to copy-check; a gitlink oid usually lives
+            // only in the submodule repository, so probing it with
+            // cat-file would fail and refuse the whole checkpoint.
+            mode != "160000"
+                && mode != "040000"
+                && !protected_path(path)
                 && snapshot_oids.get(path) != Some(oid)
                 && head_oids.get(path.as_str()) != Some(&oid.as_str())
         })
@@ -3951,6 +3977,35 @@ mod review_diff_tests {
         git(path, &["commit", "-m", "initial"])?;
         let base = git(path, &["rev-parse", "HEAD"])?;
         Ok((dir, base))
+    }
+
+    #[test]
+    fn replace_index_entries_chunks_by_argument_length_not_count() {
+        // PR #483 review: 50 long-path entries in one update-index
+        // call can exceed the Windows command-line limit.
+        let keep: Vec<(String, String, String)> = (0..50)
+            .map(|index| {
+                (
+                    "100644".to_owned(),
+                    "a".repeat(40),
+                    format!("{}/{index}.txt", "d".repeat(700)),
+                )
+            })
+            .collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let run = |args: &[&str]| -> Result<String> {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| arg.len() + 1).sum::<usize>());
+            Ok(String::new())
+        };
+        replace_index_entries(&run, &[], &keep).unwrap();
+        let calls = calls.borrow();
+        assert!(calls.len() > 1, "long paths must split: {calls:?}");
+        assert!(
+            calls.iter().all(|len| *len <= 6100),
+            "each call stays well under the command-line limit: {calls:?}"
+        );
     }
 
     #[test]
