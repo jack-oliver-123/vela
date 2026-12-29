@@ -3,8 +3,8 @@ import { isQuickSwitchShortcut, nextQuickChoice, quickSwitchChoices } from './qu
 import type { Repository, Task } from './types';
 
 const repos: Repository[] = [
-  { id: 'a', name: 'Alpha', root: '', trusted: null },
-  { id: 'b', name: 'Beta', root: '', trusted: null },
+  { id: 'a', name: 'Alpha', root: '', trusted: null, isGit: true },
+  { id: 'b', name: 'Beta', root: '', trusted: null, isGit: true },
 ];
 
 function task(id: string, repo: string, state: string, branch: string, title = '修复登录'): Task {

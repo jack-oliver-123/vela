@@ -8,7 +8,7 @@ const evidenceImages = require('../src/lib/evidence-preview.fixtures.json');
 const historicalArtifacts = ['old.txt','safe.html',...Object.keys(evidenceImages).map((ext) => 'fixture.' + ext),'bad.png'];
 const { chromium } = require(process.env.VELA_PLAYWRIGHT_MODULE || 'playwright');
 
-const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id });
+const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id, isGit: true });
 const repos = [repo('a', 'Alpha'), repo('b', 'Beta')];
 const task = (id, repo, state, branch, title) => ({
   id, repo, state, branch, title, path: 'C:/fixture/' + id, base: 'main', slot: null,

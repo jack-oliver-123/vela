@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS repositories (
   default_base_ref    TEXT NOT NULL DEFAULT 'origin/main',
   trusted_config_hash TEXT,
   trusted_at          INTEGER,
+  is_git              INTEGER NOT NULL DEFAULT 1,
   created_at          INTEGER NOT NULL
 );
 

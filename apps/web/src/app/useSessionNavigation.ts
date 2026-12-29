@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { launchSession, NEED_REPO_TO_START } from '../lib/sessionLaunch';
+import { launchSession } from '../lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from '../lib/configPreview';
 import { inboxTasks, type InboxDestination } from '../lib/taskInbox';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from '../lib/recentSessions';
 import { isQuickSwitchEditor, isQuickSwitchShortcut, type QuickSwitchChoice } from '../lib/quickSwitch';
+import { DEFAULT_SIDEBAR_WIDTH, nextNarrowCollapse } from '../lib/sidebarLayout';
 import type { Workspace } from './useSnapshot';
 import type { OperationChannel } from './useOperationChannel';
 
@@ -14,8 +15,8 @@ export function useSessionNavigation(
   loadedKey: string | null,
 ) {
   const {
-    env, tasks, selectedTaskId, selectedTask, setSelectedTaskId, selectedRepoId, setSelectedRepoId,
-    selectedEngineId, draftScope, inboxStatus, reloadInbox, setError,
+    env, tasks, repos, engines, selectedTaskId, selectedTask, setSelectedTaskId, selectedRepoId, setSelectedRepoId,
+    selectedEngineId, draftScope, inboxStatus, reloadInbox, refreshAll, setError,
   } = workspace;
   const [preview, setPreview] = useState<ConfigPreviewState | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -31,12 +32,34 @@ export function useSessionNavigation(
   const [inboxOpen, setInboxOpen] = useState(false);
   const [reviewNavigation, setReviewNavigation] = useState<{ taskId: string; tab: 'review' | 'verify'; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const sidebarNarrow = useRef({ autoHidden: false, wasCramped: false });
   const [reviewOpen, setReviewOpen] = useState(false);
   const [homeEpoch, setHomeEpoch] = useState(0);
   const previewRepoId = selectedTaskId ? null : selectedRepoId;
   useEffect(() => {
+    const apply = () => {
+      const current = sidebarCollapsedRef.current;
+      const next = nextNarrowCollapse({
+        windowWidth: window.innerWidth,
+        sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+        collapsed: current,
+        autoHidden: sidebarNarrow.current.autoHidden,
+        wasCramped: sidebarNarrow.current.wasCramped,
+      });
+      sidebarNarrow.current.autoHidden = next.autoHidden;
+      sidebarNarrow.current.wasCramped = next.cramped;
+      if (next.collapsed !== current) setSidebarCollapsed(next.collapsed);
+    };
+    apply();
+    window.addEventListener('resize', apply);
+    return () => window.removeEventListener('resize', apply);
+  }, []);
+  useEffect(() => {
     const repoId = previewRepoId;
-    if (!repoId) {
+    const repo = repos.find((entry) => entry.id === repoId) ?? null;
+    if (!repoId || repo?.isGit === false) {
       setPreview(null);
       setPreviewLoading(false);
       return;
@@ -52,7 +75,7 @@ export function useSessionNavigation(
     return () => {
       cancelled = true;
     };
-  }, [previewRepoId, previewReload, env?.home, env?.environment]);
+  }, [previewRepoId, previewReload, env?.home, env?.environment, repos]);
 
   const rememberScope = inboxStatus === 'ready' ? draftScope : null;
   const recentProject = selectedTask?.repo ?? selectedRepoId;
@@ -138,14 +161,26 @@ export function useSessionNavigation(
   };
 
   const createTask = async (text: string, managed: boolean, baseRef?: string) => {
-    if (!selectedRepoId) {
-      setError(NEED_REPO_TO_START);
+    const currentEngine = engines.find((entry) => entry.id === selectedEngineId);
+    if (!selectedRepoId && currentEngine?.status !== 'verified') {
+      setError('引擎未通过准入探针，无法开始任务');
       return false;
     }
     let created = false;
     await run(async () => {
+      // 对话优先：没有绑定目录时懒建会话工作区，不拿「先加 Git 仓库」挡住第一步。
+      let repoId = selectedRepoId;
+      const isSessionWorkspace = !repoId;
+      if (!repoId) {
+        repoId = await api.sessionWorkspace(text.trim().slice(0, 36));
+      }
+      const selectedRepo = repos.find((repo) => repo.id === repoId) ?? null;
+      // 隔离是安全边界：只有明确为普通文件夹（isGit === false）或新建会话工作区才关闭，
+      // 仓库查不到或字段缺失一律按 Git 处理，不静默降级为本地执行。
+      const effectiveManaged =
+        isSessionWorkspace || selectedRepo?.isGit === false ? false : managed;
       const outcome = await launchSession(
-        () => api.createTask(selectedRepoId, text.slice(0, 36), managed, selectedEngineId, baseRef),
+        () => api.createTask(repoId!, text.slice(0, 36), effectiveManaged, selectedEngineId, effectiveManaged ? baseRef : undefined),
         (id) => api.prompt(id, text),
       );
       created = true;
@@ -156,8 +191,9 @@ export function useSessionNavigation(
           [outcome.id]: { text, error: String(failure.cause) },
         }));
       }
-      navigateSession(outcome.id, selectedRepoId);
+      navigateSession(outcome.id, repoId);
       setReviewOpen(false);
+      refreshAll();
     });
     return created;
   };
@@ -225,7 +261,10 @@ export function useSessionNavigation(
       inboxCount: inboxStatus === 'ready' ? inboxTasks(tasks).length : undefined,
       onOpenInbox: () => { setInboxOpen(true); reloadInbox(); },
       collapsed: sidebarCollapsed,
-      onToggle: () => setSidebarCollapsed((value) => !value),
+      onToggle: () => {
+        sidebarNarrow.current.autoHidden = false;
+        setSidebarCollapsed((value) => !value);
+      },
       onSelectTask: (id: string | null) => navigateSession(id),
       onOpenQuickSwitch: openQuickSwitch,
       onOpenSettings: () => setSettingsOpen(true),
