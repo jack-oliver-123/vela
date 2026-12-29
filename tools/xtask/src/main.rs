@@ -9197,72 +9197,419 @@ fn check_uses_pinned(name: &str, node: &YamlValue) -> Result<()> {
     }
 }
 
+fn yaml_scalar_string(value: &YamlValue) -> Option<String> {
+    match value {
+        YamlValue::String(text) => Some(text.clone()),
+        YamlValue::Number(number) => Some(number.to_string()),
+        YamlValue::Bool(flag) => Some(flag.to_string()),
+        YamlValue::Tagged(tagged) => yaml_scalar_string(&tagged.value),
+        _ => None,
+    }
+}
+
+/// A `runs-on:` value (string, label sequence, or `{labels: [...]}`
+/// mapping) must not float on a `-latest` runner image. Checking the
+/// parsed value catches `windows-latest # comment`, which a line
+/// suffix scan let through because the line no longer ended with
+/// `-latest` (issue #331).
+fn check_runs_on(name: &str, value: &YamlValue) -> Result<()> {
+    match value {
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_runs_on(name, item)?;
+            }
+            Ok(())
+        }
+        YamlValue::Mapping(_) => match yget(value, "labels") {
+            Some(labels) => check_runs_on(name, labels),
+            None => Ok(()),
+        },
+        YamlValue::Tagged(tagged) => check_runs_on(name, &tagged.value),
+        _ => {
+            let Some(runner) = yaml_scalar_string(value) else {
+                bail!("{name} runs-on value must be a string or label sequence");
+            };
+            let runner = runner.trim();
+            // An expression (`${{ matrix.os }}`, reusable-workflow
+            // inputs) hides the actual label from this check, and
+            // runner labels are case-insensitive, so `WINDOWS-LATEST`
+            // floats just as surely as `windows-latest` (PR #471
+            // review). Shipped workflows use literal labels.
+            if runner.contains("${{") {
+                bail!(
+                    "{name} runs-on must be a literal pinned label, \
+                     not an expression: {runner}"
+                );
+            }
+            if runner.to_ascii_lowercase().ends_with("-latest") {
+                bail!("{name} runner must be pinned, not floating: {runner}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Floating channel names that must never select a toolchain:
+/// bare `nightly`/`stable`/`beta` and dated-looking variants that
+/// are not an exact `nightly-YYYY-MM-DD` (a target suffix after an
+/// exact date, e.g. `nightly-2026-12-23-x86_64-pc-windows-msvc`,
+/// is still pinned).
+fn is_floating_toolchain(value: &str) -> bool {
+    if is_pinned_toolchain(value) {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("nightly-") {
+        if let Some(date) = rest.get(..10) {
+            if is_pinned_toolchain(&format!("nightly-{date}")) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if matches!(value, "nightly" | "stable" | "beta")
+        || value.starts_with("stable-")
+        || value.starts_with("beta-")
+    {
+        return true;
+    }
+    // Version channels float too: `1` and `1.100` track the newest
+    // matching release (optionally with a target suffix), unlike an
+    // exact `1.100.1`. The assignment path already rejected these;
+    // `cargo +1.100` / `rustup run 1.100` slipped through (PR #471
+    // review).
+    let channel = value.split('-').next().unwrap_or(value);
+    let parts: Vec<&str> = channel.split('.').collect();
+    (parts.len() == 1 || parts.len() == 2)
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn shell_token_base(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+/// Reject `RUSTUP_TOOLCHAIN=<floating>` assignments in a run script
+/// (POSIX `export RUSTUP_TOOLCHAIN=nightly`, PowerShell
+/// `$env:RUSTUP_TOOLCHAIN = 'stable'`, ...), which override the
+/// job's pinned env just as surely as deleting it (issue #331).
+fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
+    let mut rest = line;
+    while let Some(index) = rest.find("RUSTUP_TOOLCHAIN") {
+        let after = rest[index + "RUSTUP_TOOLCHAIN".len()..].trim_start();
+        if let Some(value) = after.strip_prefix('=') {
+            // `==` is a comparison, not an assignment.
+            if !value.starts_with('=') {
+                let value = value.trim_start().trim_start_matches(['"', '\'']);
+                let assigned: String = value
+                    .chars()
+                    .take_while(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+')
+                    })
+                    .collect();
+                if !assigned.is_empty() && !is_pinned_toolchain(&assigned) {
+                    bail!(
+                        "{name} run script assigns floating \
+                         RUSTUP_TOOLCHAIN={assigned}; keep the pinned job env"
+                    );
+                }
+            }
+        }
+        rest = &rest[index + "RUSTUP_TOOLCHAIN".len()..];
+    }
+    Ok(())
+}
+
+/// Check one parsed `run:` script: clippy must carry a real
+/// `--locked` token (before any `--` separator, comments stripped),
+/// and no command may select a floating toolchain via `+nightly`,
+/// `rustup run nightly`, or a `RUSTUP_TOOLCHAIN=` assignment.
+fn check_run_script(name: &str, script: &str) -> Result<()> {
+    // Join `\` (POSIX) and backtick (PowerShell) line continuations
+    // first: checking physical lines let `cargo \` / `clippy ...`
+    // split the tokens this check looks for across lines (PR #471
+    // review). A comment line never continues, so joining must not
+    // swallow the line after a comment that ends in a backslash.
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for physical in script.lines() {
+        let trimmed_end = physical.trim_end();
+        let continues = !trimmed_end.trim_start().starts_with('#')
+            && (trimmed_end.ends_with('\\') || trimmed_end.ends_with('`'));
+        if continues {
+            pending.push_str(&trimmed_end[..trimmed_end.len() - 1]);
+            pending.push(' ');
+        } else {
+            pending.push_str(physical);
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+    for line in &logical_lines {
+        let line = strip_shell_comment(line);
+        check_rustup_assignment(name, line)?;
+        for segment in line.split([';', '|', '&']) {
+            let tokens: Vec<&str> = segment
+                .split_whitespace()
+                .map(|token| {
+                    token.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | ','))
+                })
+                .filter(|token| !token.is_empty())
+                .collect();
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            // Quoted text in an echo is not a command invocation.
+            if matches!(
+                shell_token_base(first).to_ascii_lowercase().as_str(),
+                "echo" | "printf" | "write-host" | "write-output"
+            ) {
+                continue;
+            }
+            // A bare `+<digits>` is only a toolchain selector next
+            // to cargo/rustup; elsewhere it is `tail -n +3` or
+            // arithmetic and must not be rejected (shipped
+            // release.yml uses `tail -n +3`).
+            let toolchain_context = tokens.iter().any(|token| {
+                matches!(
+                    shell_token_base(token).to_ascii_lowercase().as_str(),
+                    "cargo" | "cargo.exe" | "rustup" | "rustup.exe"
+                )
+            });
+            for token in &tokens {
+                if let Some(toolchain) = token.strip_prefix('+') {
+                    let named_channel = toolchain
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic());
+                    if is_floating_toolchain(toolchain) && (named_channel || toolchain_context) {
+                        bail!(
+                            "{name} bare +{toolchain} overrides the pinned \
+                             RUSTUP_TOOLCHAIN; use plain cargo"
+                        );
+                    }
+                }
+            }
+            if tokens.iter().any(|token| {
+                let base = shell_token_base(token);
+                base.eq_ignore_ascii_case("rustup") || base.eq_ignore_ascii_case("rustup.exe")
+            }) && tokens.iter().any(|token| is_floating_toolchain(token))
+            {
+                bail!(
+                    "{name} rustup command selects a floating toolchain; \
+                     keep the pinned RUSTUP_TOOLCHAIN"
+                );
+            }
+            let runs_cargo = tokens.iter().any(|token| {
+                let base = shell_token_base(token);
+                base.eq_ignore_ascii_case("cargo") || base.eq_ignore_ascii_case("cargo.exe")
+            });
+            if runs_cargo && tokens.contains(&"clippy") {
+                let locked = tokens
+                    .iter()
+                    .take_while(|token| **token != "--")
+                    .any(|token| *token == "--locked");
+                if !locked {
+                    bail!(
+                        "{name} clippy must run with --locked so it checks \
+                         the shipped dependency set"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate every pin-shaped value that appears anywhere in the
+/// parsed tree, wherever it sits (flow style, quoted keys, nested
+/// `with:`/`env:` blocks): present values must be exact, `runs-on`
+/// must not float, `node-version-file` may only point at the
+/// repo's `.nvmrc`, and `run:` scripts go through
+/// `check_run_script`. Digit-led `version:` values are collected
+/// as pnpm pins for the `packageManager` cross-check.
+fn check_pin_values(name: &str, node: &YamlValue, pnpm_versions: &mut Vec<String>) -> Result<()> {
+    match node {
+        YamlValue::Mapping(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    Some("runs-on") => check_runs_on(name, value)?,
+                    Some("toolchain" | "RUSTUP_TOOLCHAIN") => {
+                        let pinned = yaml_scalar_string(value)
+                            .is_some_and(|text| is_pinned_toolchain(text.trim()));
+                        if !pinned {
+                            bail!(
+                                "{name} Rust toolchain must be exact \
+                                 (x.y.z or nightly-YYYY-MM-DD): {value:?}"
+                            );
+                        }
+                    }
+                    Some("node-version") => {
+                        let exact = yaml_scalar_string(value)
+                            .is_some_and(|text| is_exact_version(text.trim()));
+                        if !exact {
+                            bail!("{name} node-version must be exact (x.y.z): {value:?}");
+                        }
+                    }
+                    Some("node-version-file") => {
+                        if yaml_scalar_string(value).as_deref() != Some(".nvmrc") {
+                            bail!(
+                                "{name} node-version-file must point at the \
+                                 pinned .nvmrc: {value:?}"
+                            );
+                        }
+                    }
+                    Some("version") => {
+                        if let Some(text) = yaml_scalar_string(value) {
+                            let text = text.trim();
+                            if text.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+                                if !is_exact_version(text) {
+                                    bail!("{name} tool version must be exact (x.y.z): {text}");
+                                }
+                                pnpm_versions.push(text.to_owned());
+                            }
+                        }
+                    }
+                    Some("run") => {
+                        if let Some(script) = value.as_str() {
+                            check_run_script(name, script)?;
+                        }
+                    }
+                    _ => {}
+                }
+                check_pin_values(name, value, pnpm_versions)?;
+            }
+            Ok(())
+        }
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_pin_values(name, item, pnpm_versions)?;
+            }
+            Ok(())
+        }
+        YamlValue::Tagged(tagged) => check_pin_values(name, &tagged.value, pnpm_versions),
+        _ => Ok(()),
+    }
+}
+
+/// Structural presence checks (issue #331): validating only the
+/// values that appear let a deleted pin pass silently — a
+/// `dtolnay/rust-toolchain` step without `with.toolchain` falls
+/// back to floating stable, a job without `env.RUSTUP_TOOLCHAIN`
+/// lets the Windows test scripts pull floating nightly, and a
+/// `pnpm/action-setup` step without `with.version` made the pnpm
+/// consistency check pass vacuously. Each such step must carry its
+/// pin, the job env must exist and agree with the toolchain step,
+/// and `actions/setup-node` must pin via exact `node-version` or
+/// `node-version-file: .nvmrc` (the shipped shape).
+fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
+    let Some(jobs) = yget(doc, "jobs") else {
+        return Ok(());
+    };
+    let Some(jobs) = jobs.as_mapping() else {
+        bail!("{name} jobs must be a mapping");
+    };
+    for (job_key, job) in jobs {
+        let job_name = job_key.as_str().unwrap_or("?");
+        let job_toolchain = yget(job, "env")
+            .and_then(|env| yget(env, "RUSTUP_TOOLCHAIN"))
+            .and_then(yaml_scalar_string);
+        let Some(steps) = yget(job, "steps") else {
+            continue;
+        };
+        let Some(steps) = steps.as_sequence() else {
+            bail!("{name} job `{job_name}` steps must be a sequence");
+        };
+        for step in steps {
+            if let Some(step_toolchain) = yget(step, "env")
+                .and_then(|env| yget(env, "RUSTUP_TOOLCHAIN"))
+                .and_then(yaml_scalar_string)
+            {
+                if let Some(job_toolchain) = &job_toolchain {
+                    if step_toolchain.trim() != job_toolchain.trim() {
+                        bail!(
+                            "{name} job `{job_name}` step RUSTUP_TOOLCHAIN \
+                             {step_toolchain} disagrees with job env {job_toolchain}"
+                        );
+                    }
+                }
+            }
+            let uses = step_uses(step);
+            let action = uses.split('@').next().unwrap_or("").to_ascii_lowercase();
+            let with = yget(step, "with");
+            let with_value = |key: &str| {
+                with.and_then(|with| yget(with, key))
+                    .and_then(yaml_scalar_string)
+            };
+            match action.as_str() {
+                "dtolnay/rust-toolchain" => {
+                    let Some(toolchain) = with_value("toolchain") else {
+                        bail!(
+                            "{name} job `{job_name}` dtolnay/rust-toolchain \
+                             step must pin with.toolchain; without it the \
+                             action falls back to floating stable"
+                        );
+                    };
+                    let Some(job_toolchain) = &job_toolchain else {
+                        bail!(
+                            "{name} job `{job_name}` must pin \
+                             env.RUSTUP_TOOLCHAIN to match toolchain \
+                             {toolchain}; without it test scripts fall \
+                             back to floating nightly"
+                        );
+                    };
+                    if toolchain.trim() != job_toolchain.trim() {
+                        bail!(
+                            "{name} job `{job_name}` toolchain {toolchain} \
+                             disagrees with env.RUSTUP_TOOLCHAIN {job_toolchain}"
+                        );
+                    }
+                }
+                "pnpm/action-setup"
+                    if !with_value("version")
+                        .is_some_and(|version| is_exact_version(version.trim())) =>
+                {
+                    // Presence alone is not a pin: `latest`, an
+                    // expression or an empty string float just like a
+                    // deleted version, and the generic `version:`
+                    // scan only collects digit-led values, so the
+                    // packageManager cross-check passed vacuously
+                    // (PR #471 review). Scoped to this step so
+                    // release.yml's `version: ${{ ... }}` output,
+                    // which is not a tool pin, stays allowed.
+                    bail!(
+                        "{name} job `{job_name}` pnpm/action-setup step \
+                         must pin with.version to an exact x.y.z; \
+                         without it the pnpm version floats"
+                    );
+                }
+                "actions/setup-node"
+                    if with_value("node-version").is_none()
+                        && with_value("node-version-file").is_none() =>
+                {
+                    bail!(
+                        "{name} job `{job_name}` actions/setup-node step \
+                         must pin node-version or node-version-file: \
+                         .nvmrc; without either the Node version floats"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns the pnpm versions the workflow pins, for cross-checking
 /// against `packageManager`.
 fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
     let doc = parse_yaml(text, name)?;
     check_uses_pinned(name, &doc)?;
     let mut pnpm_versions = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let trimmed = line.trim().trim_start_matches("- ").trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let at = format!("{name}:{}", index + 1);
-        if let Some(value) = trimmed.strip_prefix("uses:") {
-            let value = value.trim();
-            if value.starts_with("./") {
-                continue;
-            }
-            let pinned = value.rsplit_once('@').is_some_and(|(_, reference)| {
-                let sha = reference.split_whitespace().next().unwrap_or("");
-                sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
-            });
-            if !pinned {
-                bail!("{at} action must be pinned to a full commit SHA: {value}");
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("runs-on:") {
-            if value.trim().ends_with("-latest") {
-                bail!("{at} runner must be pinned, not floating: {}", value.trim());
-            }
-        }
-        for key in ["toolchain:", "RUSTUP_TOOLCHAIN:"] {
-            if let Some(value) = trimmed.strip_prefix(key) {
-                if !is_pinned_toolchain(value.trim()) {
-                    bail!(
-                        "{at} Rust toolchain must be exact (x.y.z or                          nightly-YYYY-MM-DD): {}",
-                        value.trim()
-                    );
-                }
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("node-version:") {
-            if !is_exact_version(value.trim()) {
-                bail!("{at} node-version must be exact (x.y.z): {}", value.trim());
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("version:") {
-            let value = value.trim();
-            if value.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-                if !is_exact_version(value) {
-                    bail!("{at} tool version must be exact (x.y.z): {value}");
-                }
-                pnpm_versions.push(value.to_owned());
-            }
-        }
-        if (trimmed.contains("cargo +nightly") && !trimmed.contains("cargo +nightly-"))
-            || trimmed.contains("cargo +stable")
-        {
-            bail!(
-                "{at} bare cargo +nightly/+stable overrides the pinned                  RUSTUP_TOOLCHAIN; use plain cargo"
-            );
-        }
-        if trimmed.contains("cargo") && trimmed.contains("clippy") && !trimmed.contains("--locked")
-        {
-            bail!("{at} clippy must run with --locked so it checks the shipped dependency set");
-        }
-    }
+    check_pin_values(name, &doc, &mut pnpm_versions)?;
+    check_job_pins(name, &doc)?;
     Ok(pnpm_versions)
 }
 
@@ -10653,18 +11000,39 @@ mod tests {
         .is_err());
     }
 
+    /// Shipped workflow shape: job env pins RUSTUP_TOOLCHAIN, the
+    /// dtolnay step repeats it as with.toolchain, pnpm pins
+    /// with.version, setup-node reads node-version-file: .nvmrc.
+    const WORKFLOW_PINS_OK: &str = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
+        RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
+        actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
+        - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        \
+        with:\n          toolchain: nightly-2026-12-23\n          components: rustfmt, clippy\n      \
+        - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n        \
+        with:\n          version: 11.29.1\n      \
+        - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n        \
+        with:\n          node-version-file: .nvmrc\n      \
+        - run: cargo clippy --release --locked --workspace -- -D warnings\n";
+
     #[test]
     fn workflow_pins_check_accepts_pinned_refs() {
-        let ok = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
-                      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
-                      actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
-                      - uses: ./.github/workflows/ci.yml\n        with:\n          \
-                      toolchain: 1.100.1\n          version: 11.29.1\n      - run: cargo \
-                      clippy --release --locked --workspace -- -D warnings\n";
         assert_eq!(
-            check_workflow_pins_text("ci.yml", ok).unwrap(),
+            check_workflow_pins_text("ci.yml", WORKFLOW_PINS_OK).unwrap(),
             vec!["11.29.1".to_owned()]
         );
+        // Exact node-version and a runs-on label sequence are the
+        // other shipped-compatible shapes.
+        let ok = WORKFLOW_PINS_OK
+            .replace("runs-on: windows-2025", "runs-on: [windows-2025]")
+            .replace("node-version-file: .nvmrc", "node-version: 24.24.0");
+        assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
+        // `chmod +x`, `tail -n +3` and an exact `+x.y.z` selector
+        // are not floating toolchains.
+        let ok = WORKFLOW_PINS_OK.replace(
+            "cargo clippy --release --locked --workspace -- -D warnings",
+            "chmod +x tool; tail -n +3 log; cargo +1.100.1 clippy --locked",
+        );
+        assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
     }
 
     #[test]
@@ -10688,6 +11056,174 @@ mod tests {
             assert!(
                 check_workflow_pins_text("ci.yml", bad).is_err(),
                 "must reject: {bad}"
+            );
+        }
+    }
+
+    /// Issue #331: deleting or repointing a pin must not pass just
+    /// because the remaining values are well-formed, and comment /
+    /// substring tricks must not satisfy the run-script checks.
+    #[test]
+    fn workflow_pins_check_rejects_deleted_or_repointed_pins() {
+        let mutations: Vec<(&str, String)> = vec![
+            (
+                "deleted toolchain",
+                WORKFLOW_PINS_OK.replace("          toolchain: nightly-2026-12-23\n", ""),
+            ),
+            (
+                "deleted RUSTUP_TOOLCHAIN",
+                WORKFLOW_PINS_OK
+                    .replace("    env:\n      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n", ""),
+            ),
+            (
+                "toolchain disagrees with RUSTUP_TOOLCHAIN",
+                WORKFLOW_PINS_OK.replace("toolchain: nightly-2026-12-23", "toolchain: 1.100.1"),
+            ),
+            (
+                "deleted pnpm version",
+                WORKFLOW_PINS_OK.replace("          version: 11.29.1\n", ""),
+            ),
+            (
+                "node-version-file repointed",
+                WORKFLOW_PINS_OK.replace(
+                    "node-version-file: .nvmrc",
+                    "node-version-file: other.nvmrc",
+                ),
+            ),
+            (
+                "setup-node without any pin",
+                WORKFLOW_PINS_OK.replace("          node-version-file: .nvmrc\n", ""),
+            ),
+            (
+                "runs-on floating behind comment",
+                WORKFLOW_PINS_OK
+                    .replace("runs-on: windows-2025", "runs-on: windows-latest # pinned"),
+            ),
+            (
+                "runs-on floating in label sequence",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on: [self-hosted, windows-latest]",
+                ),
+            ),
+            (
+                "clippy --locked only in comment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace",
+                    "cargo clippy --release --workspace # --locked",
+                ),
+            ),
+            (
+                "clippy --locked after -- separator",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "cargo clippy --release --workspace -- --locked -D warnings",
+                ),
+            ),
+            (
+                "cargo +stable",
+                WORKFLOW_PINS_OK.replace("cargo clippy", "cargo +stable clippy"),
+            ),
+            (
+                "quoted cargo +nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "cargo \"+nightly\" build --locked",
+                ),
+            ),
+            (
+                "rustup run nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup run nightly cargo build --locked",
+                ),
+            ),
+            (
+                "RUSTUP_TOOLCHAIN assignment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "RUSTUP_TOOLCHAIN=nightly cargo build --locked",
+                ),
+            ),
+            (
+                "pnpm version latest",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: latest"),
+            ),
+            (
+                "pnpm version expression",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ${{ vars.pnpm }}"),
+            ),
+            (
+                "pnpm version empty",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ''"),
+            ),
+            (
+                "cargo +1.100 version channel",
+                WORKFLOW_PINS_OK.replace("cargo clippy", "cargo +1.100 clippy"),
+            ),
+            (
+                "rustup run 1.100 version channel",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup run 1.100 cargo build --locked",
+                ),
+            ),
+            (
+                "rustup.exe run nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup.exe run nightly cargo build --locked",
+                ),
+            ),
+            (
+                "clippy split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo \\\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "rustup split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          rustup \\\n          run nightly cargo build --locked\n",
+                ),
+            ),
+            (
+                "clippy split by PowerShell backtick continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo `\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "runs-on matrix expression",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: ${{ matrix.os }}"),
+            ),
+            (
+                "runs-on uppercase floating",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: WINDOWS-LATEST"),
+            ),
+            (
+                "runs-on uppercase floating in label sequence",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on: [self-hosted, Windows-Latest]",
+                ),
+            ),
+            (
+                "PowerShell RUSTUP_TOOLCHAIN assignment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "$env:RUSTUP_TOOLCHAIN = 'stable'; cargo build --locked",
+                ),
+            ),
+        ];
+        for (label, bad) in mutations {
+            assert_ne!(bad, WORKFLOW_PINS_OK, "mutation did not apply: {label}");
+            assert!(
+                check_workflow_pins_text("ci.yml", &bad).is_err(),
+                "must reject: {label}"
             );
         }
     }
