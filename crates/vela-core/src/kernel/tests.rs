@@ -1902,7 +1902,7 @@ fn v1011_disable_model_invocation_blocks_implicit_but_not_explicit() -> Result<(
 }
 
 #[test]
-fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
+fn v1011_skill_denial_and_thirty_two_call_limit_are_enforced() -> Result<()> {
     let home = tempfile::tempdir()?;
     let capture = home.path().join("requests.jsonl");
     let mut env = fixture_model_env();
@@ -1936,7 +1936,7 @@ fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
             .iter()
             .filter(|event| event.kind == "tool.call" && event.data["name"] == "skill_read")
             .count(),
-        8
+        32
     );
     assert!(events.iter().any(|event| {
         event.kind == "message.delta"
@@ -2617,7 +2617,7 @@ fn summary_disables_tools_and_provider_timeout_is_enforced() -> Result<()> {
 
 #[test]
 fn tool_batch_prechecks_call_limit_before_dispatch() -> Result<()> {
-    let mut lines: Vec<String> = (0..9)
+    let mut lines: Vec<String> = (0..33)
         .map(|index| tool_call_line(index, "read_file", r#"{"path":"README.md"}"#))
         .collect();
     lines.push(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into());

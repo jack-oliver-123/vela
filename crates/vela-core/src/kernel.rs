@@ -18,6 +18,8 @@ mod observability;
 pub mod registry;
 #[cfg(all(test, windows))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_product;
 
 pub use registry::{ToolEntry, ToolHandler, ToolRisk, ToolScope, ToolSpec};
 
@@ -163,7 +165,7 @@ pub fn context_prefix(cwd: &Path, tools: &[ToolSpec]) -> Result<Vec<Message>> {
     Ok(vec![
         Message {
             role: "system".into(),
-            content: "You are Vela, an autonomous coding agent. Work inside the current task worktree. Inspect the codebase with glob, grep, and read_file before changing it, and write changes directly with write_file instead of pasting code for the user to copy. Read/write/MCP tools are executed only by Vela and require user approval when needed; respect approval decisions and never claim an action succeeded if it was denied or interrupted. Keep tool arguments strictly conforming to the provided schemas and base every claim on observed files or tool results. Reply in the same language as the user's latest message."
+            content: "You are Vela, an autonomous coding agent. Work inside the current task worktree. Inspect the codebase with glob, grep, and read_file before changing it, and write changes directly with write_file instead of pasting code for the user to copy. Read/write/MCP tools are executed only by Vela and require user approval when needed; respect approval decisions and never claim an action succeeded if it was denied or interrupted. Keep tool arguments strictly conforming to the provided schemas and base every claim on observed files or tool results. Reply in the same language as the user's latest message. You can also manage Vela tasks, workspace operations, catalog, policies, memory/skills and terminals with vela_* tools; high-risk actions require user approval."
                 .into(),
         },
         Message {
@@ -1424,7 +1426,7 @@ pub fn run_model_fixture() -> Result<()> {
         "Dynamic context polluted stable prefix"
     );
     // One turn, ten vela_create calls: proves the per-turn bounded-call
-    // limit (8) does not cap task creation. The count is derived from
+    // limit (32) does not cap task creation. The count is derived from
     // the assistant tool calls already in the request, so each model
     // invocation emits exactly the next create, then a final chunk.
     if messages
@@ -1527,6 +1529,31 @@ pub fn run_model_fixture() -> Result<()> {
             "{}",
             json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
         );
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
+        );
+        return Ok(());
+    }
+    if current_prompt == "产品工具巡检" {
+        let done = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count();
+        if done < 4 {
+            let (name, arguments) = match done {
+                0 => ("vela_ops_status", json!({"action":"revision"})),
+                1 => ("vela_catalog", json!({"action":"engines"})),
+                2 => ("vela_policy_ops", json!({"action":"policies"})),
+                _ => ("vela_memory_skills", json!({"action":"today"})),
+            };
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":name,"arguments":arguments})
+            );
+        } else {
+            println!("{}", json!({"type":"chunk","text":"巡检完成"}));
+        }
         println!(
             "{}",
             json!({"type":"done","usage":{"input_tokens":12,"cached_input_tokens":9,"output_tokens":2}})
@@ -2175,7 +2202,7 @@ impl Turn<'_> {
                     .iter()
                     .filter(|call| registry::counts_toward_call_limit(&call.fn_name))
                     .count();
-                ensure!(bounded_calls + batch_calls <= 8, "达到单轮工具调用上限");
+                ensure!(bounded_calls + batch_calls <= 32, "达到单轮工具调用上限");
                 bounded_calls += batch_calls;
                 let mut batch = Vec::new();
                 let mut failure = None;
@@ -2430,7 +2457,17 @@ impl Turn<'_> {
     }
 
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
-        self.approve_detailed(call, target, timeout, None, true)
+        self.approve_detailed(call, target, timeout, None, true, false)
+    }
+
+    fn approve_force(
+        &self,
+        call: &str,
+        target: &str,
+        timeout: Duration,
+        detail: Value,
+    ) -> Result<()> {
+        self.approve_detailed(call, target, timeout, Some(detail), false, true)
     }
 
     fn approve_detailed(
@@ -2440,6 +2477,7 @@ impl Turn<'_> {
         timeout: Duration,
         detail: Option<Value>,
         session_allowed: bool,
+        force_prompt: bool,
     ) -> Result<()> {
         use tokio::sync::oneshot::error::TryRecvError;
         let request = format!("kernel-{call}");
@@ -2451,6 +2489,7 @@ impl Turn<'_> {
             Some(call),
             detail,
             session_allowed,
+            force_prompt,
         )?;
         let decision = match answer.try_recv() {
             Ok(choice) => choice,
