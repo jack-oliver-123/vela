@@ -9505,25 +9505,22 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
                         );
                     }
                 }
-                "pnpm/action-setup" => {
-                    if with_value("version").is_none() {
-                        bail!(
-                            "{name} job `{job_name}` pnpm/action-setup step \
-                             must pin with.version; without it the pnpm \
-                             version floats"
-                        );
-                    }
+                "pnpm/action-setup" if with_value("version").is_none() => {
+                    bail!(
+                        "{name} job `{job_name}` pnpm/action-setup step \
+                         must pin with.version; without it the pnpm \
+                         version floats"
+                    );
                 }
-                "actions/setup-node" => {
+                "actions/setup-node"
                     if with_value("node-version").is_none()
-                        && with_value("node-version-file").is_none()
-                    {
-                        bail!(
-                            "{name} job `{job_name}` actions/setup-node step \
-                             must pin node-version or node-version-file: \
-                             .nvmrc; without either the Node version floats"
-                        );
-                    }
+                        && with_value("node-version-file").is_none() =>
+                {
+                    bail!(
+                        "{name} job `{job_name}` actions/setup-node step \
+                         must pin node-version or node-version-file: \
+                         .nvmrc; without either the Node version floats"
+                    );
                 }
                 _ => {}
             }
