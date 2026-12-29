@@ -2434,10 +2434,7 @@ fn discover_destructuring(frontend: &MaskedFrontend, bindings: &mut InvokeBindin
             let mut cursor = name_end;
             let mut target: Option<(String, (usize, usize))> = None;
             let mut dynamic = false;
-            loop {
-                let Some(next) = next_significant(masked, cursor) else {
-                    break;
-                };
+            while let Some(next) = next_significant(masked, cursor) {
                 if next >= value_end {
                     break;
                 }
@@ -2906,11 +2903,11 @@ fn bracket_depths(masked: &str) -> Vec<i32> {
 fn enclosing_pair(masked: &str, pos: usize) -> Option<(u8, usize, usize)> {
     let bytes = masked.as_bytes();
     let mut stack: Vec<(u8, usize)> = Vec::new();
-    for index in 0..pos.min(bytes.len()) {
-        match bytes[index] {
-            b'(' | b'[' | b'{' => stack.push((bytes[index], index)),
+    for (index, byte) in bytes.iter().enumerate().take(pos.min(bytes.len())) {
+        match byte {
+            b'(' | b'[' | b'{' => stack.push((*byte, index)),
             b')' | b']' | b'}' => {
-                let open = match bytes[index] {
+                let open = match byte {
                     b')' => b'(',
                     b']' => b'[',
                     _ => b'{',
@@ -14841,13 +14838,18 @@ mod tests {
                 "const api = {{ call: invoke }};\nconst {{ [`call`]: c }} = api;\n{}",
                 calls_for("c")
             ),
-            format!("function f({{ call }}) {{\n{}\n}}", calls_for("call")),
             format!(
-                "function f({{ api: {{ call }} }}) {{\n{}\n}}",
+                "const api = {{ call: invoke }};\nfunction f({{ call }}) {{\n{}\n}}",
                 calls_for("call")
             ),
             format!(
-                "for (const {{ call }} of apis) {{\n{}\n}}",
+                "const api = {{ call: invoke }};\n\
+                 function f({{ api: {{ call }} }}) {{\n{}\n}}",
+                calls_for("call")
+            ),
+            format!(
+                "const api = {{ call: invoke }};\n\
+                 for (const {{ call }} of apis) {{\n{}\n}}",
                 calls_for("call")
             ),
             format!(
@@ -15150,11 +15152,9 @@ mod tests {
                 &["vela_retained"],
             )
         };
-        let script = format!(
-            "import {{ invoke as x }} from '@tauri-apps/api/core';\n\
-             x('vela_alpha', {{ task, runId }});\nx('vela_beta', {{ count }});"
-        );
-        assert!(inline(&script).is_ok(), "inline script must be accepted");
+        let script = "import { invoke as x } from '@tauri-apps/api/core';\n\
+             x('vela_alpha', { task, runId });\nx('vela_beta', { count });";
+        assert!(inline(script).is_ok(), "inline script must be accepted");
         assert!(
             inline(&script.replace("vela_alpha", "vela_alpah")).is_err(),
             "inline script call must be checked"
