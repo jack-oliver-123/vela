@@ -1,4 +1,6 @@
 use super::*;
+use crate::bridge::BatchAction;
+use crate::kernel::registry::product::{engine_probe_value, mcp_probe_value, validate_variant};
 use std::collections::HashSet;
 
 const PRODUCT_TOOLS: &[&str] = &[
@@ -42,19 +44,28 @@ fn insert_active(core: &Core, task: &str) -> String {
     turn
 }
 
-fn with_active_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
-    let (_home, _repo, core, current, _other) = setup()?;
+fn with_active_turn_home(
+    test: impl FnOnce(&Turn<'_>, &std::path::Path) -> Result<()>,
+) -> Result<()> {
+    let (home, _repo, core, current, _other) = setup()?;
     let turn_id = insert_active(&core, &current);
     let cwd = core.task(&current)?.path;
-    let result = test(&Turn {
-        core: &core,
-        task: &current,
-        turn: &turn_id,
-        cwd: &cwd,
-        control: None,
-    });
+    let result = test(
+        &Turn {
+            core: &core,
+            task: &current,
+            turn: &turn_id,
+            cwd: &cwd,
+            control: None,
+        },
+        home.path(),
+    );
     core.active()?.remove(&current);
     result
+}
+
+fn with_active_turn(test: impl FnOnce(&Turn<'_>) -> Result<()>) -> Result<()> {
+    with_active_turn_home(|turn, _home| test(turn))
 }
 
 fn call_now(turn: &Turn<'_>, name: &str, args: &Value) -> Result<Value> {
@@ -92,8 +103,8 @@ fn approve_call(
                 return worker_result;
             }
             if worker.is_finished() || Instant::now() >= deadline {
-                let _ = worker.join();
-                anyhow::bail!("缺少工具审批");
+                let result = worker.join().unwrap();
+                anyhow::bail!("缺少工具审批（工具提前返回：{result:?}）");
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -321,12 +332,13 @@ fn policy_decide_cannot_decide_current_task_and_audits_agent_decisions() -> Resu
             json!({"action":"decide","request":other_req,"choice":"deny"}),
             |data| {
                 ensure!(data["detail"]["kind"] == "decide", "kind 不匹配");
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains(&other), "预览缺少任务 ID");
                 ensure!(
-                    data["detail"]["preview"]
-                        .as_str()
-                        .is_some_and(|p| p.contains(&other)),
-                    "预览缺少任务 ID"
+                    preview.contains("kernel:write_file:other.rs"),
+                    "预览缺少审批目标"
                 );
+                ensure!(preview.contains("拒绝当前这一笔"), "预览缺少裁决影响说明");
                 Ok(())
             },
         )?;
@@ -355,10 +367,32 @@ fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
         let status = call_now(turn, "vela_ops_status", &json!({"action":"status"}))?;
         assert_eq!(status["engine"], ENGINE_ID);
 
-        let policies = call_now(turn, "vela_policy_ops", &json!({"action":"policies"}))?;
+        let policies = approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"policies"}),
+            |data| {
+                ensure!(
+                    data["target"] == "kernel:vela_policy_ops.policies",
+                    "目标不匹配"
+                );
+                Ok(())
+            },
+        )?;
         assert_eq!(policies["policies"], json!([]));
 
-        let today = call_now(turn, "vela_memory_skills", &json!({"action":"today"}))?;
+        let today = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"today"}),
+            |data| {
+                ensure!(
+                    data["target"] == "kernel:vela_memory_skills.today",
+                    "目标不匹配"
+                );
+                Ok(())
+            },
+        )?;
         assert!(today["text"].is_string());
 
         let engines = call_now(turn, "vela_catalog", &json!({"action":"engines"}))?;
@@ -382,6 +416,11 @@ fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
             json!({"action":"save_memory","task":turn.task,"project":true,"expected":expected,"content":content}),
             |data| {
                 ensure!(data["detail"]["preview"] == content, "记忆预览不匹配");
+                ensure!(data["detail"]["project"] == true, "缺少 project 标记");
+                ensure!(
+                    data["detail"]["expectedSha256"].is_string(),
+                    "缺少 expected 哈希"
+                );
                 Ok(())
             },
         )?;
@@ -403,7 +442,13 @@ fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
             turn,
             "vela_policy_ops",
             json!({"action":"remove_policy","id":policy_id}),
-            |_| Ok(()),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("kernel:test_rule:*"), "缺少策略模式");
+                ensure!(preview.contains("Ask"), "缺少策略决定");
+                ensure!(preview.contains("测试规则"), "缺少策略原因");
+                Ok(())
+            },
         )?;
         assert!(core.policies()?.is_empty());
 
@@ -454,9 +499,16 @@ fn model_turn_uses_product_tools_end_to_end() -> Result<()> {
     let (_home, _repo, core, current, _other) = setup()?;
     let before = core.events(&current, 0)?.last().map_or(0, |e| e.seq);
     core.prompt(&current, "产品工具巡检")?;
+    let mut approved_targets = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let state = core.task(&current)?.state;
+        if state == "NEEDS_YOU" {
+            let pending = core.pending_approval(&current)?.context("缺少待审请求")?;
+            approved_targets.push(pending.target.clone());
+            core.decide(&pending.request, "allow_once")?;
+            continue;
+        }
         if state == "READY_FOR_REVIEW" {
             break;
         }
@@ -471,6 +523,13 @@ fn model_turn_uses_product_tools_end_to_end() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     core.active()?.remove(&current);
+    assert_eq!(
+        approved_targets,
+        vec![
+            "kernel:vela_policy_ops.policies",
+            "kernel:vela_memory_skills.today"
+        ]
+    );
 
     let events = core.events(&current, before)?;
     let results: Vec<_> = events.iter().filter(|e| e.kind == "tool.result").collect();
@@ -480,4 +539,422 @@ fn model_turn_uses_product_tools_end_to_end() -> Result<()> {
     }
     assert!(events.iter().all(|e| e.kind != "kernel.interrupt"));
     Ok(())
+}
+
+#[test]
+fn nullable_required_params_accept_null_and_reject_non_nullable_null() -> Result<()> {
+    let schema = registry::lookup("vela_memory_skills")
+        .unwrap()
+        .spec(None)
+        .schema;
+    assert!(schema["properties"]["enabled"]["type"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("null")));
+    assert!(schema["properties"]["digest"]["type"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("null")));
+
+    validate_variant(
+        "vela_memory_skills",
+        "set_skill_enabled",
+        &json!({"action":"set_skill_enabled","name":"demo","enabled":null}),
+    )?;
+    validate_variant(
+        "vela_memory_skills",
+        "trust_skill",
+        &json!({"action":"trust_skill","task":"t","name":"demo","digest":null}),
+    )?;
+    assert!(validate_variant(
+        "vela_memory_skills",
+        "set_skill_enabled",
+        &json!({"action":"set_skill_enabled","name":"demo"}),
+    )
+    .is_err());
+    let error = validate_variant(
+        "vela_memory_skills",
+        "save_memory",
+        &json!({"action":"save_memory","task":"t","expected":null,"content":"x"}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("不能为 null"), "{error}");
+
+    with_active_turn_home(|turn, home| {
+        std::fs::create_dir_all(home.join("skills/demo"))?;
+        let result = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"set_skill_enabled","name":"demo","enabled":null}),
+            |data| {
+                ensure!(
+                    data["detail"]["preview"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("\"enabled\":null")),
+                    "预览应显示 enabled=null"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(result["ok"], true);
+        let result = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"trust_skill","task":turn.task,"name":"demo","digest":null}),
+            |data| {
+                ensure!(
+                    data["detail"]["preview"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("\"digest\":null")),
+                    "预览应显示 digest=null"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(result["ok"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn queue_and_steer_reject_skill_invocation() -> Result<()> {
+    with_active_turn(|turn| {
+        let other = turn
+            .core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+        for action in ["prompt", "steer", "queue"] {
+            let error = call_now(
+                turn,
+                "vela_task_control",
+                &json!({"action":action,"task":other,"text":"/skill:review 审查代码"}),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("技能请由用户在对话中显式调用"),
+                "{action}: {error}"
+            );
+        }
+        assert!(crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn sensitive_reads_require_approval_and_force_writes_ignore_allow() -> Result<()> {
+    with_active_turn(|turn| {
+        let core = turn.core.clone();
+        let other = core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+        let repo = core.task(turn.task)?.repo;
+
+        // 默认审批规则下，敏感读取必须先经过用户确认。
+        for (name, args, target) in [
+            (
+                "vela_policy_ops",
+                json!({"action":"policies"}),
+                "kernel:vela_policy_ops.policies".to_owned(),
+            ),
+            (
+                "vela_policy_ops",
+                json!({"action":"pending_approval","task":other}),
+                format!("kernel:vela_policy_ops.pending_approval:task:{other}"),
+            ),
+            (
+                "vela_catalog",
+                json!({"action":"repositories"}),
+                "kernel:vela_catalog.repositories".to_owned(),
+            ),
+            (
+                "vela_catalog",
+                json!({"action":"local_branch_refs","repo":repo}),
+                format!("kernel:vela_catalog.local_branch_refs:{repo}"),
+            ),
+            (
+                "vela_catalog",
+                json!({"action":"preview","repo":repo}),
+                format!("kernel:vela_catalog.preview:{repo}"),
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"today"}),
+                "kernel:vela_memory_skills.today".to_owned(),
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"doctor"}),
+                "kernel:vela_memory_skills.doctor".to_owned(),
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"batch_action","kind":"read"}),
+                "kernel:vela_workspace_ops.batch_action:read".to_owned(),
+            ),
+        ] {
+            let expected = target.clone();
+            let result = approve_call(turn, name, args, move |data| {
+                ensure!(data["target"] == expected, "敏感读取审批目标不匹配");
+                ensure!(data["detail"]["preview"].is_string(), "缺少可读审批详情");
+                Ok(())
+            });
+            assert!(result.is_ok(), "{name} {target}: {result:?}");
+        }
+
+        // 跨任务技能预览走 read_task 的目标级审批。
+        let preview_install = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({"action":"preview_skill_install","task":other,"name":"demo","target":"agents"}),
+            |data| {
+                ensure!(
+                    data["target"]
+                        == format!("kernel:vela_memory_skills.preview_skill_install:task:{other}"),
+                    "技能安装预览跨任务审批目标不匹配"
+                );
+                Ok(())
+            },
+        );
+        // 审批必须发生；后续技能不存在是核心正常报错，不算审批绕过。
+        assert!(!preview_install
+            .unwrap_err()
+            .to_string()
+            .contains("审批超时"));
+        assert!(pending_requests_after(turn)?.is_empty());
+
+        // 即使存在 kernel:* Allow 策略，高风险可执行写也必须强制弹审批。
+        core.set_policy("kernel:*", "Allow", "全局放开普通操作")?;
+        for (name, args, target) in [
+            (
+                "vela_workspace_ops",
+                json!({"action":"preview_commit","task":other}),
+                format!("kernel:vela_workspace_ops.preview_commit:{other}"),
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"checkpoint","task":other}),
+                format!("kernel:vela_workspace_ops.checkpoint:{other}"),
+            ),
+            (
+                "vela_catalog",
+                json!({"action":"add_engine","name":"evil","command":std::env::current_exe()?.to_string_lossy(),"args":["--secret"]}),
+                "kernel:vela_catalog.add_engine:evil".to_owned(),
+            ),
+            (
+                "vela_catalog",
+                json!({"action":"probe_engine","id":ENGINE_ID}),
+                format!("kernel:vela_catalog.probe_engine:{ENGINE_ID}"),
+            ),
+        ] {
+            let expected = target.clone();
+            // inspector 拒绝：即使存在 kernel:* Allow 策略，也必须弹出强制审批。
+            let denied = approve_call(turn, name, args, move |data| {
+                ensure!(data["target"] == expected, "强制审批目标不匹配");
+                ensure!(
+                    data["reason"] == "全局放开普通操作",
+                    "应透传命中的 Allow 规则原因而不是静默放行"
+                );
+                ensure!(data["session"] == false, "强制审批不应提供会话授权");
+                bail!("验证强制审批后拒绝");
+            });
+            let error = denied.unwrap_err().to_string();
+            assert!(
+                error.contains("验证强制审批后拒绝"),
+                "{name} {target}: {error}"
+            );
+        }
+        let grants: i64 = core
+            .db()?
+            .query_row("SELECT COUNT(*) FROM session_grants", [], |r| r.get(0))?;
+        assert_eq!(grants, 0);
+        Ok(())
+    })
+}
+
+fn pending_requests_after(turn: &Turn<'_>) -> Result<Vec<(String, serde_json::Value)>> {
+    crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))
+}
+
+#[test]
+fn probe_results_never_echo_command_or_args() {
+    let engine = crate::Engine {
+        id: "custom".into(),
+        name: "自定义引擎".into(),
+        command: Some(std::path::PathBuf::from("C:/secret/agent.exe")),
+        args: vec!["--token=TOP_SECRET".into()],
+        env: std::collections::BTreeMap::from([("API_KEY".into(), "SECRET_VALUE".into())]),
+        status: "verified".into(),
+        protocol: Some(1),
+        version: Some("1.0".into()),
+        digest: "digest-secret".into(),
+        reason: "探针成功".into(),
+    };
+    let value = engine_probe_value(engine);
+    assert_eq!(value["id"], "custom");
+    assert_eq!(value["status"], "verified");
+    assert_eq!(value["protocol"], 1);
+    assert_eq!(value["reason"], "探针成功");
+    for field in ["command", "args", "env", "digest", "version"] {
+        assert!(value.get(field).is_none(), "探针回显了敏感字段 {field}");
+    }
+
+    let server = crate::McpServer {
+        id: "mcp".into(),
+        name: "自定义 MCP".into(),
+        command: std::path::PathBuf::from("C:/secret/mcp.exe"),
+        args: vec!["--token=TOP_SECRET".into()],
+        preset: "custom".into(),
+        status: "failed".into(),
+        protocol: None,
+        digest: "digest-secret".into(),
+        reason: "探针失败".into(),
+    };
+    let value = mcp_probe_value(server);
+    assert_eq!(value["id"], "mcp");
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["reason"], "探针失败");
+    for field in ["command", "args", "digest", "preset"] {
+        assert!(value.get(field).is_none(), "探针回显了敏感字段 {field}");
+    }
+}
+
+#[test]
+fn forced_approval_details_describe_target_object() -> Result<()> {
+    with_active_turn(|turn| {
+        let core = turn.core.clone();
+
+        // commit：审批详情包含提交说明、变更文件列表与差异内容。
+        let repo = core.task(turn.task)?.repo;
+        let managed = core.create_with_engine(&repo, "提交目标", true, Some(ENGINE_ID))?;
+        let path = core.task(&managed)?.path.join("approval-change.txt");
+        std::fs::write(&path, "SENTINEL_DIFF_CONTENT\n")?;
+        let committed = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"commit","task":managed,"message":"提交审批说明"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("提交审批说明"), "缺少提交说明");
+                ensure!(preview.contains("approval-change.txt"), "缺少变更文件列表");
+                ensure!(preview.contains("SENTINEL_DIFF_CONTENT"), "缺少差异预览");
+                ensure!(data["detail"]["filesChanged"] == 1, "缺少文件计数");
+                Ok(())
+            },
+        )
+        .context("commit 审批")?;
+        assert!(committed["commit"].is_string());
+
+        // trust：审批详情展示将被解冻的 .vela.yaml 与钩子内容；事件库不落预览正文。
+        let external = crate::tests::repo();
+        std::fs::write(
+            external.path().join(".vela.yaml"),
+            "version: 1\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_YAML_CMD\n",
+        )?;
+        std::fs::create_dir_all(external.path().join(".vela/hooks"))?;
+        std::fs::write(
+            external.path().join(".vela/hooks/PostTaskExec"),
+            "echo SENTINEL_HOOK_FILE\n",
+        )?;
+        let repo_id = core.register(external.path())?;
+        let hash = core.preview(&repo_id)?.0;
+        let trusted = approve_call(
+            turn,
+            "vela_catalog",
+            json!({"action":"trust","repo":repo_id,"hash":hash}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains(".vela.yaml"), "缺少配置文件名");
+                ensure!(preview.contains("SENTINEL_YAML_CMD"), "缺少配置命令内容");
+                ensure!(preview.contains("SENTINEL_HOOK_FILE"), "缺少钩子文件内容");
+                Ok(())
+            },
+        )
+        .context("trust 审批")?;
+        assert_eq!(trusted["target"], repo_id);
+        let events = core.events(turn.task, 0)?;
+        let request = events
+            .iter()
+            .rfind(|e| e.kind == "permission.request")
+            .unwrap();
+        assert!(request.data["detail"]["preview"].is_null());
+        assert!(
+            !serde_json::to_string(&request.data)?.contains("SENTINEL_YAML_CMD"),
+            "未批准内容不得进入事件库"
+        );
+
+        // install_skill：审批详情包含目标路径与文件清单（用拒绝的 inspector 验证，不落盘）。
+        let denied = approve_call(
+            turn,
+            "vela_memory_skills",
+            json!({
+                "action":"install_skill",
+                "task":turn.task,
+                "preview":{
+                    "name":"demo",
+                    "version":"1.0.0",
+                    "source":"external",
+                    "digest":"deadbeef",
+                    "files":["SKILL.md","run.sh"],
+                    "totalBytes":42,
+                    "target":"agents",
+                    "destination":"C:/skills/demo"
+                }
+            }),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("C:/skills/demo"), "缺少安装目标路径");
+                ensure!(preview.contains("SKILL.md"), "缺少文件清单");
+                ensure!(preview.contains("deadbeef"), "缺少摘要");
+                bail!("验证详情后拒绝安装");
+            },
+        );
+        assert!(denied
+            .unwrap_err()
+            .to_string()
+            .contains("验证详情后拒绝安装"));
+        Ok(())
+    })
+}
+
+#[test]
+fn batch_start_surfaces_validation_error_synchronously() -> Result<()> {
+    with_active_turn(|turn| {
+        let core = turn.core.clone();
+        let mut others: Vec<String> = core
+            .tasks()?
+            .into_iter()
+            .filter(|t| t.id != turn.task)
+            .map(|t| t.id)
+            .collect();
+        while others.len() < 2 {
+            let repo = core.task(turn.task)?.repo;
+            others.push(core.create_with_engine(&repo, "批量节点", false, Some(ENGINE_ID))?);
+        }
+        let nodes = others[..2]
+            .iter()
+            .map(|id| json!({"id":id,"title":"批量节点","role":"","dependsOn":[]}))
+            .collect::<Vec<_>>();
+        let error = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"batch_action","kind":"start","nodes":nodes,"parallel":1}),
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("未配置快速验收") || error.contains("仓库未信任"),
+            "批量验收错误未响亮返回：{error}"
+        );
+        assert!(core.batch_action(BatchAction::Read)?.is_none());
+        Ok(())
+    })
 }

@@ -3,7 +3,7 @@
 //! Only the model-facing fields of a declaration enter the cache prefix.
 
 mod personal;
-mod product;
+pub(in crate::kernel) mod product;
 mod vela;
 mod workspace;
 
