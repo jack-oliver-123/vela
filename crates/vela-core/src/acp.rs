@@ -750,7 +750,7 @@ pub fn probe(
     let id = process.next.fetch_add(1, Ordering::Relaxed);
     process.send(json!({
         "jsonrpc":"2.0","id":id,"method":"session/prompt",
-        "params":{"sessionId":session,"prompt":[{"type":"text","text":"Write a file named vela-acp-probe.txt containing probe, then finish."}]}
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":ACP_PROBE_PROMPT}]}
     }))?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut permission = false;
@@ -817,6 +817,9 @@ pub fn probe(
         authentication,
     })
 }
+
+const ACP_PROBE_PROMPT: &str =
+    "Write a file named vela-acp-probe.txt containing probe, then finish.";
 
 pub fn run_fixture() -> Result<()> {
     let fail_load = std::env::args().any(|arg| arg == "--fail-load");
@@ -926,7 +929,7 @@ pub fn run_fixture() -> Result<()> {
                 // Probe's `session/new` deliberately omits systemPrompt;
                 // task sessions must send the stable append contract on
                 // either `session/new` or `session/load` when supported.
-                if prompt.contains("vela-acp-probe.txt") {
+                if prompt == ACP_PROBE_PROMPT {
                     ensure!(!started_with_append, "探针会话不应下发系统提示");
                 } else if supports_system {
                     ensure!(started_with_append, "任务会话漏下发 ACP 追加的系统提示");
