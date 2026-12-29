@@ -3551,8 +3551,13 @@ fn parse_member_assignment(
     root_start: usize,
     root_end: usize,
 ) -> Option<(Vec<MemberSegment>, usize, usize, AssignOp)> {
-    let _ = root_start;
     let masked = &frontend.masked;
+    // A declaration keyword before a pattern (`const [c] = arr`)
+    // is not a member-assignment receiver; treating it as one
+    // taints the keyword itself.
+    if FRONTEND_KEYWORDS.contains(&&masked[root_start..root_end]) {
+        return None;
+    }
     let bytes = masked.as_bytes();
     let mut segments = Vec::new();
     let mut cursor = root_end;
