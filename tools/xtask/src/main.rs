@@ -735,6 +735,128 @@ fn check_script_src(src: &str) -> Result<()> {
     Ok(())
 }
 
+/// `<link rel="modulepreload" href>` preloads shipped code and an
+/// importmap redirects bare specifiers; both must resolve inside
+/// `apps/web/src` like a script `src`, or they move code out of
+/// the scanner's scope.
+fn check_index_html_module_links(html: &str) -> Result<()> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    // Attribute value of `name` in one tag's text, skipping
+    // quoted regions of other attributes.
+    let attribute = |tag: &str, tag_lower: &str, name: &str| -> Option<String> {
+        let mut search = 0usize;
+        while let Some(offset) = tag_lower[search..].find(name) {
+            let at = search + offset;
+            let mut quote: Option<u8> = None;
+            for byte in tag_lower[..at].bytes() {
+                match quote {
+                    Some(active) if byte == active => quote = None,
+                    Some(_) => {}
+                    None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+                    None => {}
+                }
+            }
+            let boundary = at == 0
+                || !tag_lower.as_bytes()[at - 1].is_ascii_alphanumeric()
+                    && !matches!(tag_lower.as_bytes()[at - 1], b'-' | b'_');
+            let rest = tag_lower[at + name.len()..].trim_start();
+            if quote.is_none() && boundary && rest.starts_with('=') {
+                let value = rest[1..].trim_start();
+                let value_start = tag.len() - value.len();
+                return Some(match value.as_bytes().first() {
+                    Some(quote @ (b'\'' | b'"')) => {
+                        let inner = &tag[value_start + 1..];
+                        match inner.find(*quote as char) {
+                            Some(end) => inner[..end].to_string(),
+                            None => inner.to_string(),
+                        }
+                    }
+                    _ => value
+                        .split(|ch: char| ch.is_whitespace() || ch == '>')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+            search = at + name.len();
+        }
+        None
+    };
+    let mut cursor = 0usize;
+    while let Some(offset) = lower[cursor..].find("<link") {
+        let tag_start = cursor + offset;
+        let after_name = tag_start + "<link".len();
+        let mut index = after_name;
+        let mut quote: Option<u8> = None;
+        while index < bytes.len() {
+            match quote {
+                Some(active) if bytes[index] == active => quote = None,
+                Some(_) => {}
+                None if matches!(bytes[index], b'\'' | b'"') => quote = Some(bytes[index]),
+                None if bytes[index] == b'>' => break,
+                None => {}
+            }
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let tag = &html[after_name..index];
+        let tag_lower = &lower[after_name..index];
+        if attribute(tag, tag_lower, "rel")
+            .is_some_and(|rel| rel.to_ascii_lowercase().contains("modulepreload"))
+        {
+            if let Some(href) = attribute(tag, tag_lower, "href") {
+                check_script_src(&href)?;
+            }
+        }
+        cursor = index + 1;
+    }
+    // Importmap bodies are JSON: every URL-like string value
+    // must resolve inside src. Bare keys are specifier names,
+    // not paths, and are skipped.
+    let mut cursor = 0usize;
+    while let Some(offset) = lower[cursor..].find("importmap") {
+        let at = cursor + offset;
+        let Some(body_start) = lower[at..].find('>').map(|close| at + close + 1) else {
+            break;
+        };
+        let body_end = lower[body_start..]
+            .find("</script")
+            .map(|close| body_start + close)
+            .unwrap_or(html.len());
+        let body = &html[body_start..body_end];
+        let body_bytes = body.as_bytes();
+        let mut index = 0usize;
+        while index < body_bytes.len() {
+            if body_bytes[index] == b'"' {
+                let mut end = index + 1;
+                while end < body_bytes.len() && body_bytes[end] != b'"' {
+                    if body_bytes[end] == b'\\' {
+                        end += 1;
+                    }
+                    end += 1;
+                }
+                let value = &body[index + 1..end.min(body.len())];
+                if value.starts_with('/')
+                    || value.starts_with("./")
+                    || value.starts_with("../")
+                    || value.starts_with("@/")
+                    || value.contains("://")
+                {
+                    check_script_src(value)?;
+                }
+                index = end + 1;
+            } else {
+                index += 1;
+            }
+        }
+        cursor = body_end;
+    }
+    Ok(())
+}
+
 /// Every shipped frontend source the IPC contract scanner reads:
 /// the files under `apps/web/src` plus inline scripts in the
 /// `apps/web/index.html` entry page, which Vite ships just the
@@ -753,6 +875,7 @@ fn collect_all_frontend_sources(root: &Path) -> Result<Vec<(String, String)>> {
             frontend.push(("apps/web/index.html (inline script)".to_string(), script));
         }
     }
+    check_index_html_module_links(&index_html)?;
     Ok(frontend)
 }
 
@@ -1329,8 +1452,18 @@ fn regex_allowed(text: &str, at: usize) -> bool {
         // keyword inside it. Only when the comment line carries
         // no quote before the `//`, so a string containing `//`
         // is not mistaken for a comment.
-        let line_start = text[..prev].rfind('\n').map(|index| index + 1).unwrap_or(0);
-        if let Some(comment) = text[line_start..prev].find("//") {
+        // Byte-level search: `prev` can sit inside a multi-byte
+        // character (Chinese JSX text before the slash), where
+        // slicing at `prev` panics on a non-char-boundary.
+        let line_start = text.as_bytes()[..prev]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if let Some(comment) = text.as_bytes()[line_start..prev]
+            .windows(2)
+            .position(|pair| pair == b"//")
+        {
             let comment = line_start + comment;
             if !text[line_start..comment].contains(['\'', '"', '`'])
                 && text[comment..at].contains('\n')
@@ -1345,6 +1478,13 @@ fn regex_allowed(text: &str, at: usize) -> bool {
         return true;
     };
     let byte = text.as_bytes()[prev];
+    if byte >= 0x80 {
+        // Last byte of a multi-byte character: a Unicode
+        // identifier or JSX text, both values, so the slash
+        // divides (or is prose) and never opens a regex that
+        // could swallow a following call up to the closing tag.
+        return false;
+    }
     if is_ident_char(byte) {
         // A keyword used as a property name (`obj.return / count`)
         // is a value, so the slash divides.
@@ -1352,10 +1492,7 @@ fn regex_allowed(text: &str, at: usize) -> bool {
             // The dot may sit before a block comment
             // (`obj./*c*/return / count`).
             let mut before = word_start;
-            loop {
-                let Some(prev) = prev_significant(text, before) else {
-                    break;
-                };
+            while let Some(prev) = prev_significant(text, before) {
                 if prev >= 1 && text.as_bytes()[prev] == b'/' && text.as_bytes()[prev - 1] == b'*' {
                     if let Some(open) = text[..prev - 1].rfind("/*") {
                         before = open;
@@ -4038,10 +4175,7 @@ fn is_extraction_rhs(
     let mut cursor = root_end;
     let mut segments = 0usize;
     let mut final_name: Option<String> = None;
-    loop {
-        let Some(next) = next_significant(masked, cursor) else {
-            break;
-        };
+    while let Some(next) = next_significant(masked, cursor) {
         if next >= end {
             break;
         }
@@ -4268,6 +4402,51 @@ fn discover_containers(frontend: &MaskedFrontend, bindings: &mut InvokeBindings)
                 changed |= bindings.extracted.insert(name);
             }
         }
+        // Member targets (`[api.call] = [invoke]`) store the
+        // bearing value on an existing object: taint the receiver
+        // root and record the final property like a member
+        // assignment, or the receiver can be exported with the
+        // property name unseen. A dynamic computed target stores
+        // it under an unknown name and is rejected.
+        let mut member_targets = Vec::new();
+        collect_pattern_member_targets(frontend, open, close, &mut member_targets);
+        for (root, segments, dynamic) in member_targets {
+            if dynamic {
+                let message = "destructuring a value carrying invoke into a \
+                     dynamic computed member cannot be contract-checked; \
+                     use a static property name"
+                    .to_string();
+                if !bindings.errors.contains(&message) {
+                    bindings.errors.push(message);
+                    changed = true;
+                }
+                continue;
+            }
+            if let Some((final_segment, intermediate)) = segments.split_last() {
+                for segment in intermediate {
+                    if !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+                        changed |= bindings.container_props.insert(segment.clone());
+                    }
+                }
+                if !final_segment.bytes().all(|byte| byte.is_ascii_digit()) {
+                    changed |= bindings.member_props.insert(final_segment.clone());
+                    changed |= bindings.container_props.insert(final_segment.clone());
+                }
+            }
+            if !matches!(root.as_str(), "this" | "super") {
+                changed |= bindings.containers.insert(root.clone());
+            }
+            if bindings.params.contains(&root) || bindings.imported_names.contains(&root) {
+                let message = "storing invoke on a parameter or imported \
+                     object cannot be contract-checked; call invoke \
+                     directly or keep it in a local binding"
+                    .to_string();
+                if !bindings.errors.contains(&message) {
+                    bindings.errors.push(message);
+                    changed = true;
+                }
+            }
+        }
     }
     for &(word_start, word_end) in &identifiers {
         if &masked[word_start..word_end] != "of"
@@ -4297,6 +4476,67 @@ fn discover_containers(frontend: &MaskedFrontend, bindings: &mut InvokeBindings)
                 changed |= bindings.containers.insert(name.clone());
                 changed |= bindings.extracted.insert(name);
             }
+        }
+    }
+    // Bare aliases of a container are the same object:
+    // `const api = {}; const a = api; a.call = invoke;` taints
+    // `a` by member assignment, and `api` must inherit that taint
+    // (and vice versa) or exporting the other name escapes.
+    // Parenthesised aliases (`const a = (api)`) count too.
+    for &(word_start, word_end) in &identifiers {
+        if bindings.in_clause(word_start)
+            || prev_significant(masked, word_start).is_some_and(|prev| bytes[prev] == b'.')
+        {
+            continue;
+        }
+        let Some((equals, length, op_kind)) =
+            plain_assignment_equals(masked, word_start, word_end, bindings)
+        else {
+            continue;
+        };
+        if op_kind == AssignOp::Compound {
+            continue;
+        }
+        let rhs_start = equals + length;
+        let rhs_end = expression_end(masked, rhs_start);
+        let (mut alias_start, mut alias_end) = trimmed_span(masked, rhs_start, rhs_end);
+        while alias_start < alias_end && bytes[alias_start] == b'(' {
+            let Some(close) = matching_bracket(masked, alias_start, b'(', b')') else {
+                break;
+            };
+            if close + 1 != alias_end {
+                break;
+            }
+            let trimmed = trimmed_span(masked, alias_start + 1, close);
+            alias_start = trimmed.0;
+            alias_end = trimmed.1;
+        }
+        let Some((source_start, source_end)) =
+            next_word(masked, alias_start).filter(|(source_start, source_end)| {
+                *source_start == alias_start && *source_end == alias_end
+            })
+        else {
+            continue;
+        };
+        let target = masked[word_start..word_end].to_string();
+        let source = masked[source_start..source_end].to_string();
+        if target == source
+            || bindings.callees.contains(&target)
+            || bindings.namespaces.contains(&target)
+            || bindings.callees.contains(&source)
+            || bindings.namespaces.contains(&source)
+            || FRONTEND_KEYWORDS.contains(&target.as_str())
+            || FRONTEND_KEYWORDS.contains(&source.as_str())
+        {
+            continue;
+        }
+        if bindings.containers.contains(&target) || bindings.containers.contains(&source) {
+            changed |= bindings.containers.insert(target.clone());
+            changed |= bindings.containers.insert(source.clone());
+        }
+        if bindings.extracted.contains(&target) || bindings.extracted.contains(&source) {
+            changed |= bindings.extracted.insert(target);
+            changed |= bindings.extracted.insert(source);
         }
     }
     changed
@@ -4685,6 +4925,131 @@ fn collect_pattern_bindings(
     }
 }
 
+/// Member targets inside a destructuring pattern
+/// (`[api.call] = [invoke]`, `({ x: obj['run'] } = src)`,
+/// nested patterns included) as (root, property segments,
+/// dynamic). Storing a value carrying invoke into such a target
+/// taints the receiver exactly like a member assignment; the
+/// array form has no key name to learn the property from, so it
+/// must be read from the target itself.
+fn collect_pattern_member_targets(
+    frontend: &MaskedFrontend,
+    open: usize,
+    close: usize,
+    out: &mut Vec<(String, Vec<String>, bool)>,
+) {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    for (segment_start, segment_end) in split_top_level_spans(&masked[open + 1..close]) {
+        let (mut segment_start, segment_end) =
+            trimmed_span(masked, open + 1 + segment_start, open + 1 + segment_end);
+        if segment_start >= segment_end {
+            continue;
+        }
+        if masked[segment_start..segment_end].starts_with("...") {
+            segment_start = skip_ws(masked, segment_start + 3);
+            if segment_start >= segment_end {
+                continue;
+            }
+        }
+        if matches!(bytes[segment_start], b'{' | b'[') {
+            let close_byte = if bytes[segment_start] == b'{' {
+                b'}'
+            } else {
+                b']'
+            };
+            if let Some(nested_close) =
+                matching_bracket(masked, segment_start, bytes[segment_start], close_byte)
+            {
+                collect_pattern_member_targets(frontend, segment_start, nested_close, out);
+            }
+            continue;
+        }
+        let (value_start, value_end) = if bytes[open] == b'{' {
+            match segment_key_separator(masked, segment_start, segment_end) {
+                Some((separator, true)) => trimmed_span(masked, separator + 1, segment_end),
+                _ => (segment_start, segment_end),
+            }
+        } else {
+            (segment_start, segment_end)
+        };
+        if value_start >= value_end {
+            continue;
+        }
+        if matches!(bytes[value_start], b'{' | b'[') {
+            let close_byte = if bytes[value_start] == b'{' {
+                b'}'
+            } else {
+                b']'
+            };
+            if let Some(nested_close) =
+                matching_bracket(masked, value_start, bytes[value_start], close_byte)
+            {
+                collect_pattern_member_targets(frontend, value_start, nested_close, out);
+            }
+            continue;
+        }
+        let Some((root_start, root_end)) =
+            next_word(masked, value_start).filter(|(root_start, _)| *root_start == value_start)
+        else {
+            continue;
+        };
+        let root = masked[root_start..root_end].to_string();
+        let mut segments: Vec<String> = Vec::new();
+        let mut dynamic = false;
+        let mut cursor = root_end;
+        while let Some(next) = next_significant(masked, cursor) {
+            if next >= value_end {
+                break;
+            }
+            let optional_dot = bytes[next] == b'?' && bytes.get(next + 1) == Some(&b'.');
+            if bytes[next] == b'.' || optional_dot {
+                let dot = if optional_dot { next + 1 } else { next };
+                if let Some((prop_start, prop_end)) = next_word(masked, dot + 1) {
+                    segments.push(masked[prop_start..prop_end].to_string());
+                    cursor = prop_end;
+                    continue;
+                }
+                let Some(bracket) =
+                    next_significant(masked, dot + 1).filter(|open| bytes[*open] == b'[')
+                else {
+                    break;
+                };
+                let Some(bracket_close) = matching_bracket(masked, bracket, b'[', b']') else {
+                    break;
+                };
+                match computed_segment(frontend, bracket, bracket_close).name {
+                    Some(name) => segments.push(name),
+                    None => dynamic = true,
+                }
+                cursor = bracket_close + 1;
+                continue;
+            }
+            if bytes[next] == b'[' {
+                let Some(bracket_close) = matching_bracket(masked, next, b'[', b']') else {
+                    break;
+                };
+                match computed_segment(frontend, next, bracket_close).name {
+                    Some(name) => segments.push(name),
+                    None => dynamic = true,
+                }
+                cursor = bracket_close + 1;
+                continue;
+            }
+            break;
+        }
+        if segments.is_empty() && !dynamic {
+            continue;
+        }
+        let rest = trimmed_span(masked, cursor, value_end);
+        let rest_ok = rest.0 >= rest.1
+            || (bytes[rest.0] == b'=' && !matches!(bytes.get(rest.0 + 1), Some(b'=' | b'>')));
+        if rest_ok {
+            out.push((root, segments, dynamic));
+        }
+    }
+}
+
 /// Whether `masked[start..end]` mentions a tainted container as a
 /// value: the container itself, a known container property of it
 /// (`api.nested`), or an element extracted from it (`arr[0]`).
@@ -4706,7 +5071,14 @@ fn contains_tainted_value(
     for (word_start, word_end) in frontend_identifiers(&masked[start..end]) {
         let (word_start, word_end) = (start + word_start, start + word_end);
         let name = &masked[word_start..word_end];
-        let member = prev_significant(masked, word_start).is_some_and(|prev| bytes[prev] == b'.');
+        // A spread operand (`...api`, `[...arr]`) is the container
+        // value itself, not a member name: the third dot of `...`
+        // must not hide it, or a spread copy carries invoke
+        // without taint and can be exported/passed/returned.
+        let member = prev_significant(masked, word_start).is_some_and(|prev| {
+            bytes[prev] == b'.'
+                && !(prev >= 2 && bytes[prev - 1] == b'.' && bytes[prev - 2] == b'.')
+        });
         if member {
             if container_props.contains(name)
                 && !next_significant(masked, word_end).is_some_and(|next| {
@@ -5050,7 +5422,10 @@ fn specifier_expression_value(
         return Ok(None);
     }
     if let Some((_, literal_end, value)) = frontend.literal_at(start) {
-        if *literal_end == end {
+        if *literal_end == end
+            || word_is(masked, next_word(masked, *literal_end), "as")
+            || word_is(masked, next_word(masked, *literal_end), "satisfies")
+        {
             return Ok(Some(value.clone()));
         }
     }
@@ -5101,6 +5476,57 @@ fn specifier_expression_value(
     Ok(None)
 }
 
+/// A call-form specifier (`import(...)`, `require(...)`,
+/// `new Worker(...)`, `serviceWorker.register(...)`) must name
+/// code inside `apps/web/src` or a bare package the bundler
+/// resolves; a remote/data/blob URL ships code the scanner
+/// never reads.
+fn check_call_specifier(source: &str, source_dir: &[&str], module: &str) -> Result<()> {
+    let lower = module.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+    {
+        bail!(
+            "{source}: loading '{module}' ships code the IPC contract \
+             scanner does not read; move it under apps/web/src"
+        );
+    }
+    check_module_path(source, source_dir, module, false)
+}
+
+/// First argument span when `masked[start..end]` is exactly a
+/// URL construction (`new URL('./worker.ts', import.meta.url)`),
+/// the one non-literal worker/service-worker argument whose
+/// specifier is still statically visible.
+fn url_construction_first_arg(
+    frontend: &MaskedFrontend,
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let (start, end) = trimmed_span(masked, start, end);
+    let (_, new_end) =
+        next_word(masked, start).filter(|span| word_is(masked, Some(*span), "new"))?;
+    // Constructor name, possibly through a receiver
+    // (`new window.URL(...)`): the last identifier before `(`.
+    let open = (new_end..end).find(|index| bytes[*index] == b'(')?;
+    let (name_start, name_end) = prev_word(masked, open)?;
+    if &masked[name_start..name_end] != "URL" {
+        return None;
+    }
+    let close = matching_bracket(masked, open, b'(', b')')?;
+    if close + 1 != end {
+        return None;
+    }
+    split_top_level_spans(&masked[open + 1..close])
+        .first()
+        .map(|(arg_start, arg_end)| (open + 1 + arg_start, open + 1 + arg_end))
+}
+
 /// Module specifiers in one frontend file must stay inside
 /// `apps/web/src`: a relative import escaping `src` (or importing
 /// a `.test.`/`.spec.` file, which the collector excludes) would
@@ -5129,16 +5555,54 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
     // that is checked like the constructor itself.
     let mut worker_aliases: BTreeSet<String> = BTreeSet::new();
     let mut url_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut service_worker_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut service_worker_register_aliases: BTreeSet<String> = BTreeSet::new();
+    for (word_start, word_end) in frontend_identifiers(masked) {
+        if &masked[word_start..word_end] != "register" {
+            continue;
+        }
+        let receiver = prev_significant(masked, word_start)
+            .filter(|prev| bytes[*prev] == b'.')
+            .and_then(|dot| prev_word(masked, dot));
+        if !receiver.is_some_and(|(receiver_start, receiver_end)| {
+            &masked[receiver_start..receiver_end] == "serviceWorker"
+        }) {
+            continue;
+        }
+        if next_significant(masked, word_end)
+            .is_some_and(|next| matches!(bytes[next], b'(' | b'.' | b'['))
+        {
+            continue;
+        }
+        // `const reg = navigator.serviceWorker.register`
+        let Some((receiver_start, _)) = receiver else {
+            continue;
+        };
+        let lhs_end = prev_significant(masked, receiver_start)
+            .filter(|prev| bytes[*prev] == b'.')
+            .and_then(|dot| prev_word(masked, dot))
+            .map(|(root_start, _)| root_start)
+            .unwrap_or(receiver_start);
+        let Some(equals) = prev_significant(masked, lhs_end)
+            .filter(|equals| bytes[*equals] == b'=' && bytes.get(equals + 1) != Some(&b'='))
+        else {
+            continue;
+        };
+        if let Some((name_start, name_end)) = prev_word(masked, equals) {
+            service_worker_register_aliases.insert(masked[name_start..name_end].to_string());
+        }
+    }
     for (word_start, word_end) in frontend_identifiers(masked) {
         let word = &masked[word_start..word_end];
-        if !matches!(word, "Worker" | "SharedWorker" | "URL") {
+        if !matches!(word, "Worker" | "SharedWorker" | "URL" | "serviceWorker") {
             continue;
         }
         // The constructor as a value: preceded by `=` (possibly
         // through a member receiver) and not called or accessed.
         let mut lhs_end = word_start;
-        if prev_significant(masked, word_start).is_some_and(|prev| bytes[prev] == b'.') {
-            let Some((receiver_start, _)) = prev_word(masked, word_start) else {
+        if let Some(dot) = prev_significant(masked, word_start).filter(|prev| bytes[*prev] == b'.')
+        {
+            let Some((receiver_start, _)) = prev_word(masked, dot) else {
                 continue;
             };
             lhs_end = receiver_start;
@@ -5155,10 +5619,16 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
         }
         if let Some((name_start, name_end)) = prev_word(masked, equals) {
             let name = masked[name_start..name_end].to_string();
-            if word == "URL" {
-                url_aliases.insert(name);
-            } else {
-                worker_aliases.insert(name);
+            match word {
+                "URL" => {
+                    url_aliases.insert(name);
+                }
+                "serviceWorker" => {
+                    service_worker_aliases.insert(name);
+                }
+                _ => {
+                    worker_aliases.insert(name);
+                }
             }
         }
     }
@@ -5170,24 +5640,36 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
         // `new Worker(...)`, `new window.Worker(...)` and
         // `new globalThis.URL(...)` all construct the same
         // shipped entry point.
+        let receiver = prev
+            .filter(|prev| bytes[*prev] == b'.')
+            .and_then(|dot| prev_word(masked, dot));
         let constructed = word_is(masked, prev_word(masked, word_start), "new")
-            || (member
-                && prev_word(masked, word_start).is_some_and(|(receiver_start, _)| {
-                    word_is(masked, prev_word(masked, receiver_start), "new")
-                }));
+            || receiver.is_some_and(|(receiver_start, _)| {
+                word_is(masked, prev_word(masked, receiver_start), "new")
+            });
+        let service_worker_receiver = receiver.is_some_and(|(receiver_start, receiver_end)| {
+            &masked[receiver_start..receiver_end] == "serviceWorker"
+                || service_worker_aliases.contains(&masked[receiver_start..receiver_end])
+        });
         enum CallKind {
             Specifier,
             Glob,
             Worker,
             Url,
             ImportScripts,
+            ServiceWorker,
         }
         let kind = match word {
-            "import" | "require" if !member => CallKind::Specifier,
+            "import" if !member => CallKind::Specifier,
+            "require" => CallKind::Specifier,
             "glob" | "globEager" | "globLazy" if member => CallKind::Glob,
             "Worker" | "SharedWorker" if constructed => CallKind::Worker,
             "URL" if constructed => CallKind::Url,
             "importScripts" => CallKind::ImportScripts,
+            "register" if member && service_worker_receiver => CallKind::ServiceWorker,
+            _ if !member && service_worker_register_aliases.contains(word) => {
+                CallKind::ServiceWorker
+            }
             _ if constructed && worker_aliases.contains(word) => CallKind::Worker,
             _ if constructed && url_aliases.contains(word) => CallKind::Url,
             _ => continue,
@@ -5207,19 +5689,34 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
             continue;
         };
         match kind {
-            CallKind::Specifier | CallKind::Worker => {
-                if let Some(module) =
-                    specifier_expression_value(source, frontend, text, first_start, first_end)?
-                {
-                    check_module_path(source, &source_dir, &module, false)?;
+            CallKind::Specifier | CallKind::Worker | CallKind::ServiceWorker => {
+                // `new Worker(new URL('./worker.ts', ...))` and
+                // `serviceWorker.register(new URL(...))`: judge the
+                // URL's own first argument.
+                let (spec_start, spec_end) =
+                    match url_construction_first_arg(frontend, first_start, first_end) {
+                        Some(span) if !matches!(kind, CallKind::Specifier) => span,
+                        _ => (first_start, first_end),
+                    };
+                match specifier_expression_value(source, frontend, text, spec_start, spec_end)? {
+                    Some(module) => check_call_specifier(source, &source_dir, &module)?,
+                    None => bail!(
+                        "{source}: a variable module specifier cannot be \
+                         contract-checked; use a string literal under \
+                         apps/web/src"
+                    ),
                 }
             }
             CallKind::ImportScripts => {
                 for (arg_start, arg_end) in &args {
-                    if let Some(module) =
-                        specifier_expression_value(source, frontend, text, *arg_start, *arg_end)?
+                    match specifier_expression_value(source, frontend, text, *arg_start, *arg_end)?
                     {
-                        check_module_path(source, &source_dir, &module, false)?;
+                        Some(module) => check_call_specifier(source, &source_dir, &module)?,
+                        None => bail!(
+                            "{source}: a variable module specifier cannot be \
+                             contract-checked; use a string literal under \
+                             apps/web/src"
+                        ),
                     }
                 }
             }
@@ -5240,16 +5737,23 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
                         vec![(first_start, first_end)]
                     };
                 for (pattern_start, pattern_end) in patterns {
-                    if let Some(module) = specifier_expression_value(
+                    match specifier_expression_value(
                         source,
                         frontend,
                         text,
                         pattern_start,
                         pattern_end,
                     )? {
-                        if specifier_is_code_like(&module) {
-                            check_module_path(source, &source_dir, &module, true)?;
+                        Some(module) => {
+                            if specifier_is_code_like(&module) {
+                                check_module_path(source, &source_dir, &module, true)?;
+                            }
                         }
+                        None => bail!(
+                            "{source}: a variable glob pattern cannot be \
+                             contract-checked; use a string literal under \
+                             apps/web/src"
+                        ),
                     }
                 }
             }
@@ -5264,12 +5768,23 @@ fn check_module_specifiers(source: &str, frontend: &MaskedFrontend, text: &str) 
                         .contains("import.meta.url")
                 });
                 if module_relative {
-                    if let Some(module) =
-                        specifier_expression_value(source, frontend, text, first_start, first_end)?
-                    {
-                        if specifier_is_code_like(&module) {
-                            check_module_path(source, &source_dir, &module, false)?;
+                    match specifier_expression_value(
+                        source,
+                        frontend,
+                        text,
+                        first_start,
+                        first_end,
+                    )? {
+                        Some(module) => {
+                            if specifier_is_code_like(&module) {
+                                check_module_path(source, &source_dir, &module, false)?;
+                            }
                         }
+                        None => bail!(
+                            "{source}: a variable module specifier cannot be \
+                             contract-checked; use a string literal under \
+                             apps/web/src"
+                        ),
                     }
                 }
             }
@@ -5591,6 +6106,76 @@ fn expression_escapes(frontend: &MaskedFrontend, start: usize) -> bool {
     }
 }
 
+/// Array methods that hand elements of a container carrying
+/// invoke to a callback or return them (or a copy of the array)
+/// where the scanner cannot follow the extracted callee:
+/// `arr.forEach(c => c('vela_gone'))`, `arr.pop()('vela_gone')`,
+/// `arr.slice()[0](...)`. A property statically known to hold
+/// invoke/a namespace/a nested container is checked by name
+/// instead and is not an extraction method here.
+fn extraction_method_after(
+    frontend: &MaskedFrontend,
+    bindings: &InvokeBindings,
+    container_props: &BTreeSet<String>,
+    end: usize,
+) -> Option<String> {
+    const EXTRACTION_METHODS: &[&str] = &[
+        "at",
+        "concat",
+        "copyWithin",
+        "entries",
+        "every",
+        "fill",
+        "filter",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "forEach",
+        "keys",
+        "map",
+        "pop",
+        "reduce",
+        "reduceRight",
+        "reverse",
+        "shift",
+        "slice",
+        "some",
+        "sort",
+        "splice",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+        "with",
+    ];
+    let masked = &frontend.masked;
+    let bytes = masked.as_bytes();
+    let next = next_significant(masked, end)?;
+    let prop = if bytes[next] == b'.' || masked[next..].starts_with("?.") {
+        let dot = if bytes[next] == b'.' { next } else { next + 1 };
+        if let Some((prop_start, prop_end)) = next_word(masked, dot + 1) {
+            masked[prop_start..prop_end].to_string()
+        } else {
+            let open = next_significant(masked, dot + 1).filter(|open| bytes[*open] == b'[')?;
+            let close = matching_bracket(masked, open, b'[', b']')?;
+            computed_segment(frontend, open, close).name?
+        }
+    } else if bytes[next] == b'[' {
+        let close = matching_bracket(masked, next, b'[', b']')?;
+        computed_segment(frontend, next, close).name?
+    } else {
+        return None;
+    };
+    (EXTRACTION_METHODS.contains(&prop.as_str())
+        && !bindings.member_props.contains(&prop)
+        && !bindings.namespace_props.contains(&prop)
+        && !container_props.contains(&prop))
+    .then_some(prop)
+}
+
 /// Containers carrying `invoke` or the Tauri namespace (object
 /// properties, class fields, nested containers) must not escape
 /// the file or the local binding the scanner can follow, or the
@@ -5655,6 +6240,16 @@ fn check_invoke_escapes(
     for &(open, close) in &bracket_groups {
         if bearing_brackets.contains(&open) {
             check_container_context(source, frontend, open, close, false)?;
+            if let Some(method) =
+                extraction_method_after(frontend, bindings, &container_props, close + 1)
+            {
+                bail!(
+                    "{source}: extracting invoke through array method \
+                     {method} cannot be contract-checked; index or \
+                     destructure the array locally and call the element \
+                     directly"
+                );
+            }
         }
     }
 
@@ -5705,6 +6300,18 @@ fn check_invoke_escapes(
         {
             continue;
         }
+        if is_tainted {
+            if let Some(method) =
+                extraction_method_after(frontend, bindings, &container_props, word_end)
+            {
+                bail!(
+                    "{source}: extracting invoke through array method \
+                     {method} on {name} cannot be contract-checked; \
+                     index or destructure {name} locally and call the \
+                     element directly"
+                );
+            }
+        }
         // Dynamic computed access could extract `call` by a
         // runtime name: `api[method]('vela_gone')`.
         if is_tainted {
@@ -5748,10 +6355,7 @@ fn check_invoke_escapes(
                 let mut cursor = word_end;
                 let mut final_carries = false;
                 let mut final_dynamic = false;
-                loop {
-                    let Some(segment) = next_significant(masked, cursor) else {
-                        break;
-                    };
+                while let Some(segment) = next_significant(masked, cursor) {
                     let optional_dot =
                         bytes[segment] == b'?' && bytes.get(segment + 1) == Some(&b'.');
                     if bytes[segment] == b'.' || optional_dot {
@@ -5890,6 +6494,16 @@ fn check_invoke_escapes(
                 bytes[next] == b'.' || bytes[next] == b'[' || masked[next..].starts_with("?.")
             })
         {
+            if let Some(method) =
+                extraction_method_after(frontend, bindings, &container_props, word_end)
+            {
+                bail!(
+                    "{source}: extracting invoke through array method \
+                     {method} on {name} cannot be contract-checked; \
+                     index or destructure it locally and call the \
+                     element directly"
+                );
+            }
             continue;
         }
         // A container property extracted as a value
@@ -18032,6 +18646,151 @@ mod tests {
         fs::write(
             root.path().join("apps/web/index.html"),
             "<script type=\"module\" src=\"/src/main.tsx\"></script>",
+        )
+        .unwrap();
+        assert!(collect_all_frontend_sources(root.path()).is_ok());
+    }
+
+    #[test]
+    fn ipc_contract_spread_alias_array_method_and_specifier_escapes() {
+        // Review round 3: Chinese JSX text before a slash must not
+        // panic the masker or swallow the call; spread copies,
+        // container aliases and array-pattern member targets carry
+        // taint; array extraction methods and variable module
+        // specifiers are rejected instead of skipped.
+        for frontend in [
+            "const el = <p>选择文件夹 / 文件 {invoke('vela_alpha', { task, runId })}</p>;\n\
+             invoke('vela_beta', { count });"
+                .to_string(),
+            "const api = { call: invoke }; const copy = { ...api };\n\
+             copy.call('vela_alpha', { task, runId });\ncopy.call('vela_beta', { count });"
+                .to_string(),
+            "const arr = [invoke]; const copy = [...arr];\n\
+             copy[0]('vela_alpha', { task, runId });\ncopy[0]('vela_beta', { count });"
+                .to_string(),
+            "const api = {}; const a = api; a.call = invoke;\n\
+             api.call('vela_alpha', { task, runId });\napi.call('vela_beta', { count });"
+                .to_string(),
+            "const api = {}; [api.call] = [invoke];\n\
+             api.call('vela_alpha', { task, runId });\napi.call('vela_beta', { count });"
+                .to_string(),
+            format!("const 文件夹 = 4; const x = 文件夹 / 2;\n{IPC_FRONTEND_OK}"),
+            format!("const arr = [invoke]; const n = arr.length;\n{IPC_FRONTEND_OK}"),
+            format!("import('./api');\n{IPC_FRONTEND_OK}"),
+            format!("require('./api');\n{IPC_FRONTEND_OK}"),
+            format!("new Worker('./worker.ts');\n{IPC_FRONTEND_OK}"),
+            format!("import.meta.glob('./*.ts');\n{IPC_FRONTEND_OK}"),
+            format!("navigator.serviceWorker.register('./sw.js');\n{IPC_FRONTEND_OK}"),
+            format!(
+                "const sw = navigator.serviceWorker; sw.register('./sw.js');\n{IPC_FRONTEND_OK}"
+            ),
+        ] {
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "local spread/alias/specifier form must be accepted: {frontend}"
+            );
+            let renamed = frontend.replace("vela_alpha", "vela_alpah");
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &renamed,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "call in local spread/alias form must be checked: {renamed}"
+            );
+        }
+        for setup in [
+            // Spread copies escaping.
+            "const api = { call: invoke }; const copy = { ...api }; export { copy };",
+            "const api = { call: invoke }; register({ ...api });",
+            "const api = { call: invoke }; function make() { return { ...api }; }",
+            "const arr = [invoke]; const copy = [...arr]; export { copy };",
+            "const arr = [invoke]; const copy = [...arr]; register(copy);",
+            "const api = { call: invoke }; const el = <Comp {...api} />;",
+            // Receiver taint: array-pattern member target and
+            // container alias.
+            "const api = {}; [api.call] = [invoke]; export { api };",
+            "const api = {}; [[api.call]] = [[invoke]]; export { api };",
+            "const api = {}; [api[method]] = [invoke];",
+            "const api = {}; const a = api; a.call = invoke; export { api };",
+            "const api = {}; const a = (api); a.call = invoke; export { api };",
+            "const api = {}; const a = api; [a.call] = [invoke]; export { api };",
+            // Array method extraction/callbacks.
+            "const arr = [invoke]; arr.forEach(c => c('vela_gone'));",
+            "const arr = [invoke]; arr.map(c => c('vela_gone'));",
+            "const arr = [invoke]; arr.pop()('vela_gone');",
+            "const arr = [invoke]; arr.at(0)('vela_gone');",
+            "const arr = [invoke]; arr.shift()('vela_gone');",
+            "const arr = [invoke]; arr.find(() => true)('vela_gone');",
+            "const arr = [invoke]; arr.slice()[0]('vela_gone');",
+            "const arr = [invoke]; arr.concat()[0]('vela_gone');",
+            "const arr = [invoke]; arr['pop']()('vela_gone');",
+            "const arr = [invoke]; const copy = arr.slice(); copy[0]('vela_gone');",
+            "[invoke].forEach(c => c('vela_gone'));",
+            "const obj = { nested: [invoke] }; obj.nested.forEach(c => c('vela_gone'));",
+            // Variable specifiers and serviceWorker.
+            "const spec = '../../shared'; import(spec);",
+            "import(name);",
+            "require(name);",
+            "new Worker(name);",
+            "import.meta.glob(p);",
+            "import.meta.glob([p]);",
+            "navigator.serviceWorker.register('../../sw.js');",
+            "navigator.serviceWorker.register(name);",
+            "const sw = navigator.serviceWorker; sw.register('../../sw.js');",
+            "const reg = navigator.serviceWorker.register; reg('../../sw.js');",
+            "new window.Worker('../../worker.ts');",
+            "const U = window.URL; new U('../../worker.ts', import.meta.url);",
+            "import('https://example.com/x.js');",
+            "new Worker(new URL(name, import.meta.url));",
+        ] {
+            let frontend = format!("{setup}\n{IPC_FRONTEND_OK}");
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "spread/alias/array-method/specifier escape must be rejected: {frontend}"
+            );
+        }
+        // index.html modulepreload / importmap scope.
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("apps/web/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("api.ts"), IPC_FRONTEND_OK).unwrap();
+        for html in [
+            "<link rel=\"modulepreload\" href=\"/bootstrap.ts\">\
+             <script type=\"module\" src=\"/src/main.tsx\"></script>",
+            "<script type=\"importmap\">{\"imports\":{\"x\":\"/bootstrap.ts\"}}</script>\
+             <script type=\"module\" src=\"/src/main.tsx\"></script>",
+            "<script type=\"importmap\">\
+             {\"imports\":{\"x\":\"https://example.com/x.js\"}}</script>\
+             <script type=\"module\" src=\"/src/main.tsx\"></script>",
+        ] {
+            fs::write(root.path().join("apps/web/index.html"), html).unwrap();
+            assert!(
+                collect_all_frontend_sources(root.path()).is_err(),
+                "escaping modulepreload/importmap must be rejected: {html}"
+            );
+        }
+        fs::write(
+            root.path().join("apps/web/index.html"),
+            "<link rel=\"modulepreload\" href=\"/src/main.tsx\">\
+             <script type=\"module\" src=\"/src/main.tsx\"></script>",
         )
         .unwrap();
         assert!(collect_all_frontend_sources(root.path()).is_ok());
