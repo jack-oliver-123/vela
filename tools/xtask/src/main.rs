@@ -409,7 +409,10 @@ fn check_versions() -> Result<()> {
 ///   including argument keys against the Rust parameter names under
 ///   Tauri's camelCase convention (`run_id` is sent as `runId`);
 ///   `Option<...>` parameters may be omitted, required ones may not,
-///   and unknown keys are rejected;
+///   and unknown keys are rejected; a required argument only counts
+///   as sent when every branch of a conditional spread provides it
+///   (issue #329), so `...(cond ? { task } : {})` does not satisfy
+///   a required `task`;
 /// - the command names the ade-browser fixture mocks, which must all
 ///   still exist on the desktop side.
 ///
@@ -429,6 +432,14 @@ const IPC_RETAINED_COMMANDS: &[&str] = &[
 
 /// (camelCase argument name, may be omitted because it is `Option`).
 type IpcParams = Vec<(String, bool)>;
+
+/// Argument keys of an invoke object or spread expression:
+/// (keys it can contribute, keys it always contributes). Unknown-key
+/// and duplicate checks use the first list, so a misspelled key in
+/// any conditional branch is caught; the required-argument check
+/// uses the second, so a key that only some branches provide does
+/// not satisfy a required parameter (issue #329).
+type IpcKeys = (Vec<String>, Vec<String>);
 
 fn check_ipc_contract() -> Result<()> {
     let root = workspace_root()?;
@@ -516,7 +527,7 @@ fn check_ipc_contract_texts(
 
     let mut invoked: BTreeSet<String> = BTreeSet::new();
     for (source, text) in frontend {
-        for (name, keys) in parse_frontend_invokes(source, text)? {
+        for (name, (possible, guaranteed)) in parse_frontend_invokes(source, text)? {
             invoked.insert(name.clone());
             let Some(params) = handler.get(&name) else {
                 errors.push(format!(
@@ -524,24 +535,32 @@ fn check_ipc_contract_texts(
                 ));
                 continue;
             };
-            let sent: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
-            if sent.len() != keys.len() {
+            let sent: BTreeSet<&str> = possible.iter().map(String::as_str).collect();
+            if sent.len() != possible.len() {
                 errors.push(format!(
                     "{source}: invoke('{name}') sends a duplicate argument"
                 ));
             }
-            for key in &keys {
+            for key in &possible {
                 if !params.iter().any(|(param, _)| param == key) {
                     errors.push(format!(
                         "{source}: invoke('{name}') sends unknown argument '{key}'"
                     ));
                 }
             }
+            let always: BTreeSet<&str> = guaranteed.iter().map(String::as_str).collect();
             for (param, optional) in params {
-                if !optional && !sent.contains(param.as_str()) {
-                    errors.push(format!(
-                        "{source}: invoke('{name}') omits required argument '{param}'"
-                    ));
+                if !optional && !always.contains(param.as_str()) {
+                    if sent.contains(param.as_str()) {
+                        errors.push(format!(
+                            "{source}: invoke('{name}') only sends required \
+                             argument '{param}' conditionally"
+                        ));
+                    } else {
+                        errors.push(format!(
+                            "{source}: invoke('{name}') omits required argument '{param}'"
+                        ));
+                    }
                 }
             }
         }
@@ -798,7 +817,7 @@ fn parse_registered_explicit(commands_rs: &str) -> BTreeSet<String> {
     registered
 }
 
-fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<String>)>> {
+fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, IpcKeys)>> {
     let bytes = text.as_bytes();
     let mut invokes = Vec::new();
     let mut index = 0usize;
@@ -847,11 +866,11 @@ fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<S
         let name = &args[1..1 + name_end];
         let rest = args[1 + name_end + 1..].trim_start();
         let keys = if rest.is_empty() {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else if let Some(object) = rest.strip_prefix(',') {
             let object = object.trim_start();
             if object.is_empty() {
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else if object.starts_with('{') {
                 let Some((inner, _)) = balanced_inner(object, 0, b'{', b'}') else {
                     bail!("{source}: cannot parse invoke('{name}') arguments");
@@ -871,15 +890,18 @@ fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<S
     Ok(invokes)
 }
 
-fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
+fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<IpcKeys> {
+    let mut possible = Vec::new();
+    let mut guaranteed = Vec::new();
     for segment in split_top_level(inner) {
         let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
         if let Some(spread) = segment.strip_prefix("...") {
-            keys.extend(parse_spread_keys(source, command, spread)?);
+            let (spread_possible, spread_guaranteed) = parse_spread_keys(source, command, spread)?;
+            possible.extend(spread_possible);
+            guaranteed.extend(spread_guaranteed);
             continue;
         }
         let first = segment.as_bytes()[0];
@@ -888,7 +910,8 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
             let Some(end) = segment[1..].find(quote) else {
                 bail!("{source}: unterminated key in invoke('{command}')");
             };
-            keys.push(segment[1..1 + end].to_string());
+            possible.push(segment[1..1 + end].to_string());
+            guaranteed.push(segment[1..1 + end].to_string());
             continue;
         }
         let ident_len = segment
@@ -898,19 +921,45 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
         if ident_len == 0 || !(rest.is_empty() || rest.starts_with(':')) {
             bail!("{source}: cannot parse argument '{segment}' in invoke('{command}')");
         }
-        keys.push(segment[..ident_len].to_string());
+        possible.push(segment[..ident_len].to_string());
+        guaranteed.push(segment[..ident_len].to_string());
     }
-    Ok(keys)
+    Ok((possible, guaranteed))
 }
 
-/// Keys a spread can contribute. Conditional spreads such as
+/// Keys of an either-branch spread (`cond ? a : b`, `a || b`,
+/// `a ?? b`): either branch may be the one spread at runtime, so
+/// the possible keys are the union and the guaranteed keys are the
+/// intersection of what each branch always contributes.
+fn either_branch_keys(left: IpcKeys, right: IpcKeys) -> IpcKeys {
+    let (mut possible, left_guaranteed) = left;
+    let (right_possible, right_guaranteed) = right;
+    for key in right_possible {
+        if !possible.contains(&key) {
+            possible.push(key);
+        }
+    }
+    let mut guaranteed: Vec<String> = Vec::new();
+    for key in left_guaranteed {
+        if right_guaranteed.contains(&key) && !guaranteed.contains(&key) {
+            guaranteed.push(key);
+        }
+    }
+    (possible, guaranteed)
+}
+
+/// Keys a spread can contribute, and keys it always contributes.
+/// Conditional spreads such as
 /// `...(baseRef === undefined ? {} : { baseRef })` carry their keys
 /// in the branch object literals, and every branch must be checked:
 /// reading only the first literal lets a misspelled key in a later
-/// branch pass. A branch that is not an object literal (or a nested
-/// conditional of literals) cannot be checked and is rejected, as
-/// is `cond || { ... }`, where the truthy side would be spread.
-fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<Vec<String>> {
+/// branch pass, and counting the branch union toward required
+/// arguments lets a key that one branch omits pass as sent
+/// (issue #329). A branch that is not an object literal (or a
+/// nested conditional of literals) cannot be checked and is
+/// rejected, as is `cond || { ... }`, where the truthy side would
+/// be spread.
+fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<IpcKeys> {
     let mut expr = expr.trim();
     while expr.starts_with('(') {
         let Some((inner, after)) = balanced_inner(expr, 0, b'(', b')') else {
@@ -922,29 +971,23 @@ fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<Vec<Stri
         expr = inner.trim();
     }
     if let Some((then_branch, else_branch)) = split_top_level_ternary(expr) {
-        let mut keys = parse_spread_keys(source, command, then_branch)?;
-        for key in parse_spread_keys(source, command, else_branch)? {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        return Ok(keys);
+        let then_keys = parse_spread_keys(source, command, then_branch)?;
+        let else_keys = parse_spread_keys(source, command, else_branch)?;
+        return Ok(either_branch_keys(then_keys, else_keys));
     }
     for operator in ["||", "??"] {
         if let Some(at) = find_top_level_operator(expr, operator) {
-            let mut keys = parse_spread_keys(source, command, &expr[..at])?;
-            for key in parse_spread_keys(source, command, &expr[at + 2..])? {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-            return Ok(keys);
+            let left_keys = parse_spread_keys(source, command, &expr[..at])?;
+            let right_keys = parse_spread_keys(source, command, &expr[at + 2..])?;
+            return Ok(either_branch_keys(left_keys, right_keys));
         }
     }
     if let Some(at) = find_top_level_operator(expr, "&&") {
         // `cond && { ... }` spreads the literal or a falsy value,
-        // which contributes no keys.
-        return parse_spread_keys(source, command, &expr[at + 2..]);
+        // which contributes no keys, so nothing it carries is
+        // guaranteed even though every key must still be known.
+        let (possible, _) = parse_spread_keys(source, command, &expr[at + 2..])?;
+        return Ok((possible, Vec::new()));
     }
     if expr.starts_with('{') {
         let Some((inner, after)) = balanced_inner(expr, 0, b'{', b'}') else {
@@ -10489,6 +10532,84 @@ mod tests {
                 "frontend must be rejected: {frontend}"
             );
         }
+    }
+
+    #[test]
+    fn ipc_contract_conditional_spread_cannot_satisfy_required_argument() {
+        // Issue #329: the branch union containing a required key
+        // used to pass even when one branch omits it, so the call
+        // only failed at runtime. `task` and `runId` are required,
+        // `note` is optional.
+        for object in [
+            // Unconditional spread and literal keys always send.
+            "{ runId, ...{ task } }",
+            "{ ...{ task, runId } }",
+            // Every branch provides the required key.
+            "{ runId, ...(flag ? { task } : { task }) }",
+            "{ runId, ...(flag ? { task, note } : { task }) }",
+            // Conditional spreads carrying only the optional key.
+            "{ task, runId, ...(flag ? { note } : {}) }",
+            "{ task, runId, ...(flag && { note }) }",
+            "{ ...{ ...(flag ? { note } : {}), task }, runId }",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace("{ task, runId }", object);
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "frontend must be accepted: {frontend}"
+            );
+        }
+        for object in [
+            // One ternary branch omits the required key.
+            "{ runId, ...(flag ? { task } : {}) }",
+            "{ runId, ...(flag ? {} : { task }) }",
+            "{ task, ...(flag ? { runId } : { note }) }",
+            // `&&` may spread a falsy value instead of the literal.
+            "{ runId, ...(flag && { task }) }",
+            // `||` / `??` may pick the branch without the key.
+            "{ runId, ...({ task } || {}) }",
+            "{ runId, ...({} || { task }) }",
+            "{ runId, ...({ task } ?? {}) }",
+            "{ runId, ...({} ?? { task }) }",
+            // Conditional required key nested in an unconditional
+            // spread, and `&&` nested in a ternary branch.
+            "{ runId, ...{ ...(flag ? { task } : {}) } }",
+            "{ runId, ...(flag ? (other && { task }) : { task }) }",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace("{ task, runId }", object);
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "frontend must be rejected: {frontend}"
+            );
+        }
+        let frontend =
+            IPC_FRONTEND_OK.replace("{ task, runId }", "{ runId, ...(flag ? { task } : {}) }");
+        let error = ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("only sends required argument 'task' conditionally"),
+            "{error}"
+        );
     }
 
     #[test]
