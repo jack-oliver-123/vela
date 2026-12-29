@@ -444,6 +444,7 @@ fn parse_pid(line: &str) -> Result<u32> {
     u32::try_from(pid).context("终端进程编号超出范围")
 }
 
+#[cfg(test)]
 fn drain(mut pipe: impl Read) {
     let mut buffer = [0u8; 8192];
     while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
