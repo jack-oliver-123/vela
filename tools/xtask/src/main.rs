@@ -4794,8 +4794,28 @@ fn bracket_is_array_like(masked: &str, open: usize) -> bool {
     match prev_significant(masked, open) {
         None => true,
         Some(prev) => {
-            !is_ident_char(bytes[prev])
-                && !matches!(bytes[prev], b')' | b']' | b'\'' | b'"' | b'`' | b'.')
+            // A keyword before the bracket (`for (const c of
+            // [invoke])`, `return [invoke]`) opens an array
+            // literal, not a computed member access.
+            prev_word(masked, open).is_some_and(|(word_start, word_end)| {
+                matches!(
+                    &masked[word_start..word_end],
+                    "of" | "in"
+                        | "return"
+                        | "typeof"
+                        | "case"
+                        | "delete"
+                        | "void"
+                        | "instanceof"
+                        | "new"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                        | "throw"
+                )
+            }) || (!is_ident_char(bytes[prev])
+                && !matches!(bytes[prev], b')' | b']' | b'\'' | b'"' | b'`' | b'.'))
         }
     }
 }
