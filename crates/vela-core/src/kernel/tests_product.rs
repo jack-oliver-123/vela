@@ -1073,7 +1073,20 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             "回滚审批未生效：{error}"
         );
 
-        // batch_action(start)：审批详情列出节点任务。
+        // batch_action(start)：审批详情列出节点任务与快速验收命令。
+        let repo = core.task(turn.task)?.repo;
+        let root = core
+            .repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo)
+            .context("缺少仓库根目录")?
+            .root;
+        std::fs::write(
+            root.join(".vela.yaml"),
+            "version: 1\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_VERIFY_STEP\n",
+        )?;
+        let hash = core.preview(&repo)?.0;
+        core.trust(&repo, &hash)?;
         let mut others: Vec<String> = core
             .tasks()?
             .into_iter()
@@ -1098,6 +1111,7 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
                 let preview = data["detail"]["preview"].as_str().unwrap();
                 ensure!(preview.contains(&first), "缺少第一个节点任务");
                 ensure!(preview.contains(&second), "缺少第二个节点任务");
+                ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
                 bail!("验证详情后拒绝批量验收");
             },
         )

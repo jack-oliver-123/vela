@@ -286,7 +286,7 @@ fn command_preview(
         command
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "<内置>".into()),
-        args.join(" "),
+        json!(args),
         env_keys.join(", ")
     )
 }
@@ -404,14 +404,20 @@ fn checkpoint_restore_detail(turn: &Turn<'_>, task: &str) -> Result<Value> {
         .optional()?
         .with_context(|| format!("任务 {task} 没有检查点"))?;
     drop(db);
-    let diff = turn.core.diff(task).unwrap_or_default();
-    let files: Vec<&str> = diff
-        .lines()
-        .filter_map(|line| line.strip_prefix("diff --git a/"))
-        .filter_map(|line| line.split_once(" b/").map(|(_, path)| path))
-        .collect();
+    let path = turn.core.task(task)?.path;
+    let diff = crate::workspace::git(&path, &["diff", "--name-only", &reference])
+        .with_context(|| format!("无法计算任务 {task} 相对检查点 {reference} 的差异文件"))?;
+    let untracked = crate::workspace::git(&path, &["ls-files", "--others", "--exclude-standard"])
+        .with_context(|| format!("无法列出任务 {task} 的未跟踪文件"))?;
+    let mut files: Vec<&str> = Vec::new();
+    for file in diff.lines().chain(untracked.lines()) {
+        let file = file.trim();
+        if !file.is_empty() && !files.contains(&file) {
+            files.push(file);
+        }
+    }
     let text = format!(
-        "回滚任务 {task} 到检查点 {reference}（创建于 {created_at}）\n将被覆盖的当前变更文件（{}）：{}",
+        "回滚任务 {task} 到检查点 {reference}（创建于 {created_at}）\nrestore 前会先创建新的安全检查点；以下相对检查点有差异的文件将被回滚覆盖或删除（{}）：{}",
         files.len(),
         files.join(", ")
     );
@@ -428,21 +434,28 @@ fn trust_skill_detail(turn: &Turn<'_>, task: &str, name: &str, digest: Option<&s
     } else {
         "撤销该技能的信任授权".to_owned()
     };
-    let preview = turn.core.preview_skill(name).ok();
     let mut sections = vec![format!(
         "任务：{task}\n技能：{name}\n操作：{effect}\n目标摘要 \"digest\":{}",
         json!(digest)
     )];
-    if let Some(preview) = &preview {
-        sections.push(format!(
-            "版本：{}\n来源：{}\n摘要：{}\n文件（{}）：{}",
-            preview.version,
-            preview.source,
-            preview.digest,
-            preview.files.len(),
-            preview.files.join(", ")
-        ));
-    }
+    let preview = match turn.core.preview_skill(name) {
+        Ok(preview) => {
+            sections.push(format!(
+                "版本：{}\n来源：{}\n摘要：{}\n文件（{}）：{}",
+                preview.version,
+                preview.source,
+                preview.digest,
+                preview.files.len(),
+                preview.files.join(", ")
+            ));
+            Some(preview)
+        }
+        Err(error) => {
+            // 预览失败不阻断撤销信任，但必须把原因写进审批详情，不能静默。
+            sections.push(format!("预览失败：{error:#}"));
+            None
+        }
+    };
     let mut detail = content_detail("trust_skill", &sections.join("\n"));
     detail["task"] = json!(task);
     detail["name"] = json!(name);
