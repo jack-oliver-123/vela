@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod agent_loop;
 pub mod backend;
 pub mod commands;
 pub mod history;
@@ -1467,6 +1468,36 @@ pub fn run_model_fixture() -> Result<()> {
             .all(|message| !message.content.contains("[Dynamic context]")),
         "Dynamic context polluted stable prefix"
     );
+    let feedback: Value = if last.role == "tool" {
+        serde_json::from_str(&last.content)?
+    } else {
+        Value::Null
+    };
+    if let Some(error) = feedback.get("error") {
+        if current_prompt == "重复被拒写入"
+            && messages.iter().filter(|item| item.role == "tool").count() == 1
+        {
+            println!(
+                "{}",
+                json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval-denied.txt","content":"不应写入"}})
+            );
+            println!(
+                "{}",
+                json!({"type":"done","usage":{"input_tokens":12,"output_tokens":2}})
+            );
+            return Ok(());
+        }
+        let reason = error["reason"].as_str().context("工具错误缺少原因")?;
+        println!(
+            "{}",
+            json!({"type":"chunk","text":format!("改用其他方式：{reason}")})
+        );
+        println!(
+            "{}",
+            json!({"type":"done","usage":{"input_tokens":12,"output_tokens":2}})
+        );
+        return Ok(());
+    }
     // One turn, ten vela_create calls: proves the per-turn bounded-call
     // limit (32) does not cap task creation. The count is derived from
     // the assistant tool calls already in the request, so each model
@@ -1564,12 +1595,18 @@ pub fn run_model_fixture() -> Result<()> {
         );
         return Ok(());
     }
-    if current_prompt.contains("v1011_八次技能") {
-        // The kernel's bounded-call limit is the subject under test: keep
-        // requesting the same tool until the ninth call is rejected.
+    if current_prompt.contains("v1011_八次技能") || current_prompt == "重复读技能" {
+        let mut args = json!({"name":"review"});
+        if current_prompt != "重复读技能"
+            && feedback["text"]
+                .as_str()
+                .is_some_and(|body| body.contains("BODY_ONLY"))
+        {
+            args["path"] = json!("references/check.md");
+        }
         println!(
             "{}",
-            json!({"type":"tool_call","name":"skill_read","arguments":{"name":"review"}})
+            json!({"type":"tool_call","name":"skill_read","arguments":args})
         );
         println!(
             "{}",
@@ -1603,6 +1640,27 @@ pub fn run_model_fixture() -> Result<()> {
         return Ok(());
     }
     match base {
+        "流中插话" => {
+            println!("{}", json!({"type":"chunk","text":"第一段"}));
+            std::io::stdout().flush()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !Path::new("continue.fixture").exists() {
+                ensure!(Instant::now() < deadline, "等待插话超时");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        "读错文件" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"read_file","arguments":{"path":"not-here.txt"}})
+        ),
+        "未知工具" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"not_enabled","arguments":{}})
+        ),
+        "无效工具参数" => println!(
+            "{}",
+            json!({"type":"tool_call","name":"write_file","arguments":"invalid"})
+        ),
         "异常" => {
             println!("invalid-json");
             return Ok(());
@@ -1628,7 +1686,7 @@ pub fn run_model_fixture() -> Result<()> {
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval.txt","content":"已批准"}})
         ),
-        "审批写入拒绝" => println!(
+        "审批写入拒绝" | "重复被拒写入" => println!(
             "{}",
             json!({"type":"tool_call","name":"write_file","arguments":{"path":"approval-denied.txt","content":"不应写入"}})
         ),
@@ -1802,12 +1860,14 @@ impl crate::Work for KernelWork {
                 },
                 Ok(None) => break,
                 Err(error) => {
-                    let kind = if error.downcast_ref::<crate::SkillInvalidated>().is_some() {
+                    let kind = if let Some(stop) = error.downcast_ref::<agent_loop::Stop>() {
+                        stop.kind
+                    } else if error.downcast_ref::<crate::SkillInvalidated>().is_some() {
                         "skill_invalidated"
                     } else {
                         "model_error"
                     };
-                    let reason = if kind == "skill_invalidated" {
+                    let reason = if kind != "model_error" {
                         error.to_string()
                     } else {
                         format!("Vela：{error}")
@@ -2151,13 +2211,15 @@ impl Turn<'_> {
         } else if let Some(model) = model {
             let limits = budget_config()?;
             let mut auto_compacted = false;
-            let mut bounded_calls = 0usize;
+            let mut guard = agent_loop::Guard::default();
             let mut memory_on = core.memory_enabled(task)?;
             let mut current_items: Vec<history::KernelItem> = Vec::new();
+            let mut steers = core.model_steers(task, turn, false)?;
             loop {
                 core.check_turn_skills(task, turn, true)?;
-                if core.memory_enabled(task)? != memory_on {
-                    memory_on = core.memory_enabled(task)?;
+                let enabled = core.memory_enabled(task)?;
+                if enabled != memory_on {
+                    memory_on = enabled;
                     dynamic = model_dynamic(core, task, turn, query, explicit_body.as_deref())?;
                     let (mut rebuilt, _, _) =
                         self.request_messages(&tools, text, Some(&dynamic))?;
@@ -2200,6 +2262,17 @@ impl Turn<'_> {
                     auto_compacted = true;
                     continue;
                 }
+                guard.begin_step()?;
+                let mut acknowledge = || -> Result<()> {
+                    for (request, _) in steers.drain(..) {
+                        core.agent_update(
+                            task,
+                            turn,
+                            &json!({"type":"steered","steerId":request}),
+                        )?;
+                    }
+                    Ok(())
+                };
                 let request_items: Vec<history::KernelItem> =
                     if matches!(model, backend::Backend::Provider { .. }) {
                         self.items()?
@@ -2214,7 +2287,10 @@ impl Turn<'_> {
                     agents: &prefix[2].content,
                     items: &request_items,
                     dynamic: Some(&dynamic),
-                    chunk: &mut |chunk| self.chunk(chunk),
+                    chunk: &mut |chunk| {
+                        acknowledge()?;
+                        self.chunk(chunk)
+                    },
                     reasoning: &mut |chunk| self.reasoning(chunk),
                     idle: &mut || core.flush_agent_chunks(task, turn),
                     timeout: Duration::from_secs(120),
@@ -2226,59 +2302,58 @@ impl Turn<'_> {
                     (Ok(_), Err(error)) => return Err(error),
                     (Ok(reply), Ok(())) => reply,
                 };
+                acknowledge()?;
                 core.record_usage(task, turn, &reply.usage)?;
-                if reply.tools.is_empty() {
-                    let final_item = history::KernelItem::Assistant {
-                        text: reply.text.clone(),
-                        reasoning: reply.reasoning.clone(),
-                        thought_signatures: reply.thought_signatures.clone(),
-                        custom_thought_blocks: reply.custom_thought_blocks.clone(),
+                let finishing = reply.tools.is_empty();
+                if finishing {
+                    steers = core.model_steers(task, turn, true)?;
+                    let assistant = history::KernelItem::Assistant {
+                        text: reply.text,
+                        reasoning: reply.reasoning,
+                        thought_signatures: reply.thought_signatures,
+                        custom_thought_blocks: reply.custom_thought_blocks,
                         tool_calls: Vec::new(),
                     };
-                    history::append_items(core, task, &[final_item])?;
-                    return Ok(());
+                    if steers.is_empty() {
+                        history::append_items(core, task, &[assistant])?;
+                        return Ok(());
+                    }
+                    let mut appended = vec![assistant];
+                    appended.extend(
+                        steers
+                            .iter()
+                            .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
+                    );
+                    history::append_items(core, task, &appended)?;
+                    current_items.extend(appended);
+                    continue;
                 }
                 let calls = reply.tools.clone();
-                // 整批预检调用上限，避免前几个工具已落盘副作用后才发现超限。
+                // 一批本身超过单轮工具调用上限时整批拒绝，不执行任何工具；
+                // 累计预算内的超额调用由 guard 逐个跳过并回喂模型。
                 let batch_calls = calls
                     .iter()
                     .filter(|call| registry::counts_toward_call_limit(&call.fn_name))
                     .count();
-                ensure!(bounded_calls + batch_calls <= 32, "达到单轮工具调用上限");
-                bounded_calls += batch_calls;
+                ensure!(batch_calls <= agent_loop::MAX_TOOLS, "达到单轮工具调用上限");
                 let mut batch = Vec::new();
-                let mut failure = None;
-                for call in reply.tools {
-                    let name = call.fn_name;
-                    let args = match call.fn_arguments {
+                let mut observations = Vec::new();
+                for call in &calls {
+                    let name = call.fn_name.clone();
+                    let args = match call.fn_arguments.clone() {
                         serde_json::Value::Object(object) => serde_json::Value::Object(object),
-                        serde_json::Value::String(raw) => serde_json::from_str(&raw)
-                            .unwrap_or_else(|_| serde_json::json!({"invalidJson": raw})),
+                        serde_json::Value::String(raw) => {
+                            serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw))
+                        }
                         other => other,
                     };
-                    let valid = tools.iter().any(|tool| tool.name == name);
-                    let content = if !valid {
-                        json!({"error":format!("未知或未启用的内置工具：{name}")}).to_string()
-                    } else if !args.is_object() {
-                        json!({"error":"工具参数必须是 JSON 对象"}).to_string()
-                    } else {
-                        match self.tool(&name, &args) {
-                            Ok(value) => value.to_string(),
-                            Err(error) => {
-                                let message = format!("{error:#}");
-                                failure = Some(error);
-                                json!({"error":message}).to_string()
-                            }
-                        }
-                    };
+                    let value = guard.observe(self, &tools, &name, &args)?;
+                    observations.push((name.clone(), args, value.clone()));
                     batch.push(history::KernelItem::Tool {
                         call_id: call.call_id.clone(),
-                        fn_name: Some(name.clone()),
-                        content,
+                        fn_name: Some(name),
+                        content: value.to_string(),
                     });
-                    if failure.is_some() {
-                        break;
-                    }
                 }
                 let assistant = history::KernelItem::Assistant {
                     text: reply.text,
@@ -2290,12 +2365,17 @@ impl Turn<'_> {
                 let mut committed = Vec::with_capacity(1 + batch.len());
                 committed.push(assistant.clone());
                 committed.extend(batch.clone());
+                steers = core.model_steers(task, turn, finishing)?;
+                committed.extend(
+                    steers
+                        .iter()
+                        .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
+                );
                 history::append_items(core, task, &committed)?;
-                current_items.push(assistant);
-                current_items.extend(batch);
-                if let Some(error) = failure {
-                    return Err(error);
+                for (name, args, value) in observations {
+                    guard.check_progress(&name, &args, &value)?;
                 }
+                current_items.extend(committed);
                 messages = self.request_messages(&tools, text, Some(&dynamic))?.0;
                 messages.extend(history::legacy_messages(&current_items));
             }
@@ -2382,6 +2462,10 @@ impl Turn<'_> {
     }
 
     fn tool_with_timeout(&self, name: &str, args: &Value, timeout: Duration) -> Result<Value> {
+        self.settled_tool(name, args, timeout)?
+    }
+
+    fn settled_tool(&self, name: &str, args: &Value, timeout: Duration) -> Result<Result<Value>> {
         let call = crate::id();
         let started = std::time::Instant::now();
         let core = self.core;
@@ -2471,7 +2555,7 @@ impl Turn<'_> {
             .get_mut(self.task)
             .filter(|entry| entry.turn == self.turn && entry.is_live())
         else {
-            return result;
+            return result.map(Ok);
         };
         if entry
             .pending
@@ -2480,9 +2564,22 @@ impl Turn<'_> {
             == Some(call.as_str())
             || entry.kernel_tool.as_ref().is_none_or(|(id, _)| id != &call)
         {
-            return result;
+            return result.map(Ok);
         }
-        match core.event(self.task, "tool.result", json!({"turnId":self.turn,"callId":call,"status":if result.is_ok() {"completed"} else {"failed"},"durationMs":started.elapsed().as_millis() as u64,"outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated})) {
+        let mut event = json!({
+            "turnId":self.turn,"callId":call,
+            "status":if result.is_ok() {"completed"} else {"failed"},
+            "durationMs":started.elapsed().as_millis() as u64,
+            "outputPreview":preview,"truncated":truncated,"previewTruncated":preview_truncated
+        });
+        if let Some(denied) = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<crate::approvals::Denied>())
+        {
+            event["denial"] = json!({"rule":denied.rule, "reason":denied.reason});
+        }
+        match core.event(self.task, "tool.result", event) {
             Ok(()) => entry.kernel_tool = None,
             Err(error) => {
                 return Err(match &result {
@@ -2495,7 +2592,7 @@ impl Turn<'_> {
                 });
             }
         }
-        result
+        Ok(result)
     }
 
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
@@ -2557,13 +2654,7 @@ impl Turn<'_> {
             }
         };
         if !matches!(decision.as_str(), "allow_once" | "allow_session") {
-            let (rule, reason) = crate::approvals::latest_decision_rule_reason(
-                &*self.core.db()?,
-                self.task,
-                &request,
-            )?
-            .context("审批裁决记录缺失")?;
-            bail!("审批拒绝：{rule} · {reason}");
+            bail!(crate::approvals::denied(self.core, self.task, &request)?);
         }
         ensure!(
             self.core.active_turn(self.task).as_deref() == Some(self.turn),

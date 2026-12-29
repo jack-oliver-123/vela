@@ -42,6 +42,9 @@ pub trait Work: Send {
     fn accepts_follow_up(&self) -> bool {
         false
     }
+    fn accepts_steer(&self) -> bool {
+        false
+    }
     fn follow_up(&mut self, _turn: &str, _text: &str) -> Result<FollowUpDelivery> {
         anyhow::bail!("当前执行不支持排队")
     }
@@ -529,7 +532,7 @@ pub(crate) fn verify_attempt(
         if matches!(result, Ok(true)) {
             core.state(&key, "READY_FOR_REVIEW", "验收通过")
         } else {
-            core.state(&key, "NEEDS_YOU", "验收失败")
+            core.state_with_code(&key, "NEEDS_YOU", "验收失败", "verify-failed")
         }
     })?;
     if !settled {

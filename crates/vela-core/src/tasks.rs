@@ -35,16 +35,20 @@ impl Core {
             .collect();
         let mut states: HashMap<String, projection::RuntimeState> = HashMap::new();
         for (key, entry) in active.iter() {
-            states.insert(
-                key.clone(),
-                projection::RuntimeState::live(
-                    entry
-                        .work
-                        .as_ref()
-                        .is_some_and(|work| work.accepts_follow_up()),
-                    live_terminals.contains(key),
-                ),
+            let mut state = projection::RuntimeState::live(
+                entry
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| work.accepts_follow_up()),
+                live_terminals.contains(key),
             );
+            state.accepting_steers = Some(
+                entry
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| entry.step_steering || work.accepts_steer()),
+            );
+            states.insert(key.clone(), state);
         }
         for key in live_terminals {
             states

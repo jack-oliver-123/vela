@@ -214,12 +214,13 @@ pub(crate) fn conversation(
         UntaggedTurns::Exclude => "<>",
     };
     let sql = format!(
-        "SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk'),\
+        "SELECT CASE WHEN kind='prompt.steered' THEN 'user' ELSE json_extract(payload_json,'$.role') END,
+         CASE WHEN kind='prompt.steered' THEN json_extract(payload_json,'$.text') ELSE json_extract(payload_json,'$.chunk') END,\
          json_extract(payload_json,'$.turnId') FROM events
-         WHERE task_id=?1 AND kind='message.delta' \
+         WHERE task_id=?1 AND (kind='prompt.steered' OR
+             (kind='message.delta' AND json_extract(payload_json,'$.role') IN ('user','agent'))) \
          AND json_extract(payload_json,'$.turnId') {operator} ?2
-         AND seq > ?3
-         AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq"
+         AND seq > ?3 ORDER BY seq"
     );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map(params![task, excluded_turn, after_seq], |row| {

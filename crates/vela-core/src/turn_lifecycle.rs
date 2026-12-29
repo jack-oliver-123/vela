@@ -59,7 +59,8 @@ pub(crate) struct Active {
     pub(crate) retry: Option<String>,
     pub(crate) turn: String,
     pub(crate) mcp: Option<Arc<Mutex<std::process::Child>>>,
-    pub(crate) steering: HashMap<String, String>,
+    pub(crate) steering: Vec<(String, String)>,
+    pub(crate) step_steering: bool,
     pub(crate) work: Option<Box<dyn jobs::Work>>,
     pub(crate) pending: Option<approvals::Pending>,
     /// stop 已发起（预取消或正常 teardown）：审批失效、内核执行前
@@ -127,7 +128,7 @@ impl Active {
     }
 
     pub(crate) fn reject_steers(&self, db: &Connection, task: &str, reason: &str) -> Result<()> {
-        for request in self.steering.keys() {
+        for (request, _) in &self.steering {
             append(
                 db,
                 task,
@@ -544,6 +545,7 @@ impl Core {
             entry.skill_monitor = false;
             entry.pending_skill = None;
             entry.memory_warned = [false; 2];
+            entry.step_steering = false;
             entry.turn = next;
             return Ok(Some(entry.turn.clone()));
         }

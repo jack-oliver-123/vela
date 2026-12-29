@@ -46,10 +46,10 @@ export default function App() {
   const {
     env, repos, tasks, engines, mcps, templates, selectedTaskId, selectedTask,
     selectedRepoId, selectedEngineId, setSelectedRepoId, setSelectedEngineId,
-    refreshAll, inboxStatus, snapshotStatus, refreshTick, error, setError, syncError, setSyncError,
+    refreshAll, inboxStatus, snapshotStatus, revisions, error, setError, syncError, setSyncError,
   } = workspace;
   const { busy, lifecycleBusy, retrySyncRefresh, inlineReviewScope } = channel;
-  const { transcript } = projection;
+  const { stream, approvals } = projection;
   const { initialPromptFailure, retryInitialPrompt, reviewOpen } = navigation;
 
   // Keep appearance & window focus state synced (Mica inactive fallback + reduced transparency).
@@ -112,8 +112,9 @@ export default function App() {
               conversation={(
                 <div
                   className="flex min-h-0 min-w-0 flex-1 flex-col"
-                  data-quick-switch-approval={transcript.approvals.length > 0 ? true : undefined}
+                  data-quick-switch-approval={approvals?.length ? true : undefined}
                 >
+                  {projection.error && <div role="alert" className="px-4 py-1 text-sm text-danger">{projection.error}</div>}
                   {initialPromptFailure && (
                     <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                       <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
@@ -123,7 +124,8 @@ export default function App() {
                   <ChatView
                     key={actions.composeKey ?? selectedTask.id}
                     task={selectedTask}
-                    transcript={transcript}
+                    stream={stream}
+                    approvals={approvals}
                     busy={busy || lifecycleBusy}
                     draft={actions.draft}
                     approval={actions.approval}
@@ -141,7 +143,7 @@ export default function App() {
                   navigation={navigation.reviewNavigation}
                   key={inlineReviewScope ?? actions.composeKey ?? selectedTask.id}
                   task={selectedTask}
-                  transcript={transcript}
+                  stream={stream}
                   inlineScope={inlineReviewScope}
                   reviewPlacement={actions.reviewPlacement}
                   portSource={inboxStatus === 'ready' && env ? (env.environment ? 'remote' : 'local') : 'unavailable'}
@@ -213,7 +215,7 @@ export default function App() {
         repos={repos}
         status={inboxStatus}
         scope={JSON.stringify([env?.home, env?.environment])}
-        revision={refreshTick}
+        revisions={revisions}
       />
 
       <Dialog open={navigation.today.open} onOpenChange={navigation.today.onOpenChange}>

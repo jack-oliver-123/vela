@@ -22,7 +22,8 @@ export type ReasonKind = 'verify-failed' | 'awaiting-approval' | 'other';
  * 中文 reason 文案与业务语义的耦合只此一处：后端改文案时改这里，
  * 未知文案降级为 'other'（收件箱显示「需要处理」），不误判类别。
  */
-export function normalizeReasonKind(reason: string): ReasonKind {
+export function normalizeReasonKind(reason: string, code?: unknown): ReasonKind {
+  if (code !== undefined) return code === 'awaiting-approval' || code === 'verify-failed' ? code : 'other';
   if (reason === '验收失败') return 'verify-failed';
   if (reason === '等待批准') return 'awaiting-approval';
   return 'other';
@@ -123,6 +124,7 @@ function formatKernelInterrupt(data: Record<string, unknown>) {
   const kind = str(data, 'kind');
   const reason = str(data, 'reason').trim();
   if (kind === 'skill_invalidated') return reason || '技能已失效';
+  if (kind === 'loop_guard' || kind === 'budget_exhausted') return reason || '本轮已停止';
   const prefix =
     kind === 'user_stop'
       ? '已停止'
@@ -188,7 +190,7 @@ function reduceTaskEvents(
     // 摘要形态不建行、不建审批卡：rows/approvals 原样共享且永不写入，
     // 收件箱扫全历史时不为每个任务物化整份聊天记录。
     rows: buildRows ? [...state.rows] : state.rows,
-    approvals: buildRows ? [...state.approvals] : state.approvals,
+    approvals: state.approvals,
     memoryWarnings: [...state.memoryWarnings],
     requests: [...state.requests],
   };
@@ -223,13 +225,14 @@ function reduceTaskEvents(
     if (event.kind === 'task.state_changed') {
       next.state = str(data, 'nextState');
       next.reason = str(data, 'reason');
-      next.reasonKind = normalizeReasonKind(next.reason);
+      next.reasonKind = normalizeReasonKind(next.reason, data.reasonCode);
       // 离开「需要你」后收件箱不再把旧请求算作待审批；聊天审批卡
       // 仍等 permission.decision 逐条清除（原两套语义在此并存注明）。
       if (!taskState(next.state).needsYou) next.requests = [];
     }
 
     if (buildRows && event.kind === 'permission.request') {
+      if (next.approvals === state.approvals) next.approvals = [...state.approvals];
       const turnId = str(data, 'turnId');
       const callId = str(data, 'callId');
       const detail = data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
@@ -266,7 +269,10 @@ function reduceTaskEvents(
       const index = next.approvals.findIndex(
         (item) => item.request === str(data, 'reqId'),
       );
-      if (index >= 0) next.approvals.splice(index, 1);
+      if (index >= 0) {
+        if (next.approvals === state.approvals) next.approvals = [...state.approvals];
+        next.approvals.splice(index, 1);
+      }
     }
 
     const instruction = str(data, 'queueId') || str(data, 'steerId');
@@ -325,6 +331,11 @@ function reduceTaskEvents(
           kind: 'system',
           text: details ? `排队消息未发送：${details}` : '排队消息未发送',
         });
+        break;
+      }
+      case 'kernel.tool_skipped': {
+        const error = data.error as { reason?: unknown } | undefined;
+        next.rows.push({kind: 'system', text: typeof error?.reason === 'string' ? error.reason : '工具未执行'});
         break;
       }
       case 'kernel.interrupt': {
@@ -403,9 +414,13 @@ function reduceTaskEvents(
         for (let index = 0; index < next.rows.length; index += 1) {
           const row = next.rows[index];
           if (row.kind === 'tool' && row.call === call && row.status === '运行中') {
+            const denial = data.denial as { rule?: unknown; reason?: unknown } | undefined;
+            const status = typeof denial?.rule === 'string' && typeof denial.reason === 'string'
+              ? `审批拒绝：${denial.rule} · ${denial.reason}`
+              : `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`;
             replaceRow(next.rows, index, {
               ...row,
-              status: `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`,
+              status,
             });
             break;
           }
@@ -642,7 +657,7 @@ export function inboxKind(
  */
 export function chatTaskView(
   task: Pick<Task, 'id' | 'state' | 'slot' | 'terminal_open' | 'engine'>,
-  projection: TaskProjection,
+  projection: Pick<TaskProjection, 'task' | 'approvals'>,
 ) {
   const current = projection.task === task.id;
   const builtin = task.engine === 'vela-builtin';

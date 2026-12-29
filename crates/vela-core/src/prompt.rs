@@ -88,13 +88,26 @@ impl Core {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务未运行")?;
         let work = entry.work.as_mut().context("任务未运行")?;
+        if entry.step_steering {
+            ensure!(
+                !text.trim_start().starts_with("/skill:"),
+                "技能指令请排队发送"
+            );
+        } else {
+            ensure!(work.accepts_steer(), "当前引擎不支持当前轮插话");
+        }
         let request = id();
         self.event(
             task,
             "prompt.steer_requested",
             json!({"turnId":entry.turn,"steerId":request,"text":text.trim()}),
         )?;
-        if let Err(error) = work.steer(&request, text.trim()) {
+        let delivery = if entry.step_steering {
+            Ok(())
+        } else {
+            work.steer(&request, text.trim())
+        };
+        if let Err(error) = delivery {
             self.event(
                 task,
                 "prompt.steer_rejected",
@@ -102,8 +115,27 @@ impl Core {
             )?;
             return Err(error);
         }
-        entry.steering.insert(request, text.trim().into());
+        entry.steering.push((request, text.trim().into()));
         Ok(())
+    }
+
+    pub(crate) fn model_steers(
+        &self,
+        task: &str,
+        turn: &str,
+        finishing: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let mut active = self.active()?;
+        let entry = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn)
+            .context("插话轮次已结束")?;
+        let accepting = !finishing || !entry.steering.is_empty();
+        if entry.step_steering != accepting {
+            entry.step_steering = accepting;
+            self.changed();
+        }
+        Ok(entry.steering.clone())
     }
 
     pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
@@ -150,13 +182,14 @@ impl Core {
                     )?;
                 }
                 let request = message["steerId"].as_str().context("缺少插话编号")?;
-                if let Some(text) = entry.steering.get(request) {
+                if let Some(index) = entry.steering.iter().position(|(id, _)| id == request) {
+                    let text = &entry.steering[index].1;
                     self.event(
                         task,
                         "prompt.steered",
                         json!({"turnId":turn,"steerId":request,"text":text}),
                     )?;
-                    entry.steering.remove(request);
+                    entry.steering.remove(index);
                 }
             }
             _ => bail!("未知引擎事件"),

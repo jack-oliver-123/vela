@@ -1296,12 +1296,14 @@ fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
     ensure!(denied_results
         .iter()
         .any(|result| result.data["outputPreview"] == "审批拒绝：NATIVE_APPROVAL · 用户拒绝"));
-    ensure!(events.iter().any(|event| {
-        event.kind == "kernel.interrupt"
-            && event.data["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("禁止建任务"))
-    }));
+    ensure!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
+    for result in denied_results {
+        ensure!(events.iter().any(|event| {
+            event.seq > result.seq
+                && event.data["turnId"] == result.data["turnId"]
+                && event.data["role"] == "agent"
+        }));
+    }
     let tasks = core.tasks()?;
     ensure!(tasks.len() == 3, "应只新增一个获准任务");
     ensure!(tasks

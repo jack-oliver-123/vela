@@ -5,7 +5,7 @@ import { RevisionPoller, RevisionPollWatch } from '../lib/connectionWatch';
 import { retainedTaskSelection, type SnapshotStatus } from '../lib/taskNavigation';
 import { sessionDraftScope } from '../lib/sessionHandoff';
 import type { Snapshot } from '../lib/types';
-import { createSnapshotRefresh } from './snapshotRefresh';
+import { createSnapshotRefresh, SnapshotRevision } from './snapshotRefresh';
 
 export type Workspace = ReturnType<typeof useSnapshot>;
 
@@ -17,7 +17,7 @@ export function useSnapshot() {
   const [selectedEngineId, setSelectedEngineId] = useState('vela-builtin');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [inboxStatus, setInboxStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
-  const [refreshTick, setRefreshTick] = useState(0);
+  const [revisions] = useState(() => new SnapshotRevision());
   // 最近一次快照刷新结果：选中任务不在列表时区分载入中与载入失败（issue #102）。
   const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>('loading');
 
@@ -31,7 +31,7 @@ export function useSnapshot() {
     api.snapshot,
     (next) => {
       const { environment, repositories, tasks: taskList, engines: engineList } = next;
-      setSnapshot(next);
+      setSnapshot(current => current && JSON.stringify(current) === JSON.stringify(next) ? current : next);
       setSnapshotStatus(environment.disconnected ? 'failed' : 'ready');
       setInboxStatus(environment.disconnected ? 'unavailable' : 'ready');
       setSelectedTaskId((current) =>
@@ -48,7 +48,7 @@ export function useSnapshot() {
             engineList[0]?.id ??
             'vela-builtin'),
       );
-      setRefreshTick((value) => value + 1);
+      revisions.advance(environment);
       if (!environment.disconnected) {
         setSyncError('');
         setNotice((current) => current?.refresh ? null : current);
@@ -71,7 +71,7 @@ export function useSnapshot() {
     let dispose: (() => void) | null = null;
     let cancelled = false;
     listen<number>('vela://changed', () => {
-      refreshAll();
+      if (!cancelled) void refresh();
     })
       .then((unlisten) => {
         // cleanup 先于 Promise resolve 时立即退订，不泄漏监听。
@@ -94,7 +94,7 @@ export function useSnapshot() {
         const recovering = watch.recordSuccess();
         if (recovering || lastRevision !== revision) {
           lastRevision = revision;
-          refreshAll();
+          void refresh();
         }
       },
       (cause) => {
@@ -116,18 +116,18 @@ export function useSnapshot() {
       dispose?.();
       window.clearInterval(timer);
     };
-  }, [refreshAll]);
-  const reloadInbox = () => {
+  }, [refreshAll, refresh]);
+  const reloadInbox = useCallback(() => {
     setInboxStatus('loading');
     void refreshAll();
-  };
+  }, [refreshAll]);
 
   return {
     env, tasks, repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
     mcps: snapshot?.mcpServers ?? [], templates: snapshot?.mcpTemplates ?? [],
     selectedRepoId, setSelectedRepoId, selectedEngineId, setSelectedEngineId,
     selectedTaskId, setSelectedTaskId, selectedTask: tasks.find((task) => task.id === selectedTaskId) ?? null,
-    draftScope: sessionDraftScope(env), refreshTick, snapshotStatus, inboxStatus, reloadInbox,
+    draftScope: sessionDraftScope(env), revisions, snapshotStatus, inboxStatus, reloadInbox,
     refreshAll, error: notice?.message ?? '', setError, syncError, setSyncError,
   };
 }

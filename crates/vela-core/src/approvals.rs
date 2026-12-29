@@ -83,7 +83,7 @@ impl Approval {
             data["callId"] = json!(call);
         }
         append(db, &self.task, "permission.request", data)?;
-        transition(db, &self.task, "NEEDS_YOU", "等待批准")
+        crate::transition_with_code(db, &self.task, "NEEDS_YOU", "等待批准", "awaiting-approval")
     }
 }
 
@@ -415,6 +415,24 @@ fn revoke_session_grant(
 pub(crate) fn clear_session_grants(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM session_grants", [])?;
     Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct Denied {
+    pub rule: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "审批拒绝：{} · {}", self.rule, self.reason)
+    }
+}
+
+pub(crate) fn denied(core: &Core, task: &str, request: &str) -> Result<Denied> {
+    let (rule, reason) =
+        latest_decision_rule_reason(&*core.db()?, task, request)?.context("审批裁决记录缺失")?;
+    Ok(Denied { rule, reason })
 }
 
 /// 某次审批最近一条裁决的规则与原因（内核拒绝时拼报错用）。

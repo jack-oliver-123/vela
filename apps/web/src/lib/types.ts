@@ -22,6 +22,7 @@ export interface Task {
   model_id?: string | null;
   updated: number;
   accepting_prompts: boolean;
+  accepting_steers?: boolean;
   terminal_open: boolean;
 }
 

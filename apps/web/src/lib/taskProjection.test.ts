@@ -31,6 +31,29 @@ function both(events: Event[]) {
 }
 
 describe('task projection (issue #241)', () => {
+  it('prefers the event reason code over localized display text', () => {
+    const { full, summary } = both([
+      e(1, 'permission.request', { reqId: 'approval' }),
+      e(2, 'task.state_changed', { nextState: 'NEEDS_YOU', reason: '等待确认', reasonCode: 'awaiting-approval' }),
+    ]);
+    expect(inboxKind(task(), full)).toBe('approval');
+    expect(inboxKind(task(), summary)).toBe('approval');
+    const failed = both([e(3, 'task.state_changed', {
+      nextState: 'NEEDS_YOU', reason: '检查未通过', reasonCode: 'verify-failed',
+    })]);
+    expect(inboxKind(task(), failed.summary)).toBe('verifyFailed');
+    expect(failed.full.reasonKind).toBe(failed.summary.reasonKind);
+  });
+
+  it('keeps the approval selection stable while streaming and never mutates a prior selection', () => {
+    const before = applyTaskEvents(emptyTaskProjection(), 'task', [e(1, 'permission.request', { reqId: 'a' })]);
+    const streaming = applyTaskEvents(before, 'task', [e(2, 'message.delta', { chunk: '正文' })]);
+    expect(streaming.approvals).toBe(before.approvals);
+    const after = applyTaskEvents(streaming, 'task', [e(3, 'permission.decision', { reqId: 'a' })]);
+    expect(after.approvals).toEqual([]);
+    expect(before.approvals).toHaveLength(1);
+  });
+
   it('normalizes Chinese reasons in one place; unknown copy degrades to other', () => {
     expect(normalizeReasonKind('验收失败')).toBe('verify-failed');
     expect(normalizeReasonKind('等待批准')).toBe('awaiting-approval');

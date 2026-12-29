@@ -100,7 +100,7 @@ export function useSessionNavigation(
     }
   }, [recentIntent, rememberScope, selectedTaskId, selectedTask, loadedKey]);
 
-  function navigateSession(id: string | null, knownRepo?: string, destination: InboxDestination = 'conversation') {
+  const navigateSession = useCallback((id: string | null, knownRepo?: string, destination: InboxDestination = 'conversation') => {
     if (id && destination !== 'conversation') {
       setReviewOpen(true);
       setSidebarCollapsed(true);
@@ -113,7 +113,7 @@ export function useSessionNavigation(
     const repo = knownRepo ?? tasks.find((task) => task.id === id)?.repo;
     setRecentIntent(rememberScope && id && repo ? {scope: rememberScope, repo, id} : null);
     setSelectedTaskId(id);
-  }
+  }, [tasks, rememberScope, setSelectedTaskId]);
 
   const newSession = () => {
     setReviewOpen(false);
@@ -215,11 +215,11 @@ export function useSessionNavigation(
       }
     });
 
-  const openToday = () =>
+  const openToday = useCallback(() =>
     run(async () => {
       setTodayText(await api.today());
       setTodayOpen(true);
-    });
+    }), [run]);
 
   const openFromInbox = (taskId: string, destination: InboxDestination) => {
     setInboxOpen(false);
@@ -260,7 +260,7 @@ export function useSessionNavigation(
     navigateSession, newSession, reviewOpen, toggleReview,
     reviewNavigation: reviewNavigation?.taskId === selectedTaskId ? reviewNavigation : undefined,
     initialPromptFailure, retryInitialPrompt,
-    sidebar: {
+    sidebar: useMemo(() => ({
       inboxCount: inboxStatus === 'ready' ? inboxTasks(tasks).length : undefined,
       onOpenInbox: () => { setInboxOpen(true); reloadInbox(); },
       collapsed: sidebarCollapsed,
@@ -272,7 +272,7 @@ export function useSessionNavigation(
       onOpenQuickSwitch: openQuickSwitch,
       onOpenSettings: () => setSettingsOpen(true),
       onOpenToday: openToday,
-    },
+    }), [inboxStatus, tasks, reloadInbox, sidebarCollapsed, navigateSession, openQuickSwitch, openToday]),
     settings: { open: settingsOpen, onOpenChange: setSettingsOpen },
     today: { open: todayOpen, onOpenChange: setTodayOpen, text: todayText },
     quickSwitch: {

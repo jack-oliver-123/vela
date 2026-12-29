@@ -1,4 +1,4 @@
-import { handoffContent } from './sessionHandoff';
+import { handoffContent, type SessionDraft } from './sessionHandoff';
 
 export interface ReviewAnchor {
   path: string;
@@ -134,8 +134,8 @@ export function exportReviewFeedback(drafts: readonly ReviewDraft[]): string {
 }
 
 export interface ReviewDraftPlacement {
-  revision: number;
-  hasText: boolean;
+  subscribe: (listener: () => void) => () => void;
+  read: () => SessionDraft;
   apply: (expected: number, text: string, append: boolean) => boolean;
 }
 
