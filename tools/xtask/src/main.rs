@@ -1292,7 +1292,12 @@ fn check_verify_config_text(text: &str) -> Result<()> {
     ];
     const XTASK_RUN: &[&str] = &["cargo +nightly test --locked -p xtask"];
     // (label, when set, command segments)
-    let tiers: [(&str, &[(&str, &[&str], &[&str])]); 2] = [
+    type ExpectedStep = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let tiers: [(&str, &[ExpectedStep]); 2] = [
         (
             "fast",
             &[
