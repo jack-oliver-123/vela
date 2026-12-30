@@ -2414,10 +2414,9 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
 /// Copy check for the auto-commit path (issue #424): candidates are
 /// worktree files about to enter the commit tree, compared against
 /// protected sources in the worktree and in HEAD. The HEAD side
-/// matters when the worktree copy of a tracked protected file is
-/// absent without showing as changed (skip-worktree /
-/// assume-unchanged / sparse checkout), so only the base still holds
-/// the secret a candidate copied. Unlike review, a candidate whose
+/// enumerates the tree with the exact predicate, backstopping the
+/// worktree side's pathspec approximation for tracked sources
+/// (issue #441). Unlike review, a candidate whose
 /// HEAD version was a copy but whose worktree version is cleaned (or
 /// deleted) is not flagged: committing the cleanup is the fix, not
 /// the leak.

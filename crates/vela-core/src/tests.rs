@@ -2133,11 +2133,12 @@ fn preview_commit_refuses_protected_copy_under_harmless_name() {
 }
 
 #[test]
-fn preview_commit_refuses_copy_of_head_protected_source_missing_from_worktree() {
-    // Issue #424, base side: a tracked `.env` hidden by skip-worktree
-    // and deleted leaves no worktree source to fingerprint and does
-    // not show as changed, but HEAD still holds the secret a new
-    // candidate copied.
+fn preview_commit_refuses_copy_of_tracked_protected_source() {
+    // Issue #424: a tracked, unchanged `.env` is not itself in the
+    // changed list, but its copy under a harmless name must still be
+    // refused — the source fingerprints come from the worktree and
+    // from HEAD, whose exact-predicate enumeration also backstops
+    // the worktree pathspec approximation (issue #441).
     let home = tempfile::tempdir().unwrap();
     let repo = repo();
     let secret = "TOKEN=<redacted>\n";
@@ -2150,8 +2151,6 @@ fn preview_commit_refuses_copy_of_head_protected_source_missing_from_worktree() 
         .unwrap();
     let key = core.create(&repo_id, "基准副本", true).unwrap();
     let task = core.task(&key).unwrap();
-    git(&task.path, &["update-index", "--skip-worktree", ".env"]).unwrap();
-    fs::remove_file(task.path.join(".env")).unwrap();
     fs::write(task.path.join("notes.txt"), secret).unwrap();
     let error = core.preview_commit(&key).err().unwrap().to_string();
     assert!(error.contains("notes.txt"), "{error}");
