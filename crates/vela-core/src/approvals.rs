@@ -47,6 +47,15 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
     })
 }
 
+/// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
+/// #410）：ACP 侧已把这类请求自动拒绝，这里再兜底其他生产方与
+/// 旧事件，前端同口径门控。拒绝不受影响。
+pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
+    detail.is_some_and(|detail| {
+        detail["sensitive"] == true && detail["previewUnavailable"] == true
+    })
+}
+
 impl Approval {
     /// 会话授权键：带内容哈希时绑定到这一份内容，同目标换内容重新审批；
     /// 旧版按裸 target 落的授权因此不再命中（issue #95）。
@@ -560,7 +569,13 @@ impl Core {
                     "需要确认后继续。".into(),
                 )
             });
-            if granted || !force_prompt && decision == "Allow" || decision == "Deny" {
+            // 敏感且无可核对预览时连显式 Allow 策略也不自动放行，
+            // 只呈现可拒绝的卡片（issue #410）。
+            let allow_blocked = approval_allow_blocked(detail.as_ref());
+            if granted
+                || !force_prompt && decision == "Allow" && !allow_blocked
+                || decision == "Deny"
+            {
                 let choice = if granted {
                     "allow_session"
                 } else if decision == "Allow" && !force_prompt {
@@ -669,6 +684,9 @@ impl Core {
                 bail!("审批已失效");
             }
             let pending = entry.pending.as_ref().context("审批已失效")?;
+            if choice != "deny" && approval_allow_blocked(pending.info.detail.as_ref()) {
+                bail!("敏感操作没有可核对的内容预览，不能允许，只能拒绝");
+            }
             // 等待方已退出时批准无从交付，先失效再谈落库，避免
             // grant 落了却没人消费（交付竞态另有回滚兜底）。
             if choice != "deny" && pending.reply.is_closed() {
@@ -980,5 +998,16 @@ mod tests {
             Approval::grant_target_for("write:a.txt", Some(&other))
         );
         assert_eq!(detail["bytes"], 5);
+    }
+
+    #[test]
+    fn sensitive_without_preview_blocks_allow() {
+        let blocked = json!({"kind":"acp_edit","sensitive":true,"previewUnavailable":true});
+        assert!(approval_allow_blocked(Some(&blocked)));
+        let shown = json!({"kind":"acp_edit","sensitive":true,"preview":"x"});
+        assert!(!approval_allow_blocked(Some(&shown)));
+        let plain = json!({"kind":"acp_edit","sensitive":false,"previewUnavailable":true});
+        assert!(!approval_allow_blocked(Some(&plain)));
+        assert!(!approval_allow_blocked(None));
     }
 }

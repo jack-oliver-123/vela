@@ -11,6 +11,7 @@ export function approvalDetailMeta(
   if (typeof detail.bytes === 'number') parts.push(`${detail.bytes} 字节`);
   if (detail.sha256) parts.push(`SHA-256 ${detail.sha256.slice(0, 12)}…`);
   if (detail.previewTruncated) parts.push('预览已截断');
+  if (detail.previewUnavailable) parts.push('没有可核对的内容预览，不能允许');
   if (session && detail.sha256) parts.push('会话授权只绑定这一份内容');
   if (detail.sensitive) parts.push('敏感路径，每次都要单独确认');
   return parts.length ? parts.join(' · ') : null;
@@ -25,7 +26,9 @@ export type ApprovalPreviewFetch = 'loading' | 'failed' | 'settled';
  * detail 存在即本应有内容预览：预览未到达（loading）或取失败/返回
  * 不匹配（unavailable）时不得盲批 allow_once/allow_session，拒绝保留。
  * 例外：受保护文件的 read 审批预览故意不上卡（只以路径+哈希审批，
- * 见 core acp 审批详情），detail 本就不存在的审批同样不门控。
+ * 见 core acp 审批详情），detail 本就不存在的审批同样不门控。但
+ * 敏感操作被标记 previewUnavailable（无可核对内容，issue #410）
+ * 时不是这个例外：allow 一律不可用，只能拒绝。
  */
 export type ApprovalPreviewState = 'not-needed' | 'ready' | 'loading' | 'unavailable';
 
@@ -35,6 +38,7 @@ export function approvalPreviewState(
   fetch: ApprovalPreviewFetch,
 ): ApprovalPreviewState {
   if (!approval.detail) return 'not-needed';
+  if (approval.detail.previewUnavailable && approval.detail.sensitive) return 'unavailable';
   if (approval.detail.kind === 'acp_read' && approval.detail.sensitive) return 'not-needed';
   if (approval.detail.preview !== undefined) return 'ready';
   if (preview?.request === approval.request) return 'ready';
@@ -109,6 +113,7 @@ export function approvalCardKey(
           detail.kind || null,
           previewText ?? null,
           detail.previewTruncated ?? false,
+          detail.previewUnavailable ?? false,
           detail.bytes ?? null,
           detail.sha256 || null,
           detail.sensitive ?? false,
