@@ -358,7 +358,13 @@ impl Core {
                             };
                             match removed {
                                 Ok(()) => {
-                                    let _ = git(
+                                    // 重试仍失败（如登记被 lock）时
+                                    // 登记残留，必须报告，不能吞掉
+                                    // （PR #484 审核 P2）：否则下方
+                                    // 条件删分支会把仍被残留登记
+                                    // 检出的分支删掉，留 HEAD 悬空
+                                    // 的孤儿登记且无任何说明。
+                                    if let Err(retry_error) = git(
                                         root,
                                         &[
                                             "worktree",
@@ -366,7 +372,11 @@ impl Core {
                                             "--force",
                                             &path.to_string_lossy(),
                                         ],
-                                    );
+                                    ) {
+                                        failures.push(format!(
+                                            "强制移除工作树失败：{error:#}；残留目录已删除，重试移除登记仍失败：{retry_error:#}"
+                                        ));
+                                    }
                                 }
                                 Err(remove_error) => failures.push(format!(
                                     "强制移除工作树失败：{error:#}；删除残留目录也失败：{remove_error}"
@@ -398,8 +408,27 @@ impl Core {
                         && meta.is_dir()
                         && Self::worktree_dir_belongs_to_repo(root, path, &reference) =>
                 {
-                    if let Err(remove_error) = fs::remove_dir_all(path) {
-                        failures.push(format!("删除残留目录失败：{remove_error}"));
+                    match fs::remove_dir_all(path) {
+                        Ok(()) => {
+                            // 删目录不清 `.git/worktrees/` 登记：
+                            // 若登记仍在（prunable 孤儿），报告
+                            // 残留位置，不静默留下（PR #484
+                            // 审核 P3）。不跑 `worktree prune`，
+                            // 它会连带清掉其他 prunable 登记。
+                            match Self::branch_checked_out_at(root, &reference) {
+                                Ok(Some(registered)) => failures.push(format!(
+                                    "残留目录已删除，但工作树登记仍残留（{}），未清理登记",
+                                    registered.display()
+                                )),
+                                Ok(None) => {}
+                                Err(error) => failures.push(format!(
+                                    "残留目录已删除，确认工作树登记状态失败：{error:#}"
+                                )),
+                            }
+                        }
+                        Err(remove_error) => {
+                            failures.push(format!("删除残留目录失败：{remove_error}"));
+                        }
                     }
                 }
                 Ok(_) => failures
@@ -420,14 +449,29 @@ impl Core {
         // update-ref 推进了该分支时，指向已变，只报告不删；
         // `update-ref -d <ref> <oid>` 的旧值条件同时关掉核对
         // 与删除之间的竞态。add 在建分支前失败则无分支可删。
+        // plumbing 删除没有旧 `branch -D` 的检出保护：删前用
+        // porcelain 复查无任何工作树仍检出该分支（自有登记
+        // 移除失败的残留、或外部在别处检出），有则只报告
+        // 不删，避免把工作树 HEAD 删到悬空（PR #484 审核
+        // P2）。登记已成功移除时复查无此分支，正常删除。
         match workspace::local_branch_refs(root) {
             Ok(refs) if refs.contains(&reference) => {
                 match git(root, &["rev-parse", "--verify", "--quiet", &reference]) {
                     Ok(oid) if oid == expected_oid => {
-                        if let Err(error) =
-                            git(root, &["update-ref", "-d", &reference, expected_oid])
-                        {
-                            failures.push(format!("删除新建分支失败：{error:#}"));
+                        match Self::branch_checked_out_at(root, &reference) {
+                            Ok(Some(checked_out)) => failures.push(format!(
+                                "分支 {branch} 仍被工作树 {} 检出，未删除分支",
+                                checked_out.display()
+                            )),
+                            Ok(None) => {
+                                if let Err(error) =
+                                    git(root, &["update-ref", "-d", &reference, expected_oid])
+                                {
+                                    failures.push(format!("删除新建分支失败：{error:#}"));
+                                }
+                            }
+                            Err(error) => failures
+                                .push(format!("确认分支检出状态失败，未删除分支：{error:#}")),
                         }
                     }
                     Ok(oid) => failures.push(format!(
@@ -444,32 +488,50 @@ impl Core {
         failures
     }
 
-    /// 登记表中 `path` 对应的工作树分支：`Ok(None)` 表示未
-    /// 登记，`Ok(Some(None))` 表示登记为游离 HEAD / bare，
-    /// `Ok(Some(Some(ref)))` 是登记的完整分支引用。
-    fn registered_worktree_branch(root: &Path, path: &Path) -> Result<Option<Option<String>>> {
+    /// 登记表全部条目（工作树路径，登记的完整分支引用；
+    /// 游离 HEAD / bare 为 None）。
+    fn registered_worktrees(root: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
         // `-z`：路径不做 C 风格引用转义（非 ASCII 路径在普通
         // porcelain 下会被引号/octal 转义，永远匹配不上），
         // 属性以 NUL 分隔、条目间为空段（PR #484 审核 P3）。
         let list = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+        let mut entries = Vec::new();
         let mut current_path: Option<PathBuf> = None;
         let mut current_branch: Option<String> = None;
         for line in list.split('\0').chain([""]) {
             if line.is_empty() {
-                if let Some(registered) = &current_path {
-                    if Self::same_path(registered, path) {
-                        return Ok(Some(current_branch));
-                    }
+                if let Some(registered) = current_path.take() {
+                    entries.push((registered, current_branch.take()));
+                } else {
+                    current_branch = None;
                 }
-                current_path = None;
-                current_branch = None;
             } else if let Some(registered) = line.strip_prefix("worktree ") {
                 current_path = Some(PathBuf::from(registered));
             } else if let Some(branch) = line.strip_prefix("branch ") {
                 current_branch = Some(branch.to_owned());
             }
         }
+        Ok(entries)
+    }
+
+    /// 登记表中 `path` 对应的工作树分支：`Ok(None)` 表示未
+    /// 登记，`Ok(Some(None))` 表示登记为游离 HEAD / bare，
+    /// `Ok(Some(Some(ref)))` 是登记的完整分支引用。
+    fn registered_worktree_branch(root: &Path, path: &Path) -> Result<Option<Option<String>>> {
+        for (registered, branch) in Self::registered_worktrees(root)? {
+            if Self::same_path(&registered, path) {
+                return Ok(Some(branch));
+            }
+        }
         Ok(None)
+    }
+
+    /// 登记表中检出 `reference` 的工作树路径（无则 None）。
+    fn branch_checked_out_at(root: &Path, reference: &str) -> Result<Option<PathBuf>> {
+        Ok(Self::registered_worktrees(root)?
+            .into_iter()
+            .find(|(_, branch)| branch.as_deref() == Some(reference))
+            .map(|(path, _)| path))
     }
 
     fn same_path(left: &Path, right: &Path) -> bool {

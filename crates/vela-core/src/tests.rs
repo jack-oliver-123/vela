@@ -745,6 +745,87 @@ fn failed_create_cleanup_preserves_residual_dir_with_dangling_git_file() {
     );
 }
 
+#[test]
+fn failed_create_cleanup_reports_locked_worktree_and_keeps_branch() {
+    // PR #484 审核 P2：自有登记被 lock 时首次 remove --force
+    // 失败、删目录后重试仍失败，旧代码吞掉重试错误，再用
+    // update-ref 把仍被残留登记检出的分支删掉，failures
+    // 为空、留 HEAD 悬空的孤儿登记。清理必须报告失败，
+    // 并保留分支与登记，不静默消失。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    git(root, &["worktree", "lock", &target.to_string_lossy()]).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(!failures.is_empty(), "锁定残留必须报告：{failures:?}");
+    assert!(
+        failures.iter().any(|failure| failure.contains("检出")),
+        "应说明分支仍被检出而未删：{failures:?}"
+    );
+    assert!(!target.exists(), "残留目录兜底删除应已生效");
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-cafef00d"]).unwrap(),
+        base,
+        "分支不得被删到悬空"
+    );
+    let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(
+        list.contains("branch refs/heads/vela/task-cafef00d"),
+        "登记不得静默消失：{list}"
+    );
+}
+
+#[test]
+fn failed_create_cleanup_keeps_branch_checked_out_elsewhere() {
+    // PR #484 审核 P2：分支被外部工作树检出时，plumbing
+    // 条件删除没有检出保护，清理不得把外部工作树的 HEAD
+    // 删到悬空，只报告不删。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let external = home.path().join("external-wt");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-deadbeef",
+            &external.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(external.join("keep.txt"), "external\n").unwrap();
+    let target = home.path().join("wt").join("deadbeef");
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap(),
+        base
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_create_cleanup_preserves_external_symlink_target() {
