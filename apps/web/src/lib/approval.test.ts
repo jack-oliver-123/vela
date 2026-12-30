@@ -219,6 +219,22 @@ it('escapes control and bidi characters so a title cannot forge card lines', () 
     .toBe('创建任务：a\\tb\\u2028c\\u200bd\n仓库：r\\re\n引擎：e\\u202eg');
 });
 
+it('escapes bidi and control characters in ordinary targets too (issue #396)', () => {
+  // 非 vela_create target（命令/路径等模型可控文本）不再原样渲染：
+  // bidi 覆盖、零宽、词连接符、软连字符、标签字符与控制符都可见转义。
+  expect(approvalTarget('acp:edit:src/\u202egnp.txt')).toBe('acp:edit:src/\\u202egnp.txt');
+  expect(approvalTarget('a\u200bb\u2060c\u00add\u{e0061}e\u0007f'))
+    .toBe('a\\u200bb\\u2060c\\u00add\\u{e0061}e\\u0007f');
+  // \r/\t 转义，真实换行保留（多行命令原样展示，块内无结构标签可伪造）。
+  expect(approvalTarget('rm -rf x\r\n第二行\t尾')).toBe('rm -rf x\\r\n第二行\\t尾');
+  // 正常中文/路径显示不受影响。
+  expect(approvalTarget('acp:edit:中文 目录/文件 (1).txt')).toBe('acp:edit:中文 目录/文件 (1).txt');
+  // vela_create 解析失败/字段为空的回退分支同口径，不原样返回。
+  const prefix = 'kernel:vela_create:';
+  expect(approvalTarget(prefix + '["a\u202e","b"]')).toBe(prefix + '["a\\u202e","b"]');
+  expect(approvalTarget(prefix + 'repo\u202e:engine')).toBe(prefix + 'repo\\u202e:engine');
+});
+
 describe('approval shortcuts', () => {
   const card = new EventTarget();
   const button = new EventTarget();
