@@ -162,37 +162,46 @@ export function approvalDraftCardChanged(
 }
 
 /**
- * 审批卡字段的可见转义（issue #204）：title 是模型可控自由文本，含换行
- * 时能在卡片上伪造「仓库：/引擎：」行，bidi/零宽等格式字符同理可扰乱
- * 阅读顺序。控制与格式字符一律显示为字面转义，字段本身永不产生新行，
- * 卡片上只有一组真实的仓库/引擎行。
+ * 审批卡文本的可见转义（issue #204、#396）：target 与创建任务的
+ * title/repo/engine 都是模型可控自由文本。bidi/零宽等格式字符能扰乱
+ * 卡面阅读顺序（Trojan Source 式伪造，显示与实际批准内容不一致），
+ * 控制符同理。按 Unicode 类别一律显示为字面转义：Cc 控制符、Cf 格式
+ * 字符（含 bidi 控制、零宽、方向标记、词连接符、标签字符）、Zl/Zp
+ * 行/段分隔符；正常中文、路径与标点不受影响。
+ *
+ * preserveNewline 只用于普通 target：多行命令的真实换行保留原样展示
+ * （块内没有结构标签可伪造），但 \r/\t 仍转义——\r 可伪造行首、\t
+ * 宽度不定，两者都会让显示与实际内容对不上。创建任务三字段不保留
+ * 换行，字段本身永不产生新行，卡片上只有一组真实的仓库/引擎行。
  */
-function escapeApprovalField(value: string): string {
-  return value.replace(
-    // C0/C1 控制符、DEL、行/段分隔符、bidi 控制与零宽/方向标记。
-    /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g,
-    (ch) => {
-      if (ch === '\n') return '\\n';
-      if (ch === '\r') return '\\r';
-      if (ch === '\t') return '\\t';
-      return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
-    },
-  );
+function escapeApprovalField(value: string, preserveNewline = false): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => {
+    if (ch === '\n') return preserveNewline ? '\n' : '\\n';
+    if (ch === '\r') return '\\r';
+    if (ch === '\t') return '\\t';
+    const code = ch.codePointAt(0) ?? 0;
+    return code > 0xffff
+      ? `\\u{${code.toString(16)}}`
+      : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
 }
 
 export function approvalTarget(target: string): string {
   const prefix = 'kernel:vela_create:';
-  if (!target.startsWith(prefix)) return target;
-  try {
-    const parts: unknown = JSON.parse(target.slice(prefix.length));
-    if (Array.isArray(parts) && parts.length === 3 && parts.every((part) => typeof part === 'string' && part.trim())) {
-      const [repo, engine, title] = parts;
-      return `创建任务：${escapeApprovalField(title)}\n仓库：${escapeApprovalField(repo)}\n引擎：${escapeApprovalField(engine)}`;
+  if (target.startsWith(prefix)) {
+    try {
+      const parts: unknown = JSON.parse(target.slice(prefix.length));
+      if (Array.isArray(parts) && parts.length === 3 && parts.every((part) => typeof part === 'string' && part.trim())) {
+        const [repo, engine, title] = parts;
+        return `创建任务：${escapeApprovalField(title)}\n仓库：${escapeApprovalField(repo)}\n引擎：${escapeApprovalField(engine)}`;
+      }
+    } catch {
+      // Legacy targets aren't necessarily JSON.
     }
-  } catch {
-    // Legacy targets aren't necessarily JSON.
   }
-  return target;
+  // 普通 target 与解析失败/字段为空的回退分支同口径转义（issue #396）：
+  // 此前原样返回，bidi/控制符可伪造卡面显示。
+  return escapeApprovalField(target, true);
 }
 
 type ApprovalKey = Pick<KeyboardEvent<EventTarget>,
