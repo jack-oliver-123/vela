@@ -1961,8 +1961,19 @@ fn strip_leading_comment(line: &str) -> (&str, bool) {
     }
 }
 
+/// One significant physical line: every form it registers under,
+/// plus its canonical form — the trailing-comment-stripped form
+/// when one registers, otherwise the sole form. The plain and
+/// trailing-comment spellings of one assignment share a canonical
+/// form, so they are one content for overlap counting however many
+/// physical lines carry them (PR #509 review).
+struct SignificantLine {
+    canonical: String,
+    forms: BTreeSet<String>,
+}
+
 /// Normalize one raw line for copy comparison into every form it
-/// should be fingerprinted under (empty when it is not significant).
+/// should be fingerprinted under (`None` when it is not significant).
 /// Assignment lines canonicalize to `KEY=value` (key uppercased,
 /// `export ` prefix, BOM, spacing around the separator, and
 /// surrounding quotes removed) so trivial respellings of a copied
@@ -1977,11 +1988,11 @@ fn strip_leading_comment(line: &str) -> (&str, bool) {
 /// commented prose is held stricter still (a whitespace-bearing
 /// value must look like a credential, a bare word must not be plain
 /// alphabetic) so ordinary comments do not register.
-fn significant_line_forms(raw: &str) -> Vec<String> {
+fn significant_line_forms(raw: &str) -> Option<SignificantLine> {
     let line = raw.trim().trim_start_matches('\u{feff}').trim();
     // A shebang is not a commented credential.
     if line.starts_with("#!") {
-        return Vec::new();
+        return None;
     }
     let mut variants = vec![line];
     if let Some(stripped) = strip_trailing_comment(line) {
@@ -2009,7 +2020,14 @@ fn significant_line_forms(raw: &str) -> Vec<String> {
             }
         }
     }
-    forms
+    // Variants run full-then-stripped, so the last registered form
+    // is the stripped one when it registers and the sole form
+    // otherwise: that is the canonical content identity.
+    let canonical = forms.last()?.clone();
+    Some(SignificantLine {
+        canonical,
+        forms: forms.into_iter().collect(),
+    })
 }
 
 fn is_pem_armor(line: &str) -> bool {
@@ -2050,7 +2068,7 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
     // prose (`# congratulations`).
     let bare = line.len() >= 12
         && !line.contains(char::is_whitespace)
-        && (!commented || base64_line(line) || line.chars().any(|ch| !ch.is_ascii_alphabetic()));
+        && (!commented || base64_line(line) || line.chars().any(|ch| !ch.is_alphabetic()));
     bare.then(|| line.to_owned())
 }
 
@@ -2068,33 +2086,57 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Significant lines of an in-memory blob (base-side content, tests),
-/// grouped by physical line: each entry is the set of forms one line
-/// registers under (a trailing-comment line registers its full and
-/// stripped forms), so overlap counts distinct source lines, never
-/// forms (PR #509 review). Decoding is lossy, matching the worktree
-/// stream: a non-UTF-8 blob (GBK/Latin-1 text) still exposes its
-/// ASCII secret lines to the comparison instead of being skipped
-/// (PR #421 review). Over-long lines become the same hash token the
-/// stream produces.
-fn significant_lines(bytes: &[u8]) -> BTreeSet<BTreeSet<String>> {
-    let mut lines = BTreeSet::new();
-    for raw in bytes.split(|byte| *byte == b'\n') {
-        let trimmed = raw.trim_ascii();
-        let forms: BTreeSet<String> = if trimmed.len() > COPY_LINE_LIMIT {
-            [long_line_token(&Sha256::digest(trimmed), trimmed.len())]
-                .into_iter()
-                .collect()
-        } else {
-            significant_line_forms(&String::from_utf8_lossy(trimmed))
-                .into_iter()
-                .collect()
-        };
-        if !forms.is_empty() {
-            lines.insert(forms);
+/// Merge one physical line into a content map keyed by canonical
+/// form, returning how many forms (and bytes) were newly stored.
+/// Plain and trailing-comment spellings of one assignment merge
+/// into a single entry carrying every spelling's forms, so overlap
+/// counts distinct contents, never spellings (PR #509 review).
+fn merge_significant_line(
+    contents: &mut BTreeMap<String, BTreeSet<String>>,
+    line: &SignificantLine,
+) -> (usize, usize) {
+    let entry = match contents.get_mut(&line.canonical) {
+        Some(entry) => entry,
+        None => contents.entry(line.canonical.clone()).or_default(),
+    };
+    let mut added = (0usize, 0usize);
+    for form in &line.forms {
+        if entry.insert(form.clone()) {
+            added.0 += 1;
+            added.1 += form.len();
         }
     }
-    lines
+    added
+}
+
+/// Significant lines of an in-memory blob (base-side content, tests),
+/// grouped by content: each entry is the set of forms one canonical
+/// content registers under (a trailing-comment line registers its
+/// full and stripped forms, and the plain spelling of the same
+/// assignment merges into the same entry), so overlap counts
+/// distinct contents, never forms or spellings (PR #509 review).
+/// Decoding is lossy, matching the worktree stream: a non-UTF-8
+/// blob (GBK/Latin-1 text) still exposes its ASCII secret lines to
+/// the comparison instead of being skipped (PR #421 review).
+/// Over-long lines become the same hash token the stream produces.
+fn significant_lines(bytes: &[u8]) -> BTreeSet<BTreeSet<String>> {
+    let mut contents = BTreeMap::new();
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        let trimmed = raw.trim_ascii();
+        let line = if trimmed.len() > COPY_LINE_LIMIT {
+            let token = long_line_token(&Sha256::digest(trimmed), trimmed.len());
+            Some(SignificantLine {
+                canonical: token.clone(),
+                forms: [token].into_iter().collect(),
+            })
+        } else {
+            significant_line_forms(&String::from_utf8_lossy(trimmed))
+        };
+        if let Some(line) = line {
+            merge_significant_line(&mut contents, &line);
+        }
+    }
+    contents.into_values().collect()
 }
 
 /// Incremental scanner for one line at a time, fed in bounded chunks.
@@ -2162,9 +2204,9 @@ impl LineScanner {
     }
 
     /// Finish the current line and return its significant forms.
-    fn finish(&mut self) -> Vec<String> {
+    fn finish(&mut self) -> Option<SignificantLine> {
         let line = if !self.started || self.trimmed_len == 0 {
-            Vec::new()
+            None
         } else if self.trimmed_len > COPY_LINE_LIMIT {
             let hasher = if self.raw_len == self.trimmed_len {
                 std::mem::replace(&mut self.hasher, Sha256::new())
@@ -2175,7 +2217,11 @@ impl LineScanner {
                     .take()
                     .expect("over-long line snapshot")
             };
-            vec![long_line_token(&hasher.finalize(), self.trimmed_len)]
+            let token = long_line_token(&hasher.finalize(), self.trimmed_len);
+            Some(SignificantLine {
+                canonical: token.clone(),
+                forms: [token].into_iter().collect(),
+            })
         } else {
             significant_line_forms(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
         };
@@ -2192,9 +2238,13 @@ impl LineScanner {
 /// Stream a file's significant lines in bounded chunks without
 /// loading it whole — a newline-free multi-gigabyte candidate is
 /// scanned, not buffered (PR #421 review). `on_line` is called once
-/// per physical line with all of that line's forms and may return
-/// `false` to stop early (a match or a bound already decided).
-fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&[String]) -> bool) -> Result<()> {
+/// per physical line with that line's canonical form and all of its
+/// forms and may return `false` to stop early (a match or a bound
+/// already decided).
+fn stream_significant_lines(
+    path: &Path,
+    mut on_line: impl FnMut(&SignificantLine) -> bool,
+) -> Result<()> {
     let mut file = fs::File::open(path)?;
     let mut scanner = LineScanner::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -2206,17 +2256,17 @@ fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&[String]) -> b
         let mut segment = &chunk[..read];
         while let Some(newline) = segment.iter().position(|byte| *byte == b'\n') {
             scanner.feed(&segment[..newline]);
-            let forms = scanner.finish();
-            if !forms.is_empty() && !on_line(&forms) {
-                return Ok(());
+            if let Some(line) = scanner.finish() {
+                if !on_line(&line) {
+                    return Ok(());
+                }
             }
             segment = &segment[newline + 1..];
         }
         scanner.feed(segment);
     }
-    let forms = scanner.finish();
-    if !forms.is_empty() {
-        on_line(&forms);
+    if let Some(line) = scanner.finish() {
+        on_line(&line);
     }
     Ok(())
 }
@@ -2339,25 +2389,37 @@ fn lines_overlap(
     source: &BTreeSet<BTreeSet<String>>,
     candidate: &BTreeSet<BTreeSet<String>>,
 ) -> bool {
+    let source_forms: BTreeSet<&str> = source
+        .iter()
+        .flat_map(|forms| forms.iter().map(String::as_str))
+        .collect();
     let candidate_forms: BTreeSet<&str> = candidate
         .iter()
         .flat_map(|forms| forms.iter().map(String::as_str))
         .collect();
-    // A source line counts once however many of its forms the
-    // candidate carries; matching either form of a trailing-comment
-    // line is sharing that one line (PR #509 review).
-    let mut shared = 0usize;
-    let mut credential_shared = false;
-    for forms in source {
-        let matched: Vec<&String> = forms
-            .iter()
-            .filter(|form| candidate_forms.contains(form.as_str()))
-            .collect();
-        if !matched.is_empty() {
-            shared += 1;
-            credential_shared |= matched.iter().any(|form| credential_line(form));
-        }
-    }
+    // Entries are canonical contents (plain and trailing-comment
+    // spellings already merged), and one candidate content can
+    // still touch two source contents through different forms —
+    // its full form is one content's stripped form and another's
+    // full form. Shared therefore counts contents on both sides
+    // and takes the smaller: one candidate line never counts
+    // twice, however many spellings it matches (PR #509 review).
+    let matched_source = source
+        .iter()
+        .filter(|forms| {
+            forms
+                .iter()
+                .any(|form| candidate_forms.contains(form.as_str()))
+        })
+        .count();
+    let matched_candidate = candidate
+        .iter()
+        .filter(|forms| forms.iter().any(|form| source_forms.contains(form.as_str())))
+        .count();
+    let shared = matched_source.min(matched_candidate);
+    let credential_shared = source_forms
+        .intersection(&candidate_forms)
+        .any(|form| credential_line(form));
     overlap_decided(source.len(), shared, credential_shared)
 }
 
@@ -2386,8 +2448,9 @@ fn file_sha256(path: &Path) -> Result<String> {
 struct SourcePrint {
     size: u64,
     path: String,
-    /// Significant lines grouped by physical line (forms per line),
-    /// so overlap counts lines, not forms.
+    /// Significant lines grouped by canonical content (forms per
+    /// content, plain and trailing-comment spellings merged), so
+    /// overlap counts contents, not forms or spellings.
     lines: BTreeSet<BTreeSet<String>>,
     oid: Option<String>,
     /// Content hash when the source bytes were already buffered
@@ -2454,23 +2517,23 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         if !meta.is_file() || meta.len() == 0 {
             continue;
         }
-        let mut lines = BTreeSet::new();
+        let mut contents = BTreeMap::new();
         let mut over_limit = false;
         // The bounds abort the stream from inside the callback, so an
         // oversized source stops being read (and stored) at the limit
         // instead of after the whole set is built (PR #421 review).
-        stream_significant_lines(&root.join(&source), |forms| {
-            // The bound counts stored forms (memory), while overlap
-            // counts the distinct lines they group into.
-            if lines.insert(forms.iter().cloned().collect()) {
-                total_lines += forms.len();
-                total_bytes += forms.iter().map(String::len).sum::<usize>();
-                if total_lines > COPY_SOURCE_LINE_LIMIT
-                    || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT
-                {
-                    over_limit = true;
-                    return false;
-                }
+        stream_significant_lines(&root.join(&source), |line| {
+            // The bound counts newly stored forms (memory), while
+            // overlap counts the distinct contents they group into;
+            // a spelling that adds no new form stores nothing.
+            let (added_forms, added_bytes) = merge_significant_line(&mut contents, line);
+            total_lines += added_forms;
+            total_bytes += added_bytes;
+            if total_lines > COPY_SOURCE_LINE_LIMIT
+                || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT
+            {
+                over_limit = true;
+                return false;
             }
             true
         })
@@ -2484,7 +2547,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         prints.push(SourcePrint {
             size: meta.len(),
             path: source,
-            lines,
+            lines: contents.into_values().collect(),
             oid: None,
             sha256: None,
         });
@@ -2515,11 +2578,13 @@ fn candidate_file_is_copy(root: &Path, prints: &[SourcePrint], candidate: &str) 
             }
         }
     }
-    // Index source line forms once, each form naming the distinct
-    // source lines it belongs to; the candidate streams past it, so
-    // only shared lines (bounded by the source total) are ever
-    // stored. A source line matched through both of its forms still
-    // counts once (PR #509 review).
+    // Index source content forms once, each form naming the
+    // distinct source contents it belongs to; the candidate streams
+    // past it, so only shared contents (bounded by the source
+    // total) are ever stored. Entries are canonical contents, and
+    // shared is capped by the distinct candidate contents that
+    // matched, so one candidate line never counts twice however
+    // many spellings it matches (PR #509 review).
     let mut owners: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
     for (index, print) in prints.iter().enumerate() {
         for (line_index, forms) in print.lines.iter().enumerate() {
@@ -2535,28 +2600,43 @@ fn candidate_file_is_copy(root: &Path, prints: &[SourcePrint], candidate: &str) 
         return Ok(false);
     }
     let mut shared: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); prints.len()];
+    let mut candidate_contents: Vec<BTreeSet<String>> = vec![BTreeSet::new(); prints.len()];
     let mut credential = vec![false; prints.len()];
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Matched forms already expanded into `shared`, remembering
+    // which prints each one touches so a later spelling of a new
+    // candidate content still counts that content without
+    // re-expanding the form's owners.
+    let mut seen: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut matched = false;
-    stream_significant_lines(&root.join(candidate), |forms| {
-        for form in forms {
+    stream_significant_lines(&root.join(candidate), |line| {
+        let mut touched: BTreeSet<usize> = BTreeSet::new();
+        for form in &line.forms {
+            if let Some(indexes) = seen.get(form) {
+                touched.extend(indexes.iter().copied());
+                continue;
+            }
             let Some(indexes) = owners.get(form.as_str()) else {
                 continue;
             };
-            if !seen.insert(form.clone()) {
-                continue;
-            }
+            let mut prints_touched: Vec<usize> = Vec::new();
             for &(index, line_index) in indexes {
                 shared[index].insert(line_index);
                 credential[index] |= credential_line(form);
-                if overlap_decided(
-                    prints[index].lines.len(),
-                    shared[index].len(),
-                    credential[index],
-                ) {
-                    matched = true;
-                    return false;
+                if prints_touched.last() != Some(&index) {
+                    prints_touched.push(index);
                 }
+            }
+            touched.extend(prints_touched.iter().copied());
+            seen.insert(form.clone(), prints_touched);
+        }
+        for index in touched {
+            if !candidate_contents[index].contains(&line.canonical) {
+                candidate_contents[index].insert(line.canonical.clone());
+            }
+            let shared_count = shared[index].len().min(candidate_contents[index].len());
+            if overlap_decided(prints[index].lines.len(), shared_count, credential[index]) {
+                matched = true;
+                return false;
             }
         }
         true
@@ -2697,7 +2777,7 @@ fn source_prints_from_entries<
             .with_context(|| format!("无法读取基准中受保护文件 {path} 以核对副本，拒绝继续"))?;
         let lines = significant_lines(&content);
         // The bound counts stored forms (memory), as on the worktree
-        // side; overlap counts the distinct lines they group into.
+        // side; overlap counts the distinct contents they group into.
         total_lines += lines.iter().map(BTreeSet::len).sum::<usize>();
         total_bytes += lines
             .iter()
@@ -4580,8 +4660,8 @@ mod review_diff_tests {
             "# TOKEN=super-secret-value\nOTHER=another-secret-value # note\n",
         )?;
         let mut streamed = BTreeSet::new();
-        stream_significant_lines(&path, |forms| {
-            streamed.insert(forms.iter().cloned().collect::<BTreeSet<_>>());
+        stream_significant_lines(&path, |line| {
+            streamed.insert(line.forms.clone());
             true
         })?;
         assert!(
@@ -4675,6 +4755,63 @@ mod review_diff_tests {
     }
 
     #[test]
+    fn plain_and_trailing_spellings_count_as_one_content() -> Result<()> {
+        // PR #509 review: a source carrying both spellings of one
+        // assignment is one content, so a candidate with a single
+        // plain line shares one of four contents, not two of five
+        // physical lines tripping the 40% rule.
+        let source_text = "MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n\
+                           OTHER1=ijklmnop5678\nOTHER2=qrstuvwx9012\nOTHER3=yzabcd345678\n";
+        let source = significant_lines(source_text.as_bytes());
+        assert_eq!(source.len(), 4);
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // The trailing spelling alone, and both spellings together,
+        // are the same single content.
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234 # note\n");
+        assert!(!lines_overlap(&source, &candidate));
+        let candidate =
+            significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // That content plus one more is half the source and flags.
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\nOTHER1=ijklmnop5678\n");
+        assert!(lines_overlap(&source, &candidate));
+        // A source holding only the two spellings is wholly copied
+        // by the plain line alone.
+        let source = significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
+        assert_eq!(source.len(), 1);
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\n");
+        assert!(lines_overlap(&source, &candidate));
+        // The streaming candidate check counts contents the same way.
+        let dir = tempfile::tempdir()?;
+        let print = SourcePrint {
+            size: 0,
+            path: ".env".to_owned(),
+            lines: significant_lines(source_text.as_bytes()),
+            oid: None,
+            sha256: None,
+        };
+        for (candidate, expected) in [
+            ("MYAPP=abcdefgh1234\n", false),
+            ("MYAPP=abcdefgh1234 # note\n", false),
+            ("MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n", false),
+            ("MYAPP=abcdefgh1234\nOTHER1=ijklmnop5678\n", true),
+        ] {
+            fs::write(dir.path().join("notes.txt"), candidate)?;
+            assert_eq!(
+                candidate_file_is_copy(dir.path(), std::slice::from_ref(&print), "notes.txt")?,
+                expected,
+                "{candidate:?}"
+            );
+        }
+        // Non-ASCII prose comments register nothing either.
+        assert!(
+            significant_lines("# 这是一句没有空格的中文注释说明文字啊\n".as_bytes()).is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn credential_markers_cover_pat_authorization_npmrc_and_pem() {
         // Each source carries extra lines so a single shared line only
         // flags via the credential marker, not the overlap ratios
@@ -4749,8 +4886,8 @@ mod review_diff_tests {
         // change the token.
         fs::write(&path, format!("  {long_line}   \nnotes"))?;
         let mut streamed = BTreeSet::new();
-        stream_significant_lines(&path, |forms| {
-            streamed.insert(forms.iter().cloned().collect::<BTreeSet<_>>());
+        stream_significant_lines(&path, |line| {
+            streamed.insert(line.forms.clone());
             true
         })?;
         assert!(
