@@ -393,10 +393,12 @@ function useComposer({
   // 多卡守卫按可见待审批总数（issue #361）：1 张合格卡 + 1 张不合格卡
   // 时用户看到两张，整句指令指代不明，不得只绑合格卡盲批。
   const card = view.pendingApprovalCount === 1 && eligible.length === 1 ? eligible[0] : null;
-  const cardKey = approvalCardKey(card);
+  // 锚点含卡片全部内容字段与单独取回的预览（issue #395）：同 reqId
+  // 原地更新 target/session/detail 或预览迟到，键即变化。
+  const cardKey = approvalCardKey(card, approvalPreview);
   const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
-  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡后，
-  // 继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
+  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡或同卡
+  // 内容变更后，继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
   const bound = approvalDraftBound(binding, {
     task: task.id,
     card: cardKey,
