@@ -47,6 +47,9 @@ pub(crate) struct MessageReceiver {
 }
 
 impl MessageReceiver {
+    /// Blocking receive; production consumers poll with
+    /// [`Self::recv_timeout`], tests use this.
+    #[cfg(test)]
     pub(crate) fn recv(&self) -> Result<Message, mpsc::RecvError> {
         self.inner.recv()
     }
