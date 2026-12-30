@@ -51,9 +51,7 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
 /// #410）：ACP 侧已把这类请求自动拒绝，这里再兜底其他生产方与
 /// 旧事件，前端同口径门控。拒绝不受影响。
 pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
-    detail.is_some_and(|detail| {
-        detail["sensitive"] == true && detail["previewUnavailable"] == true
-    })
+    detail.is_some_and(|detail| detail["sensitive"] == true && detail["previewUnavailable"] == true)
 }
 
 impl Approval {
