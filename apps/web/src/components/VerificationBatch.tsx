@@ -89,7 +89,7 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
               <button className="min-w-0 flex-1 truncate text-left hover:underline" disabled={!byId.has(id)}
                 onClick={() => navigate(id)}>{byId.get(id)?.title ?? id}</button>
               <span className="text-xs text-muted-foreground">{labels[status]}</span>
-              {status === 'failed' && batch.phase === 'settled' &&
+              {status === 'failed' && (batch.phase === 'settled' || batch.phase === 'interrupted') &&
                 <Button size="sm" variant="secondary" disabled={busy || !byId.has(id)}
                   onClick={() => void run({ kind: 'retry', run: batch.runId, revision: batch.revision, node: id })}>
                   重试
@@ -97,7 +97,7 @@ export function VerificationBatch({ tasks, repos, revision, navigate }: {
             </div>
           ))}
           {batch.phase === 'running' && <p className="text-xs text-muted-foreground">打开会话可处理审批或停止该任务。</p>}
-          {batch.phase === 'interrupted' && <p className="text-xs text-muted-foreground">待核对的步骤不会自动重跑，可以在下方重新发起验收。</p>}
+          {batch.phase === 'interrupted' && <p className="text-xs text-muted-foreground">待核对的步骤不会自动重跑；已确认未通过的步骤可以手动重试，也可以重新发起验收。</p>}
           {batch.phase === 'settled' && batch.steps.some(([, state]) => state === 'failed') &&
             <p className="text-xs text-muted-foreground">重试通过后会继续验收依赖它的任务。</p>}
         </section>
