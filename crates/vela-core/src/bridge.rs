@@ -286,6 +286,7 @@ type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
 /// call's total deadline. A frame picked up after its deadline is
 /// never sent: the call has already timed out and is disconnecting
 /// the endpoint, so executing it late would be a resend in disguise.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct QueuedRequest {
     frame: Value,
     deadline: std::time::Instant,
@@ -316,6 +317,7 @@ struct RequestQueueState {
     closed: bool,
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl RequestQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -1983,9 +1985,8 @@ mod tests {
         std::thread::spawn(move || {
             let _ = done_tx.send(stalled.join().map(|result| result.is_err()));
         });
-        assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(5))?,
-            Ok(true),
+        assert!(
+            matches!(done_rx.recv_timeout(Duration::from_secs(5))?, Ok(true)),
             "stalled call did not fail after the queued call disconnected"
         );
         Ok(())
