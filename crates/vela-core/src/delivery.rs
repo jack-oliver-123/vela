@@ -433,24 +433,44 @@ fn parse_gh_pr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
 
 /// Parse `glab mr list --output json` output. The default text table does
 /// not contain the MR link, so the lookup must use JSON and read `web_url`.
-/// A link outside the expected repository reference is untrustworthy, so it
-/// is an error and the caller falls back to creating.
+/// `--source-branch` only filters by branch name, so a same-named branch
+/// from a fork can match, and a fork MR's `web_url` still belongs to the
+/// target project, so the link prefix alone cannot tell it apart from the
+/// pushed branch. Mirror the gh path: walk every entry, skip fork entries
+/// (`source_project_id != target_project_id`), and only reuse a
+/// same-project entry. Project ids must be present positive integers —
+/// a missing, null, or non-integer id on either side makes the entry
+/// unverifiable, so it is an error (fail-closed, like a missing
+/// `isCrossRepository`) and the caller falls back to creating. A
+/// same-project link outside the expected repository reference is likewise
+/// untrustworthy and an error.
 fn parse_glab_mr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
     let entries: Vec<serde_json::Value> =
         serde_json::from_str(stdout).context("查询已有 MR 的输出无法解析")?;
-    let Some(first) = entries.first() else {
-        return Ok(None);
-    };
-    let url = first
-        .get("web_url")
-        .and_then(serde_json::Value::as_str)
-        .context("查询已有 MR 的输出缺少 web_url")?;
-    ensure!(
-        url.strip_prefix(reference)
-            .is_some_and(|id| { !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) }),
-        "查询已有 MR 返回的链接不可信：{url}"
-    );
-    Ok(Some(url.to_owned()))
+    for entry in &entries {
+        let project_id = |field: &str| {
+            entry
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|id| *id > 0)
+                .with_context(|| format!("查询已有 MR 的输出缺少有效的 {field}"))
+        };
+        if project_id("source_project_id")? != project_id("target_project_id")? {
+            continue;
+        }
+        let url = entry
+            .get("web_url")
+            .and_then(serde_json::Value::as_str)
+            .context("查询已有 MR 的输出缺少 web_url")?;
+        ensure!(
+            url.strip_prefix(reference).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+            "查询已有 MR 返回的链接不可信：{url}"
+        );
+        return Ok(Some(url.to_owned()));
+    }
+    Ok(None)
 }
 
 /// Look up an already-open PR/MR for this head branch and base, returning
@@ -733,7 +753,7 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
     assert_eq!(parse_glab_mr_list("[]", reference).unwrap(), None);
     assert_eq!(
         parse_glab_mr_list(
-            r#"[{"iid":7,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            r#"[{"iid":7,"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
             reference
         )
         .unwrap()
@@ -741,12 +761,51 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
         Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
     );
     assert!(parse_glab_mr_list(
-        r#"[{"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
         reference
     )
     .is_err());
     assert!(parse_glab_mr_list("not json", reference).is_err());
     assert!(parse_glab_mr_list("[{}]", reference).is_err());
+    // A same-named branch from a fork is not the pushed branch: its
+    // web_url still belongs to the target project, so only the project
+    // ids tell it apart. It must not be reused, and must not hide a
+    // later same-project entry.
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"source_project_id":99,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/6"}]"#,
+            reference
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"source_project_id":99,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/6"},{"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
+    );
+    // Project ids that are missing on either side, null, non-integer, or
+    // non-positive cannot prove the entry is same-project: fail closed
+    // instead of trusting the link, even if a valid entry follows.
+    for stdout in [
+        r#"[{"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":null,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":null,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":"10","target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":"10","web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10.0,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":0,"target_project_id":0,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":-10,"target_project_id":-10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[7]"#,
+        r#"[{"source_project_id":10,"target_project_id":10}]"#,
+    ] {
+        assert!(parse_glab_mr_list(stdout, reference).is_err(), "{stdout}");
+    }
     assert_eq!(
         extract_reference_link(
             "!7  Created with Vela\nhttps://gitlab.com/team/sub/project/-/merge_requests/7\n",
