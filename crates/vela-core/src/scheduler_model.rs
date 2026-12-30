@@ -213,7 +213,7 @@ impl Scheduler {
     // Each outstanding attempt needs one settling event (finish or reserve
     // rollback). New attempts need two events (reserve and settling), plus
     // one shared restart marker for all running work.
-    fn admission_slots(&self) -> usize {
+    pub(crate) fn admission_slots(&self) -> usize {
         let occupied = self.occupied();
         let remaining = MAX_EVENTS.saturating_sub(self.journal.events.len() + occupied + 1);
         (remaining / 2).min(self.journal.max_parallel.saturating_sub(occupied))
@@ -338,6 +338,10 @@ impl Scheduler {
         self.nodes
             .iter()
             .any(|node| matches!(node.phase, Phase::Running(_)))
+    }
+
+    pub(crate) fn has_ready_step(&self) -> bool {
+        self.statuses().contains(&Status::Ready)
     }
 
     pub(crate) fn has_unreconciled_lease(&self) -> bool {

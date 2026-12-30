@@ -219,6 +219,18 @@ impl Batch {
                         .into_iter()
                         .map(String::from)
                         .collect();
+                    if ready.is_empty() && running == 0 && self.scheduler.has_ready_step() {
+                        // A ready step exists but no admission slot can take
+                        // it (unreconciled steps hold theirs, or the journal
+                        // is full) and nothing is running that could free
+                        // one. Settling here would silently strand the step
+                        // as ready with no way to run it; fail loudly
+                        // instead, persisting nothing new when this drive
+                        // never wrote a running record.
+                        failure = Some(anyhow::anyhow!(
+                            "待核对步骤占满了本批次的并发槽位，无法继续验收；请新建批次重新验收"
+                        ));
+                    }
                     for node in ready {
                         let lease = match self.scheduler.next_attempt(&node) {
                             Ok(attempt) => Lease {
@@ -477,6 +489,17 @@ impl Core {
                 && batch.run == run
                 && batch.scheduler.next_seq() == revision,
             "批次已变化或正在运行，不能重试"
+        );
+        // An unreconciled step keeps occupying its admission slot, so at
+        // parallel=1 a retry could never dispatch: applying `Retry` anyway
+        // would consume the confirmed failure into a ready step with no
+        // recovery path in this batch, while reporting success. Refuse
+        // before applying anything, leaving the failed step and revision
+        // untouched so the state the user saw stays retryable in a new
+        // batch.
+        ensure!(
+            batch.scheduler.admission_slots() > 0,
+            "待核对步骤占满了本批次的并发槽位，无法重试；请新建批次重新验收"
         );
         batch.apply(Change::Retry { node })?;
         let _executing = Executing::new(&self.verification_batch_executing);
@@ -798,6 +821,37 @@ mod tests {
             .steps
             .iter()
             .all(|(_, status)| *status == Status::Succeeded));
+        Ok(())
+    }
+
+    #[test]
+    fn ready_step_starved_by_unreconciled_slot_fails_loudly_without_persisting() -> Result<()> {
+        // parallel=1: c's failure is confirmed, then a is reserved and the
+        // process dies, leaving a unreconciled holding the only slot.
+        let plan: Vec<TaskGraphNode> = serde_json::from_value(json!([
+            {"id":"a","title":"a","role":"","dependsOn":[]},
+            {"id":"b","title":"b","role":"","dependsOn":["a"]},
+            {"id":"c","title":"c","role":"","dependsOn":[]}
+        ]))
+        .unwrap();
+        let mut batch = Batch {
+            run: "run".into(),
+            repo: "repo".into(),
+            hash: "hash".into(),
+            scheduler: Scheduler::new(plan, 1).unwrap(),
+        };
+        finish(&mut batch, "c", Outcome::Failed)?;
+        batch.apply(Change::Reserve { lease: lease("a") })?;
+        batch.apply(Change::Restarted)?;
+        batch.apply(Change::Retry { node: "c".into() })?;
+        let saves: Saves = Rc::default();
+        let mut save = recording(&saves);
+        let worker = |_: &Lease| -> Result<bool> { panic!("starved step must not dispatch") };
+        let error = batch.drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("占满"), "{error}");
+        // Nothing was persisted, so the stored record still shows c as the
+        // confirmed failure instead of a stranded ready step.
+        assert!(saves.borrow().is_empty());
         Ok(())
     }
 
