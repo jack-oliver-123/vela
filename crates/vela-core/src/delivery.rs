@@ -381,7 +381,10 @@ impl Core {
 /// #426). Approval text and the post-approval recheck both read it
 /// here so they cannot diverge from where the push actually goes.
 fn origin_push_url(task: &Task) -> Result<String> {
-    git(&task.path, &["remote", "get-url", "--push", "--all", "origin"])
+    git(
+        &task.path,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )
 }
 
 fn push(task: &Task, head: &str) -> Result<()> {
@@ -688,14 +691,22 @@ fn origin_push_url_reads_per_worktree_config() -> Result<()> {
     git(&repo, &["commit", "--allow-empty", "-m", "initial"])?;
     git(
         &repo,
-        &["remote", "add", "origin", "https://github.com/team/project.git"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/team/project.git",
+        ],
     )?;
     let core = Core::open(temp.path().join("profile"))?;
     let registered = core.register(&repo)?;
     core.trust(&registered, &core.preview(&registered)?.0)?;
     let key = core.create(&registered, "push-url", true)?;
     let task = core.task(&key)?;
-    assert_eq!(origin_push_url(&task)?, "https://github.com/team/project.git");
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/team/project.git"
+    );
     git(&repo, &["config", "extensions.worktreeConfig", "true"])?;
     git(
         &task.path,
@@ -712,7 +723,10 @@ fn origin_push_url_reads_per_worktree_config() -> Result<()> {
         git(&repo, &["remote", "get-url", "--push", "--all", "origin"])?,
         "https://github.com/team/project.git"
     );
-    assert_eq!(origin_push_url(&task)?, "https://github.com/other/project.git");
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/other/project.git"
+    );
     // A per-worktree url (no pushurl) redirects the push the same way.
     git(
         &task.path,
@@ -727,7 +741,10 @@ fn origin_push_url_reads_per_worktree_config() -> Result<()> {
             "https://github.com/third/project.git",
         ],
     )?;
-    assert_eq!(origin_push_url(&task)?, "https://github.com/third/project.git");
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/third/project.git"
+    );
     Ok(())
 }
 
