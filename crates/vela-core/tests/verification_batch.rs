@@ -162,7 +162,7 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
             lease: Lease {
                 node: ids[2].clone(),
                 attempt: 1,
-                token: "starved".into(),
+                token: "starved-failed".into(),
             },
         },
     })?;
@@ -172,7 +172,7 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
             lease: Lease {
                 node: ids[2].clone(),
                 attempt: 1,
-                token: "starved".into(),
+                token: "starved-failed".into(),
             },
             outcome: Outcome::Failed,
         },
@@ -183,7 +183,7 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
             lease: Lease {
                 node: ids[0].clone(),
                 attempt: 1,
-                token: "starved".into(),
+                token: "starved-running".into(),
             },
         },
     })?;
