@@ -2022,15 +2022,24 @@ mod tests {
             }),
             Err(EnqueueRequestError::Full)
         ));
+        // The expired frame must be skipped by next() itself, not
+        // merely cleared by close(): queue an expired frame ahead of
+        // a live one and require next() to hand back the live frame.
         let expired = RequestQueue::new();
         assert!(expired
             .enqueue(QueuedRequest {
-                frame: Value::Null,
+                frame: Value::String("expired".into()),
                 deadline: std::time::Instant::now() - Duration::from_secs(1),
             })
             .is_ok());
-        expired.close();
-        assert!(expired.next().is_none());
+        assert!(expired
+            .enqueue(QueuedRequest {
+                frame: Value::String("live".into()),
+                deadline,
+            })
+            .is_ok());
+        let handed_back = expired.next().expect("live frame must be handed back");
+        assert_eq!(handed_back.frame, Value::String("live".into()));
     }
 
     #[cfg(not(windows))]
