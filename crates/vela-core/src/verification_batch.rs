@@ -198,9 +198,9 @@ impl Batch {
     }
 
     // Drive reserved steps to completion. Any abnormal exit after a running
-    // batch was persisted must settle that record as interrupted before
-    // returning: confirmed results stay as they are, steps whose result is
-    // unknown become unreconciled, and nothing new is reserved or re-run.
+    // batch was persisted must settle that record before returning (see
+    // `interrupt`): confirmed results stay as they are, steps whose result
+    // is unknown become unreconciled, and nothing new is reserved or re-run.
     fn drive<W, S>(&mut self, worker: &W, save: &mut S) -> Result<VerificationBatch>
     where
         W: Fn(&Lease) -> Result<bool> + Sync,
@@ -219,6 +219,18 @@ impl Batch {
                         .into_iter()
                         .map(String::from)
                         .collect();
+                    if ready.is_empty() && running == 0 && self.scheduler.has_ready_step() {
+                        // A ready step exists but no admission slot can take
+                        // it (unreconciled steps hold theirs, or the journal
+                        // is full) and nothing is running that could free
+                        // one. Settling here would silently strand the step
+                        // as ready with no way to run it; fail loudly
+                        // instead, persisting nothing new when this drive
+                        // never wrote a running record.
+                        failure = Some(anyhow::anyhow!(
+                            "待核对步骤占满了本批次的并发槽位，无法继续验收；请新建批次重新验收"
+                        ));
+                    }
                     for node in ready {
                         let lease = match self.scheduler.next_attempt(&node) {
                             Ok(attempt) => Lease {
@@ -231,18 +243,31 @@ impl Batch {
                                 break;
                             }
                         };
-                        let reserved = self
-                            .apply(Change::Reserve {
-                                lease: lease.clone(),
-                            })
-                            .and_then(|()| {
-                                save(self, "running", Some((&lease, "reserved", String::new())))
-                            });
-                        if let Err(error) = reserved {
-                            // The worker never started. If an earlier step
-                            // already persisted this batch as running, the
-                            // interrupted settle below still covers it.
+                        if let Err(error) = self.apply(Change::Reserve {
+                            lease: lease.clone(),
+                        }) {
                             failure = Some(error);
+                            break;
+                        }
+                        if let Err(error) =
+                            save(self, "running", Some((&lease, "reserved", String::new())))
+                        {
+                            // The worker never started, so this lease is not
+                            // an unknown result: roll it back to pending
+                            // instead of letting the settle below mark it
+                            // unreconciled. If the rollback itself cannot be
+                            // recorded, the lease stays running and the
+                            // settle treats it as unknown, as before.
+                            failure = Some(
+                                match self.apply(Change::ReserveRolledBack {
+                                    lease: lease.clone(),
+                                }) {
+                                    Ok(()) => error,
+                                    Err(rollback_error) => anyhow::anyhow!(
+                                        "{error}；回滚未启动的验收预留也失败：{rollback_error}"
+                                    ),
+                                },
+                            );
                             break;
                         }
                         persisted_running = true;
@@ -308,10 +333,16 @@ impl Batch {
         Err(self.interrupt(save, persisted_running, error))
     }
 
-    // Persist the interrupted settle for a batch already recorded as
-    // running, then surface the original failure. If that write also fails,
-    // say so loudly; the read side still presents the stale running record
-    // as interrupted while no executor is alive (see `verification_batch`).
+    // Persist the settle for a batch already recorded as running, then
+    // surface the original failure. The phase follows what is actually
+    // known, not which write failed: a step whose result is unknown (still
+    // running here, or already unreconciled) settles as interrupted, while
+    // a batch whose every result is confirmed settles as settled even when
+    // the failure was the settled write itself, so a confirmed failed step
+    // keeps its manual retry instead of being blocked by one transient
+    // write failure. If the settle write also fails, say so loudly; the
+    // read side still presents the stale running record as interrupted
+    // while no executor is alive (see `verification_batch`).
     fn interrupt<S>(
         &mut self,
         save: &mut S,
@@ -331,10 +362,18 @@ impl Batch {
                 );
             }
         }
-        match save(self, "interrupted", None) {
-            Ok(()) => anyhow::anyhow!("批量验收已中断，未自动重跑：{error}"),
+        let (phase, label) = if self.scheduler.has_unreconciled_lease() {
+            ("interrupted", "中断")
+        } else {
+            ("settled", "结算")
+        };
+        match save(self, phase, None) {
+            Ok(()) if phase == "interrupted" => {
+                anyhow::anyhow!("批量验收已中断，未自动重跑：{error}")
+            }
+            Ok(()) => anyhow::anyhow!("批量验收已停止，未自动重跑：{error}；已确认结果已保存"),
             Err(save_error) => anyhow::anyhow!(
-                "批量验收已中断，未自动重跑：{error}；保存中断状态也失败，结果待核对：{save_error}"
+                "批量验收已停止，未自动重跑：{error}；保存{label}状态也失败，结果待核对：{save_error}"
             ),
         }
     }
@@ -440,9 +479,27 @@ impl Core {
     ) -> Result<VerificationBatch> {
         let _guard = lock_verification_batch(&self.verification_batch)?;
         let (mut batch, phase) = Batch::load(self)?.context("找不到验收批次")?;
+        // A confirmed failed step stays manually retryable even when the
+        // batch settled as interrupted because another step's result is
+        // unknown: `Change::Retry` only accepts a failed step, the revision
+        // check pins the state the user saw, and dispatchable-node
+        // selection never re-runs an unreconciled step or its dependents.
         ensure!(
-            phase == "settled" && batch.run == run && batch.scheduler.next_seq() == revision,
-            "批次已变化或中断，不能重试"
+            (phase == "settled" || phase == "interrupted")
+                && batch.run == run
+                && batch.scheduler.next_seq() == revision,
+            "批次已变化或正在运行，不能重试"
+        );
+        // An unreconciled step keeps occupying its admission slot, so at
+        // parallel=1 a retry could never dispatch: applying `Retry` anyway
+        // would consume the confirmed failure into a ready step with no
+        // recovery path in this batch, while reporting success. Refuse
+        // before applying anything, leaving the failed step and revision
+        // untouched so the state the user saw stays retryable in a new
+        // batch.
+        ensure!(
+            batch.scheduler.admission_slots() > 0,
+            "待核对步骤占满了本批次的并发槽位，无法重试；请新建批次重新验收"
         );
         batch.apply(Change::Retry { node })?;
         let _executing = Executing::new(&self.verification_batch_executing);
@@ -583,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn one_result_write_failure_settles_interrupted_without_rerunning() {
+    fn one_result_write_failure_settles_without_rerunning() {
         let saves: Saves = Rc::default();
         let recorded = saves.clone();
         let mut failed_once = false;
@@ -608,9 +665,11 @@ mod tests {
         let worker = |_: &Lease| -> Result<bool> { Ok(true) };
         let error = batch().drive(&worker, &mut save).unwrap_err();
         assert!(error.to_string().contains("结果写入失败"), "{error}");
-        assert_eq!(saves.borrow().last().unwrap().0, "interrupted");
-        // Both confirmed results are kept in the interrupted settle; the
-        // dependent step was not started after the write failure.
+        // Every result is confirmed, so the batch settles as settled (a
+        // confirmed failure would keep its manual retry), not interrupted.
+        assert_eq!(saves.borrow().last().unwrap().0, "settled");
+        // Both confirmed results are kept in the settle; the dependent
+        // step was not started after the write failure.
         assert_eq!(
             steps(&saves),
             [
@@ -638,7 +697,7 @@ mod tests {
                 event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
                 batch.snapshot(phase.to_owned()).steps,
             ));
-            if phase == "interrupted" || passed {
+            if phase == "settled" || passed {
                 return Err(anyhow::anyhow!("数据库不可写"));
             }
             Ok(())
@@ -646,9 +705,154 @@ mod tests {
         let worker = |_: &Lease| -> Result<bool> { Ok(true) };
         let error = batch().drive(&worker, &mut save).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("保存中断状态也失败"), "{message}");
+        assert!(message.contains("保存结算状态也失败"), "{message}");
         assert!(message.contains("结果待核对"), "{message}");
-        assert_eq!(saves.borrow().last().unwrap().0, "interrupted");
+        assert_eq!(saves.borrow().last().unwrap().0, "settled");
+    }
+
+    #[test]
+    fn reserve_write_failure_rolls_back_the_unstarted_step_and_keeps_retry() -> Result<()> {
+        let saves: Saves = Rc::default();
+        let recorded = saves.clone();
+        let mut save = move |batch: &Batch,
+                             phase: &str,
+                             event: Option<(&Lease, &str, String)>|
+              -> Result<()> {
+            // Persisting c's reservation fails, so its worker never starts.
+            // The failed write records nothing, like a rolled-back
+            // transaction.
+            if event
+                .as_ref()
+                .is_some_and(|(lease, status, _)| lease.node == "c" && *status == "reserved")
+            {
+                return Err(anyhow::anyhow!("预留写入失败"));
+            }
+            recorded.borrow_mut().push((
+                phase.to_owned(),
+                event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
+                batch.snapshot(phase.to_owned()).steps,
+            ));
+            Ok(())
+        };
+        let worker = |lease: &Lease| -> Result<bool> { Ok(lease.node != "a") };
+        let mut batch = batch();
+        let error = batch.drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("预留写入失败"), "{error}");
+        // a's confirmed failure is kept and c is ready again, not
+        // unreconciled: it never ran. With no unknown result the batch
+        // settles as settled.
+        assert_eq!(saves.borrow().last().unwrap().0, "settled");
+        assert_eq!(
+            steps(&saves),
+            [
+                ("a".into(), Status::Failed),
+                ("b".into(), Status::Blocked),
+                ("c".into(), Status::Ready),
+            ]
+        );
+        assert_eq!(reserved(&saves), ["a"]);
+        // The confirmed failure is still manually retryable, and the
+        // rolled-back step runs in the same retry.
+        batch.apply(Change::Retry { node: "a".into() })?;
+        let saves: Saves = Rc::default();
+        let mut save = recording(&saves);
+        let worker = |_: &Lease| -> Result<bool> { Ok(true) };
+        let done = batch.drive(&worker, &mut save)?;
+        assert_eq!(done.phase, "settled");
+        assert!(done
+            .steps
+            .iter()
+            .all(|(_, status)| *status == Status::Succeeded));
+        Ok(())
+    }
+
+    #[test]
+    fn settled_write_failure_retries_the_settled_write_and_keeps_retry() -> Result<()> {
+        let saves: Saves = Rc::default();
+        let recorded = saves.clone();
+        let mut failed_once = false;
+        let mut save = move |batch: &Batch,
+                             phase: &str,
+                             event: Option<(&Lease, &str, String)>|
+              -> Result<()> {
+            recorded.borrow_mut().push((
+                phase.to_owned(),
+                event.map(|(lease, status, _)| (lease.node.clone(), status.to_owned())),
+                batch.snapshot(phase.to_owned()).steps,
+            ));
+            if !failed_once && phase == "settled" {
+                failed_once = true;
+                return Err(anyhow::anyhow!("结算写入失败"));
+            }
+            Ok(())
+        };
+        let worker = |lease: &Lease| -> Result<bool> { Ok(lease.node != "a") };
+        let mut batch = batch();
+        let error = batch.drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("结算写入失败"), "{error}");
+        // Every step already confirmed its result when the settled write
+        // failed, so the settle retries writing settled instead of marking
+        // the batch interrupted.
+        assert_eq!(
+            saves
+                .borrow()
+                .iter()
+                .filter(|(phase, _, _)| phase == "settled")
+                .count(),
+            2
+        );
+        assert_eq!(saves.borrow().last().unwrap().0, "settled");
+        assert_eq!(
+            steps(&saves),
+            [
+                ("a".into(), Status::Failed),
+                ("b".into(), Status::Blocked),
+                ("c".into(), Status::Succeeded),
+            ]
+        );
+        // The confirmed failure kept its manual retry.
+        batch.apply(Change::Retry { node: "a".into() })?;
+        let saves: Saves = Rc::default();
+        let mut save = recording(&saves);
+        let worker = |_: &Lease| -> Result<bool> { Ok(true) };
+        let done = batch.drive(&worker, &mut save)?;
+        assert_eq!(done.phase, "settled");
+        assert!(done
+            .steps
+            .iter()
+            .all(|(_, status)| *status == Status::Succeeded));
+        Ok(())
+    }
+
+    #[test]
+    fn ready_step_starved_by_unreconciled_slot_fails_loudly_without_persisting() -> Result<()> {
+        // parallel=1: c's failure is confirmed, then a is reserved and the
+        // process dies, leaving a unreconciled holding the only slot.
+        let plan: Vec<TaskGraphNode> = serde_json::from_value(json!([
+            {"id":"a","title":"a","role":"","dependsOn":[]},
+            {"id":"b","title":"b","role":"","dependsOn":["a"]},
+            {"id":"c","title":"c","role":"","dependsOn":[]}
+        ]))
+        .unwrap();
+        let mut batch = Batch {
+            run: "run".into(),
+            repo: "repo".into(),
+            hash: "hash".into(),
+            scheduler: Scheduler::new(plan, 1).unwrap(),
+        };
+        finish(&mut batch, "c", Outcome::Failed)?;
+        batch.apply(Change::Reserve { lease: lease("a") })?;
+        batch.apply(Change::Restarted)?;
+        batch.apply(Change::Retry { node: "c".into() })?;
+        let saves: Saves = Rc::default();
+        let mut save = recording(&saves);
+        let worker = |_: &Lease| -> Result<bool> { panic!("starved step must not dispatch") };
+        let error = batch.drive(&worker, &mut save).unwrap_err();
+        assert!(error.to_string().contains("占满"), "{error}");
+        // Nothing was persisted, so the stored record still shows c as the
+        // confirmed failure instead of a stranded ready step.
+        assert!(saves.borrow().is_empty());
+        Ok(())
     }
 
     #[test]
