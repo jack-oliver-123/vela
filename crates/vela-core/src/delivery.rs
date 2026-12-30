@@ -727,7 +727,10 @@ fn origin_push_url_reads_per_worktree_config() -> Result<()> {
         origin_push_url(&task)?,
         "https://github.com/other/project.git"
     );
-    // A per-worktree url (no pushurl) redirects the push the same way.
+    // A per-worktree url does not replace the shared one: Git
+    // accumulates both, so the task worktree resolves two push
+    // destinations and `provider` refuses the multi-line result
+    // before approval instead of approving one and pushing to both.
     git(
         &task.path,
         &["config", "--worktree", "--unset", "remote.origin.pushurl"],
@@ -741,10 +744,12 @@ fn origin_push_url_reads_per_worktree_config() -> Result<()> {
             "https://github.com/third/project.git",
         ],
     )?;
+    let both = origin_push_url(&task)?;
     assert_eq!(
-        origin_push_url(&task)?,
-        "https://github.com/third/project.git"
+        both,
+        "https://github.com/team/project.git\nhttps://github.com/third/project.git"
     );
+    assert!(provider(&both).is_err());
     Ok(())
 }
 
