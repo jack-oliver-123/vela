@@ -15499,7 +15499,10 @@ mod portable_promotion_tests {
         drop(lock);
         // The lock directory and owner.lock stay behind by design, but
         // with no live holder they must not block reacquiring.
-        assert!(release.path().join(".fixture.packaging-lock/owner.lock").is_file());
+        assert!(release
+            .path()
+            .join(".fixture.packaging-lock/owner.lock")
+            .is_file());
         assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
         Ok(())
     }
