@@ -2104,6 +2104,84 @@ fn managed_commit_confirms_exact_tree_and_leaves_main_unchanged() {
 }
 
 #[test]
+fn preview_commit_refuses_protected_copy_under_harmless_name() {
+    // Issue #424: the ignored `.env` copied to `notes.txt` passed the
+    // name check and entered git history through auto-commit, while
+    // diff/review/checkpoint already hid or refused it.
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "副本提交", true).unwrap();
+    let task = core.task(&key).unwrap();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(task.path.join(".gitignore"), ".env\n").unwrap();
+    fs::write(task.path.join(".env"), secret).unwrap();
+    fs::write(task.path.join("notes.txt"), secret).unwrap();
+    fs::write(task.path.join("change.txt"), "ok\n").unwrap();
+    let error = core.preview_commit(&key).err().unwrap().to_string();
+    assert!(error.contains("notes.txt"), "{error}");
+    assert!(!error.contains("super-secret"), "{error}");
+    // Removing the copy lets the ordinary change through, and the
+    // ignored original never enters the preview.
+    fs::remove_file(task.path.join("notes.txt")).unwrap();
+    let preview = core.preview_commit(&key).unwrap();
+    assert!(preview.diff.contains("+ok"), "{}", preview.diff);
+    assert!(!preview.diff.contains("super-secret"), "{}", preview.diff);
+}
+
+#[test]
+fn preview_commit_refuses_copy_of_tracked_protected_source() {
+    // Issue #424: a tracked, unchanged `.env` is not itself in the
+    // changed list, but its copy under a harmless name must still be
+    // refused — the source fingerprints come from the worktree and
+    // from HEAD, whose exact-predicate enumeration also backstops
+    // the worktree pathspec approximation (issue #441).
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(repo.path().join(".env"), secret).unwrap();
+    git(repo.path(), &["add", "-A"]).unwrap();
+    git(repo.path(), &["commit", "-m", "env"]).unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "基准副本", true).unwrap();
+    let task = core.task(&key).unwrap();
+    fs::write(task.path.join("notes.txt"), secret).unwrap();
+    let error = core.preview_commit(&key).err().unwrap().to_string();
+    assert!(error.contains("notes.txt"), "{error}");
+    assert!(!error.contains("super-secret"), "{error}");
+}
+
+#[test]
+fn preview_commit_allows_cleaning_a_committed_copy() {
+    // The base-side check fingerprints HEAD protected sources, not
+    // HEAD candidates: replacing a committed copy with clean content
+    // is the cleanup and must stay committable.
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.path().join("notes.txt"), secret).unwrap();
+    git(repo.path(), &["add", "-A"]).unwrap();
+    git(repo.path(), &["commit", "-m", "notes"]).unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "清理副本", true).unwrap();
+    let task = core.task(&key).unwrap();
+    fs::write(task.path.join(".env"), secret).unwrap();
+    fs::write(task.path.join("notes.txt"), "clean\n").unwrap();
+    let preview = core.preview_commit(&key).unwrap();
+    assert!(preview.diff.contains("+clean"), "{}", preview.diff);
+}
+
+#[test]
 fn doctor_reads_live_profiles_without_recovery_or_disclosing_environment() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().to_owned();
