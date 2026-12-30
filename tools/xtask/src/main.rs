@@ -10013,21 +10013,61 @@ fn verify_zip(zip_path: &Path, expected: Option<(&str, &str)>) -> Result<()> {
     smoke_package(&root_dir, expected)
 }
 
-struct PortableLock(PathBuf);
+// The packaging lock is an OS advisory lock on a file inside the lock
+// directory, not the directory's existence. The previous create_dir lock
+// was only removed by Drop, so a crashed or killed build left the
+// directory behind and every later run failed to acquire, never reaching
+// the crash heal. An OS lock is released by the kernel when the holder
+// exits for any reason, so residue from a dead run (including a legacy
+// empty lock directory) never blocks the next run, while a live holder
+// still excludes concurrent same-name builds. The lock directory and file
+// are deliberately never deleted: unlinking a lock file a contender has
+// already opened would let two holders lock different files.
+struct PortableLock {
+    file: fs::File,
+}
 
 impl PortableLock {
     fn acquire(dir: &Path, name: &str) -> Result<Self> {
-        let path = dir.join(format!(".{name}.packaging-lock"));
-        fs::create_dir(&path)
-            .with_context(|| format!("acquire packaging lock {}", path.display()))?;
-        Ok(Self(path))
+        let lock_dir = dir.join(format!(".{name}.packaging-lock"));
+        fs::create_dir_all(&lock_dir)
+            .with_context(|| format!("create packaging lock directory {}", lock_dir.display()))?;
+        let path = lock_dir.join("owner.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open packaging lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(fs::TryLockError::WouldBlock) => bail!(
+                "another build-portable for {name} is already running \
+                 (packaging lock {} is held); wait for it to finish",
+                path.display()
+            ),
+            Err(fs::TryLockError::Error(error)) => {
+                Err(error).context(format!("acquire packaging lock {}", path.display()))
+            }
+        }
     }
 }
 
 impl Drop for PortableLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        let _ = self.file.unlock();
     }
+}
+
+// Acquire the packaging lock and heal the flat outputs from the pointer
+// before any build step runs, so a previous crash is repaired even if
+// this run's frontend or cargo build then fails, instead of the flat
+// outputs staying half-switched until a whole rebuild succeeds.
+fn lock_and_heal_portable(release: &Path, name: &str) -> Result<PortableLock> {
+    let lock = PortableLock::acquire(release, name)?;
+    heal_portable_outputs(release, name)?;
+    Ok(lock)
 }
 
 // Each rename is same-volume. Multiple paths do not form an atomic filesystem
@@ -10130,7 +10170,8 @@ fn publish_portable_pointer(
 // flat outputs back, so restore the previous pointer to match. A crash
 // between the two steps leaves the pointer naming a complete generation
 // with flat outputs possibly behind or partial; the next run heals the
-// flat outputs from the pointer before publishing anything new.
+// flat outputs from the pointer under the packaging lock before building
+// anything new (lock_and_heal_portable), and again here before publishing.
 fn publish_portable_outputs(pending: &Path, release: &Path, name: &str) -> Result<()> {
     heal_portable_outputs(release, name)?;
     let generation = snapshot_portable_generation(pending, release)?;
@@ -10513,6 +10554,14 @@ fn build_portable(args: &[String]) -> Result<()> {
         bail!("build the native package on Windows x64");
     }
 
+    // Lock and heal first: a crashed previous run's flat outputs are
+    // repaired before (and regardless of) this run's build steps, and a
+    // concurrent same-label build fails fast instead of after building.
+    let release_dir = root.join("release");
+    let name = format!("vela-{label}-win-x64");
+    fs::create_dir_all(&release_dir)?;
+    let _lock = lock_and_heal_portable(&release_dir, &name)?;
+
     let target_dir = cargo_target_dir(&root)?;
     let wsl_candidates = [
         root.join("target/wsl/vela-wsl"),
@@ -10591,10 +10640,6 @@ fn build_portable(args: &[String]) -> Result<()> {
         );
     }
 
-    let release_dir = root.join("release");
-    let name = format!("vela-{label}-win-x64");
-    fs::create_dir_all(&release_dir)?;
-    let _lock = PortableLock::acquire(&release_dir, &name)?;
     let pending = tempfile::Builder::new()
         .prefix(".vela-package-")
         .tempdir_in(&release_dir)?;
@@ -15438,6 +15483,50 @@ mod portable_promotion_tests {
         heal_portable_outputs(release.path(), "fixture")?;
         assert_flat_generation(release.path(), "new")?;
         assert_eq!(current_zip(release.path(), &pointer)?, "new zip");
+        Ok(())
+    }
+
+    #[test]
+    fn crashed_run_lock_residue_does_not_block_next_acquire() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        // Residue of a crashed legacy run: the empty lock directory a
+        // create_dir lock left behind when Drop never ran. It must not
+        // block the next run from reaching the heal.
+        fs::create_dir(release.path().join(".fixture.packaging-lock"))?;
+        let lock = PortableLock::acquire(release.path(), "fixture")?;
+        // A live holder still excludes a concurrent build.
+        assert!(PortableLock::acquire(release.path(), "fixture").is_err());
+        drop(lock);
+        // The lock directory and owner.lock stay behind by design, but
+        // with no live holder they must not block reacquiring.
+        assert!(release
+            .path()
+            .join(".fixture.packaging-lock/owner.lock")
+            .is_file());
+        assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_and_heal_repairs_flat_outputs_before_any_build() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = stage_pending(release.path(), "old")?;
+        publish_portable_outputs(pending.path(), release.path(), "fixture")?;
+
+        // Crash after the pointer commit, during the flat promotion, with
+        // the packaging lock directory left behind.
+        let pending = stage_pending(release.path(), "new")?;
+        let generation = snapshot_portable_generation(pending.path(), release.path())?;
+        publish_portable_pointer(generation, release.path(), "fixture")?;
+        fs::remove_file(release.path().join("fixture.zip"))?;
+        fs::create_dir(release.path().join(".fixture.packaging-lock"))?;
+
+        // The next run locks and heals up front, before building, so the
+        // flat outputs are whole again even if its build then fails.
+        let lock = lock_and_heal_portable(release.path(), "fixture")?;
+        assert_flat_generation(release.path(), "new")?;
+        assert!(PortableLock::acquire(release.path(), "fixture").is_err());
+        drop(lock);
         Ok(())
     }
 }
