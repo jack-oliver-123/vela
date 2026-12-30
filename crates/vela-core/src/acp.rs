@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
@@ -126,7 +126,7 @@ impl Process {
         // its stdout pipe or is disconnected with an explicit error
         // instead of exhausting memory (see stdio_rpc).
         let (messages, reader) = stdio_rpc::spawn_reader(stdout, "ACP 适配器");
-        let errors = thread::spawn(move || drain(stderr));
+        let errors = stdio_rpc::spawn_drain(stderr, messages.consumer_gone_signal());
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             stdin,
@@ -380,11 +380,6 @@ impl ToolCalls {
             }
         }
     }
-}
-
-fn drain(mut pipe: impl Read) {
-    let mut buffer = [0u8; 4096];
-    while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
 }
 
 /// How a `session/request_permission` is handled. Only protocol

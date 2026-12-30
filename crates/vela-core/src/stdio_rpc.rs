@@ -13,7 +13,10 @@
 use serde_json::Value;
 use std::{
     io::{BufRead, Read},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,7 +33,43 @@ pub(crate) const CHANNEL_CAPACITY: usize = 32;
 
 /// One parsed message, or the fatal stream error that ended reading.
 pub(crate) type Message = Result<Value, String>;
-pub(crate) type MessageReceiver = mpsc::Receiver<Message>;
+
+/// Consumer end of the reader channel. Dropping it sets the shared
+/// `consumer_gone` flag the reader (and stderr drain) threads poll:
+/// non-JSON lines never touch the channel, so a failed `send` alone
+/// cannot tell the reader the consumer is gone, and a descendant
+/// flooding the pipe with non-JSON lines would otherwise keep a
+/// detached reader looping forever after teardown (issue #380).
+/// std's `mpsc` has no stable `is_disconnected`, hence the flag.
+pub(crate) struct MessageReceiver {
+    inner: mpsc::Receiver<Message>,
+    consumer_gone: Arc<AtomicBool>,
+}
+
+impl MessageReceiver {
+    pub(crate) fn recv(&self) -> Result<Message, mpsc::RecvError> {
+        self.inner.recv()
+    }
+
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Message, mpsc::RecvTimeoutError> {
+        self.inner.recv_timeout(timeout)
+    }
+
+    /// The flag set when this receiver is dropped, for the stderr
+    /// drain thread of the same peer (see [`spawn_drain`]).
+    pub(crate) fn consumer_gone_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.consumer_gone)
+    }
+}
+
+impl Drop for MessageReceiver {
+    fn drop(&mut self) {
+        self.consumer_gone.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Read one `\n`-terminated line with a byte cap. Returns `Ok(None)` at
 /// clean EOF, `Err` when the line exceeds `limit` bytes (terminator not
@@ -75,10 +114,20 @@ pub(crate) fn spawn_reader(
     mut stdout: impl BufRead + Send + 'static,
     label: &'static str,
 ) -> (MessageReceiver, thread::JoinHandle<()>) {
-    let (sender, messages) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let (sender, inner) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let consumer_gone = Arc::new(AtomicBool::new(false));
+    let reader_gone = Arc::clone(&consumer_gone);
     let reader = thread::spawn(move || loop {
         match read_bounded_line(&mut stdout, MAX_LINE_BYTES) {
             Ok(Some(line)) => {
+                // Checked on every line, not just before `send`:
+                // skipped non-JSON lines never reach the channel, so
+                // without this a non-JSON flood keeps the thread
+                // looping long after the consumer dropped the
+                // receiver in teardown (issue #380).
+                if reader_gone.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Ok(value) = serde_json::from_str(&line) {
                     if sender.send(Ok(value)).is_err() {
                         break;
@@ -92,7 +141,35 @@ pub(crate) fn spawn_reader(
             }
         }
     });
-    (messages, reader)
+    (
+        MessageReceiver {
+            inner,
+            consumer_gone,
+        },
+        reader,
+    )
+}
+
+/// Spawn the drain thread for a peer's stderr: discard everything so a
+/// chatty peer never blocks on a full stderr pipe. The thread stops
+/// at EOF/error, or once `consumer_gone` is set (the peer's
+/// [`MessageReceiver`] was dropped in teardown) and the next chunk
+/// arrives, so a descendant flooding stderr cannot keep a detached
+/// drain looping forever either (issue #380). A silent pipe still
+/// leaves it blocked in `read`, detached but burning no CPU.
+pub(crate) fn spawn_drain(
+    mut pipe: impl Read + Send + 'static,
+    consumer_gone: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        while !consumer_gone.load(Ordering::Relaxed) {
+            match pipe.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
 }
 
 /// How long process teardown waits for the stdout/stderr reader threads
@@ -106,8 +183,11 @@ pub(crate) const READER_JOIN_GRACE: Duration = Duration::from_secs(2);
 /// Join `readers`, but never wait past `grace` in total: a reader still
 /// blocked after the deadline (descendant holding its pipe, so no EOF)
 /// is detached by dropping its handle. The detached thread ends on its
-/// own when the pipe finally closes or errors; at most one such thread
-/// per pipe is left behind, and teardown itself always returns.
+/// own when the pipe finally closes or errors, or — once the consumer
+/// dropped its [`MessageReceiver`] before joining, as teardown does —
+/// when the next line/chunk arrives and it sees the consumer is gone
+/// (issue #380); at most one such thread per pipe is left behind, and
+/// teardown itself always returns.
 pub(crate) fn join_readers_bounded(readers: Vec<thread::JoinHandle<()>>, grace: Duration) {
     let deadline = Instant::now() + grace;
     for reader in readers {
@@ -263,5 +343,75 @@ mod tests {
             "reader did not unblock after receiver drop: {:?}",
             started.elapsed()
         );
+    }
+
+    /// Endless non-JSON lines, like a descendant flooding the pipe
+    /// with log output after teardown: never EOF, never a JSON line
+    /// whose failed `send` could end the reader thread.
+    struct NonJsonFlood;
+
+    impl Read for NonJsonFlood {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let line = b"banner text\n";
+            let count = buffer.len().min(line.len());
+            buffer[..count].copy_from_slice(&line[..count]);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for NonJsonFlood {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            Ok(b"banner text\n")
+        }
+
+        fn consume(&mut self, _amount: usize) {}
+    }
+
+    /// Endless bytes for the stderr drain, same idea as above.
+    struct ByteFlood;
+
+    impl Read for ByteFlood {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            buffer.fill(b'x');
+            Ok(buffer.len())
+        }
+    }
+
+    fn assert_finishes_within(handle: thread::JoinHandle<()>, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.is_finished(), "thread did not exit in {timeout:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_the_receiver_stops_a_reader_flooded_with_non_json() {
+        // Issue #380: skipped non-JSON lines never touch the channel,
+        // so before the consumer-gone flag this thread looped forever
+        // after teardown dropped the receiver.
+        let (messages, reader) = spawn_reader(NonJsonFlood, "测试对端");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "reader should keep skipping banners while the consumer lives"
+        );
+        drop(messages);
+        assert_finishes_within(reader, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn dropping_the_receiver_stops_a_flooded_stderr_drain() {
+        let (messages, reader) = spawn_reader(Cursor::new(Vec::new()), "测试对端");
+        let drain = spawn_drain(ByteFlood, messages.consumer_gone_signal());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !drain.is_finished(),
+            "drain should run while consumer lives"
+        );
+        drop(messages);
+        assert_finishes_within(drain, Duration::from_secs(5));
+        reader.join().unwrap();
     }
 }
