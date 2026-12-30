@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '../lib/api';
-import { approvalAllowBlocked, approvalPreviewState, type ApprovalPreviewFetch } from '../lib/approval';
+import {
+  approvalAllowBlocked, approvalPreviewState,
+  type ApprovalPreview, type ApprovalPreviewFetch,
+} from '../lib/approval';
 import { sessionDraftScope } from '../lib/sessionHandoff';
 import type { Approval, MemorySave } from '../lib/types';
 import { TaskStream } from './taskStream';
@@ -9,7 +12,7 @@ import type { Workspace } from './useSnapshot';
 interface Preview {
   cards: Approval[];
   status: ApprovalPreviewFetch;
-  content: { request: string; preview: string } | null;
+  content: ApprovalPreview | null;
 }
 
 export function useTaskProjection({
@@ -65,7 +68,10 @@ export function useTaskProjection({
       const card = approvals.find(item => item.request === pending?.request);
       const content = card && pending?.task === taskId && pending.detail?.preview !== undefined &&
         pending.detail.sha256 === card.detail?.sha256
-        ? { request: pending.request, preview: pending.detail.preview }
+        ? {
+            task: pending.task, request: pending.request,
+            sha256: pending.detail.sha256, preview: pending.detail.preview,
+          }
         : null;
       setPreview({ cards: approvals, status: 'settled', content });
     }).catch(() => {

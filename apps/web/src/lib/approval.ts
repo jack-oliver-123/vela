@@ -35,9 +35,35 @@ export type ApprovalPreviewFetch = 'loading' | 'failed' | 'settled';
  */
 export type ApprovalPreviewState = 'not-needed' | 'ready' | 'loading' | 'unavailable';
 
+/**
+ * 单独取回的内容预览（issue #412）：绑定取回时的任务、request 与
+ * 内容哈希。request id 可在裁决后复用（内核 id 为 kernel-{call}，
+ * 跨轮/跨任务重复常见），只按 request 绑定会把旧卡预览挂到同 id
+ * 的新卡上，用户看着 A 的内容批准 B。
+ */
+export interface ApprovalPreview {
+  task: string;
+  request: string;
+  sha256?: string;
+  preview: string;
+}
+
+/** 预览是否确属这张卡：任务、request、内容哈希三键全等才算。 */
+export function approvalPreviewMatches(
+  approval: Pick<Approval, 'task' | 'request' | 'detail'>,
+  preview: ApprovalPreview | null | undefined,
+): preview is ApprovalPreview {
+  return Boolean(
+    preview &&
+      preview.task === approval.task &&
+      preview.request === approval.request &&
+      preview.sha256 === approval.detail?.sha256,
+  );
+}
+
 export function approvalPreviewState(
-  approval: Pick<Approval, 'request' | 'detail'>,
-  preview: { request: string; preview: string } | null | undefined,
+  approval: Pick<Approval, 'task' | 'request' | 'detail'>,
+  preview: ApprovalPreview | null | undefined,
   fetch: ApprovalPreviewFetch,
 ): ApprovalPreviewState {
   if (!approval.detail) return 'not-needed';
@@ -45,7 +71,9 @@ export function approvalPreviewState(
   if (approval.detail.previewUnavailable && approval.detail.sensitive) return 'unavailable';
   if (approval.detail.kind === 'acp_read' && approval.detail.sensitive) return 'not-needed';
   if (approval.detail.preview !== undefined) return 'ready';
-  if (preview?.request === approval.request) return 'ready';
+  // refetch 期间旧预览不算就绪（issue #412）：同 id 新卡可能已换内容，
+  // 须等本轮取回并三键核对一致才放行，期间判 loading 禁止盲批。
+  if (fetch === 'settled' && approvalPreviewMatches(approval, preview)) return 'ready';
   return fetch === 'loading' ? 'loading' : 'unavailable';
 }
 
@@ -96,13 +124,14 @@ export interface ApprovalDraftBinding {
  */
 export function approvalCardKey(
   card: Approval | null,
-  preview?: { request: string; preview: string } | null,
+  preview?: ApprovalPreview | null,
 ): string | null {
   if (!card) return null;
   const detail = card.detail;
-  // 与卡片渲染口径一致：单独取回且匹配本卡的预览覆盖 detail.preview。
+  // 与卡片渲染口径一致：单独取回且三键匹配本卡的预览覆盖
+  // detail.preview；同 request 的旧预览不纳入锚点（issue #412）。
   const previewText =
-    preview?.request === card.request ? preview.preview : detail?.preview;
+    approvalPreviewMatches(card, preview) ? preview.preview : detail?.preview;
   return JSON.stringify([
     card.task,
     card.turnId ?? null,
