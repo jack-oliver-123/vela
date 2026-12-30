@@ -248,9 +248,10 @@ fn handshake(child: &mut Child) -> Result<Channel> {
         response == json!(["connected", VERSION, PROTOCOL]),
         "WSL 连接失败：{response}"
     );
-    // Per-call budgets are enforced by Remote while waiting for the reply
-    // matched by request id; the socket itself stays open for other calls.
-    // Clear the write timeout too, not just the read side (issue #182).
+    // Per-call deadlines in Remote cover queueing, sending and waiting
+    // for the reply matched by request id; the socket itself stays open
+    // for other calls. Replace the handshake write timeout with the
+    // session write stall bound too, not just the read side (#182/#394).
     enter_session(&channel.stream)?;
     Ok(channel)
 }
