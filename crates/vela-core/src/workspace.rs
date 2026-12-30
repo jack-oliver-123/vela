@@ -2414,7 +2414,11 @@ fn lines_overlap(
         .count();
     let matched_candidate = candidate
         .iter()
-        .filter(|forms| forms.iter().any(|form| source_forms.contains(form.as_str())))
+        .filter(|forms| {
+            forms
+                .iter()
+                .any(|form| source_forms.contains(form.as_str()))
+        })
         .count();
     let shared = matched_source.min(matched_candidate);
     let credential_shared = source_forms
@@ -2529,9 +2533,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
             let (added_forms, added_bytes) = merge_significant_line(&mut contents, line);
             total_lines += added_forms;
             total_bytes += added_bytes;
-            if total_lines > COPY_SOURCE_LINE_LIMIT
-                || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT
-            {
+            if total_lines > COPY_SOURCE_LINE_LIMIT || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT {
                 over_limit = true;
                 return false;
             }
@@ -4770,8 +4772,7 @@ mod review_diff_tests {
         // are the same single content.
         let candidate = significant_lines(b"MYAPP=abcdefgh1234 # note\n");
         assert!(!lines_overlap(&source, &candidate));
-        let candidate =
-            significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
         assert!(!lines_overlap(&source, &candidate));
         // That content plus one more is half the source and flags.
         let candidate = significant_lines(b"MYAPP=abcdefgh1234\nOTHER1=ijklmnop5678\n");
