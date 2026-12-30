@@ -60,7 +60,8 @@ export function approvalTextChoice(text: string): 'allow_once' | 'allow_session'
  *
  * 锚点在草稿从空开始输入时记录当时的任务与唯一合格审批卡，之后同一
  * 草稿的任何编辑都不改绑：打字中途卡片被超时/GUI 决定后换成新卡，
- * 敲完最后一个字或增删尾随空格都不能把指令改绑到未审阅的新卡。
+ * 或同 reqId 原地更新了 target/session/detail 等内容（issue #395），
+ * 敲完最后一个字或增删尾随空格都不能把指令改绑到未审阅的新内容。
  * 只有清空草稿后重新输入，才按当时的卡片重新锚定。卡片为 null 表示
  * 开始输入时没有唯一合格卡（无卡或多卡），同样不能事后改绑。
  */
@@ -71,10 +72,51 @@ export interface ApprovalDraftBinding {
   text: string;
 }
 
+/**
+ * 草稿锚定的卡片键（issue #395）：除身份字段（turn/call/request）外，
+ * 还纳入用户批准时所见、所授的全部内容字段——target/rule/reason、
+ * session 会话授权开关与 detail 的 kind/sha256/bytes/截断/敏感标记。
+ * transcript 对同 reqId 事件整卡原地替换，只锚身份会让草稿绑定期
+ * 间的 target 偷换、session false→true、内容哈希变化继续盲批；
+ * 任一字段变化后键即不同，草稿须清空重输（fail-closed）。
+ *
+ * 预览文本经单独 fetch 到达、不在投影卡的 detail.preview 里（卡片
+ * 渲染时才合并），故把当前匹配这张卡的预览一并纳入：预览到达或
+ * 文本变化同样使先前草稿失效，用户须在看到预览后重新输入。detail
+ * 本身迟到（从无到有）同理失效。等值字段的新对象经 JSON 值比较
+ * 键不变，轮询刷新不会误伤正常审批。
+ */
 export function approvalCardKey(
-  card: Pick<Approval, 'turnId' | 'callId' | 'request'> | null,
+  card: Approval | null,
+  preview?: { request: string; preview: string } | null,
 ): string | null {
-  return card ? JSON.stringify([card.turnId ?? null, card.callId ?? null, card.request]) : null;
+  if (!card) return null;
+  const detail = card.detail;
+  // 与卡片渲染口径一致：单独取回且匹配本卡的预览覆盖 detail.preview。
+  const previewText =
+    preview?.request === card.request ? preview.preview : detail?.preview;
+  return JSON.stringify([
+    card.task,
+    card.turnId ?? null,
+    card.callId ?? null,
+    card.request,
+    card.target,
+    card.rule,
+    card.reason,
+    card.session,
+    detail
+      ? [
+          detail.kind || null,
+          previewText ?? null,
+          detail.previewTruncated ?? false,
+          detail.bytes ?? null,
+          detail.sha256 || null,
+          detail.sensitive ?? false,
+        ]
+      : null,
+    // 无 detail 时若仍取回匹配预览（与投影不一致），到达即失效。
+    detail ? null : (previewText ?? null),
+  ]);
 }
 
 export function editApprovalDraftBinding(

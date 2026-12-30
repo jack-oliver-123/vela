@@ -70,8 +70,27 @@ it('only accepts whole approval commands', () => {
 });
 
 describe('text approval draft binding', () => {
-  const cardA = approvalCardKey({ turnId: 'turn-a', callId: 'a', request: 'kernel-a' });
-  const cardB = approvalCardKey({ turnId: 'turn-b', callId: 'b', request: 'kernel-b' });
+  const baseCard = {
+    task: 't1',
+    turnId: 'turn-a',
+    callId: 'a',
+    request: 'kernel-a',
+    target: 'a.txt',
+    rule: 'write',
+    reason: '需要写入',
+    session: false,
+    detail: {
+      kind: 'write_file',
+      previewTruncated: false,
+      bytes: 3,
+      sha256: 'abc',
+      sensitive: false,
+    },
+  };
+  const cardA = approvalCardKey(baseCard);
+  const cardB = approvalCardKey({
+    ...baseCard, turnId: 'turn-b', callId: 'b', request: 'kernel-b',
+  });
   let revision = 0;
   // 模拟一次 onChange：before 为编辑前草稿，card 为编辑时刻的唯一合格卡。
   const edit = (
@@ -105,6 +124,42 @@ describe('text approval draft binding', () => {
     binding = edit(binding, '允许这一次', '允许这一次 ', cardB);
     expect(bound(binding, cardB, '允许这一次 ')).toBe(false);
     expect(approvalDraftCardChanged(binding, { task: 't1', card: cardB })).toBe(true);
+  });
+
+  it('invalidates the draft when the same request updates its content in place (issue #395)', () => {
+    // 字段全同的等值新对象（轮询刷新）键不变，草稿仍绑定。
+    expect(approvalCardKey({ ...baseCard, detail: { ...baseCard.detail } })).toBe(cardA);
+    const binding = edit(null, '', '允许这一次', cardA);
+    expect(bound(binding, cardA, '允许这一次')).toBe(true);
+    // 同 turn/call/request 下任一所见/所授内容变化，键都不同且绑定失效。
+    const variants = [
+      { ...baseCard, target: 'a2.txt' },
+      { ...baseCard, session: true },
+      { ...baseCard, rule: 'delete' },
+      { ...baseCard, reason: '换了个理由' },
+      { ...baseCard, detail: { ...baseCard.detail, sha256: 'def' } },
+      { ...baseCard, detail: { ...baseCard.detail, kind: 'acp_edit' } },
+      { ...baseCard, detail: { ...baseCard.detail, bytes: 4 } },
+      { ...baseCard, detail: { ...baseCard.detail, previewTruncated: true } },
+      { ...baseCard, detail: { ...baseCard.detail, sensitive: true } },
+      { ...baseCard, detail: { ...baseCard.detail, preview: '新内容' } },
+      // detail 迟到（从无到有）同样失效，须看到内容后清空重输。
+      { ...baseCard, detail: undefined },
+    ];
+    for (const variant of variants) {
+      const key = approvalCardKey(variant);
+      expect(key).not.toBe(cardA);
+      expect(bound(binding, key, '允许这一次')).toBe(false);
+      expect(approvalDraftCardChanged(binding, { task: 't1', card: key })).toBe(true);
+    }
+    // 单独 fetch 的预览到达或文本变化同样失效；不匹配本卡的预览不影响。
+    const previewKey = approvalCardKey(baseCard, { request: 'kernel-a', preview: '内容' });
+    expect(previewKey).not.toBe(cardA);
+    expect(bound(binding, previewKey, '允许这一次')).toBe(false);
+    expect(approvalDraftCardChanged(binding, { task: 't1', card: previewKey })).toBe(true);
+    expect(approvalCardKey(baseCard, { request: 'kernel-a', preview: '别的内容' }))
+      .not.toBe(previewKey);
+    expect(approvalCardKey(baseCard, { request: 'kernel-b', preview: '内容' })).toBe(cardA);
   });
 
   it('does not bind a draft started before any eligible card appeared', () => {
