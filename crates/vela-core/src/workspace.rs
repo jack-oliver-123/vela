@@ -1874,26 +1874,138 @@ const COPY_LINE_LIMIT: usize = 256 * 1024;
 /// deleted secret line from a huge committed copy.
 const COPY_BASE_BLOB_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Normalize one raw line for copy comparison, or `None` when it is not
-/// significant. Assignment lines canonicalize to `KEY=value` (key
-/// uppercased, `export ` prefix, BOM, spacing around the separator,
-/// and surrounding quotes removed) so trivial respellings of a copied
-/// credential line still match. Bare tokens (PEM/base64 lines) compare
-/// as-is. Short or prose lines shared by coincidence must not hide
-/// ordinary files, so a line needs length and an assignment shape or
-/// no whitespace at all.
-fn significant_line(raw: &str) -> Option<String> {
+/// Strip a trailing comment (` # …`, ` // …`, ` ; …`, ` -- …`,
+/// ` /* …`, ` */`) that starts outside quotes, returning the line
+/// without it. The marker needs whitespace before it, so a value
+/// containing `#`/`//` directly (`abc#def`, a URL) is not cut, and a
+/// quoted value containing ` # ` keeps its full form only.
+fn strip_trailing_comment(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == b'\\' && open == b'"' {
+                    index += 1;
+                } else if byte == open {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' => quote = Some(byte),
+                // An apostrophe inside a word (`don't`) does not open
+                // a quoted segment; one after a separator does.
+                b'\''
+                    if index == 0
+                        || matches!(bytes[index - 1], b'=' | b':' | b' ' | b'\t' | b'(' | b',') =>
+                {
+                    quote = Some(byte);
+                }
+                b' ' | b'\t' => {
+                    let rest = line[index..].trim_start_matches([' ', '\t']);
+                    if rest.starts_with('#')
+                        || rest.starts_with("//")
+                        || rest.starts_with(';')
+                        || rest.starts_with("--")
+                        || rest.starts_with("/*")
+                        || rest.starts_with("*/")
+                    {
+                        return Some(line[..index].trim_end());
+                    }
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Strip leading comment markers (`#`, `//`, `;`, `--`, `/*`, `*`,
+/// `<!--`, repeated for `##`/`# //` forms), reporting whether any
+/// were present. A commented-out credential line is still a copy of
+/// the credential (issue #425), so it must normalize like the plain
+/// line; the flag lets the caller keep ordinary prose comments from
+/// registering (see `significant_line_forms`).
+fn strip_leading_comment(line: &str) -> (&str, bool) {
+    const PREFIXES: &[&str] = &["<!--", "/*", "//", "--", "#", ";", "*"];
+    let mut rest = line;
+    let mut commented = false;
+    loop {
+        rest = rest.trim_start();
+        match PREFIXES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
+            Some(stripped) => {
+                rest = stripped;
+                commented = true;
+            }
+            None => return (rest.trim(), commented),
+        }
+    }
+}
+
+/// Normalize one raw line for copy comparison into every form it
+/// should be fingerprinted under (empty when it is not significant).
+/// Assignment lines canonicalize to `KEY=value` (key uppercased,
+/// `export ` prefix, BOM, spacing around the separator, and
+/// surrounding quotes removed) so trivial respellings of a copied
+/// credential line still match. Leading comment markers are stripped
+/// first, so a commented-out copy (`# TOKEN=…`) matches its source.
+/// A trailing comment registers both the full line and the stripped
+/// form, so `TOKEN=… # note` matches a plain source while a value
+/// that itself contains ` # ` still matches only in full. Bare
+/// tokens (PEM/base64 lines) compare as-is. Short or prose lines
+/// shared by coincidence must not hide ordinary files, so a line
+/// needs length and an assignment shape or no whitespace at all;
+/// commented prose is held stricter still (a whitespace-bearing
+/// value must look like a credential, a bare word must not be plain
+/// alphabetic) so ordinary comments do not register.
+fn significant_line_forms(raw: &str) -> Vec<String> {
     let line = raw.trim().trim_start_matches('\u{feff}').trim();
-    let line = line
-        .strip_prefix("export ")
-        .or_else(|| line.strip_prefix("EXPORT "))
-        .unwrap_or(line)
-        .trim();
+    // A shebang is not a commented credential.
+    if line.starts_with("#!") {
+        return Vec::new();
+    }
+    let mut variants = vec![line];
+    if let Some(stripped) = strip_trailing_comment(line) {
+        if stripped != line && !stripped.is_empty() {
+            variants.push(stripped);
+        }
+    }
+    let mut forms: Vec<String> = Vec::new();
+    for variant in variants {
+        // PEM armor starts with `--`, which the comment stripper
+        // would otherwise eat; it is never a comment marker here.
+        let (variant, commented) = if is_pem_armor(variant) {
+            (variant, false)
+        } else {
+            strip_leading_comment(variant)
+        };
+        let variant = variant
+            .strip_prefix("export ")
+            .or_else(|| variant.strip_prefix("EXPORT "))
+            .unwrap_or(variant)
+            .trim();
+        if let Some(form) = normalize_significant_line(variant, commented) {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
+}
+
+fn is_pem_armor(line: &str) -> bool {
+    (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----")
+}
+
+fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
     // PEM armor lines contain spaces, so neither the assignment shape
     // nor the bare-token rule below would ever record them (PR #421
     // review); keep them verbatim so a copied private-key block
     // matches on its header alone.
-    if (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----") {
+    if is_pem_armor(line) {
         return Some(line.to_owned());
     }
     if let Some((key, value)) = line.split_once(['=', ':']) {
@@ -1906,10 +2018,21 @@ fn significant_line(raw: &str) -> Option<String> {
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
         if key_shaped && value.len() >= 4 {
             let normalized = format!("{}={value}", key.to_ascii_uppercase());
+            // Commented prose (`# note: rotate this soon`,
+            // `# note = do not share`) is not a credential copy;
+            // only a credential-shaped key/value registers with a
+            // whitespace-bearing value. The stripped trailing-comment
+            // form has no whitespace and still registers.
+            if commented && value.contains(char::is_whitespace) && !credential_line(&normalized) {
+                return None;
+            }
             return (normalized.len() >= 12).then_some(normalized);
         }
     }
-    (line.len() >= 12 && !line.contains(char::is_whitespace)).then(|| line.to_owned())
+    let bare = line.len() >= 12
+        && !line.contains(char::is_whitespace)
+        && (!commented || line.chars().any(|ch| !ch.is_ascii_alphabetic()));
+    bare.then(|| line.to_owned())
 }
 
 /// Comparison token for a line past `COPY_LINE_LIMIT`: the SHA-256 of
@@ -1937,8 +2060,8 @@ fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
         let trimmed = raw.trim_ascii();
         if trimmed.len() > COPY_LINE_LIMIT {
             lines.insert(long_line_token(&Sha256::digest(trimmed), trimmed.len()));
-        } else if let Some(line) = significant_line(&String::from_utf8_lossy(trimmed)) {
-            lines.insert(line);
+        } else {
+            lines.extend(significant_line_forms(&String::from_utf8_lossy(trimmed)));
         }
     }
     lines
@@ -2008,10 +2131,10 @@ impl LineScanner {
         }
     }
 
-    /// Finish the current line and return its significant form.
-    fn finish(&mut self) -> Option<String> {
+    /// Finish the current line and return its significant forms.
+    fn finish(&mut self) -> Vec<String> {
         let line = if !self.started || self.trimmed_len == 0 {
-            None
+            Vec::new()
         } else if self.trimmed_len > COPY_LINE_LIMIT {
             let hasher = if self.raw_len == self.trimmed_len {
                 std::mem::replace(&mut self.hasher, Sha256::new())
@@ -2022,9 +2145,9 @@ impl LineScanner {
                     .take()
                     .expect("over-long line snapshot")
             };
-            Some(long_line_token(&hasher.finalize(), self.trimmed_len))
+            vec![long_line_token(&hasher.finalize(), self.trimmed_len)]
         } else {
-            significant_line(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
+            significant_line_forms(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
         };
         self.buffer.clear();
         self.hasher = Sha256::new();
@@ -2052,7 +2175,7 @@ fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&str) -> bool) 
         let mut segment = &chunk[..read];
         while let Some(newline) = segment.iter().position(|byte| *byte == b'\n') {
             scanner.feed(&segment[..newline]);
-            if let Some(line) = scanner.finish() {
+            for line in scanner.finish() {
                 if !on_line(&line) {
                     return Ok(());
                 }
@@ -2061,8 +2184,10 @@ fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&str) -> bool) 
         }
         scanner.feed(segment);
     }
-    if let Some(line) = scanner.finish() {
-        on_line(&line);
+    for line in scanner.finish() {
+        if !on_line(&line) {
+            break;
+        }
     }
     Ok(())
 }
@@ -4258,6 +4383,120 @@ mod review_diff_tests {
         // Whole-segment markers: AUTHOR does not trip AUTH.
         assert!(!credential_line("AUTHOR_NAME=someone-long-name"));
         assert!(credential_line("SESSION_ID=abcdefgh12345678"));
+    }
+
+    #[test]
+    fn commented_and_trailing_comment_copies_flag() -> Result<()> {
+        // Issue #425: commenting out a copied credential line, or
+        // appending a trailing comment, must not evade the overlap
+        // check that the plain line would trip.
+        let source = significant_lines(
+            b"TOKEN=super-secret-value\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        for marker in ["# ", "// ", "; ", "-- ", "/* ", "* ", "<!-- ", "## ", "#"] {
+            let candidate = significant_lines(
+                format!("{marker}TOKEN=super-secret-value\n{marker}OTHER=another-secret-value\n")
+                    .as_bytes(),
+            );
+            assert!(lines_overlap(&source, &candidate), "{marker:?}");
+        }
+        for respelled in [
+            "# export TOKEN=super-secret-value\n",
+            "# token: super-secret-value\n",
+            "TOKEN=super-secret-value # rotated monthly\n",
+            "TOKEN=super-secret-value // rotated monthly\n",
+            "TOKEN=super-secret-value ; rotated monthly\n",
+            "TOKEN=super-secret-value -- rotated monthly\n",
+            "TOKEN=super-secret-value /* rotated monthly */\n",
+            "# TOKEN=super-secret-value # rotated monthly\n",
+        ] {
+            let candidate = significant_lines(respelled.as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{respelled:?}");
+        }
+        // Both forms of a trailing-comment line register, so a plain
+        // candidate matches a commented source line and vice versa.
+        let forms = significant_lines(b"TOKEN=super-secret-value # note\n");
+        assert!(forms.contains("TOKEN=super-secret-value"), "{forms:?}");
+        assert!(
+            forms.contains("TOKEN=super-secret-value # note"),
+            "{forms:?}"
+        );
+        let source = significant_lines(
+            b"TOKEN=super-secret-value # rotated monthly\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=super-secret-value\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Non-credential lines flag by overlap alone in comment form.
+        let source = significant_lines(b"MYAPP=abcdefgh1234\nOTHERAPP=ijklmnop5678\n");
+        for candidate in [
+            "# MYAPP=abcdefgh1234\n# OTHERAPP=ijklmnop5678\n",
+            "MYAPP=abcdefgh1234 # note\nOTHERAPP=ijklmnop5678 # note\n",
+        ] {
+            let candidate = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{candidate:?}");
+        }
+        // A value containing `#` registers in full only: the exact
+        // copy and its trailing-comment form flag, the bare prefix
+        // before the `#` does not.
+        let source = significant_lines(
+            b"TOKEN=abcdefgh#ijklmnop\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=abcdefgh#ijklmnop # note\n");
+        assert!(lines_overlap(&source, &candidate));
+        let candidate = significant_lines(b"TOKEN=abcdefgh\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // A quoted value containing ` # ` is not cut at the inner
+        // marker; only a comment after the closing quote strips.
+        let source = significant_lines(
+            b"TOKEN=\"abcdefgh # ijklmnop\"\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=abcdefgh\n");
+        assert!(!lines_overlap(&source, &candidate));
+        let candidate = significant_lines(b"TOKEN=\"abcdefgh # ijklmnop\" # note\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Ordinary prose comments and shebangs register nothing, so
+        // sharing them cannot hide an ordinary file.
+        assert!(significant_lines(
+            b"# TODO: rotate the credentials soon\n# note = do not share this\n# congratulations\n#!/bin/sh\n"
+        )
+        .is_empty());
+        // Commented PEM armor / base64 and a bare token carrying a
+        // trailing comment still flag on their own.
+        let base64 = "A".repeat(64);
+        let source = significant_lines(
+            format!("-----BEGIN PRIVATE KEY-----\n{base64}\n-----END PRIVATE KEY-----\n")
+                .as_bytes(),
+        );
+        for candidate in [
+            "# -----BEGIN PRIVATE KEY-----\n".to_owned(),
+            format!("# {base64}\n"),
+            format!("{base64} # note\n"),
+        ] {
+            let candidate = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{candidate:?}");
+        }
+        // The streaming scanner yields the same forms as the
+        // in-memory one for comment shapes.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("candidate.txt");
+        fs::write(
+            &path,
+            "# TOKEN=super-secret-value\nOTHER=another-secret-value # note\n",
+        )?;
+        let mut streamed = BTreeSet::new();
+        stream_significant_lines(&path, |line| {
+            streamed.insert(line.to_owned());
+            true
+        })?;
+        assert!(
+            streamed.contains("TOKEN=super-secret-value"),
+            "{streamed:?}"
+        );
+        assert!(
+            streamed.contains("OTHER=another-secret-value"),
+            "{streamed:?}"
+        );
+        Ok(())
     }
 
     #[test]
