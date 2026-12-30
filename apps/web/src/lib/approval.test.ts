@@ -24,37 +24,49 @@ it('summarizes approval content detail without inventing a session grant', () =>
 });
 
 describe('approval preview gating (issue #227)', () => {
-  const withDetail = { request: 'req-1', detail: { kind: 'write_file', bytes: 3, sha256: 'abc' } };
-  const preview = { request: 'req-1', preview: '内容' };
+  const withDetail = {
+    task: 't1', request: 'req-1', detail: { kind: 'write_file', bytes: 3, sha256: 'abc' },
+  };
+  const preview = { task: 't1', request: 'req-1', sha256: 'abc', preview: '内容' };
 
   it('blocks allow while the preview is loading, failed, or mismatched', () => {
     expect(approvalPreviewState(withDetail, null, 'loading')).toBe('loading');
     expect(approvalPreviewState(withDetail, null, 'failed')).toBe('unavailable');
     // 取回了但不是这张卡的预览（多卡时非当前 pending）同样不可盲批。
-    expect(approvalPreviewState(withDetail, { request: 'req-2', preview: 'x' }, 'settled'))
-      .toBe('unavailable');
+    expect(approvalPreviewState(
+      withDetail, { task: 't1', request: 'req-2', sha256: 'abc', preview: 'x' }, 'settled',
+    )).toBe('unavailable');
+    // request id 复用：同 id 但任务或内容哈希不同的旧预览不算就绪（issue #412）。
+    expect(approvalPreviewState(
+      withDetail, { ...preview, task: 't2' }, 'settled',
+    )).toBe('unavailable');
+    expect(approvalPreviewState(
+      withDetail, { ...preview, sha256: 'def' }, 'settled',
+    )).toBe('unavailable');
     expect(approvalPreviewState(withDetail, null, 'settled')).toBe('unavailable');
     expect(approvalAllowBlocked('loading')).toBe(true);
     expect(approvalAllowBlocked('unavailable')).toBe(true);
   });
 
-  it('allows once the matching preview arrived, even during a refetch', () => {
+  it('allows only after the matching preview settled, not during a refetch', () => {
     expect(approvalPreviewState(withDetail, preview, 'settled')).toBe('ready');
-    expect(approvalPreviewState(withDetail, preview, 'loading')).toBe('ready');
+    // refetch 期间旧预览不放行：同 id 新卡可能已换内容（issue #412）。
+    expect(approvalPreviewState(withDetail, preview, 'loading')).toBe('loading');
+    expect(approvalAllowBlocked('loading')).toBe(true);
     expect(approvalAllowBlocked('ready')).toBe(false);
   });
 
   it('does not gate approvals without a content preview by design', () => {
-    expect(approvalPreviewState({ request: 'req-1' }, null, 'loading')).toBe('not-needed');
+    expect(approvalPreviewState({ task: 't1', request: 'req-1' }, null, 'loading')).toBe('not-needed');
     // 受保护文件 read：预览故意不上卡，只以路径+哈希审批。
-    const sensitiveRead = { request: 'req-1', detail: { kind: 'acp_read', sensitive: true } };
+    const sensitiveRead = { task: 't1', request: 'req-1', detail: { kind: 'acp_read', sensitive: true } };
     expect(approvalPreviewState(sensitiveRead, null, 'failed')).toBe('not-needed');
     // 普通 read 与敏感 edit 仍须等预览。
     expect(approvalPreviewState(
-      { request: 'req-1', detail: { kind: 'acp_read', sensitive: false } }, null, 'loading',
+      { task: 't1', request: 'req-1', detail: { kind: 'acp_read', sensitive: false } }, null, 'loading',
     )).toBe('loading');
     expect(approvalPreviewState(
-      { request: 'req-1', detail: { kind: 'acp_edit', sensitive: true } }, null, 'failed',
+      { task: 't1', request: 'req-1', detail: { kind: 'acp_edit', sensitive: true } }, null, 'failed',
     )).toBe('unavailable');
     expect(approvalAllowBlocked('not-needed')).toBe(false);
   });
@@ -62,8 +74,8 @@ describe('approval preview gating (issue #227)', () => {
   it('blocks allow for sensitive approvals without a verifiable preview (issue #410)', () => {
     for (const kind of ['acp_edit', 'acp_read']) {
       const card = {
-        request: 'req-1',
-        detail: { kind, sensitive: true, previewUnavailable: true },
+        task: 't1', request: 'req-1',
+        detail: { kind, sensitive: true, previewUnavailable: true, sha256: 'abc' },
       };
       expect(approvalPreviewState(card, null, 'settled')).toBe('unavailable');
       expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
@@ -76,8 +88,8 @@ describe('approval preview gating (issue #227)', () => {
   it('blocks allow for unknown semantics even with a preview (issue #411)', () => {
     for (const kind of ['acp_edit', 'acp_read']) {
       const card = {
-        request: 'req-1',
-        detail: { kind, sensitive: false, unknownSemantics: true },
+        task: 't1', request: 'req-1',
+        detail: { kind, sensitive: false, unknownSemantics: true, sha256: 'abc' },
       };
       // 有预览、预览已到达也不行：未知字段可能改变实际范围。
       expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
@@ -181,13 +193,22 @@ describe('text approval draft binding', () => {
       expect(approvalDraftCardChanged(binding, { task: 't1', card: key })).toBe(true);
     }
     // 单独 fetch 的预览到达或文本变化同样失效；不匹配本卡的预览不影响。
-    const previewKey = approvalCardKey(baseCard, { request: 'kernel-a', preview: '内容' });
+    const previewKey = approvalCardKey(baseCard, { task: 't1', request: 'kernel-a', sha256: 'abc', preview: '内容' });
     expect(previewKey).not.toBe(cardA);
     expect(bound(binding, previewKey, '允许这一次')).toBe(false);
     expect(approvalDraftCardChanged(binding, { task: 't1', card: previewKey })).toBe(true);
-    expect(approvalCardKey(baseCard, { request: 'kernel-a', preview: '别的内容' }))
+    expect(approvalCardKey(baseCard, { task: 't1', request: 'kernel-a', sha256: 'abc', preview: '别的内容' }))
       .not.toBe(previewKey);
-    expect(approvalCardKey(baseCard, { request: 'kernel-b', preview: '内容' })).toBe(cardA);
+    expect(approvalCardKey(
+      baseCard, { task: 't1', request: 'kernel-b', sha256: 'abc', preview: '内容' },
+    )).toBe(cardA);
+    // 同 request 但任务/哈希不同的旧预览不纳入锚点（issue #412）。
+    expect(approvalCardKey(
+      baseCard, { task: 't2', request: 'kernel-a', sha256: 'abc', preview: '内容' },
+    )).toBe(cardA);
+    expect(approvalCardKey(
+      baseCard, { task: 't1', request: 'kernel-a', sha256: 'def', preview: '内容' },
+    )).toBe(cardA);
   });
 
   it('does not bind a draft started before any eligible card appeared', () => {

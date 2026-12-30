@@ -4,12 +4,14 @@ import {
   approvalDetailMeta,
   approvalDraftBound,
   approvalDraftCardChanged,
+  approvalPreviewMatches,
   approvalPreviewState,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
   editApprovalDraftBinding,
   type ApprovalDraftBinding,
+  type ApprovalPreview,
   type ApprovalPreviewFetch,
   type ApprovalPreviewState,
 } from '../lib/approval';
@@ -72,8 +74,8 @@ interface ChatViewProps {
   approval: {
     /** 决定已发出的审批 request 集合，对应卡锁定防重复决定（issue #90/#156）。 */
     lockedApprovals: ReadonlySet<string>;
-    /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
-    approvalPreview?: { request: string; preview: string } | null;
+    /** 待审内容预览（只驻内存，按任务+request+哈希绑定；issue #95/#412）。 */
+    approvalPreview?: ApprovalPreview | null;
     /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
     approvalPreviewFetch: ApprovalPreviewFetch;
     onRetryApprovalPreview: () => void;
@@ -621,7 +623,7 @@ function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, row
             <ApprovalCard
               key={pending.request || `approval-${index}`}
               approval={
-                approvalPreview?.request === pending.request
+                approvalPreviewMatches(pending, approvalPreview)
                   ? {
                       ...pending,
                       detail: { ...pending.detail, preview: approvalPreview.preview },
