@@ -1935,6 +1935,11 @@ fn strip_leading_comment(line: &str) -> (&str, bool) {
     let mut commented = false;
     loop {
         rest = rest.trim_start();
+        // PEM armor behind a comment marker (`# -----BEGIN …`) must
+        // not lose its dashes to the `--` prefix.
+        if is_pem_armor(rest) {
+            return (rest.trim(), commented);
+        }
         match PREFIXES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
             Some(stripped) => {
                 rest = stripped;
@@ -4432,8 +4437,8 @@ mod review_diff_tests {
             "# MYAPP=abcdefgh1234\n# OTHERAPP=ijklmnop5678\n",
             "MYAPP=abcdefgh1234 # note\nOTHERAPP=ijklmnop5678 # note\n",
         ] {
-            let candidate = significant_lines(candidate.as_bytes());
-            assert!(lines_overlap(&source, &candidate), "{candidate:?}");
+            let forms = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &forms), "{candidate:?} -> {forms:?}");
         }
         // A value containing `#` registers in full only: the exact
         // copy and its trailing-comment form flag, the bare prefix
@@ -4472,8 +4477,8 @@ mod review_diff_tests {
             format!("# {base64}\n"),
             format!("{base64} # note\n"),
         ] {
-            let candidate = significant_lines(candidate.as_bytes());
-            assert!(lines_overlap(&source, &candidate), "{candidate:?}");
+            let forms = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &forms), "{candidate:?} -> {forms:?}");
         }
         // The streaming scanner yields the same forms as the
         // in-memory one for comment shapes.
