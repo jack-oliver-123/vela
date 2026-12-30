@@ -10,7 +10,7 @@ export function approvalDetailMeta(
   const parts: string[] = [];
   if (typeof detail.bytes === 'number') parts.push(`${detail.bytes} 字节`);
   if (detail.sha256) parts.push(`SHA-256 ${detail.sha256.slice(0, 12)}…`);
-  if (detail.previewTruncated) parts.push('预览已截断');
+  if (detail.previewTruncated) parts.push('预览已截断，尾部无法核对，不能允许');
   if (detail.previewUnavailable) parts.push('没有可核对的内容预览，不能允许');
   if (detail.unknownSemantics) parts.push('含无法核对的未知字段，不能允许');
   if (session && detail.sha256) parts.push('会话授权只绑定这一份内容');
@@ -31,7 +31,11 @@ export type ApprovalPreviewFetch = 'loading' | 'failed' | 'settled';
  * 敏感操作被标记 previewUnavailable（无可核对内容，issue #410）
  * 时不是这个例外：allow 一律不可用，只能拒绝。含未知语义字段
  * （unknownSemantics，issue #411）同理：预览可能与实际执行范围
- * 不一致，有预览也不能允许。
+ * 不一致，有预览也不能允许。预览被截断（previewTruncated，
+ * issue #413）同理：哈希覆盖全文但尾部从未展示，allow_once
+ * 与会话授权都是盲批，只能拒绝、拆小后重新请求。受保护文件
+ * read 的 detail 故意不带预览且 previewTruncated=false，
+ * 仍按路径+哈希审批。
  */
 export type ApprovalPreviewState = 'not-needed' | 'ready' | 'loading' | 'unavailable';
 
@@ -68,6 +72,7 @@ export function approvalPreviewState(
 ): ApprovalPreviewState {
   if (!approval.detail) return 'not-needed';
   if (approval.detail.unknownSemantics) return 'unavailable';
+  if (approval.detail.previewTruncated) return 'unavailable';
   if (approval.detail.previewUnavailable && approval.detail.sensitive) return 'unavailable';
   if (approval.detail.kind === 'acp_read' && approval.detail.sensitive) return 'not-needed';
   if (approval.detail.preview !== undefined) return 'ready';

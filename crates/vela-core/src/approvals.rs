@@ -49,12 +49,19 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
 
 /// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
 /// #410）；含无法核对的未知语义字段时同样不可用（issue #411，
-/// 未知字段可能改变目标/范围，预览与实际执行可不一致）。ACP
-/// 侧已把这两类请求自动拒绝，这里再兜底其他生产方与旧事件，
-/// 前端同口径门控。拒绝不受影响。
+/// 未知字段可能改变目标/范围，预览与实际执行可不一致）；预览
+/// 被截断时同样不可用（issue #413，哈希覆盖全文但用户只看得
+/// 到前 2000 字符，尾部从未审阅，allow_once 与会话授权都是
+/// 盲批；完整预览分页需改协议/存储，暂 fail-closed 只能拒绝，
+/// 超长内容拆小后重新请求）。ACP 侧已把这几类请求自动拒绝，
+/// 这里再兜底其他生产方（kernel write_file、hook、prompt 等）
+/// 与旧事件，前端同口径门控。拒绝不受影响。受保护文件 read
+/// 的 detail 故意不带预览且 previewTruncated=false（按路径+
+/// 哈希审批），不在此列。
 pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
     detail.is_some_and(|detail| {
         detail["unknownSemantics"] == true
+            || detail["previewTruncated"] == true
             || detail["sensitive"] == true && detail["previewUnavailable"] == true
     })
 }
@@ -563,8 +570,14 @@ impl Core {
             // 不允许会话授权的操作（敏感路径等）不查授权表，
             // 旧版裸 target 授权也不能让它免审（issue #95）。
             let grant_target = Approval::grant_target_for(target, detail.as_ref());
-            let granted =
-                session_allowed && policy.is_none() && session_granted(&tx, task, &grant_target)?;
+            // 无可核对预览/未知语义/预览截断时连既有会话授权也
+            // 不重放（issue #410、#411、#413）：旧版落的授权不能
+            // 让未完整审阅的内容免审，只呈现可拒绝的卡片。
+            let allow_blocked = approval_allow_blocked(detail.as_ref());
+            let granted = session_allowed
+                && !allow_blocked
+                && policy.is_none()
+                && session_granted(&tx, task, &grant_target)?;
             let (rule, decision, reason) = policy.unwrap_or_else(|| {
                 (
                     "NATIVE_APPROVAL".into(),
@@ -572,10 +585,9 @@ impl Core {
                     "需要确认后继续。".into(),
                 )
             });
-            // 敏感且无可核对预览、或含未知语义字段时，连显式
-            // Allow 策略也不自动放行，只呈现可拒绝的卡片（issue
-            // #410、#411）。
-            let allow_blocked = approval_allow_blocked(detail.as_ref());
+            // 敏感且无可核对预览、含未知语义字段或预览截断时，
+            // 连显式 Allow 策略也不自动放行（issue #410、#411、
+            // #413）。
             if granted
                 || !force_prompt && decision == "Allow" && !allow_blocked
                 || decision == "Deny"
@@ -611,7 +623,7 @@ impl Core {
                 task: task.into(),
                 request: request.into(),
                 target: target.into(),
-                session: session_allowed && rule == "NATIVE_APPROVAL",
+                session: session_allowed && !allow_blocked && rule == "NATIVE_APPROVAL",
                 rule,
                 reason,
                 detail,
@@ -689,7 +701,7 @@ impl Core {
             }
             let pending = entry.pending.as_ref().context("审批已失效")?;
             if choice != "deny" && approval_allow_blocked(pending.info.detail.as_ref()) {
-                bail!("该操作没有可核对的内容预览或含未知字段，不能允许，只能拒绝");
+                bail!("该操作没有完整可核对的内容预览，不能允许，只能拒绝");
             }
             // 等待方已退出时批准无从交付，先失效再谈落库，避免
             // grant 落了却没人消费（交付竞态另有回滚兜底）。
@@ -842,7 +854,11 @@ impl Core {
         if decision == "Deny" {
             return Ok(PromptDispatchResult::Denied { rule, reason });
         }
-        if decision == "Allow" {
+        // 预览截断的超长指令连显式 Allow 策略也不自动派发
+        // （issue #413），与 request_approval_inner 同口径：只
+        // 呈现可拒绝的卡片，拆小后重新请求。
+        let detail = content_approval_detail("prompt", text, false);
+        if decision == "Allow" && !approval_allow_blocked(Some(&detail)) {
             tx.commit()?;
             drop(db);
             drop(active);
@@ -857,7 +873,7 @@ impl Core {
             rule: rule.clone(),
             reason: reason.clone(),
             session: false,
-            detail: Some(content_approval_detail("prompt", text, false)),
+            detail: Some(detail),
         };
         info.request(&tx, None)?;
         let (reply, mut answer) = oneshot::channel();
@@ -1018,5 +1034,24 @@ mod tests {
             json!({"kind":"acp_edit","sensitive":false,"preview":"hi","unknownSemantics":true});
         assert!(approval_allow_blocked(Some(&unknown)));
         assert!(!approval_allow_blocked(None));
+    }
+
+    #[test]
+    fn truncated_preview_blocks_allow() {
+        // Preview cut at 2000 chars while the hash covers the
+        // whole content: the tail was never reviewed, so neither
+        // allow_once nor a session grant may approve it (issue
+        // #413). Exactly at the cap nothing is hidden.
+        let long = content_approval_detail("write_file", &"a".repeat(2001), false);
+        assert_eq!(long["previewTruncated"], true);
+        assert!(approval_allow_blocked(Some(&long)));
+        let exact = content_approval_detail("write_file", &"a".repeat(2000), false);
+        assert_eq!(exact["previewTruncated"], false);
+        assert!(!approval_allow_blocked(Some(&exact)));
+        // Protected-file read detail carries no preview by design
+        // and reports previewTruncated=false (path+hash approval);
+        // it stays approvable.
+        let protected = json!({"kind":"acp_read","sensitive":true,"previewTruncated":false});
+        assert!(!approval_allow_blocked(Some(&protected)));
     }
 }
