@@ -2217,6 +2217,11 @@ struct SourcePrint {
     path: String,
     lines: BTreeSet<String>,
     oid: Option<String>,
+    /// Content hash when the source bytes were already buffered
+    /// (base-side prints), so exact-copy comparison never has to
+    /// re-read the worktree path — which may be absent or rotated
+    /// away from the base version (issue #424).
+    sha256: Option<String>,
 }
 
 /// Enumerate protected sources present in the worktree — tracked,
@@ -2306,6 +2311,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
             path: source,
             lines,
             oid: None,
+            sha256: None,
         });
     }
     Ok(prints)
@@ -2325,7 +2331,11 @@ fn candidate_file_is_copy(root: &Path, prints: &[SourcePrint], candidate: &str) 
         let hash = file_sha256(&root.join(candidate))
             .with_context(|| format!("无法读取 {candidate} 以核对受保护文件副本"))?;
         for print in prints.iter().filter(|print| print.size == size) {
-            if file_sha256(&root.join(&print.path))? == hash {
+            let source_hash = match &print.sha256 {
+                Some(buffered) => buffered.clone(),
+                None => file_sha256(&root.join(&print.path))?,
+            };
+            if source_hash == hash {
                 return Ok(true);
             }
         }
@@ -2392,6 +2402,44 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
         return Ok(BTreeSet::new());
     }
     let prints = source_prints(root, run, is_protected)?;
+    let mut flagged = BTreeSet::new();
+    for candidate in candidates {
+        if candidate_file_is_copy(root, &prints, candidate)? {
+            flagged.insert(candidate.clone());
+        }
+    }
+    Ok(flagged)
+}
+
+/// Copy check for the auto-commit path (issue #424): candidates are
+/// worktree files about to enter the commit tree, compared against
+/// protected sources in the worktree and in HEAD. The HEAD side
+/// matters when the worktree copy of a tracked protected file is
+/// absent without showing as changed (skip-worktree /
+/// assume-unchanged / sparse checkout), so only the base still holds
+/// the secret a candidate copied. Unlike review, a candidate whose
+/// HEAD version was a copy but whose worktree version is cleaned (or
+/// deleted) is not flagged: committing the cleanup is the fix, not
+/// the leak.
+fn protected_commit_copy_paths<
+    F: Fn(&[&str]) -> Result<String>,
+    G: Fn(&[&str]) -> Result<Vec<u8>>,
+>(
+    root: &Path,
+    run: &F,
+    run_bytes: &G,
+    head: &str,
+    candidates: &[String],
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|path| !protected_path(path))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut prints = source_prints(root, run, protected_path)?;
+    prints.extend(base_source_prints(run, run_bytes, head, protected_path)?);
     let mut flagged = BTreeSet::new();
     for candidate in candidates {
         if candidate_file_is_copy(root, &prints, candidate)? {
@@ -2474,6 +2522,7 @@ fn source_prints_from_entries<
             path: path.clone(),
             lines,
             oid: Some(oid.clone()),
+            sha256: Some(format!("{:x}", Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -3399,6 +3448,27 @@ pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
         );
         safe_path(path, name)?;
         changed.push(name.to_owned());
+    }
+    // A copy of a protected file under a harmless name must not enter
+    // git history through auto-commit either (issue #424): the name
+    // check above only sees the original, and the preview diff is
+    // truncated for display, so a copy past the cut would be
+    // committed unseen. Reject before `add` writes its blob, naming
+    // the files without their content. `commit` re-runs this
+    // preview, so a copy appearing after approval is caught too.
+    let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&index));
+    let copies = protected_commit_copy_paths(path, &run, &run_bytes, &head, &changed)?;
+    if !copies.is_empty() {
+        let listed: Vec<String> = copies.iter().take(50).map(|p| display_path(p)).collect();
+        let suffix = if copies.len() > listed.len() {
+            format!(" 等 {} 个文件", copies.len())
+        } else {
+            String::new()
+        };
+        bail!(
+            "待提交变更包含受保护文件的疑似副本，不能自动提交：{}{suffix}。请先把这些文件移出变更（删除、还原或加入 .gitignore）再提交",
+            listed.join("、")
+        );
     }
     run(&["add", "-A", "--", "."])?;
     let tree = run(&["write-tree"])?;
