@@ -1871,13 +1871,18 @@ mod tests {
                 Duration::from_secs(60),
             )
         });
-        // Wait until the writer thread has picked the frame up; if it
-        // never does, fail loudly instead of passing vacuously.
+        // Wait until the frame is queued and then picked up by the
+        // writer thread (an empty queue alone could also mean the
+        // call has not enqueued yet); if it never is, fail loudly
+        // instead of passing vacuously.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut queued = false;
         loop {
-            let picked_up = remote.inner.next_id.load(Ordering::SeqCst) >= 1
-                && remote.inner.requests.lock().pending.is_empty();
-            if picked_up {
+            let pending = remote.inner.requests.lock().pending.len();
+            if pending > 0 {
+                queued = true;
+            }
+            if queued && pending == 0 {
                 break;
             }
             ensure!(
