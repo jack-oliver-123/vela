@@ -673,6 +673,70 @@ fn failed_create_cleanup_removes_own_registered_worktree_and_branch() {
         .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
 }
 
+#[test]
+fn failed_create_cleanup_removes_own_registration_after_dir_deleted() {
+    // PR #484 审核 P2：Windows 下 porcelain 输出正斜杠路径，
+    // target 是反斜杠路径；目录已被删时 canonicalize 双双
+    // 失败，词法比较必须归一化分隔符，否则自有登记匹配
+    // 不上，清理静默漏报、登记成孤儿。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(failures.is_empty(), "{failures:?}");
+    let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(!list.contains("cafef00d"), "登记不得残留：{list}");
+    assert!(!workspace::local_branch_refs(root)
+        .unwrap()
+        .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
+}
+
+#[test]
+fn failed_create_cleanup_preserves_residual_dir_with_dangling_git_file() {
+    // PR #484 审核 P3：未登记残缺目录的 `.git` 回指不存在的
+    // 登记时证明不了所有权，只报告、不删除。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("deadbeef");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "residual\n").unwrap();
+    fs::write(
+        target.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            root.join(".git")
+                .join("worktrees")
+                .join("ghost")
+                .to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "residual\n"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_create_cleanup_preserves_external_symlink_target() {

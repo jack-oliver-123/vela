@@ -396,7 +396,7 @@ impl Core {
                 Ok(meta)
                     if !workspace::linked(&meta)
                         && meta.is_dir()
-                        && Self::worktree_dir_belongs_to_repo(root, path) =>
+                        && Self::worktree_dir_belongs_to_repo(root, path, &reference) =>
                 {
                     if let Err(remove_error) = fs::remove_dir_all(path) {
                         failures.push(format!("删除残留目录失败：{remove_error}"));
@@ -448,10 +448,13 @@ impl Core {
     /// 登记，`Ok(Some(None))` 表示登记为游离 HEAD / bare，
     /// `Ok(Some(Some(ref)))` 是登记的完整分支引用。
     fn registered_worktree_branch(root: &Path, path: &Path) -> Result<Option<Option<String>>> {
-        let list = git(root, &["worktree", "list", "--porcelain"])?;
+        // `-z`：路径不做 C 风格引用转义（非 ASCII 路径在普通
+        // porcelain 下会被引号/octal 转义，永远匹配不上），
+        // 属性以 NUL 分隔、条目间为空段（PR #484 审核 P3）。
+        let list = git(root, &["worktree", "list", "--porcelain", "-z"])?;
         let mut current_path: Option<PathBuf> = None;
         let mut current_branch: Option<String> = None;
-        for line in list.lines().chain([""]) {
+        for line in list.split('\0').chain([""]) {
             if line.is_empty() {
                 if let Some(registered) = &current_path {
                     if Self::same_path(registered, path) {
@@ -474,16 +477,39 @@ impl Core {
             return left == right;
         }
         if cfg!(windows) {
-            left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+            Self::normalize_windows_path(left) == Self::normalize_windows_path(right)
         } else {
             left == right
         }
     }
 
-    /// 未登记的残留目录是否属于本仓：目录内 `.git` 文件指向
-    /// 本仓 common dir 的 `worktrees/` 登记，且登记的回指
-    /// 文件指回该目录，才算证明（issue #376）。
-    fn worktree_dir_belongs_to_repo(root: &Path, path: &Path) -> bool {
+    /// Windows 路径词法归一化：目录已被删时 canonicalize 双双
+    /// 失败，而 `git worktree list --porcelain` 输出正斜杠
+    /// 路径、target 是 `PathBuf::push` 拼出的反斜杠路径，
+    /// 只比小写永不相等，自有登记会被漏认成未登记、清理
+    /// 静默漏报残留（PR #484 审核 P2）。统一分隔符、去掉
+    /// `\\?\` 前缀与尾部分隔符后再小写比较。
+    fn normalize_windows_path(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('/', "\\");
+        let mut normalized = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{rest}")
+        } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            rest.to_owned()
+        } else {
+            text
+        };
+        // 去尾部分隔符，但保留根路径本身（`c:\`、`\\`）。
+        while normalized.len() > 1 && normalized.ends_with('\\') && !normalized.ends_with(":\\") {
+            normalized.pop();
+        }
+        normalized.to_lowercase()
+    }
+
+    /// 未登记的残留目录是否属于本次创建：目录内 `.git` 文件
+    /// 指向本仓 common dir 的 `worktrees/` 登记，登记的回指
+    /// 文件指回该目录，且登记的 HEAD 正是本次分支，才算
+    /// 证明（issue #376；HEAD 核对见 PR #484 审核 P3）。
+    fn worktree_dir_belongs_to_repo(root: &Path, path: &Path, reference: &str) -> bool {
         let dot_git = path.join(".git");
         let Ok(meta) = dot_git.symlink_metadata() else {
             return false;
@@ -519,6 +545,12 @@ impl Core {
             return false;
         };
         if !gitdir.starts_with(common.join("worktrees")) {
+            return false;
+        }
+        let Ok(head) = fs::read_to_string(gitdir.join("HEAD")) else {
+            return false;
+        };
+        if head.trim() != format!("ref: {reference}") {
             return false;
         }
         let Ok(back) = fs::read_to_string(gitdir.join("gitdir")) else {
