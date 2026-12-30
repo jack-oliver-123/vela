@@ -1904,6 +1904,10 @@ fn strip_trailing_comment(line: &str) -> Option<&str> {
                     quote = Some(byte);
                 }
                 b' ' | b'\t' => {
+                    // Evaluate the marker once per whitespace run and
+                    // skip the whole run: re-scanning the remaining
+                    // blanks at every position is quadratic on a
+                    // long run (PR #509 review).
                     let rest = line[index..].trim_start_matches([' ', '\t']);
                     if rest.starts_with('#')
                         || rest.starts_with("//")
@@ -1914,6 +1918,13 @@ fn strip_trailing_comment(line: &str) -> Option<&str> {
                     {
                         return Some(line[..index].trim_end());
                     }
+                    // Land on the first non-blank byte next (the
+                    // loop increment steps onto it), or finish.
+                    index = line.len() - rest.len();
+                    if index == line.len() {
+                        return None;
+                    }
+                    index -= 1;
                 }
                 _ => {}
             },
@@ -4543,6 +4554,23 @@ mod review_diff_tests {
             let forms = significant_lines(candidate.as_bytes());
             assert!(lines_overlap(&source, &forms), "{candidate:?} -> {forms:?}");
         }
+        // A long whitespace run before a trailing marker still
+        // strips, and one before a non-marker does not (the scan
+        // skips the whole run instead of re-scanning it per blank,
+        // PR #509 review).
+        let blanks = " ".repeat(100_000);
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}# note")),
+            Some("TOKEN=super-secret-value")
+        );
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}tail")),
+            None
+        );
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}")),
+            None
+        );
         // The streaming scanner yields the same forms as the
         // in-memory one for comment shapes.
         let dir = tempfile::tempdir()?;
