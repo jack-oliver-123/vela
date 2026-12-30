@@ -75,7 +75,7 @@ describe('approval preview gating (issue #227)', () => {
     for (const kind of ['acp_edit', 'acp_read']) {
       const card = {
         task: 't1', request: 'req-1',
-        detail: { kind, sensitive: true, previewUnavailable: true },
+        detail: { kind, sensitive: true, previewUnavailable: true, sha256: 'abc' },
       };
       expect(approvalPreviewState(card, null, 'settled')).toBe('unavailable');
       expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
@@ -89,7 +89,7 @@ describe('approval preview gating (issue #227)', () => {
     for (const kind of ['acp_edit', 'acp_read']) {
       const card = {
         task: 't1', request: 'req-1',
-        detail: { kind, sensitive: false, unknownSemantics: true },
+        detail: { kind, sensitive: false, unknownSemantics: true, sha256: 'abc' },
       };
       // 有预览、预览已到达也不行：未知字段可能改变实际范围。
       expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
