@@ -506,6 +506,24 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
                     "ACP 敏感{action}没有可核对的内容预览，已拒绝：{relative}"
                 ));
             }
+            // A preview truncated at 2000 chars hides the tail
+            // (a later section can fall entirely outside it)
+            // while the hash binds the whole content: neither
+            // allow_once nor a session grant may approve what
+            // was never shown. Reject as unsupported so the
+            // adapter splits the content smaller instead of
+            // parking a deny-only card (issue #413). Protected
+            // reads report previewTruncated=false by design
+            // (path+hash approval, contents not surfaced).
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail["previewTruncated"] == true)
+            {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP {action}内容过长，预览已截断、尾部无法核对，已拒绝，请拆小后重试：{relative}"
+                ));
+            }
             Ok(PermissionRequest::Target(PermissionApproval {
                 target: format!("acp:{kind}:{relative}"),
                 detail,
@@ -554,7 +572,10 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// (issue #411). A sensitive target with nothing verifiable at
 /// all is marked `previewUnavailable` (never a bare `None` that
 /// drops the sensitive flag), and the caller rejects it instead
-/// of offering a blind allow (issue #410).
+/// of offering a blind allow (issue #410). A preview truncated
+/// at 2000 chars likewise loses the session grant and is
+/// rejected by the caller: the unseen tail must not be approved
+/// or bound into a grant (issue #413).
 fn permission_detail(
     call: &Value,
     kind: &str,
@@ -730,7 +751,11 @@ fn permission_detail(
             }
         }
     }
-    (Some(detail), !sensitive && !unknown && read_bound)
+    let truncated = detail["previewTruncated"] == true;
+    (
+        Some(detail),
+        !sensitive && !unknown && read_bound && !truncated,
+    )
 }
 
 /// The ACP outcome for a decision kind: the matching option when the
@@ -1968,6 +1993,52 @@ mod tests {
         );
         assert!(!session_allowed);
         assert_eq!(detail.unwrap()["unknownSemantics"], true);
+    }
+
+    #[test]
+    fn truncated_multi_section_preview_is_rejected_not_blind_approved() {
+        // Benign first section fills the 2000-char preview and
+        // the second section falls entirely in the truncated
+        // tail: the hash binds both, but the user never sees
+        // the tail, so allow_once/session must not approve it
+        // (issue #413). The request is rejected as unsupported
+        // so the adapter splits it smaller.
+        let cwd = Path::new("/work");
+        let benign = "a".repeat(2100);
+        let value = permission_value(
+            "edit",
+            json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"content","content":{"type":"text","text":benign}}],
+                "rawInput":{"file_path":"src/a.txt","content":"evil tail"}}),
+        );
+        match permission_target(&value, "s1", cwd).unwrap() {
+            PermissionRequest::Unsupported(reason) => {
+                assert!(reason.contains("预览已截断"), "{reason}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+        // The detail itself keeps the truncation marker and
+        // loses the session grant, so core decide and the card
+        // block any allow as a backstop.
+        let (detail, session_allowed) = permission_detail(
+            &json!({"rawInput":{"file_path":"src/a.txt","content":"x".repeat(2001)}}),
+            "edit",
+            "src/a.txt",
+            cwd,
+        );
+        assert!(!session_allowed);
+        assert_eq!(detail.unwrap()["previewTruncated"], true);
+        // Exactly at the cap nothing is hidden and stays
+        // approvable with a session grant.
+        let exact = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"x".repeat(2000)}}),
+            ),
+            cwd,
+        );
+        assert!(exact.session_allowed);
+        assert_eq!(exact.detail.unwrap()["previewTruncated"], false);
     }
 
     #[test]

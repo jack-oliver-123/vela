@@ -214,6 +214,8 @@ function ApprovalCard({
         <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-danger">
           {approval.detail?.unknownSemantics ? (
             <span>这个请求含无法核对的未知字段，实际执行范围可能与预览不一致，不能允许。请拒绝，让它去掉未知字段再请求。</span>
+          ) : approval.detail?.previewTruncated ? (
+            <span>内容过长，预览已截断，尾部无法核对，不能允许。请拒绝，让它拆小后重新请求。</span>
           ) : approval.detail?.previewUnavailable ? (
             <span>敏感操作没有可核对的内容预览，不能允许。请拒绝，让它带上内容再请求。</span>
           ) : (

@@ -16,9 +16,9 @@ import {
 it('summarizes approval content detail without inventing a session grant', () => {
   const detail = { bytes: 12, sha256: 'abcdef0123456789', previewTruncated: true };
   expect(approvalDetailMeta(detail, true))
-    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断 · 会话授权只绑定这一份内容');
+    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断，尾部无法核对，不能允许 · 会话授权只绑定这一份内容');
   expect(approvalDetailMeta(detail, false))
-    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断');
+    .toBe('12 字节 · SHA-256 abcdef012345… · 预览已截断，尾部无法核对，不能允许');
   expect(approvalDetailMeta({ sensitive: true }, false)).toBe('敏感路径，每次都要单独确认');
   expect(approvalDetailMeta(undefined, true)).toBeNull();
 });
@@ -97,6 +97,31 @@ describe('approval preview gating (issue #227)', () => {
     }
     expect(approvalDetailMeta({ unknownSemantics: true }, false))
       .toBe('含无法核对的未知字段，不能允许');
+  });
+
+  it('blocks allow when the preview is truncated, tail unseen (issue #413)', () => {
+    // 超长 ACP 多 section：前段良性填满预览、尾段落在截断区外，
+    // 预览已到达也不行，allow_once/会话授权都是盲批。
+    for (const kind of ['acp_edit', 'acp_read', 'write_file']) {
+      const card = {
+        task: 't1', request: 'req-1',
+        detail: { kind, sensitive: false, previewTruncated: true, sha256: 'abc' },
+      };
+      expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
+      expect(approvalAllowBlocked(approvalPreviewState(card, preview, 'settled'))).toBe(true);
+    }
+    // 未截断的同形卡片预览到达后仍可允许；受保护 read 不带
+    // 预览且 previewTruncated=false，仍按路径+哈希审批。
+    const whole = {
+      task: 't1', request: 'req-1',
+      detail: { kind: 'acp_edit', sensitive: false, previewTruncated: false, sha256: 'abc' },
+    };
+    expect(approvalPreviewState(whole, preview, 'settled')).toBe('ready');
+    const protectedRead = {
+      task: 't1', request: 'req-1',
+      detail: { kind: 'acp_read', sensitive: true, previewTruncated: false },
+    };
+    expect(approvalPreviewState(protectedRead, null, 'settled')).toBe('not-needed');
   });
 });
 
