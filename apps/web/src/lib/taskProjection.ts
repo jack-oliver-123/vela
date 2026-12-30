@@ -258,6 +258,7 @@ function reduceTaskEvents(
             kind: str(detail, 'kind') || undefined,
             previewTruncated: bool(detail, 'previewTruncated'),
             previewUnavailable: bool(detail, 'previewUnavailable'),
+            unknownSemantics: bool(detail, 'unknownSemantics'),
             bytes: typeof detail.bytes === 'number' ? detail.bytes : undefined,
             sha256: str(detail, 'sha256') || undefined,
             sensitive: bool(detail, 'sensitive'),

@@ -48,10 +48,15 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
 }
 
 /// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
-/// #410）：ACP 侧已把这类请求自动拒绝，这里再兜底其他生产方与
-/// 旧事件，前端同口径门控。拒绝不受影响。
+/// #410）；含无法核对的未知语义字段时同样不可用（issue #411，
+/// 未知字段可能改变目标/范围，预览与实际执行可不一致）。ACP
+/// 侧已把这两类请求自动拒绝，这里再兜底其他生产方与旧事件，
+/// 前端同口径门控。拒绝不受影响。
 pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
-    detail.is_some_and(|detail| detail["sensitive"] == true && detail["previewUnavailable"] == true)
+    detail.is_some_and(|detail| {
+        detail["unknownSemantics"] == true
+            || detail["sensitive"] == true && detail["previewUnavailable"] == true
+    })
 }
 
 impl Approval {
@@ -567,8 +572,9 @@ impl Core {
                     "需要确认后继续。".into(),
                 )
             });
-            // 敏感且无可核对预览时连显式 Allow 策略也不自动放行，
-            // 只呈现可拒绝的卡片（issue #410）。
+            // 敏感且无可核对预览、或含未知语义字段时，连显式
+            // Allow 策略也不自动放行，只呈现可拒绝的卡片（issue
+            // #410、#411）。
             let allow_blocked = approval_allow_blocked(detail.as_ref());
             if granted
                 || !force_prompt && decision == "Allow" && !allow_blocked
@@ -683,7 +689,7 @@ impl Core {
             }
             let pending = entry.pending.as_ref().context("审批已失效")?;
             if choice != "deny" && approval_allow_blocked(pending.info.detail.as_ref()) {
-                bail!("敏感操作没有可核对的内容预览，不能允许，只能拒绝");
+                bail!("该操作没有可核对的内容预览或含未知字段，不能允许，只能拒绝");
             }
             // 等待方已退出时批准无从交付，先失效再谈落库，避免
             // grant 落了却没人消费（交付竞态另有回滚兜底）。
@@ -1006,6 +1012,11 @@ mod tests {
         assert!(!approval_allow_blocked(Some(&shown)));
         let plain = json!({"kind":"acp_edit","sensitive":false,"previewUnavailable":true});
         assert!(!approval_allow_blocked(Some(&plain)));
+        // Unknown semantics block allow even with a preview and a
+        // non-sensitive target (issue #411).
+        let unknown =
+            json!({"kind":"acp_edit","sensitive":false,"preview":"hi","unknownSemantics":true});
+        assert!(approval_allow_blocked(Some(&unknown)));
         assert!(!approval_allow_blocked(None));
     }
 }
