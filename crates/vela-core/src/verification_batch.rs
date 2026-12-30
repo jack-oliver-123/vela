@@ -736,7 +736,10 @@ mod tests {
         let worker = |_: &Lease| -> Result<bool> { Ok(true) };
         let done = batch.drive(&worker, &mut save)?;
         assert_eq!(done.phase, "settled");
-        assert!(done.steps.iter().all(|(_, status)| *status == Status::Succeeded));
+        assert!(done
+            .steps
+            .iter()
+            .all(|(_, status)| *status == Status::Succeeded));
         Ok(())
     }
 
@@ -791,7 +794,10 @@ mod tests {
         let worker = |_: &Lease| -> Result<bool> { Ok(true) };
         let done = batch.drive(&worker, &mut save)?;
         assert_eq!(done.phase, "settled");
-        assert!(done.steps.iter().all(|(_, status)| *status == Status::Succeeded));
+        assert!(done
+            .steps
+            .iter()
+            .all(|(_, status)| *status == Status::Succeeded));
         Ok(())
     }
 

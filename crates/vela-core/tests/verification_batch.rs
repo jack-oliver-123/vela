@@ -140,11 +140,8 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     for id in &ids {
         assert_eq!(count(&core, id), if id == &ids[0] { 2 } else { 1 });
     }
-    let retried = core.retry_verification_batch(
-        &interrupted.run_id,
-        interrupted.revision,
-        ids[2].clone(),
-    )?;
+    let retried =
+        core.retry_verification_batch(&interrupted.run_id, interrupted.revision, ids[2].clone())?;
     assert_eq!(retried.phase, "settled");
     assert_eq!(retried.steps[0].1, Status::Unreconciled);
     assert_eq!(retried.steps[1].1, Status::Blocked);
