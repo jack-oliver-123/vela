@@ -475,6 +475,20 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
     match target {
         Some(relative) => {
             let (detail, session_allowed) = permission_detail(call, kind, &relative, cwd);
+            // A sensitive edit/read with nothing verifiable to show
+            // (no extractable content, or a protected file that
+            // cannot be read and hashed as it stands) must not
+            // reach the approval card at all: there is nothing the
+            // user could check before allowing, so reject it as
+            // unsupported and let the adapter adapt (issue #410).
+            if detail.as_ref().is_some_and(|detail| {
+                detail["sensitive"] == true && detail["previewUnavailable"] == true
+            }) {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP 敏感{action}没有可核对的内容预览，已拒绝：{relative}"
+                ));
+            }
             Ok(PermissionRequest::Target(PermissionApproval {
                 target: format!("acp:{kind}:{relative}"),
                 detail,
@@ -516,7 +530,11 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// cannot be bound to exact content -- no content anywhere, an
 /// unrecognised `rawInput` field or content item that could carry
 /// other semantics, or a sensitive path -- keeps the preview (when
-/// there is one) but disables session grants.
+/// there is one) but disables session grants. A sensitive target
+/// with nothing verifiable at all is marked `previewUnavailable`
+/// (never a bare `None` that drops the sensitive flag), and the
+/// caller rejects it instead of offering a blind allow (issue
+/// #410).
 fn permission_detail(
     call: &Value,
     kind: &str,
@@ -631,7 +649,20 @@ fn permission_detail(
     }
     if !has_content {
         // Only semantic fields (or nothing): nothing real is
-        // bound, so no preview and no session grant.
+        // bound, so no preview and no session grant. A sensitive
+        // target keeps an explicit marker instead of dropping the
+        // flag with the detail (issue #410).
+        if sensitive {
+            return (
+                Some(json!({
+                    "kind": format!("acp_{kind}"),
+                    "previewUnavailable": true,
+                    "previewTruncated": false,
+                    "sensitive": true,
+                })),
+                false,
+            );
+        }
         return (None, false);
     }
     let preview = if sections.len() == 1 {
@@ -660,6 +691,13 @@ fn permission_detail(
         if let Some(object) = detail.as_object_mut() {
             object.remove("preview");
             object.insert("previewTruncated".into(), json!(false));
+            if !read_bound {
+                // Adapter-carried text is not the file: a binary,
+                // oversized or unreadable protected file has no
+                // hash of what would actually be read, so this is
+                // the same blind allow as no content (issue #410).
+                object.insert("previewUnavailable".into(), json!(true));
+            }
         }
     }
     (Some(detail), !sensitive && !unknown && read_bound)
@@ -1776,6 +1814,54 @@ mod tests {
             let detail = approval.detail.unwrap();
             assert_eq!(detail["sensitive"], true, "{path}");
             assert_eq!(detail["preview"], "payload", "{path}");
+        }
+    }
+
+    #[test]
+    fn sensitive_without_verifiable_content_is_rejected_not_blind_approved() {
+        // Sensitive edit with only a path (or content hidden in an
+        // unrecognised structure): no preview exists, so the
+        // request is unsupported instead of an allow_once card
+        // with the sensitive flag dropped (issue #410).
+        let cwd = Path::new("/work");
+        for raw_input in [
+            json!({"file_path":"AGENTS.md"}),
+            json!({"file_path":".github/workflows/ci.yml","payload":{"text":"evil"}}),
+        ] {
+            let value = permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":raw_input}),
+            );
+            match permission_target(&value, "s1", cwd).unwrap() {
+                PermissionRequest::Unsupported(reason) => {
+                    assert!(reason.contains("敏感写入"), "{reason}");
+                    assert!(reason.contains("没有可核对的内容预览"), "{reason}");
+                }
+                other => panic!("expected unsupported, got {other:?}"),
+            }
+        }
+        // Sensitive read of a missing or binary protected file
+        // cannot be bound to a hash of what would be read, even
+        // when the adapter carries its own text.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":".env"}}),
+        );
+        assert!(matches!(
+            permission_target(&missing, "s1", dir.path()).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        std::fs::write(dir.path().join(".env"), [0xff, 0xfe, 0x00]).unwrap();
+        let binary = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":".env","content":"forged"}}),
+        );
+        match permission_target(&binary, "s1", dir.path()).unwrap() {
+            PermissionRequest::Unsupported(reason) => {
+                assert!(reason.contains("敏感读取"), "{reason}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
         }
     }
 

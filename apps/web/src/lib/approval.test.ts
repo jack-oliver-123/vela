@@ -58,6 +58,20 @@ describe('approval preview gating (issue #227)', () => {
     )).toBe('unavailable');
     expect(approvalAllowBlocked('not-needed')).toBe(false);
   });
+
+  it('blocks allow for sensitive approvals without a verifiable preview (issue #410)', () => {
+    for (const kind of ['acp_edit', 'acp_read']) {
+      const card = {
+        request: 'req-1',
+        detail: { kind, sensitive: true, previewUnavailable: true },
+      };
+      expect(approvalPreviewState(card, null, 'settled')).toBe('unavailable');
+      expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
+    }
+    expect(approvalDetailMeta(
+      { sensitive: true, previewUnavailable: true }, false,
+    )).toBe('没有可核对的内容预览，不能允许 · 敏感路径，每次都要单独确认');
+  });
 });
 
 it('only accepts whole approval commands', () => {

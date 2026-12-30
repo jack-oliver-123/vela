@@ -169,6 +169,8 @@ export interface ApprovalDetail {
   kind?: string;
   preview?: string;
   previewTruncated?: boolean;
+  /** 敏感操作无可核对内容预览：allow 一律不可用（issue #410）。 */
+  previewUnavailable?: boolean;
   bytes?: number;
   sha256?: string;
   sensitive?: boolean;

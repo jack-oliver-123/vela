@@ -210,10 +210,16 @@ function ApprovalCard({
 
       {previewState === 'unavailable' && (
         <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-danger">
-          <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
-          <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
-            重试加载预览
-          </Button>
+          {approval.detail?.previewUnavailable ? (
+            <span>敏感操作没有可核对的内容预览，不能允许。请拒绝，让它带上内容再请求。</span>
+          ) : (
+            <>
+              <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
+              <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
+                重试加载预览
+              </Button>
+            </>
+          )}
         </div>
       )}
 
