@@ -483,14 +483,35 @@ impl Core {
         }
     }
 
-    /// Windows 路径词法归一化：目录已被删时 canonicalize 双双
+    /// Windows 路径归一化：目录已被删时 canonicalize 双双
     /// 失败，而 `git worktree list --porcelain` 输出正斜杠
-    /// 路径、target 是 `PathBuf::push` 拼出的反斜杠路径，
-    /// 只比小写永不相等，自有登记会被漏认成未登记、清理
-    /// 静默漏报残留（PR #484 审核 P2）。统一分隔符、去掉
-    /// `\\?\` 前缀与尾部分隔符后再小写比较。
+    /// 长名路径、target 是 `PathBuf::push` 拼出的反斜杠
+    /// 路径（还可能含 8.3 短名组件，如 TEMP 下的
+    /// `RUNNER~1`），只比小写永不相等，自有登记会被漏认
+    /// 成未登记、清理静默漏报残留（PR #484 审核 P2）。
+    /// 先对最长已存在祖先 canonicalize（解析短名/链接/
+    /// 大小写）再拼回已删尾部，最后统一分隔符、去掉
+    /// `\\?\` 前缀与尾部分隔符、小写比较。
     fn normalize_windows_path(path: &Path) -> String {
-        let text = path.to_string_lossy().replace('/', "\\");
+        let mut ancestor = path;
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let resolved = loop {
+            if let Ok(canonical) = ancestor.canonicalize() {
+                let mut resolved = canonical;
+                for component in tail.iter().rev() {
+                    resolved.push(component);
+                }
+                break resolved;
+            }
+            match (ancestor.parent(), ancestor.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_owned());
+                    ancestor = parent;
+                }
+                _ => break path.to_owned(),
+            }
+        };
+        let text = resolved.to_string_lossy().replace('/', "\\");
         let mut normalized = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
             format!("\\\\{rest}")
         } else if let Some(rest) = text.strip_prefix("\\\\?\\") {

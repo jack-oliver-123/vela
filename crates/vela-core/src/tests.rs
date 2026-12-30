@@ -699,9 +699,17 @@ fn failed_create_cleanup_removes_own_registration_after_dir_deleted() {
     .unwrap();
     fs::remove_dir_all(&target).unwrap();
     let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
-    assert!(failures.is_empty(), "{failures:?}");
+    assert!(
+        failures.is_empty(),
+        "target={} {failures:?}",
+        target.display()
+    );
     let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
-    assert!(!list.contains("cafef00d"), "登记不得残留：{list}");
+    assert!(
+        !list.contains("cafef00d"),
+        "登记不得残留：target={} failures={failures:?}\n{list}",
+        target.display()
+    );
     assert!(!workspace::local_branch_refs(root)
         .unwrap()
         .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
