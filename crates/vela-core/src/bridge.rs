@@ -314,6 +314,8 @@ struct RequestQueue {
 
 struct RequestQueueState {
     pending: VecDeque<QueuedRequest>,
+    /// A frame is being written by the writer thread.
+    writing: bool,
     closed: bool,
 }
 
@@ -323,6 +325,7 @@ impl RequestQueue {
         Arc::new(Self {
             state: Mutex::new(RequestQueueState {
                 pending: VecDeque::new(),
+                writing: false,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -366,6 +369,7 @@ impl RequestQueue {
             }
             if let Some(entry) = state.pending.pop_front() {
                 if entry.deadline > std::time::Instant::now() {
+                    state.writing = true;
                     return Some(entry);
                 }
                 continue;
@@ -375,6 +379,10 @@ impl RequestQueue {
                 .wait(state)
                 .unwrap_or_else(|error| error.into_inner());
         }
+    }
+
+    fn write_finished(&self) {
+        self.lock().writing = false;
     }
 }
 
@@ -584,7 +592,9 @@ fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
                 if worker.disconnected.load(Ordering::SeqCst) {
                     break;
                 }
-                if writer.send(&entry.frame).is_err() {
+                let sent = writer.send(&entry.frame);
+                worker.requests.write_finished();
+                if sent.is_err() {
                     worker.disconnect();
                     break;
                 }
@@ -1871,18 +1881,11 @@ mod tests {
                 Duration::from_secs(60),
             )
         });
-        // Wait until the frame is queued and then picked up by the
-        // writer thread (an empty queue alone could also mean the
-        // call has not enqueued yet); if it never is, fail loudly
-        // instead of passing vacuously.
+        // Wait until the writer thread is actually writing the frame;
+        // if it never is, fail loudly instead of passing vacuously.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut queued = false;
         loop {
-            let pending = remote.inner.requests.lock().pending.len();
-            if pending > 0 {
-                queued = true;
-            }
-            if queued && pending == 0 {
+            if remote.inner.requests.lock().writing {
                 break;
             }
             ensure!(
