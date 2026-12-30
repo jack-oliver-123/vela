@@ -7,7 +7,12 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::Path, sync::MutexGuard};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::MutexGuard,
+};
 use workspace::{git, Config, Ports};
 
 impl Core {
@@ -228,7 +233,9 @@ impl Core {
                 ],
             ) {
                 // add 部分失败也可能已建分支/登记工作树，同样清理。
-                return Err(Self::with_create_cleanup(error, &root, &target, &branch));
+                return Err(Self::with_create_cleanup(
+                    error, &root, &target, &branch, &base,
+                ));
             }
             (target, branch, "agents", "worktree")
         } else if entry.is_git {
@@ -284,7 +291,9 @@ impl Core {
         })();
         if let Err(error) = result {
             if managed {
-                return Err(Self::with_create_cleanup(error, &root, &path, &branch));
+                return Err(Self::with_create_cleanup(
+                    error, &root, &path, &branch, &base,
+                ));
             }
             return Err(error);
         }
@@ -295,13 +304,16 @@ impl Core {
     /// 创建失败后清理本次新建的工作树与分支，保留原始错误
     /// （issue #169）。清理本身失败时把残留位置与原因附在原始
     /// 错误之后，不再像旧代码那样用清理错误掩盖原始错误。
+    /// `expected_oid` 是本次创建的 base 提交：新建分支理应仍
+    /// 指向它，清理据此核对所有权（issue #376）。
     pub(crate) fn with_create_cleanup(
         error: anyhow::Error,
         root: &Path,
         path: &Path,
         branch: &str,
+        expected_oid: &str,
     ) -> anyhow::Error {
-        let failures = Self::cleanup_failed_create(root, path, branch);
+        let failures = Self::cleanup_failed_create(root, path, branch, expected_oid);
         if failures.is_empty() {
             return error;
         }
@@ -313,58 +325,212 @@ impl Core {
         error.context(message)
     }
 
-    pub(crate) fn cleanup_failed_create(root: &Path, path: &Path, branch: &str) -> Vec<String> {
+    pub(crate) fn cleanup_failed_create(
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        expected_oid: &str,
+    ) -> Vec<String> {
         let mut failures = Vec::new();
-        // prepare 可能已复制未跟踪文件（如 .env.local），普通
-        // `worktree remove` 必被拒绝，必须 --force；目录已被手动
-        // 删除时 --force 同样能清掉登记。
-        if let Err(error) = git(
-            root,
-            &["worktree", "remove", "--force", &path.to_string_lossy()],
-        ) {
-            // add 部分失败可能留下未登记的残缺目录：目标路径创建前
-            // 已确认不存在，只删这个目录本身（链接只删链接），再
-            // 重试 --force 清登记；重试失败由下面的分支删除结果
-            // 兜底报告（登记仍在则分支删不掉）。
-            match path.symlink_metadata() {
-                Ok(meta) => {
-                    let removed = if workspace::linked(&meta) {
-                        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
-                    } else {
-                        fs::remove_dir_all(path)
-                    };
-                    match removed {
-                        Ok(()) => {
-                            let _ = git(
-                                root,
-                                &["worktree", "remove", "--force", &path.to_string_lossy()],
-                            );
+        let reference = format!("refs/heads/{branch}");
+        // 预检（路径/分支不存在）与 `worktree add` 非原子，外部
+        // 进程可在窗口内抢建同名目录或分支（issue #376）。清理
+        // 前先核对所有权：只有登记表里该路径挂的正是本次分支，
+        // 或目录内 `.git` 回指本仓登记时，才删除目录；确认不了
+        // 的只报告残留，绝不按路径存在即删。
+        match Self::registered_worktree_branch(root, path) {
+            Ok(Some(registered)) if registered.as_deref() == Some(reference.as_str()) => {
+                // prepare 可能已复制未跟踪文件（如 .env.local），
+                // 普通 `worktree remove` 必被拒绝，必须 --force；
+                // 目录已被手动删除时 --force 同样能清掉登记。
+                if let Err(error) = git(
+                    root,
+                    &["worktree", "remove", "--force", &path.to_string_lossy()],
+                ) {
+                    // 登记与分支均属本次创建，残留目录可删（链接
+                    // 只删链接本身），再重试 --force 清登记。
+                    match path.symlink_metadata() {
+                        Ok(meta) => {
+                            let removed = if workspace::linked(&meta) {
+                                fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+                            } else {
+                                fs::remove_dir_all(path)
+                            };
+                            match removed {
+                                Ok(()) => {
+                                    let _ = git(
+                                        root,
+                                        &[
+                                            "worktree",
+                                            "remove",
+                                            "--force",
+                                            &path.to_string_lossy(),
+                                        ],
+                                    );
+                                }
+                                Err(remove_error) => failures.push(format!(
+                                    "强制移除工作树失败：{error:#}；删除残留目录也失败：{remove_error}"
+                                )),
+                            }
                         }
-                        Err(remove_error) => failures.push(format!(
-                            "强制移除工作树失败：{error:#}；删除残留目录也失败：{remove_error}"
+                        Err(metadata_error)
+                            if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            failures.push(format!("强制移除工作树失败：{error:#}"));
+                        }
+                        Err(metadata_error) => failures.push(format!(
+                            "强制移除工作树失败：{error:#}；无法确认残留目录状态：{metadata_error}"
                         )),
                     }
                 }
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    failures.push(format!("强制移除工作树失败：{error:#}"));
+            }
+            Ok(Some(registered)) => {
+                failures.push(format!(
+                    "工作树路径已被其他登记占用（{}），未删除该目录",
+                    registered.as_deref().unwrap_or("游离 HEAD")
+                ));
+            }
+            Ok(None) => match path.symlink_metadata() {
+                // add 部分失败可能留下未登记的残缺目录：`.git`
+                // 回指本仓登记才证明是本次创建的残留，可删。
+                Ok(meta)
+                    if !workspace::linked(&meta)
+                        && meta.is_dir()
+                        && Self::worktree_dir_belongs_to_repo(root, path) =>
+                {
+                    if let Err(remove_error) = fs::remove_dir_all(path) {
+                        failures.push(format!("删除残留目录失败：{remove_error}"));
+                    }
                 }
-                Err(metadata_error) => failures.push(format!(
-                    "强制移除工作树失败：{error:#}；无法确认残留目录状态：{metadata_error}"
-                )),
+                Ok(_) => failures
+                    .push("残留路径无法确认属于本次创建（无本仓登记或 .git 回指），未删除".into()),
+                // 路径与登记都不存在：add 在建目录前已失败，
+                // 没有残留可清。
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(metadata_error) => {
+                    failures.push(format!("无法确认残留目录状态：{metadata_error}"));
+                }
+            },
+            Err(error) => {
+                failures.push(format!("确认工作树登记失败，未删除残留目录：{error:#}"));
             }
         }
-        // 分支是本次创建新建的（创建前已确认不存在），失败即删除，
-        // 不留孤儿分支；add 在建分支前失败则无分支可删，跳过。
+        // 分支只在仍指向本次创建的 base 提交时才条件删除
+        // （issue #376）：外部抢建同名分支、或在失败窗口内用
+        // update-ref 推进了该分支时，指向已变，只报告不删；
+        // `update-ref -d <ref> <oid>` 的旧值条件同时关掉核对
+        // 与删除之间的竞态。add 在建分支前失败则无分支可删。
         match workspace::local_branch_refs(root) {
-            Ok(refs) if refs.contains(&format!("refs/heads/{branch}")) => {
-                if let Err(error) = git(root, &["branch", "-D", branch]) {
-                    failures.push(format!("删除新建分支失败：{error:#}"));
+            Ok(refs) if refs.contains(&reference) => {
+                match git(root, &["rev-parse", "--verify", "--quiet", &reference]) {
+                    Ok(oid) if oid == expected_oid => {
+                        if let Err(error) =
+                            git(root, &["update-ref", "-d", &reference, expected_oid])
+                        {
+                            failures.push(format!("删除新建分支失败：{error:#}"));
+                        }
+                    }
+                    Ok(oid) => failures.push(format!(
+                        "分支 {branch} 当前指向 {oid}，与本次创建的 {expected_oid} 不一致，未删除"
+                    )),
+                    Err(error) => {
+                        failures.push(format!("确认新建分支指向失败，未删除：{error:#}"));
+                    }
                 }
             }
             Ok(_) => {}
             Err(error) => failures.push(format!("确认新建分支状态失败：{error:#}")),
         }
         failures
+    }
+
+    /// 登记表中 `path` 对应的工作树分支：`Ok(None)` 表示未
+    /// 登记，`Ok(Some(None))` 表示登记为游离 HEAD / bare，
+    /// `Ok(Some(Some(ref)))` 是登记的完整分支引用。
+    fn registered_worktree_branch(root: &Path, path: &Path) -> Result<Option<Option<String>>> {
+        let list = git(root, &["worktree", "list", "--porcelain"])?;
+        let mut current_path: Option<PathBuf> = None;
+        let mut current_branch: Option<String> = None;
+        for line in list.lines().chain([""]) {
+            if line.is_empty() {
+                if let Some(registered) = &current_path {
+                    if Self::same_path(registered, path) {
+                        return Ok(Some(current_branch));
+                    }
+                }
+                current_path = None;
+                current_branch = None;
+            } else if let Some(registered) = line.strip_prefix("worktree ") {
+                current_path = Some(PathBuf::from(registered));
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                current_branch = Some(branch.to_owned());
+            }
+        }
+        Ok(None)
+    }
+
+    fn same_path(left: &Path, right: &Path) -> bool {
+        if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
+            return left == right;
+        }
+        if cfg!(windows) {
+            left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+        } else {
+            left == right
+        }
+    }
+
+    /// 未登记的残留目录是否属于本仓：目录内 `.git` 文件指向
+    /// 本仓 common dir 的 `worktrees/` 登记，且登记的回指
+    /// 文件指回该目录，才算证明（issue #376）。
+    fn worktree_dir_belongs_to_repo(root: &Path, path: &Path) -> bool {
+        let dot_git = path.join(".git");
+        let Ok(meta) = dot_git.symlink_metadata() else {
+            return false;
+        };
+        if workspace::linked(&meta) || !meta.is_file() {
+            return false;
+        }
+        let Ok(content) = fs::read_to_string(&dot_git) else {
+            return false;
+        };
+        let Some(gitdir) = content.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        let gitdir = gitdir.trim();
+        if gitdir.is_empty() {
+            return false;
+        }
+        let gitdir_path = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            path.join(gitdir)
+        };
+        let Ok(gitdir) = gitdir_path.canonicalize() else {
+            return false;
+        };
+        let Ok(common) = git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
+            return false;
+        };
+        let Ok(common) = Path::new(&common).canonicalize() else {
+            return false;
+        };
+        if !gitdir.starts_with(common.join("worktrees")) {
+            return false;
+        }
+        let Ok(back) = fs::read_to_string(gitdir.join("gitdir")) else {
+            return false;
+        };
+        let Ok(back) = Path::new(back.trim()).canonicalize() else {
+            return false;
+        };
+        let Ok(path) = path.canonicalize() else {
+            return false;
+        };
+        back.parent() == Some(path.as_path())
     }
 
     pub(crate) fn allocate(&self, config: &Config) -> Result<(u16, Ports)> {

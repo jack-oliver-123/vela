@@ -576,6 +576,128 @@ fn failed_create_cleans_worktree_and_branch_after_database_failure() {
 }
 
 #[test]
+fn failed_create_cleanup_preserves_external_directory_and_advanced_branch() {
+    // Issue #376: 预检与 add 非原子，外部可在窗口内抢建同名
+    // 目录与分支并推进分支。清理不得按存在即删：目录与分支
+    // 都保留，只报告残留。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    git(root, &["branch", "vela/task-deadbeef", &base]).unwrap();
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+    let advanced = git(root, &["commit-tree", &tree, "-p", &base, "-m", "external"]).unwrap();
+    git(
+        root,
+        &["update-ref", "refs/heads/vela/task-deadbeef", &advanced],
+    )
+    .unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "external\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap(),
+        advanced
+    );
+}
+
+#[test]
+fn failed_create_cleanup_preserves_external_registered_worktree() {
+    // Issue #376: 路径已被登记为其他分支的工作树时，清理
+    // 不得强制移除它。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "external-branch",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(target.join("keep.txt"), "external\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/external-branch"]).unwrap(),
+        base
+    );
+}
+
+#[test]
+fn failed_create_cleanup_removes_own_registered_worktree_and_branch() {
+    // Issue #376 的所有权核对不得挡住正常清理：登记与分支
+    // 均属本次创建时，工作树（含未跟踪文件）与分支照常删除。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt/cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(target.join(".env.local"), "secret\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(!target.exists());
+    assert!(!workspace::local_branch_refs(root)
+        .unwrap()
+        .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_create_cleanup_preserves_external_symlink_target() {
+    // Issue #376: 残留路径是外部建的链接时，清理不得删链接
+    // 本身，更不得触及链接目标。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let external = home.path().join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), "external\n").unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&external, &target).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(target.symlink_metadata().is_ok());
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+}
+
+#[test]
 fn archive_recovers_after_git_removal_and_sqlite_failure() {
     let home = tempfile::tempdir().unwrap();
     let repo = repo();
