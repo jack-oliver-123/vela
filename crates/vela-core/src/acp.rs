@@ -475,6 +475,23 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
     match target {
         Some(relative) => {
             let (detail, session_allowed) = permission_detail(call, kind, &relative, cwd);
+            // Unrecognised semantics (unknown rawInput fields or
+            // content items, a diff for another file) could change
+            // the target or scope beyond the preview shown, so
+            // disabling the session grant is not enough: an
+            // allow_once would still blind-approve whatever the
+            // adapter does with them. Reject as unsupported and
+            // let the adapter retry with only understood fields
+            // (issue #411).
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail["unknownSemantics"] == true)
+            {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP {action}请求含无法核对的未知字段，已拒绝：{relative}"
+                ));
+            }
             // A sensitive edit/read with nothing verifiable to show
             // (no extractable content, or a protected file that
             // cannot be read and hashed as it stands) must not
@@ -527,14 +544,17 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// kernel write shape (preview, byte count, SHA-256, sensitive
 /// flag); its hash covers every extracted section so a session
 /// grant only replays for the exact same content. Anything that
-/// cannot be bound to exact content -- no content anywhere, an
-/// unrecognised `rawInput` field or content item that could carry
-/// other semantics, or a sensitive path -- keeps the preview (when
-/// there is one) but disables session grants. A sensitive target
-/// with nothing verifiable at all is marked `previewUnavailable`
-/// (never a bare `None` that drops the sensitive flag), and the
-/// caller rejects it instead of offering a blind allow (issue
-/// #410).
+/// cannot be bound to exact content -- no content anywhere or a
+/// sensitive path -- keeps the preview (when there is one) but
+/// disables session grants. Unrecognised semantics (an unknown
+/// `rawInput` field or content item, a diff for another file)
+/// are marked `unknownSemantics` in the detail -- never silently
+/// dropped -- and the caller rejects the request outright, since
+/// they could change the target or scope beyond the preview
+/// (issue #411). A sensitive target with nothing verifiable at
+/// all is marked `previewUnavailable` (never a bare `None` that
+/// drops the sensitive flag), and the caller rejects it instead
+/// of offering a blind allow (issue #410).
 fn permission_detail(
     call: &Value,
     kind: &str,
@@ -651,17 +671,20 @@ fn permission_detail(
         // Only semantic fields (or nothing): nothing real is
         // bound, so no preview and no session grant. A sensitive
         // target keeps an explicit marker instead of dropping the
-        // flag with the detail (issue #410).
-        if sensitive {
-            return (
-                Some(json!({
-                    "kind": format!("acp_{kind}"),
-                    "previewUnavailable": true,
-                    "previewTruncated": false,
-                    "sensitive": true,
-                })),
-                false,
-            );
+        // flag with the detail (issue #410), and unknown
+        // semantics keep theirs so the caller can reject instead
+        // of offering a blind allow_once (issue #411).
+        if sensitive || unknown {
+            let mut detail = json!({
+                "kind": format!("acp_{kind}"),
+                "previewUnavailable": true,
+                "previewTruncated": false,
+                "sensitive": sensitive,
+            });
+            if unknown {
+                detail["unknownSemantics"] = json!(true);
+            }
+            return (Some(detail), false);
         }
         return (None, false);
     }
@@ -685,6 +708,13 @@ fn permission_detail(
     })
     .to_string();
     detail["sha256"] = json!(format!("{:x}", Sha256::digest(canonical.as_bytes())));
+    if unknown {
+        // The preview cannot account for these fields, so the
+        // detail says so explicitly; the caller rejects the
+        // request and core/frontend block any allow as a backstop
+        // (issue #411).
+        detail["unknownSemantics"] = json!(true);
+    }
     if kind == "read" && sensitive {
         // The user approves reading their own protected file by
         // path and hash; its contents are not surfaced on the card.
@@ -1782,17 +1812,22 @@ mod tests {
         let preview = both.detail.unwrap()["preview"].as_str().unwrap().to_owned();
         assert!(preview.contains("shown"), "{preview}");
         assert!(preview.contains("written"), "{preview}");
-        // Unrecognised input fields could carry other semantics:
-        // preview stays, session grant goes.
-        let unknown = approval_of(
-            &permission_value(
-                "edit",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
-            ),
-            cwd,
-        );
-        assert!(!unknown.session_allowed);
-        assert!(unknown.detail.is_some());
+        // Unrecognised input fields could carry other semantics
+        // beyond the preview: not just no session grant, the
+        // request is rejected outright (issue #411, covered in
+        // detail by unknown_semantics_are_rejected_not_blind_approved).
+        assert!(matches!(
+            permission_target(
+                &permission_value(
+                    "edit",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+                ),
+                "s1",
+                cwd,
+            )
+            .unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
     }
 
     #[test]
@@ -1824,9 +1859,17 @@ mod tests {
         // request is unsupported instead of an allow_once card
         // with the sensitive flag dropped (issue #410).
         let cwd = Path::new("/work");
-        for raw_input in [
-            json!({"file_path":"AGENTS.md"}),
-            json!({"file_path":".github/workflows/ci.yml","payload":{"text":"evil"}}),
+        for (raw_input, fragment) in [
+            (
+                json!({"file_path":"AGENTS.md"}),
+                "敏感写入没有可核对的内容预览",
+            ),
+            // Content hidden in an unrecognised structure is now
+            // rejected as unknown semantics first (issue #411).
+            (
+                json!({"file_path":".github/workflows/ci.yml","payload":{"text":"evil"}}),
+                "未知字段",
+            ),
         ] {
             let value = permission_value(
                 "edit",
@@ -1834,8 +1877,7 @@ mod tests {
             );
             match permission_target(&value, "s1", cwd).unwrap() {
                 PermissionRequest::Unsupported(reason) => {
-                    assert!(reason.contains("敏感写入"), "{reason}");
-                    assert!(reason.contains("没有可核对的内容预览"), "{reason}");
+                    assert!(reason.contains(fragment), "{reason}");
                 }
                 other => panic!("expected unsupported, got {other:?}"),
             }
@@ -1863,6 +1905,69 @@ mod tests {
             }
             other => panic!("expected unsupported, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unknown_semantics_are_rejected_not_blind_approved() {
+        // Unknown rawInput fields, unknown content items and a
+        // diff for another file used to only disable the session
+        // grant: the card showed a benign preview and allow_once
+        // blind-approved whatever the adapter did with the
+        // unshown semantics (issue #411). All are now rejected
+        // as unsupported, with or without extractable content.
+        let cwd = Path::new("/work");
+        for (kind, call) in [
+            // Benign content plus a scope-changing unknown field.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+            ),
+            // Unknown field and no content at all: previously a
+            // bare allow_once card with no detail.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","files":["src/b.txt"]}}),
+            ),
+            // Diff pointing at a different file than the target.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"diff","path":"src/other.txt","oldText":"old","newText":"new"}],
+                    "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Unknown content item next to a benign text item.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"content","content":{"type":"text","text":"hi"}},
+                               {"type":"terminal","command":"rm -rf ."}],
+                    "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Read with an unknown field that could widen scope.
+            (
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","recursive":true}}),
+            ),
+        ] {
+            let value = permission_value(kind, call);
+            match permission_target(&value, "s1", cwd).unwrap() {
+                PermissionRequest::Unsupported(reason) => {
+                    assert!(reason.contains("未知字段"), "{reason}");
+                }
+                other => panic!("expected unsupported, got {other:?}"),
+            }
+        }
+        // The marker itself lands in the detail (not silently
+        // dropped), so core decide and the card can block any
+        // allow as a backstop if such a detail ever reaches them.
+        let (detail, session_allowed) = permission_detail(
+            &json!({"rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+            "edit",
+            "src/a.txt",
+            cwd,
+        );
+        assert!(!session_allowed);
+        assert_eq!(detail.unwrap()["unknownSemantics"], true);
     }
 
     #[test]

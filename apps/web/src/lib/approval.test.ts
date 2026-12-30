@@ -72,6 +72,20 @@ describe('approval preview gating (issue #227)', () => {
       { sensitive: true, previewUnavailable: true }, false,
     )).toBe('没有可核对的内容预览，不能允许 · 敏感路径，每次都要单独确认');
   });
+
+  it('blocks allow for unknown semantics even with a preview (issue #411)', () => {
+    for (const kind of ['acp_edit', 'acp_read']) {
+      const card = {
+        request: 'req-1',
+        detail: { kind, sensitive: false, unknownSemantics: true },
+      };
+      // 有预览、预览已到达也不行：未知字段可能改变实际范围。
+      expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
+      expect(approvalAllowBlocked(approvalPreviewState(card, preview, 'settled'))).toBe(true);
+    }
+    expect(approvalDetailMeta({ unknownSemantics: true }, false))
+      .toBe('含无法核对的未知字段，不能允许');
+  });
 });
 
 it('only accepts whole approval commands', () => {

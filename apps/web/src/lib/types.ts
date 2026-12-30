@@ -171,6 +171,8 @@ export interface ApprovalDetail {
   previewTruncated?: boolean;
   /** 敏感操作无可核对内容预览：allow 一律不可用（issue #410）。 */
   previewUnavailable?: boolean;
+  /** 含无法核对的未知语义字段：allow 一律不可用（issue #411）。 */
+  unknownSemantics?: boolean;
   bytes?: number;
   sha256?: string;
   sensitive?: boolean;
