@@ -1248,62 +1248,157 @@ fn check_verify_config() -> Result<()> {
 }
 
 fn check_verify_config_text(text: &str) -> Result<()> {
+    // Exact expectation table (issue #378): substring matching let
+    // `echo '<needle>'`, `... || true`, `false && ...`, an
+    // `optional: true` step, a narrowed `-p xtask` cargo run, or a
+    // deleted `when` pattern pass while local verify went green
+    // without running the gate. Each required step must therefore
+    // match its shipped `when` set exactly, its `run` must split on
+    // `&&` into exactly the shipped command segments (so `||`, `;`,
+    // echo/comment mentions and extra or missing flags all fail),
+    // and it must not be weakened by `optional` or redirected by
+    // `cwd`. Extra steps are allowed: they cannot weaken a required
+    // step that is present in this exact form. Changing a shipped
+    // gate deliberately means updating this table in the same PR.
+    const RUST_WHEN: &[&str] = &[
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/**",
+        "crates/**",
+        "tools/**",
+    ];
+    const FRONTEND_WHEN: &[&str] = &["apps/web/**", ".nvmrc"];
+    const REPO_WHEN: &[&str] = &[
+        ".github/**",
+        ".vela.yaml",
+        "*.md",
+        "**/*.md",
+        "docs/**",
+        "apps/**",
+        "crates/**",
+        "Cargo.toml",
+        ".nvmrc",
+        ".gitattributes",
+        ".gitignore",
+        "LICENSE",
+    ];
+    const XTASK_WHEN: &[&str] = &["tools/xtask/**"];
+    const REPO_RUN: &[&str] = &[
+        "cargo +nightly run --locked -p xtask -- check-versions",
+        "cargo +nightly run --locked -p xtask -- check-ipc-contract",
+        "cargo +nightly run --locked -p xtask -- check-workflow-pins",
+        "cargo +nightly run --locked -p xtask -- check-release-workflow",
+        "cargo +nightly run --locked -p xtask -- check-verify-config",
+    ];
+    const XTASK_RUN: &[&str] = &["cargo +nightly test --locked -p xtask"];
+    // (label, when set, command segments)
+    let tiers: [(&str, &[(&str, &[&str], &[&str])]); 2] = [
+        (
+            "fast",
+            &[
+                (
+                    "Rust workspace check",
+                    RUST_WHEN,
+                    &["cargo +nightly check --workspace --all-targets --locked"],
+                ),
+                (
+                    "frontend typecheck",
+                    FRONTEND_WHEN,
+                    &[
+                        "pnpm --dir apps/web install --frozen-lockfile",
+                        "pnpm --dir apps/web typecheck",
+                    ],
+                ),
+                ("repository checks", REPO_WHEN, REPO_RUN),
+                ("xtask checker tests", XTASK_WHEN, XTASK_RUN),
+            ],
+        ),
+        (
+            "full",
+            &[
+                (
+                    "Rust build and tests",
+                    RUST_WHEN,
+                    &[
+                        "cargo +nightly build --release --locked -p vela-native",
+                        "cargo +nightly test --release --workspace --locked -- --test-threads=1",
+                    ],
+                ),
+                (
+                    "frontend full check",
+                    FRONTEND_WHEN,
+                    &[
+                        "pnpm --dir apps/web install --frozen-lockfile",
+                        "pnpm --dir apps/web typecheck",
+                        "pnpm --dir apps/web test",
+                        "pnpm --dir apps/web build",
+                    ],
+                ),
+                ("repository checks", REPO_WHEN, REPO_RUN),
+                ("xtask checker tests", XTASK_WHEN, XTASK_RUN),
+            ],
+        ),
+    ];
+
     let doc = parse_yaml(text, ".vela.yaml")?;
     let verify = yget(&doc, "verify").context(".vela.yaml missing verify")?;
-    for tier in ["fast", "full"] {
+    for (tier, expected_steps) in tiers {
         let list = yget(verify, tier)
             .and_then(YamlValue::as_sequence)
             .with_context(|| format!(".vela.yaml verify.{tier} must be a step sequence"))?;
-        let steps: Vec<(Vec<String>, String)> = list
-            .iter()
-            .map(|step| {
-                let when = yget(step, "when")
-                    .and_then(YamlValue::as_sequence)
-                    .map(|patterns| {
-                        patterns
-                            .iter()
-                            .filter_map(|pattern| pattern.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (when, step_run(step).to_owned())
-            })
-            .collect();
-        let covered = |pattern: &str, needles: &[&str]| {
-            steps.iter().any(|(when, run)| {
-                when.iter().any(|entry| entry == pattern)
-                    && needles.iter().all(|needle| run.contains(needle))
-            })
-        };
-        let repo_checks = [
-            "check-workflow-pins",
-            "check-release-workflow",
-            "check-verify-config",
-        ];
-        if !covered("apps/web/**", &["pnpm --dir apps/web typecheck"]) {
-            bail!("verify.{tier} must typecheck the frontend on apps/web/** changes");
-        }
-        if tier == "full"
-            && !covered(
-                "apps/web/**",
-                &["pnpm --dir apps/web test", "pnpm --dir apps/web build"],
-            )
-        {
-            bail!("verify.full must test and build the frontend on apps/web/** changes");
-        }
-        if !covered(".github/**", &repo_checks) {
-            bail!("verify.{tier} must run the repository checks on .github/** changes");
-        }
-        if !covered("*.md", &repo_checks) {
-            bail!("verify.{tier} must run the repository checks on *.md changes");
-        }
-        let rust_needle = if tier == "fast" {
-            "cargo +nightly check"
-        } else {
-            "cargo +nightly test"
-        };
-        if !covered("crates/**", &[rust_needle]) {
-            bail!("verify.{tier} must run `{rust_needle}` on crates/** changes");
+        for (label, expected_when, expected_segments) in expected_steps {
+            let present = list.iter().any(|step| {
+                // `optional: true` steps do not fail acceptance
+                // (jobs.rs), and a `cwd` redirect runs the gate
+                // somewhere other than the repository root; either
+                // one disqualifies the step. A non-boolean optional
+                // is rejected by the core Step parser, so only an
+                // absent key or a real `false` qualifies here.
+                let optional_ok = match yget(step, "optional") {
+                    None => true,
+                    Some(value) => value.as_bool() == Some(false),
+                };
+                let cwd_ok = match yget(step, "cwd") {
+                    None => true,
+                    Some(value) => value.is_null(),
+                };
+                if !optional_ok || !cwd_ok {
+                    return false;
+                }
+                // Every `when` entry must be a string and the set
+                // must match exactly: no deleted pattern, no
+                // duplicate standing in for a deleted one.
+                let Some(when) = yget(step, "when").and_then(YamlValue::as_sequence) else {
+                    return false;
+                };
+                let mut patterns: Vec<&str> = Vec::with_capacity(when.len());
+                for pattern in when {
+                    let Some(pattern) = pattern.as_str() else {
+                        return false;
+                    };
+                    patterns.push(pattern);
+                }
+                patterns.sort_unstable();
+                let mut expected: Vec<&str> = expected_when.to_vec();
+                expected.sort_unstable();
+                if patterns != expected {
+                    return false;
+                }
+                // Split on `&&` only and compare segment for
+                // segment, so `|| true`, `; true`, `echo '<cmd>'`,
+                // a leading `false &&` and narrowed flags cannot
+                // impersonate the shipped command.
+                let Some(run) = yget(step, "run").and_then(YamlValue::as_str) else {
+                    return false;
+                };
+                let segments: Vec<&str> = run.split("&&").map(str::trim).collect();
+                segments == *expected_segments
+            });
+            if !present {
+                bail!(
+                    "verify.{tier} must keep the {label} step exactly: when {expected_when:?}, run segments {expected_segments:?}, not optional, no cwd"
+                );
+            }
         }
     }
     Ok(())
@@ -12247,6 +12342,12 @@ mod tests {
     #[test]
     fn shipped_verify_config_covers_frontend_workflows_and_docs() {
         check_verify_config_text(REAL_VELA_YAML).unwrap();
+        // An extra step cannot weaken a required step present in
+        // exact form, so it stays allowed.
+        let extra_step = format!(
+            "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n      optional: true\n"
+        );
+        check_verify_config_text(&extra_step).unwrap();
         for mutated in [
             REAL_VELA_YAML.replace("pnpm --dir apps/web typecheck", "echo skip"),
             REAL_VELA_YAML.replace("pnpm --dir apps/web build", "echo skip"),
@@ -12254,10 +12355,89 @@ mod tests {
             REAL_VELA_YAML.replace("\".github/**\"", "\".github/workflows/**\""),
             REAL_VELA_YAML.replace("\"*.md\"", "\"*.txt\""),
             REAL_VELA_YAML.replace("check-workflow-pins", "echo skip"),
+            // Issue #378: optional steps do not fail acceptance, so
+            // marking a gate step optional (or redirecting its cwd)
+            // must not satisfy the checker.
+            REAL_VELA_YAML.replacen(
+                "run: \"pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck\"",
+                "run: \"pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck\"\n      optional: true",
+                1,
+            ),
+            REAL_VELA_YAML.replacen(
+                "run: \"cargo +nightly test --locked -p xtask\"",
+                "run: \"cargo +nightly test --locked -p xtask\"\n      cwd: tools",
+                1,
+            ),
+            // Shell wrapping must not impersonate the command:
+            // echo mentions, `|| true`, `; true`, a leading
+            // `false &&`, and a comment after the real command.
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck",
+                "echo 'pnpm --dir apps/web typecheck'",
+            ),
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck\"",
+                "pnpm --dir apps/web typecheck || true\"",
+            ),
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck\"",
+                "pnpm --dir apps/web typecheck; true\"",
+            ),
+            REAL_VELA_YAML.replace(
+                "run: \"pnpm --dir apps/web install",
+                "run: \"false && pnpm --dir apps/web install",
+            ),
+            // All five repository checks are required, not three.
+            REAL_VELA_YAML.replace(
+                "cargo +nightly run --locked -p xtask -- check-versions && ",
+                "",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly run --locked -p xtask -- check-ipc-contract && ",
+                "",
+            ),
+            // Deleting a key `when` pattern unhooks the gate from
+            // that surface (`.vela.yaml` itself included).
+            REAL_VELA_YAML.replace("\".vela.yaml\", ", ""),
+            REAL_VELA_YAML.replace(", \".nvmrc\"]", "]"),
+            REAL_VELA_YAML.replace("\"apps/**\", ", ""),
+            REAL_VELA_YAML.replace("\"docs/**\", ", ""),
+            REAL_VELA_YAML.replace(
+                "\"crates/**\", \"Cargo.toml\", \".nvmrc\"",
+                "\"crates/**\", \".nvmrc\"",
+            ),
+            REAL_VELA_YAML.replace("\"tools/xtask/**\"", "\"tools/**\""),
+            // Rust scope and flags are exact: no narrowing to one
+            // package, no dropped --locked/--all-targets, full
+            // keeps the vela-native build segment.
+            REAL_VELA_YAML.replace(
+                "cargo +nightly check --workspace --all-targets --locked",
+                "cargo +nightly check -p xtask",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly check --workspace --all-targets --locked",
+                "cargo +nightly check --workspace --locked",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly test --release --workspace --locked",
+                "cargo +nightly test --release --workspace",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly build --release --locked -p vela-native && ",
+                "",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly test --locked -p xtask",
+                "cargo +nightly test -p xtask",
+            ),
+            // A duplicated pattern must not stand in for a deleted
+            // one, and non-string patterns do not count.
+            REAL_VELA_YAML.replace("\".vela.yaml\"", "\".github/**\""),
+            REAL_VELA_YAML.replace("\"apps/web/**\"", "123"),
         ] {
             assert!(
                 check_verify_config_text(&mutated).is_err(),
-                "must reject verify config mutation"
+                "must reject verify config mutation: {mutated}"
             );
         }
         assert!(parse_args("check-verify-config", &owned(&["extra"]), &[], &[], 0).is_err());
