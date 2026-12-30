@@ -2034,9 +2034,12 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
             return (normalized.len() >= 12).then_some(normalized);
         }
     }
+    // A commented bare word registers only when it looks like key
+    // material (base64-length, or carrying digits/symbols), not
+    // prose (`# congratulations`).
     let bare = line.len() >= 12
         && !line.contains(char::is_whitespace)
-        && (!commented || line.chars().any(|ch| !ch.is_ascii_alphabetic()));
+        && (!commented || base64_line(line) || line.chars().any(|ch| !ch.is_ascii_alphabetic()));
     bare.then(|| line.to_owned())
 }
 
