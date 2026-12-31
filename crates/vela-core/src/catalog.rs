@@ -966,12 +966,7 @@ pub(crate) fn ensure_writable_dir(path: &Path) -> Result<()> {
     let probe = tempfile::Builder::new()
         .prefix(".vela-probe-")
         .tempfile_in(path)
-        .with_context(|| {
-            format!(
-                "目录不可写：{}，请恢复该目录的写权限后重试",
-                path.display()
-            )
-        })?;
+        .with_context(|| format!("目录不可写：{}，请恢复该目录的写权限后重试", path.display()))?;
     drop(probe);
     Ok(())
 }

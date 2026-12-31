@@ -734,11 +734,7 @@ impl Core {
     /// 唤醒必须当场拒绝（issue #460）；sleep 不要求可写，目录变
     /// 只读也要能休眠，不能把任务卡在无法收尾的状态。Git 分支
     /// 不做写探针，与建任务口径一致。
-    pub(crate) fn check_task_directory(
-        &self,
-        task: &Task,
-        require_writable: bool,
-    ) -> Result<()> {
+    pub(crate) fn check_task_directory(&self, task: &Task, require_writable: bool) -> Result<()> {
         let entry = self.repo(&task.repo)?;
         if entry.is_git {
             return self.check_worktree(task);
