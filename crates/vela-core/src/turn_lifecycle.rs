@@ -405,9 +405,10 @@ impl Core {
             let Ok(mut active) = self.active() else {
                 return;
             };
-            if active.get(task).is_some_and(|entry| {
-                entry.turn == cancelled && entry.cancelled && !entry.teardown
-            }) {
+            if active
+                .get(task)
+                .is_some_and(|entry| entry.turn == cancelled && entry.cancelled && !entry.teardown)
+            {
                 active.remove(task);
                 true
             } else {
@@ -807,8 +808,12 @@ mod tests {
     fn pre_cancelled_bookkeeping_failure_does_not_wedge_task() {
         let (_home, core) = core();
         let cancelled = Arc::new(AtomicBool::new(false));
-        core.begin_turn("task", Box::new(FlagWork(cancelled.clone())), "turn-1".into())
-            .unwrap();
+        core.begin_turn(
+            "task",
+            Box::new(FlagWork(cancelled.clone())),
+            "turn-1".into(),
+        )
+        .unwrap();
         // 占住 workspace_lock 迫使 stop 走预取消路径；任务行不
         // 存在使随后 bookkeeping 的 engine 查询失败（失败注入，
         // issue #428）。
