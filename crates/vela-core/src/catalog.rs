@@ -887,8 +887,10 @@ impl Core {
 
     /// 回滚一个尚未建任务的会话工作区：删登记行与目录（issue #461）。
     /// 只接受 home/sessions 直下的非链接普通文件夹，且没有任何任务、
-    /// Bot 任务或合并队列引用；其余一律拒绝，绝不删用户目录。
-    /// 登记行已不存在时视为已回滚（响应丢失后重试安全）。
+    /// Bot 任务或合并队列引用，目录内容仍只是刚建的空骨架
+    /// （outputs/work/tmp 空子目录）；其余一律拒绝，绝不删用户目录，
+    /// 调用方把拒绝当回滚失败留待复用。登记行已不存在时视为已回滚
+    /// （响应丢失后重试安全）。
     pub fn discard_session_workspace(&self, repo: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         self.discard_session_workspace_locked(repo)
@@ -915,7 +917,7 @@ impl Core {
             "只能回滚会话工作区，该目录不在会话目录下：{}",
             entry.root.display()
         );
-        {
+        let other_roots: Vec<String> = {
             let db = self.db()?;
             let references: i64 = db.query_row(
                 "SELECT (SELECT COUNT(*) FROM tasks WHERE repo_id=?1)
@@ -929,13 +931,27 @@ impl Core {
                 references == 0,
                 "会话工作区已有任务或队列引用，不能回滚删除"
             );
-            let same_root: i64 = db.query_row(
-                "SELECT COUNT(*) FROM repositories WHERE root_path=?1 AND id<>?2",
-                params![entry.root.to_string_lossy().into_owned(), repo],
-                |row| row.get(0),
-            )?;
-            ensure!(same_root == 0, "同一目录还有其他登记行，不能回滚删除");
-        }
+            // 先在 db 锁内快照其他登记行，释放锁再逐行 canonicalize
+            // （慢 IO 不能持 db Mutex，理由同 insert_repository）。
+            let mut stmt = db.prepare("SELECT root_path FROM repositories WHERE id<>?1")?;
+            let rows = stmt.query_map([repo], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        // 同一物理目录可能以不同字符串形态登记（canonical / Git 根
+        // 输出 / Windows 斜杠、短路径），只按 root_path 字符串比对会
+        // 漏掉重复行：删目录后另一行及其任务悬空，引用检查也被绕过
+        // （PR #543 审核 P2-2）。按 canonical 路径比对，任一相同
+        // 即拒绝；目录已不存在时 canonicalize 失败，退回字符串比对。
+        let root_text = entry.root.to_string_lossy().into_owned();
+        let canonical = canonical_root(&entry.root).ok();
+        let same_root = other_roots.iter().any(|other| {
+            *other == root_text
+                || canonical.as_ref().is_some_and(|canonical| {
+                    canonical_root(Path::new(other))
+                        .is_ok_and(|other| &other == canonical)
+                })
+        });
+        ensure!(!same_root, "同一目录还有其他登记行，不能回滚删除");
         match fs::symlink_metadata(&entry.root) {
             Ok(meta) => {
                 ensure!(
@@ -948,9 +964,21 @@ impl Core {
                     "会话工作区路径已被换成链接，拒绝删除：{}",
                     entry.root.display()
                 );
+                // 内容校验（PR #543 审核 P2-1）：只删仍是刚建空骨架
+                // 的目录。手动登记的 sessions 直下文件夹、或回滚失败
+                // 留待复用期间被放了文件的目录，内容超出空骨架即
+                // 拒绝，调用方留待复用，绝不递归删用户文件。
+                let scaffold = empty_session_scaffold(&entry.root)?;
                 // 先删目录再删行：任一步失败都保留登记行，重试可继续；
-                // 反过来会留下看不见的孤儿目录。
-                fs::remove_dir_all(&entry.root)
+                // 反过来会留下看不见的孤儿目录。只用 remove_dir 逐个
+                // 删空子目录与根目录，不用 remove_dir_all：校验后竞态
+                // 放入的文件会让 remove_dir 失败而不是被连带删除。
+                for sub in &scaffold {
+                    fs::remove_dir(sub).with_context(|| {
+                        format!("删除会话工作区目录失败：{}", entry.root.display())
+                    })?;
+                }
+                fs::remove_dir(&entry.root)
                     .with_context(|| format!("删除会话工作区目录失败：{}", entry.root.display()))?;
             }
             // 目录已被外部删除时只清登记行，仍算回滚完成。
@@ -1093,6 +1121,39 @@ fn repository_rows(db: &Connection) -> Result<Vec<(String, String, bool)>> {
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 校验会话工作区仍是刚建的空骨架：顶层条目只能是 outputs/work/tmp
+/// 空子目录（非链接），返回实际存在的子目录供逐个 remove_dir。
+/// 出现任何其他条目、子目录里有内容、或条目是链接/文件都拒绝，
+/// 防止 discard 递归删掉用户文件（PR #543 审核 P2-1）。
+fn empty_session_scaffold(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut scaffold = Vec::new();
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("读取会话工作区目录失败：{}", root.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        ensure!(
+            matches!(name.to_str(), Some("outputs" | "work" | "tmp")),
+            "会话工作区已有文件内容，不能回滚删除：{}",
+            root.display()
+        );
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "会话工作区已有文件内容，不能回滚删除：{}",
+            root.display()
+        );
+        let mut inner = fs::read_dir(entry.path())?;
+        ensure!(
+            inner.next().is_none(),
+            "会话工作区已有文件内容，不能回滚删除：{}",
+            root.display()
+        );
+        scaffold.push(entry.path());
+    }
+    Ok(scaffold)
 }
 
 /// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致；

@@ -4683,6 +4683,70 @@ fn discard_session_workspace_refuses_referenced_or_non_session_dirs() -> Result<
 }
 
 #[test]
+fn discard_session_workspace_refuses_dirs_with_user_content() -> Result<()> {
+    // PR #543 审核 P2-1：内容超出空骨架（outputs/work/tmp）即拒绝，
+    // 不能递归删用户文件；手动登记的 sessions 直下文件夹同理。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    let note = root.join("outputs").join("note.txt");
+    fs::write(&note, "用户文件")?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert_eq!(fs::read_to_string(&note)?, "用户文件");
+    assert_eq!(core.repositories()?.len(), 1, "拒绝时登记行保留待复用");
+    // 顶层多出未知条目同样拒绝；清掉内容恢复空骨架后可正常回滚。
+    fs::remove_file(&note)?;
+    let stray = root.join("stray.txt");
+    fs::write(&stray, "x")?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(stray.is_file());
+    fs::remove_file(&stray)?;
+    core.discard_session_workspace(&repo_id)?;
+    assert!(!root.exists());
+    assert!(core.repositories()?.is_empty());
+
+    let manual = home.path().join("sessions").join("manual");
+    fs::create_dir_all(&manual)?;
+    fs::write(manual.join("keep.txt"), "keep")?;
+    let manual_id = core.register(&manual)?;
+    assert!(core.discard_session_workspace(&manual_id).is_err());
+    assert!(manual.join("keep.txt").is_file(), "手动登记目录不得删除");
+    assert_eq!(core.repositories()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_refuses_duplicate_root_in_other_form() -> Result<()> {
+    // PR #543 审核 P2-2：同一物理目录的重复登记行即使 root_path
+    // 字符串形态不同（尾斜杠），也必须按 canonical 路径识别并拒绝，
+    // 否则删目录后另一行及其任务悬空、引用检查被绕过。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    core.db()?.execute(
+        "INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) \
+         VALUES('dup','dup',?1,'windows','HEAD',0,0)",
+        [format!("{}/", root.display())],
+    )?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(root.is_dir(), "有重复登记行时目录不得删除");
+    assert_eq!(core.repositories()?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn plain_folder_git_init_reregister_refused_until_tasks_archived() -> Result<()> {
     // Issue #458：普通文件夹 git init 后重注册翻成 Git，会让存量普通
     // 任务 sleep/wake 被「仅支持受管工作树」挡住；有未归档任务时拒绝。
