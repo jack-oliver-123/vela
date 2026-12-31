@@ -6184,6 +6184,15 @@ mod review_diff_tests {
         assert_ne!(creation_oid, git(dir.path(), &["rev-parse", "HEAD:.env"])?);
         let reference = "refs/vela/checkpoints/test/1";
         checkpoint(dir.path(), reference, false)?;
+        // The checkpoint pins the tracked protected file to HEAD's blob,
+        // never the current content, and the blob the enumeration hashed
+        // never reaches the real object store (issue #272, PR #423:
+        // `cat-file -e` only proves it when the two oids differ, which the
+        // assert above now guarantees).
+        assert_eq!(
+            git(dir.path(), &["rev-parse", &format!("{reference}:.env")])?,
+            git(dir.path(), &["rev-parse", "HEAD:.env"])?
+        );
         assert!(git(dir.path(), &["cat-file", "-e", &creation_oid]).is_err());
         // Current secrets: tracked protected modified, tracked file
         // turned into its copy (same credential line, different oid
@@ -6252,6 +6261,18 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join(".env").join("inner.txt"))?,
             "inner\n"
         );
+        // The temporary index/object directory that held the hashed
+        // secret is gone, not silently left under .git.
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".git"))?
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("vela-index-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "vela-index-* residue left behind");
         Ok(())
     }
 
