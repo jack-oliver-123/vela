@@ -39,7 +39,8 @@ pub(crate) const SUPERVISOR_CLEANUP_DEADLINE: Duration = Duration::from_secs(10)
 /// force-killing it: the cleanup deadline above plus margin for the
 /// supervisor to notice the signal, finish cleanup and exit. On Windows
 /// terminate is already a kill, so the wait returns at once.
-pub(crate) const SUPERVISOR_TERMINATE_GRACE: Duration = Duration::from_secs(15);
+pub(crate) const SUPERVISOR_TERMINATE_GRACE: Duration =
+    Duration::from_secs(SUPERVISOR_CLEANUP_DEADLINE.as_secs() + 5);
 
 pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> {
     #[cfg(windows)]
