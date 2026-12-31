@@ -91,6 +91,81 @@ pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duratio
     wait_bounded(child, grace).is_some()
 }
 
+/// Bytes of stderr tail kept for failure reporting. The head buffer is
+/// capped for return to callers, so a cleanup error printed at the very
+/// end (the supervisor reporting descendants that would not die) would
+/// fall past the cap and be lost; the tail is tracked separately
+/// (issue #434).
+const STDERR_TAIL_BYTES: usize = 4096;
+/// Characters of stderr tail attached to a failure message.
+const STDERR_TAIL_CHARS: usize = 1000;
+
+/// Notes describing how termination of a failed child went: terminate /
+/// force-kill errors and whether the child was actually reaped. Empty
+/// when termination was clean, so the common timeout message stays
+/// short. Pure so every combination is testable without a stuck process.
+fn termination_notes(
+    pid: u32,
+    terminate_error: Option<&std::io::Error>,
+    kill_error: Option<&std::io::Error>,
+    reaped: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(error) = terminate_error {
+        notes.push(format!("终止子进程（pid {pid}）失败：{error}"));
+    }
+    if let Some(error) = kill_error {
+        notes.push(format!("强杀子进程（pid {pid}）失败：{error}"));
+    }
+    if !reaped {
+        notes.push(format!(
+            "子进程（pid {pid}）在终止宽限与强杀后仍未回收，可能仍有后代进程在运行，请手动检查"
+        ));
+    }
+    notes
+}
+
+/// Last `max_chars` characters of `bytes` as lossy text, prefixed with
+/// an ellipsis when truncated. Used for the stderr tail attached to
+/// failures; the supervisor's descendant-cleanup error (with residual
+/// pids) is printed there just before it exits.
+fn stderr_tail_text(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.into_owned();
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    format!("…{tail}")
+}
+
+/// Compose a `run_bounded` failure message: the base reason, any
+/// termination notes, and the stderr tail. When the child was not
+/// reaped the base wording must not claim it was terminated.
+fn bounded_failure_message(
+    failure: &str,
+    notes: &[String],
+    reaped: bool,
+    stderr_tail: &str,
+) -> String {
+    let mut message = if reaped {
+        failure.to_owned()
+    } else {
+        failure.replace("已终止", "已尝试终止")
+    };
+    for note in notes {
+        message.push('；');
+        message.push_str(note);
+    }
+    let tail = stderr_tail.replace('\r', "\n");
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        message.push_str("\n子进程 stderr 尾部：");
+        message.push_str(tail);
+    }
+    message
+}
+
 pub(crate) struct BoundedOutput {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Vec<u8>,
@@ -107,21 +182,30 @@ pub(crate) struct BoundedOutput {
 /// them) and only force-killed if it still has not exited after a bounded
 /// grace. Reader threads are only awaited for a short grace after exit,
 /// so a descendant holding a pipe cannot hang the caller; output
-/// collected by then is what is returned.
+/// collected by then is what is returned. A failure message carries how
+/// termination went (terminate/kill errors, whether the child was
+/// actually reaped) and the stderr tail, so a supervisor descendant-
+/// cleanup failure is reported instead of a bare "已终止" (issue #434).
 pub(crate) fn run_bounded(
     command: &mut Command,
     timeout: Duration,
     stdout_cap: usize,
     stderr_cap: usize,
 ) -> Result<BoundedOutput> {
-    fn reader(
-        mut pipe: impl Read + Send + 'static,
-        cap: usize,
-    ) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    struct ReaderOutput {
+        buffer: Arc<Mutex<Vec<u8>>>,
+        overflow: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        tail: Arc<Mutex<Vec<u8>>>,
+    }
+
+    fn reader(mut pipe: impl Read + Send + 'static, cap: usize, tail_cap: usize) -> ReaderOutput {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let overflow = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let (sink, over, finished) = (buffer.clone(), overflow.clone(), done.clone());
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let (sink, over, finished, tail_sink) =
+            (buffer.clone(), overflow.clone(), done.clone(), tail.clone());
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
@@ -135,12 +219,26 @@ pub(crate) fn run_bounded(
                             }
                             kept.extend_from_slice(&chunk[..read.min(room)]);
                         }
+                        if tail_cap > 0 {
+                            if let Ok(mut kept) = tail_sink.lock() {
+                                kept.extend_from_slice(&chunk[..read]);
+                                if kept.len() > tail_cap {
+                                    let excess = kept.len() - tail_cap;
+                                    kept.drain(..excess);
+                                }
+                            }
+                        }
                     }
                 }
             }
             finished.store(true, Ordering::Release);
         });
-        (buffer, overflow, done)
+        ReaderOutput {
+            buffer,
+            overflow,
+            done,
+            tail,
+        }
     }
 
     command
@@ -148,12 +246,25 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let (stdout, stdout_overflow, stdout_done) =
-        reader(child.stdout.take().expect("stdout piped"), stdout_cap);
-    let (stderr, _stderr_overflow, stderr_done) =
-        reader(child.stderr.take().expect("stderr piped"), stderr_cap);
+    let ReaderOutput {
+        buffer: stdout,
+        overflow: stdout_overflow,
+        done: stdout_done,
+        tail: _stdout_tail,
+    } = reader(child.stdout.take().expect("stdout piped"), stdout_cap, 0);
+    let ReaderOutput {
+        buffer: stderr,
+        overflow: _stderr_overflow,
+        done: stderr_done,
+        tail: stderr_tail,
+    } = reader(
+        child.stderr.take().expect("stderr piped"),
+        stderr_cap,
+        STDERR_TAIL_BYTES,
+    );
     let deadline = Instant::now() + timeout;
     let mut failure: Option<String> = None;
+    let mut cleanup_notes: Vec<String> = Vec::new();
     let status = 'wait: loop {
         match child.try_wait()? {
             Some(status) => break Some(status),
@@ -178,16 +289,31 @@ pub(crate) fn run_bounded(
                     // On Windows terminate is
                     // already a kill and the wait returns at once. The
                     // force-kill reap stays bounded at 5s so even a child
-                    // stuck in D state cannot hang us; the failure above
-                    // is reported either way, so the status is unused.
-                    let _ = terminate(&mut child);
-                    break 'wait match wait_bounded(&mut child, SUPERVISOR_TERMINATE_GRACE) {
-                        Some(status) => Some(status),
-                        None => {
-                            let _ = child.kill();
-                            wait_bounded(&mut child, Duration::from_secs(5))
-                        }
-                    };
+                    // stuck in D state cannot hang us. Terminate/kill
+                    // errors and a still-unreaped child are recorded for
+                    // the failure message instead of being discarded
+                    // (issue #434).
+                    let terminate_result = terminate(&mut child);
+                    let (status, kill_result) =
+                        match wait_bounded(&mut child, SUPERVISOR_TERMINATE_GRACE) {
+                            Some(status) => (Some(status), None),
+                            None => {
+                                let kill_result = child.kill();
+                                (
+                                    wait_bounded(&mut child, Duration::from_secs(5)),
+                                    Some(kill_result),
+                                )
+                            }
+                        };
+                    cleanup_notes = termination_notes(
+                        child.id(),
+                        terminate_result.as_ref().err(),
+                        kill_result
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err()),
+                        status.is_some(),
+                    );
+                    break 'wait status;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -201,12 +327,29 @@ pub(crate) fn run_bounded(
     {
         std::thread::sleep(Duration::from_millis(5));
     }
+    let stderr_tail = stderr_tail
+        .lock()
+        .map(|kept| stderr_tail_text(&kept, STDERR_TAIL_CHARS))
+        .unwrap_or_default();
     if let Some(failure) = failure {
-        bail!("{failure}");
+        bail!(
+            "{}",
+            bounded_failure_message(&failure, &cleanup_notes, status.is_some(), &stderr_tail)
+        );
     }
     let status = status.context("子进程状态未知")?;
     if stdout_overflow.load(Ordering::Acquire) {
-        bail!("输出超过上限（{} MiB），已终止", stdout_cap / (1024 * 1024));
+        // The child exited on its own past the cap; a supervisor
+        // cleanup failure it printed to stderr must not be lost either.
+        bail!(
+            "{}",
+            bounded_failure_message(
+                &format!("输出超过上限（{} MiB），已终止", stdout_cap / (1024 * 1024)),
+                &[],
+                true,
+                &stderr_tail,
+            )
+        );
     }
     Ok(BoundedOutput {
         status,
@@ -3995,6 +4138,99 @@ mod bounded_run_tests {
             Duration::from_secs(30),
             1024,
             "超过上限",
+        );
+    }
+
+    #[test]
+    fn termination_notes_record_failures_and_unreaped_state() {
+        let terminate_error = std::io::Error::from_raw_os_error(1);
+        let kill_error = std::io::Error::from_raw_os_error(3);
+        // Clean termination: no notes, message stays the short base.
+        assert!(termination_notes(42, None, None, true).is_empty());
+        let notes = termination_notes(42, Some(&terminate_error), Some(&kill_error), false);
+        assert_eq!(notes.len(), 3);
+        assert!(
+            notes[0].contains("终止子进程（pid 42）失败"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("强杀子进程（pid 42）失败"),
+            "{}",
+            notes[1]
+        );
+        assert!(notes[2].contains("仍未回收"), "{}", notes[2]);
+        // Unreaped alone is still noted even when both signals succeeded.
+        let notes = termination_notes(7, None, None, false);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("pid 7"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn bounded_failure_message_attaches_notes_and_stderr_tail() {
+        let notes = termination_notes(42, None, None, false);
+        let message = bounded_failure_message(
+            "执行超过 5 秒未结束，已终止",
+            &notes,
+            false,
+            "清理后代进程超时，仍有进程未退出：4242\n",
+        );
+        // Not reaped: the base wording must not claim termination.
+        assert!(message.contains("已尝试终止"), "{message}");
+        assert!(!message.contains("已终止"), "{message}");
+        assert!(message.contains("仍未回收"), "{message}");
+        assert!(message.contains("仍有进程未退出：4242"), "{message}");
+        // Clean reap with no stderr: base message unchanged.
+        assert_eq!(
+            bounded_failure_message("执行超过 5 秒未结束，已终止", &[], true, "  \n"),
+            "执行超过 5 秒未结束，已终止"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_text_keeps_only_the_last_characters() {
+        assert_eq!(stderr_tail_text(b"abc", 10), "abc");
+        assert_eq!(stderr_tail_text(b"0123456789", 4), "…6789");
+        // Multibyte characters are counted, not bytes.
+        assert_eq!(stderr_tail_text("清理后代进程".as_bytes(), 3), "…代进程");
+    }
+
+    /// Supervisor cleanup failure must surface: the direct child traps
+    /// SIGTERM, reports residual descendants on stderr (like
+    /// `cleanup_descendants` failing in the real supervisor) and exits
+    /// nonzero; the timeout error must carry that report instead of
+    /// only claiming termination (issue #434).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_surfaces_supervisor_cleanup_error_from_stderr() {
+        let mut command = shell(
+            "trap 'kill $! 2>/dev/null; echo \"清理后代进程超时，仍有进程未退出：424242\" >&2; exit 1' TERM; \
+             sleep 30 & wait",
+        );
+        let error = run_bounded(&mut command, Duration::from_secs(1), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
+        let message = error.to_string();
+        assert!(message.contains("已终止"), "{message}");
+        assert!(message.contains("仍有进程未退出：424242"), "{message}");
+    }
+
+    /// Same, but stderr already filled its head cap before the cleanup
+    /// error is printed: the separately tracked tail must still carry it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_surfaces_cleanup_error_past_stderr_cap() {
+        let mut command = shell(
+            "trap 'kill $! 2>/dev/null; echo \"清理后代进程超时，仍有进程未退出：424243\" >&2; exit 1' TERM; \
+             i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123 >&2; i=$((i+1)); done; \
+             sleep 30 & wait",
+        );
+        let error = run_bounded(&mut command, Duration::from_secs(2), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
+        assert!(
+            error.to_string().contains("仍有进程未退出：424243"),
+            "{error}"
         );
     }
 
