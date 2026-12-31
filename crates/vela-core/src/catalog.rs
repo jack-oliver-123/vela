@@ -902,7 +902,10 @@ impl Core {
         else {
             return Ok(());
         };
-        ensure!(!entry.is_git, "只能回滚会话工作区，Git 仓库登记不能这样删除");
+        ensure!(
+            !entry.is_git,
+            "只能回滚会话工作区，Git 仓库登记不能这样删除"
+        );
         let sessions = match canonical_root(&self.home.join("sessions")) {
             Ok(path) => path,
             Err(_) => canonical_root(&self.home)?.join("sessions"),
@@ -931,10 +934,7 @@ impl Core {
                 params![entry.root.to_string_lossy().into_owned(), repo],
                 |row| row.get(0),
             )?;
-            ensure!(
-                same_root == 0,
-                "同一目录还有其他登记行，不能回滚删除"
-            );
+            ensure!(same_root == 0, "同一目录还有其他登记行，不能回滚删除");
         }
         match fs::symlink_metadata(&entry.root) {
             Ok(meta) => {
@@ -950,9 +950,8 @@ impl Core {
                 );
                 // 先删目录再删行：任一步失败都保留登记行，重试可继续；
                 // 反过来会留下看不见的孤儿目录。
-                fs::remove_dir_all(&entry.root).with_context(|| {
-                    format!("删除会话工作区目录失败：{}", entry.root.display())
-                })?;
+                fs::remove_dir_all(&entry.root)
+                    .with_context(|| format!("删除会话工作区目录失败：{}", entry.root.display()))?;
             }
             // 目录已被外部删除时只清登记行，仍算回滚完成。
             Err(error) if error.kind() == ErrorKind::NotFound => (),
