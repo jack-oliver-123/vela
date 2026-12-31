@@ -1,8 +1,9 @@
 //! 任务生命周期：投影查询、创建、休眠/唤醒、提交与检查点（issue #240 从 lib.rs 拆出）。
 
 use super::{
-    agent, append, catalog::port_open, event_log, id, now, projection, transition, workspace, Core,
-    Event, Task, TaskActivity,
+    agent, append,
+    catalog::{ensure_writable_dir, port_open},
+    event_log, id, now, projection, transition, workspace, Core, Event, Task, TaskActivity,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
@@ -283,6 +284,10 @@ impl Core {
                 root.is_dir() && !workspace::linked(&root.symlink_metadata()?),
                 "任务目录已丢失或被替换为链接"
             );
+            // 注册时的写探针只证明当时可写：注册后目录变只读时，
+            // 建任务必须当场拒绝，不能等执行阶段才失败（issue
+            // #460）。仅普通文件夹分支复检，Git 分支不加。
+            ensure_writable_dir(&root)?;
             (root.clone(), String::new(), "vela", "local")
         };
         let result = (|| -> Result<()> {
@@ -725,7 +730,15 @@ impl Core {
     }
 
     /// 休眠/唤醒只校验任务目录本身，普通文件夹不要求 Git 工作树。
-    pub(crate) fn check_task_directory(&self, task: &Task) -> Result<()> {
+    /// `require_writable` 只给 wake：普通文件夹休眠后目录变只读，
+    /// 唤醒必须当场拒绝（issue #460）；sleep 不要求可写，目录变
+    /// 只读也要能休眠，不能把任务卡在无法收尾的状态。Git 分支
+    /// 不做写探针，与建任务口径一致。
+    pub(crate) fn check_task_directory(
+        &self,
+        task: &Task,
+        require_writable: bool,
+    ) -> Result<()> {
         let entry = self.repo(&task.repo)?;
         if entry.is_git {
             return self.check_worktree(task);
@@ -736,6 +749,9 @@ impl Core {
                 && !workspace::linked(&task.path.symlink_metadata()?),
             "任务目录已丢失或被替换为链接"
         );
+        if require_writable {
+            ensure_writable_dir(&task.path)?;
+        }
         Ok(())
     }
 
@@ -749,7 +765,7 @@ impl Core {
             !task.ports.values().any(port_open),
             "任务端口仍被占用，未休眠"
         );
-        self.check_task_directory(&task)?;
+        self.check_task_directory(&task, false)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         transition(&tx, key, "SLEEPING_DONE", "已休眠")?;
@@ -770,7 +786,7 @@ impl Core {
             "任务不可唤醒"
         );
         ensure!(!self.active()?.contains_key(key), "任务正在运行");
-        self.check_task_directory(&task)?;
+        self.check_task_directory(&task, true)?;
         let config = self.trusted(&task.repo)?;
         let (slot, ports) = self.allocate(&config)?;
         let mut db = self.db()?;
