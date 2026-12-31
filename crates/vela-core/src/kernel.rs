@@ -938,12 +938,13 @@ fn is_copy_bracket(content: &str) -> bool {
     })
 }
 
-/// 空格副本标记在名字中的区间（issue #291）：括号标记
+/// 空格副本标记在名字中的区间（issue #291/#445）：括号标记
 /// ` (1)`/` (copy)`（括号内认编号与 `copy`/`another copy`，见
 /// `is_copy_bracket`）出现在任意位置都算；` copy` / ` - copy`
-/// 标记（可后接空格编号）之后只能是结尾、扩展名或括号标记，
-/// 避免误剥普通文件名里的 copy 一词。区间可能重叠（` - copy`
-/// 同时含 ` copy`），删除时按起点、长优先贪心取不重叠子集。
+/// 与中文 Windows 资源管理器的 ` 副本` / ` - 副本` 标记（可后接
+/// 空格编号）之后只能是结尾、扩展名或括号标记，避免误剥普通
+/// 文件名里的 copy/副本 一词。区间可能重叠（` - copy` 同时含
+/// ` copy`），删除时按起点、长优先贪心取不重叠子集。
 fn space_copy_spans(name: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut search_from = 0;
@@ -958,7 +959,7 @@ fn space_copy_spans(name: &str) -> Vec<(usize, usize)> {
         }
         search_from = start + 1;
     }
-    for marker in [" - copy", " copy"] {
+    for marker in [" - copy", " copy", " - 副本", " 副本"] {
         let mut search_from = 0;
         while let Some(offset) = name[search_from..].find(marker) {
             let start = search_from + offset;
@@ -994,7 +995,8 @@ const MAX_VARIANT_SEGMENT_BYTES: usize = 1024;
 
 /// 空格副本形态去掉副本标记后的名字（issue #291）：
 /// `auth.json (1)`、`credentials (1).json`（括号标记在后缀或扩展名
-/// 之前）、`auth - copy.json`、`auth copy 2.json`、`auth.json copy`。
+/// 之前）、`auth - copy.json`、`auth copy 2.json`、`auth.json copy`、
+/// 中文 Windows 的 `auth - 副本.json`、`auth - 副本 (2).json`（#445）。
 /// 先登记一次剥完所有标记的结果，再登记逐个剥一个标记的结果：
 /// 互异标记洪泛（` (1) (2) … (8)auth (99).json`）时逐个剥的
 /// 子集组合会耗尽 `variant_matches` 的候选上限，一次剥完的候选
@@ -1324,9 +1326,10 @@ fn case_insensitive(literal: &str) -> String {
 /// 不误伤。空格副本插入在词干与扩展名之间（`auth (1).json`），
 /// 用同样的两种前缀的词干形态覆盖任意前缀组合（`#auth
 /// (1).json#`、`Copy (2) of auth - copy.json`），含括号标记后
-/// 接 copy 词的两层组合（`auth (1) copy.json`、`auth (1) - copy
-/// 2.json`，括号内的 `*` 吞掉多层括号标记）；`copy` 词后只认
-/// `.` 或空格编号，`auth copycat.json` 不误伤。词干
+/// 接 copy/副本 词的两层组合（`auth (1) copy.json`、`auth (1) - copy
+/// 2.json`、`auth - 副本 (2).json`，括号内的 `*` 吞掉多层括号
+/// 标记，`副本 *` 的 `*` 吞空格/括号编号）；copy/副本 词后只认
+/// `.` 或空格编号，`auth copycat.json`、`auth 副本cat.json` 不误伤。词干
 /// （`credentials`、`id_rsa`）同理只认标记边界前缀，后缀只认
 /// 边界字符（SSH 词干另认数字，`id_ecdsa2`）；扩展名沿用 `*`
 /// 前缀（任意词干以 `.pem` 结尾 kernel 本就拦截），`.env`
@@ -1360,7 +1363,7 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
         push(format!("{base}{BOUNDARY}*"));
         push(format!("{PREFIX}{base}"));
         push(format!("{PREFIX}{base}{BOUNDARY}*"));
-        // 扩展名前的空格副本，含括号标记后接 copy 词的两层组合；
+        // 扩展名前的空格副本，含括号标记后接 copy/副本 词的两层组合；
         // 任意前缀组合由标记边界前缀覆盖。
         if let Some((stem, extension)) = name
             .rsplit_once('.')
@@ -1368,19 +1371,26 @@ pub(crate) fn protected_ignored_patterns() -> Vec<String> {
         {
             let stem = case_insensitive(stem);
             let extension = case_insensitive(extension);
-            for form in [
-                format!("{stem} (*).{extension}*"),
-                format!("{stem} - {copy}.{extension}*"),
-                format!("{stem} - {copy} *.{extension}*"),
-                format!("{stem} {copy}.{extension}*"),
-                format!("{stem} {copy} *.{extension}*"),
-                format!("{stem} (*) {copy}.{extension}*"),
-                format!("{stem} (*) {copy} *.{extension}*"),
-                format!("{stem} (*) - {copy}.{extension}*"),
-                format!("{stem} (*) - {copy} *.{extension}*"),
-            ] {
-                push(form.clone());
-                push(format!("{PREFIX}{form}"));
+            let bracket = format!("{stem} (*).{extension}*");
+            push(bracket.clone());
+            push(format!("{PREFIX}{bracket}"));
+            // 英文 `copy` 与中文 Windows 的 `副本`（issue #445）
+            // 同一套形态；`副本 *` 的 `*` 同时吞空格编号与
+            // `auth - 副本 (2).json` 的括号编号。
+            for copy_word in [copy.as_str(), "副本"] {
+                for form in [
+                    format!("{stem} - {copy_word}.{extension}*"),
+                    format!("{stem} - {copy_word} *.{extension}*"),
+                    format!("{stem} {copy_word}.{extension}*"),
+                    format!("{stem} {copy_word} *.{extension}*"),
+                    format!("{stem} (*) {copy_word}.{extension}*"),
+                    format!("{stem} (*) {copy_word} *.{extension}*"),
+                    format!("{stem} (*) - {copy_word}.{extension}*"),
+                    format!("{stem} (*) - {copy_word} *.{extension}*"),
+                ] {
+                    push(form.clone());
+                    push(format!("{PREFIX}{form}"));
+                }
             }
         }
     }
