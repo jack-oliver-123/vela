@@ -728,7 +728,7 @@ fn permission_detail(
         "sections": sections,
     })
     .to_string();
-    detail["sha256"] = json!(format!("{:x}", Sha256::digest(canonical.as_bytes())));
+    detail["sha256"] = json!(hex::encode(Sha256::digest(canonical.as_bytes())));
     if unknown {
         // The preview cannot account for these fields, so the
         // detail says so explicitly; the caller rejects the

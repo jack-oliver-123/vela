@@ -875,7 +875,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         });
         ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
-    Ok((config, format!("{:x}", hash.finalize())))
+    Ok((config, hex::encode(hash.finalize())))
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -2342,11 +2342,10 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
 /// credential line — an identical over-long line in a protected
 /// source and a candidate is a copy, not a coincidence.
 fn long_line_token(digest: &[u8], trimmed_len: usize) -> String {
-    format!("\u{1}long-line-sha256:{}:{trimmed_len}", hex(digest))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    format!(
+        "\u{1}long-line-sha256:{}:{trimmed_len}",
+        hex::encode(digest)
+    )
 }
 
 /// Merge one physical line into a content map keyed by canonical
@@ -2706,7 +2705,7 @@ fn file_sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// One fingerprinted protected source: size for exact-copy hashing and
@@ -3061,7 +3060,7 @@ fn source_prints_from_entries<
             path: path.clone(),
             lines,
             oid: Some(oid.clone()),
-            sha256: Some(format!("{:x}", Sha256::digest(&content))),
+            sha256: Some(hex::encode(Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -3928,7 +3927,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
         base,
         "--",
     ])?;
-    let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    let sha256 = hex::encode(Sha256::digest(diff.as_bytes()));
     Ok(ReviewDiff {
         files,
         diff,
@@ -4807,7 +4806,7 @@ mod review_diff_tests {
         assert!(review.diff.contains("+changed"));
         assert_eq!(
             review.sha256,
-            format!("{:x}", Sha256::digest(review.diff.as_bytes()))
+            hex::encode(Sha256::digest(review.diff.as_bytes()))
         );
         Ok(())
     }

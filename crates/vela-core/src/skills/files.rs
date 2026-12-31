@@ -248,7 +248,7 @@ fn file_budget(count: usize, total: u64, meta: &Metadata, relative: &str) -> Res
 }
 
 pub(super) fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
@@ -279,5 +279,5 @@ pub(crate) fn file_digest(path: &Path) -> Result<String> {
         );
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }

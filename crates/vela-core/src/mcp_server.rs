@@ -505,8 +505,8 @@ pub(crate) fn skill_text() -> String {
         body.push_str(&format!("- `{}` {}\n", tool.name, tool.description));
     }
     body.push_str("\n## 可选写入\n\n仅在显式启用 `vela-mcp.exe serve --allow-write` 且桌面端运行时，使用 `prompt_send`，参数为 `{\"task\":\"任务 ID\",\"text\":\"指令\"}`。只向已唤醒的空闲任务发送指令。\n\n返回 `pending_approval` 时，用 `approvals_list` 按 `reqId` 查看待审项，再用 `events_query` 追踪审批决定和回复。批准后自动派发，不要重复发送。`dispatched` 表示已派发，`denied` 表示策略拒绝。超时或结果未知时以同一 `idempotencyKey` 重试确认（不传时结果中返回服务端生成的键），服务端对重复键去重；换键重试会被当作新指令重复派发。\n");
-    let digest = Sha256::digest(body.as_bytes());
-    format!("---\nname: vela\ndescription: 查询 Vela 本机任务、事件、差异、验收证据及待审项\nversion: '{VERSION}'\nsource: generated\ntrust: product-builtin\nsha256: '{digest:x}'\n---\n{body}")
+    let digest = hex::encode(Sha256::digest(body.as_bytes()));
+    format!("---\nname: vela\ndescription: 查询 Vela 本机任务、事件、差异、验收证据及待审项\nversion: '{VERSION}'\nsource: generated\ntrust: product-builtin\nsha256: '{digest}'\n---\n{body}")
 }
 
 /// A user may edit even a generated Skill. Verify its front matter and body
@@ -531,7 +531,7 @@ pub fn generate_skill(home: &Path) -> Result<PathBuf> {
             meta["name"] == "vela"
                 && meta["source"] == "generated"
                 && meta["trust"] == "product-builtin"
-                && meta["sha256"] == format!("{:x}", Sha256::digest(body.as_bytes())),
+                && meta["sha256"] == hex::encode(Sha256::digest(body.as_bytes())),
             "已有 SKILL.md 非 Vela 生成或已修改，拒绝覆盖"
         );
     }

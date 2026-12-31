@@ -85,7 +85,7 @@ fn request_digest(request: &Request) -> String {
     hasher.update(request.task.as_bytes());
     hasher.update([0]);
     hasher.update(request.text.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn claim(dedupe: &Dedupe, key: &str, digest: &str) -> Claim {
@@ -142,7 +142,7 @@ fn pipe_name(home: &Path, nonce: &str) -> Result<String> {
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
     Ok(format!(
         r"\\.\pipe\vela-mcp-{}-{nonce}",
-        &format!("{digest:x}")[..16]
+        hex::encode(&digest[..8])
     ))
 }
 

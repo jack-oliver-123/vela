@@ -120,7 +120,7 @@ fn read_resource(
         }
     }
     ensure!(
-        format!("{:x}", hash.finalize()) == expected_digest,
+        hex::encode(hash.finalize()) == expected_digest,
         "{}",
         changed(relative)
     );
