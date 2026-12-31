@@ -1152,8 +1152,14 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
                 ensure!(preview.contains(&first), "缺少第一个节点任务");
                 ensure!(preview.contains(&second), "缺少第二个节点任务");
                 ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
-                ensure!(preview.contains("SENTINEL_PRE_HOOK"), "缺少 PreTaskExec 钩子");
-                ensure!(preview.contains("SENTINEL_POST_HOOK"), "缺少 PostTaskExec 钩子");
+                ensure!(
+                    preview.contains("SENTINEL_PRE_HOOK"),
+                    "缺少 PreTaskExec 钩子"
+                );
+                ensure!(
+                    preview.contains("SENTINEL_POST_HOOK"),
+                    "缺少 PostTaskExec 钩子"
+                );
                 ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
                 ensure!(
                     !preview.contains("SENTINEL_ENV_VALUE"),
@@ -1178,8 +1184,14 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             |data| {
                 let preview = data["detail"]["preview"].as_str().unwrap();
                 ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
-                ensure!(preview.contains("SENTINEL_PRE_HOOK"), "缺少 PreTaskExec 钩子");
-                ensure!(preview.contains("SENTINEL_POST_HOOK"), "缺少 PostTaskExec 钩子");
+                ensure!(
+                    preview.contains("SENTINEL_PRE_HOOK"),
+                    "缺少 PreTaskExec 钩子"
+                );
+                ensure!(
+                    preview.contains("SENTINEL_POST_HOOK"),
+                    "缺少 PostTaskExec 钩子"
+                );
                 ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
                 ensure!(
                     !preview.contains("SENTINEL_ENV_VALUE"),

@@ -378,10 +378,12 @@ pub(crate) fn expanded_verify_steps(
     };
     let mut expanded: Vec<ExpandedStep> = Vec::with_capacity(steps.len() + 2);
     expanded.extend(hook("PreTaskExec"));
-    expanded.extend(steps.iter().cloned().map(|step| ExpandedStep {
-        step,
-        hook: false,
-    }));
+    expanded.extend(
+        steps
+            .iter()
+            .cloned()
+            .map(|step| ExpandedStep { step, hook: false }),
+    );
     expanded.extend(hook("PostTaskExec"));
     Some(expanded)
 }

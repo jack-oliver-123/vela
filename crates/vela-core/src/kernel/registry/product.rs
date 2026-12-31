@@ -409,10 +409,7 @@ fn batch_retry_detail(turn: &Turn<'_>, run: &str, revision: u64, node: &str) -> 
     for dispatchable in &nodes {
         other_task(turn, dispatchable, "batch_action(retry)")?;
         let commands = verify_steps_detail(turn, dispatchable, "fast")?;
-        sections.push(format!(
-            "任务 {dispatchable} 验收命令：{}",
-            json!(commands)
-        ));
+        sections.push(format!("任务 {dispatchable} 验收命令：{}", json!(commands)));
     }
     let mut detail = content_detail(
         "batch_retry",
