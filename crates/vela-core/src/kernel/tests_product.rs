@@ -1114,7 +1114,16 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             .root;
         std::fs::write(
             root.join(".vela.yaml"),
-            "version: 1\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_VERIFY_STEP\n",
+            "version: 1\nisolation:\n  env:\n    SENTINEL_ENV_KEY: SENTINEL_ENV_VALUE\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_VERIFY_STEP\n      cwd: sentinel-subdir\n",
+        )?;
+        std::fs::create_dir_all(root.join(".vela/hooks"))?;
+        std::fs::write(
+            root.join(".vela/hooks/PreTaskExec"),
+            "echo SENTINEL_PRE_HOOK\n",
+        )?;
+        std::fs::write(
+            root.join(".vela/hooks/PostTaskExec"),
+            "echo SENTINEL_POST_HOOK\n",
         )?;
         let hash = core.preview(&repo)?.0;
         core.trust(&repo, &hash)?;
@@ -1143,6 +1152,14 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
                 ensure!(preview.contains(&first), "缺少第一个节点任务");
                 ensure!(preview.contains(&second), "缺少第二个节点任务");
                 ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
+                ensure!(preview.contains("SENTINEL_PRE_HOOK"), "缺少 PreTaskExec 钩子");
+                ensure!(preview.contains("SENTINEL_POST_HOOK"), "缺少 PostTaskExec 钩子");
+                ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
+                ensure!(
+                    !preview.contains("SENTINEL_ENV_VALUE"),
+                    "环境变量值不得回显"
+                );
+                ensure!(preview.contains("sentinel-subdir"), "缺少步骤 cwd");
                 bail!("验证详情后拒绝批量验收");
             },
         )
@@ -1151,6 +1168,32 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
         ensure!(
             error.contains("验证详情后拒绝批量验收"),
             "批量审批未生效：{error}"
+        );
+
+        // verify（单任务）：审批详情同样列出 hooks、env 键名与 cwd。
+        let error = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"verify","task":first,"tier":"fast"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
+                ensure!(preview.contains("SENTINEL_PRE_HOOK"), "缺少 PreTaskExec 钩子");
+                ensure!(preview.contains("SENTINEL_POST_HOOK"), "缺少 PostTaskExec 钩子");
+                ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
+                ensure!(
+                    !preview.contains("SENTINEL_ENV_VALUE"),
+                    "环境变量值不得回显"
+                );
+                ensure!(preview.contains("sentinel-subdir"), "缺少步骤 cwd");
+                bail!("验证详情后拒绝验收");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝验收"),
+            "验收审批未生效：{error}"
         );
         Ok(())
     })

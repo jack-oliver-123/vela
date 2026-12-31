@@ -416,7 +416,7 @@ struct Port {
 /// 本仓配置最大 900s，1 小时留有充足余量。
 pub(crate) const MAX_STEP_TIMEOUT_SEC: u64 = 3600;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub name: String,
