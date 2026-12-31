@@ -722,6 +722,15 @@ impl Core {
                 (root, false)
             }
         };
+        // separate git dir / linked worktree 的公共目录可能与 root 不在
+        // 同一文件系统：root 在 Linux 原生 fs、common dir 在 /mnt 时，
+        // 后续 worktree 操作会跨文件系统。仅 Git 仓库需要这道校验，
+        // 普通文件夹没有 common dir（issue #459，#448 抽取时丢失）。
+        // 放在拿 workspace_lock 之前：git 子进程是慢 IO，不能持锁跑。
+        #[cfg(target_os = "linux")]
+        if is_git {
+            ensure_native_git_common_dir(&root)?;
+        }
         // 与建任务/归档串行：翻转检查与写入之间不能插入新任务，
         // 否则新任务会按旧类型建、登记却已翻成新类型（issue #458）。
         let _guard = self.workspace_lock()?;
@@ -932,6 +941,19 @@ fn git_marker_is(path: &Path, want_dir: bool) -> Result<bool> {
             Err(error).with_context(|| format!("无法检查 Git 仓库标记：{}", path.display()))
         }
     }
+}
+
+/// Linux（WSL 核心）下 Git 公共目录必须与 root 一样落在原生文件系统：
+/// separate git dir / linked worktree 的 common dir 在 /mnt 时拒绝注册，
+/// 避免后续 worktree 操作跨文件系统（issue #459）。
+#[cfg(target_os = "linux")]
+fn ensure_native_git_common_dir(root: &Path) -> Result<()> {
+    let common = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    crate::linux::native_path(Path::new(&common))
+        .with_context(|| format!("Git 公共目录不在 Linux 原生文件系统：{common}"))
 }
 
 /// 写探针：只创建并立即删除一个隐藏临时文件，读得见不代表能写。
