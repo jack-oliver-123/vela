@@ -2,7 +2,7 @@ use crate::{stdio_rpc, workspace, McpServer};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{mpsc, Arc, Mutex},
@@ -185,7 +185,7 @@ impl Process {
         // its stdout pipe or is disconnected with an explicit error
         // instead of exhausting memory (see stdio_rpc).
         let (messages, reader) = stdio_rpc::spawn_reader(stdout, "MCP 服务器");
-        let errors = thread::spawn(move || drain(stderr));
+        let errors = stdio_rpc::spawn_drain(stderr, messages.consumer_gone_signal());
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             stdin,
@@ -260,11 +260,6 @@ impl Drop for Process {
             stdio_rpc::READER_JOIN_GRACE,
         );
     }
-}
-
-fn drain(mut pipe: impl Read) {
-    let mut buffer = [0u8; 4096];
-    while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
 }
 
 fn initialize(process: &mut Process) -> Result<Value> {
@@ -765,7 +760,7 @@ mod tests {
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let stderr = child.stderr.take().unwrap();
         let (messages, reader) = stdio_rpc::spawn_reader(stdout, "MCP 服务器");
-        let errors = thread::spawn(move || drain(stderr));
+        let errors = stdio_rpc::spawn_drain(stderr, messages.consumer_gone_signal());
         let process = Process {
             child: Arc::new(Mutex::new(child)),
             stdin,

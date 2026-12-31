@@ -78,6 +78,25 @@ pub(crate) fn latest(db: &Connection, task: &str, kinds: &[&str]) -> Result<Opti
         .optional()?)
 }
 
+/// 某任务最新一条事件（任意类型，seq 最大）。
+pub(crate) fn latest_any(db: &Connection, task: &str) -> Result<Option<Event>> {
+    Ok(db
+        .query_row(
+            "SELECT seq,kind,payload_json FROM events WHERE task_id=?1 \
+             ORDER BY seq DESC LIMIT 1",
+            [task],
+            |row| {
+                Ok(Event {
+                    seq: row.get(0)?,
+                    task: task.to_string(),
+                    kind: row.get(1)?,
+                    data: json_column(row, 2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// 某任务是否存在某类事件。
 pub(crate) fn exists(db: &Connection, task: &str, kind: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -195,12 +214,13 @@ pub(crate) fn conversation(
         UntaggedTurns::Exclude => "<>",
     };
     let sql = format!(
-        "SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk'),\
+        "SELECT CASE WHEN kind='prompt.steered' THEN 'user' ELSE json_extract(payload_json,'$.role') END,
+         CASE WHEN kind='prompt.steered' THEN json_extract(payload_json,'$.text') ELSE json_extract(payload_json,'$.chunk') END,\
          json_extract(payload_json,'$.turnId') FROM events
-         WHERE task_id=?1 AND kind='message.delta' \
+         WHERE task_id=?1 AND (kind='prompt.steered' OR
+             (kind='message.delta' AND json_extract(payload_json,'$.role') IN ('user','agent'))) \
          AND json_extract(payload_json,'$.turnId') {operator} ?2
-         AND seq > ?3
-         AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq"
+         AND seq > ?3 ORDER BY seq"
     );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map(params![task, excluded_turn, after_seq], |row| {

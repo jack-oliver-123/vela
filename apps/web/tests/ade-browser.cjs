@@ -8,7 +8,7 @@ const evidenceImages = require('../src/lib/evidence-preview.fixtures.json');
 const historicalArtifacts = ['old.txt','safe.html',...Object.keys(evidenceImages).map((ext) => 'fixture.' + ext),'bad.png'];
 const { chromium } = require(process.env.VELA_PLAYWRIGHT_MODULE || 'playwright');
 
-const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id });
+const repo = (id, name) => ({ id, name, root: 'C:/fixture/' + name, trusted: 'hash-' + id, isGit: true });
 const repos = [repo('a', 'Alpha'), repo('b', 'Beta')];
 const task = (id, repo, state, branch, title) => ({
   id, repo, state, branch, title, path: 'C:/fixture/' + id, base: 'main', slot: null,
@@ -327,6 +327,19 @@ async function main() {
           });
         }
         case 'vela_engines': return liveEngines;
+        case 'vela_providers': return [];
+        case 'vela_default_model':
+        case 'vela_task_model': return null;
+        case 'vela_set_default_model':
+        case 'vela_set_task_model':
+        case 'vela_set_task_reasoning_effort':
+        case 'vela_set_provider_api_key':
+        case 'vela_save_provider':
+        case 'vela_delete_provider':
+        case 'vela_create_preset_provider':
+        case 'vela_test_provider':
+        case 'vela_sync_providers': return null;
+        case 'vela_task_reasoning_effort': return null;
         case 'vela_add_engine':
           liveEngines = [...liveEngines, {...args, id:'saved-engine',status:'unverified',protocol:null,version:null,digest:'',reason:''}];
           return 'saved-engine';
@@ -514,6 +527,28 @@ async function main() {
       if (holdPortCopy) return oldPortCopy.promise;
     });
     await page.addInitScript((personalReads) => {
+      window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+        supportsFiber: true,
+        inject: () => 1,
+        onCommitFiberRoot(_id, root) {
+          const counts = window.velaRenderCounts;
+          if (!counts) return;
+          function visit(fiber) {
+            for (let node = fiber; node; node = node.sibling) {
+              if (node.type === 'aside' && node.memoizedProps['aria-label'] === '会话列表') {
+                if (counts.lastSidebar !== node.memoizedProps) counts.sidebar++;
+                counts.lastSidebar = node.memoizedProps;
+              }
+              if (node.type === 'textarea' && node.memoizedProps['aria-label'] === '消息草稿') {
+                if (counts.lastComposer !== node.memoizedProps) counts.composer++;
+                counts.lastComposer = node.memoizedProps;
+              }
+              visit(node.child);
+            }
+          }
+          visit(root.current.child);
+        },
+      };
       window.velaPersonalReplies = {};
       Object.defineProperty(navigator, 'clipboard', {value: {writeText: window.fixtureCopy}, configurable: true});
       const listeners = new Map();
@@ -982,6 +1017,7 @@ async function main() {
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines','vela_revision',
       'vela_events','vela_diff','vela_preview_commit',...personalReads,'vela_policies','vela_pending_approval',
       'vela_mcp_servers','vela_mcp_templates','plugin:event|listen','plugin:event|unlisten',
+      'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
     ]);
     const reviewCallsBefore = calls.length;
     const reviewComposer = page.getByRole('textbox',{name:'消息草稿',exact:true});
@@ -1228,6 +1264,7 @@ async function main() {
       'vela_snapshot','vela_environment','vela_repositories','vela_tasks','vela_engines',...personalReads,
       'vela_policies','vela_revision','vela_preview','vela_local_branch_refs','vela_preview_task_graph',
       recoveryCommand,'plugin:event|listen','plugin:event|unlisten',
+      'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
     ]);
     assert.deepEqual(calls.slice(graphReadOnlyStart).filter(([cmd]) => !readOnlyCommands.has(cmd)),[],
       'the rehearsal does not create a task/worktree, prompt an agent, or otherwise mutate Vela state');
@@ -1636,6 +1673,7 @@ async function main() {
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_terminal_frame','vela_terminal_snapshot',
         'plugin:event|listen','plugin:event|unlisten',
+        'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
       ]);
       assert.deepEqual(calls.slice(mruCallStart).filter(([cmd]) => !mruReads.has(cmd)),[]);
       console.log('PASS quick switch records only successfully opened sessions, preserves priority, hides recent badges when filtered or unavailable, and isolates environments');
@@ -2066,6 +2104,7 @@ async function main() {
         'vela_mcp_templates','vela_revision','vela_events','vela_diff',...personalReads,
         'vela_policies','vela_integration_preflight','vela_terminal_frame',
         'vela_terminal_snapshot','plugin:event|listen','plugin:event|unlisten',
+        'vela_providers','vela_default_model','vela_task_model','vela_task_reasoning_effort',
       ]);
       assert.deepEqual(calls.slice(preflightStart).filter(([cmd]) => !safeReads.has(cmd)),[],
         'preflight cannot request review, start integration, prompt an agent or send writes');
@@ -2104,10 +2143,10 @@ async function main() {
         emit('permission.decision',{reqId:request});
         const denied = text==='拒绝' || choice==='deny';
         emit('tool.result',{...ids,status:denied?'failed':'completed',durationMs:12,
+          ...(denied && {denial:{rule:'NATIVE_APPROVAL',reason:'用户拒绝'}}),
           outputPreview:denied?denial:'hidden-success-output'});
         if (denied) {
-          emit('kernel.interrupt',{kind:'model_error',reason:denial});
-          emit('message.delta',{role:'system',chunk:denial});
+          emit('message.delta',{role:'agent',turnId:ids.turnId,chunk:'已保留原文件。'});
           liveTasks = liveTasks.map((item) => item.id==='t1'?{...item,state:'READY_FOR_REVIEW'}:item);
         }
         return null;
@@ -2254,6 +2293,8 @@ async function main() {
       await reason.last().waitFor();
       await button('发送').waitFor();
       assert.equal(await reason.count(),2,'one reason per GUI and chat denial');
+      assert.equal(await page.getByText('已保留原文件。',{exact:true}).count(),2);
+      assert.equal(await page.getByText(/模型中断/).count(),0);
       assert.equal(await page.getByText(/vela_create.*运行中/).count(),0);
       assert.equal(await page.getByText('hidden-success-output').count(),0);
       assert.equal(await card.count(),0);
@@ -2593,10 +2634,46 @@ async function main() {
       console.log('PASS explicit install preview, long target, cancel/confirm, idempotent already-installed, failure and vela external-only');
 
       // Chat: /skill: queue, memory candidate conflict/ignore/close, warning and skill feedback.
-      liveTasks = liveTasks.map((item) => item.id === 'p1' ? { ...item, state: 'WORKING', accepting_prompts: true } : item);
+      liveTasks = liveTasks.map((item) => item.id === 'p1' ? { ...item, state: 'WORKING', accepting_prompts: true, accepting_steers: true } : item);
       await refresh();
       await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
       const p1Composer = page.getByRole('textbox', { name: '消息草稿', exact: true });
+      await page.evaluate(() => { window.velaRenderCounts = { sidebar: 0, composer: 0 }; });
+      await p1Composer.fill('a');
+      await page.evaluate(() => { window.velaRenderCounts.sidebar = window.velaRenderCounts.composer = 0; });
+      await p1Composer.pressSequentially('12345678901234567890');
+      const renders = await page.evaluate(() => {
+        const { sidebar, composer } = window.velaRenderCounts;
+        delete window.velaRenderCounts;
+        return { sidebar, composer };
+      });
+      assert.equal(renders.sidebar, 0);
+      assert(renders.composer >= 20);
+      console.log('PASS composer typing over 20 keys leaves the sidebar untouched', renders);
+      await page.evaluate(() => { window.velaRenderCounts = {sidebar: 0, composer: 0}; });
+      await p1Composer.fill('保留草稿');
+      await page.evaluate(() => { window.velaRenderCounts.sidebar = window.velaRenderCounts.composer = 0; });
+      for (const chunk of ['流式', '文本', '完成']) {
+        personal.emit('p1', 'message.delta', {role:'agent', turnId:'stream-test', chunk});
+        await refresh();
+        await page.getByText(new RegExp(chunk + '$')).first().waitFor();
+      }
+      await page.getByText('流式文本完成', {exact:true}).waitFor();
+      assert.equal(await p1Composer.inputValue(), '保留草稿');
+      const streamRenders = await page.evaluate(() => {
+        const {sidebar, composer} = window.velaRenderCounts;
+        delete window.velaRenderCounts;
+        return {sidebar, composer};
+      });
+      assert.deepEqual(streamRenders, {sidebar:0, composer:0});
+      console.log('PASS streaming leaves the draft and sidebar untouched', streamRenders);
+      await p1Composer.fill('继续检查');
+      await page.getByRole('button', { name: '插话', exact: true }).waitFor();
+      const beforeSteer = personalCalls('vela_steer').length;
+      await p1Composer.press('Enter');
+      await waitUntil(() => personalCalls('vela_steer').length > beforeSteer, 'builtin steer was not sent');
+      assert.deepEqual(personalCalls('vela_steer').at(-1), ['vela_steer', { task: 'p1', text: '继续检查' }]);
+      await waitUntil(async () => await p1Composer.inputValue() === '', 'steer draft was not cleared');
       await p1Composer.fill('/skill:review 审查改动');
       await page.getByRole('button', { name: '排队', exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '插话', exact: true }).count(), 0);
@@ -2623,11 +2700,13 @@ async function main() {
       await page.getByRole('heading', { name: 'ACP 技能验收', exact: true }).waitFor();
       const acpComposer = page.getByRole('textbox', { name: '消息草稿', exact: true });
       await acpComposer.fill('/skill:review 审查改动');
-      await page.getByRole('button', { name: '插话', exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: '插话', exact: true }).count(), 0);
       const steerBefore = personalCalls('vela_steer').length;
+      const acpQueued = personalCalls('vela_queue').length;
       await acpComposer.press('Enter');
-      await waitUntil(() => personalCalls('vela_steer').length > steerBefore, 'ACP did not keep normal steer semantics');
-      assert.deepEqual(personalCalls('vela_steer').at(-1), ['vela_steer', { task: 'p2', text: '/skill:review 审查改动' }]);
+      await waitUntil(() => personalCalls('vela_queue').length > acpQueued, 'ACP follow-up was not queued');
+      assert.equal(personalCalls('vela_steer').length, steerBefore);
+      assert.deepEqual(personalCalls('vela_queue').at(-1), ['vela_queue', { task: 'p2', text: '/skill:review 审查改动' }]);
       await personalSession.click();
       await page.getByRole('heading', { name: '记忆与技能验收', exact: true }).waitFor();
 

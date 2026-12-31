@@ -12,6 +12,7 @@ export function WorktreePopover({
   onChangeManaged,
   repos,
   selectedRepoId,
+  selectedIsGit,
   onSelectRepo,
   branches,
   selectedBranch,
@@ -25,6 +26,7 @@ export function WorktreePopover({
   onChangeManaged: (managed: boolean) => void;
   repos: Repository[];
   selectedRepoId: string | null;
+  selectedIsGit: boolean;
   onSelectRepo: (id: string) => void;
   branches: readonly string[];
   selectedBranch: string | undefined;
@@ -56,11 +58,12 @@ export function WorktreePopover({
         <button
           type="button"
           role="tab"
+          disabled={!selectedIsGit}
           aria-selected={managed}
           aria-label="隔离工作树"
           onClick={() => onChangeManaged(true)}
           className={cn(
-            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150',
+            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150 disabled:opacity-40',
             managed ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
         >
@@ -82,6 +85,12 @@ export function WorktreePopover({
           <span>项目目录</span>
         </button>
       </div>
+
+      {!selectedIsGit && (
+        <p className="mb-1.5 px-1 text-[11px] leading-relaxed text-muted-foreground">
+          普通文件夹不支持隔离工作树与分支。
+        </p>
+      )}
 
       <div className="scrollbar-thin max-h-64 overflow-y-auto">
         {repos.length > 1 && (

@@ -4,6 +4,7 @@ pub use approvals::Approval;
 pub(crate) use approvals::{content_approval_detail, DecisionSource};
 mod agent;
 mod archive;
+mod bots;
 pub mod bridge;
 mod catalog;
 mod core_context;
@@ -26,6 +27,7 @@ mod operations;
 mod personal;
 mod projection;
 pub use personal::{MemorySave, MemoryStatus};
+pub mod provider;
 mod skills;
 pub use skills::{SkillInstallPreview, SkillPreview, SkillStatus};
 mod queue;
@@ -55,7 +57,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -119,6 +121,104 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+static PROVIDER_SECRETS: OnceLock<Mutex<BTreeMap<String, Option<String>>>> = OnceLock::new();
+
+fn provider_secrets() -> &'static Mutex<BTreeMap<String, Option<String>>> {
+    PROVIDER_SECRETS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn cached_provider_secret(provider_id: &str) -> Option<Option<String>> {
+    provider_secrets()
+        .lock()
+        .ok()
+        .and_then(|secrets| secrets.get(provider_id).cloned())
+}
+
+pub(crate) fn sync_providers_from_host(
+    core: &Core,
+    providers: Vec<provider::Provider>,
+    secrets: Vec<provider::ProviderSecret>,
+    default_model: Option<provider::ModelSelection>,
+) -> Result<()> {
+    let mut validated = Vec::with_capacity(providers.len());
+    for item in &providers {
+        let (_, base_url) = provider::model::validate_provider_fields(
+            &item.name,
+            &item.base_url,
+            &item.wire_api,
+            item.auth_header.as_deref(),
+            &item.extra_headers,
+            &item.extra_query,
+            &item.extra_body,
+        )?;
+        provider::model::validate_plain_http_credentials(&base_url, item.api_key_configured)?;
+        for model in &item.models {
+            anyhow::ensure!(!model.id.trim().is_empty(), "模型 ID 不能为空");
+        }
+        validated.push(base_url);
+    }
+    // 先取缓存锁再写库：锁异常时 DB 不变；先替换缓存、提交失败则恢复缓存，
+    // 避免新 provider 配旧密钥或 DB 与缓存不一致。
+    let mut cache = provider_secrets()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("提供商密钥缓存锁异常"))?;
+    let previous = cache.clone();
+    cache.clear();
+    for secret in secrets {
+        if let Some(key) = secret.api_key.filter(|key| !key.is_empty()) {
+            cache.insert(secret.provider_id, Some(key));
+        } else {
+            cache.insert(secret.provider_id, None);
+        }
+    }
+    let result = (|| -> Result<()> {
+        let mut db = core.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM providers", [])?;
+        for (item, base_url) in providers.iter().zip(&validated) {
+            tx.execute(
+                "INSERT INTO providers(id,name,base_url,wire_api,preset,api_key_configured,auth_header,extra_headers_json,extra_query_json,extra_body_json,send_reasoning,models_json,status,reason,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                rusqlite::params![
+                    item.id,
+                    item.name,
+                    base_url,
+                    item.wire_api,
+                    item.preset,
+                    item.api_key_configured as i64,
+                    item.auth_header,
+                    serde_json::to_string(&item.extra_headers)?,
+                    serde_json::to_string(&item.extra_query)?,
+                    serde_json::to_string(&item.extra_body)?,
+                    item.send_reasoning as i64,
+                    serde_json::to_string(&item.models)?,
+                    item.status,
+                    item.reason,
+                    now()
+                ],
+            )?;
+        }
+        if let Some(selection) = &default_model {
+            tx.execute(
+                "INSERT INTO app_settings(key,value) VALUES('default_model',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(selection)?],
+            )?;
+        } else {
+            tx.execute("DELETE FROM app_settings WHERE key='default_model'", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        *cache = previous;
+        return result;
+    }
+    drop(cache);
+    core.changed();
+    Ok(())
+}
 fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -137,11 +237,32 @@ fn json_column<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub permission: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BotTask {
+    pub bot_id: String,
+    pub task_id: String,
+    pub repo_id: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Repository {
     pub id: String,
     pub name: String,
     pub root: PathBuf,
     pub trusted: Option<String>,
+    #[serde(rename = "isGit")]
+    pub is_git: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -157,8 +278,12 @@ pub struct Task {
     pub ports: Ports,
     pub managed: bool,
     pub engine: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
     pub updated: i64,
     pub accepting_prompts: bool,
+    #[serde(default)]
+    pub accepting_steers: bool,
     pub terminal_open: bool,
 }
 
@@ -255,7 +380,7 @@ pub struct Core {
     skill_headers: Mutex<skills::SkillHeaders>,
     // 值带代次 id：stop 只关它捕获的那一代终端，teardown 窗口内
     // 新开的终端代次不同，不会被误关（issue #271）。
-    terminals: Mutex<HashMap<String, (String, terminal::Terminal)>>,
+    terminals: Mutex<HashMap<String, (String, Arc<terminal::Terminal>)>>,
     revision: AtomicU64,
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,
@@ -267,6 +392,16 @@ pub struct Core {
 pub(crate) use event_log::append;
 
 fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<()> {
+    transition_with_code(db, task, state, reason, "other")
+}
+
+fn transition_with_code(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    reason: &str,
+    code: &str,
+) -> Result<()> {
     let prev: String = db.query_row("SELECT state FROM tasks WHERE id=?", [task], |row| {
         row.get(0)
     })?;
@@ -278,7 +413,7 @@ fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<
         db,
         task,
         "task.state_changed",
-        json!({"prevState":prev,"nextState":state,"reason":reason,"unreadAttention":i32::from(state=="NEEDS_YOU")}),
+        json!({"prevState":prev,"nextState":state,"reason":reason,"reasonCode":code,"unreadAttention":i32::from(state=="NEEDS_YOU")}),
     )
 }
 
@@ -304,6 +439,7 @@ impl Core {
         lock.try_lock().context("Vela 已在运行，请从托盘恢复")?;
         let db = Connection::open(home.join("native.db"))?;
         db.execute_batch(include_str!("../sql/001_init.sql"))?;
+        db.execute_batch(include_str!("../sql/002_providers.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='env_json')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'", [])?;
         }
@@ -312,6 +448,23 @@ impl Core {
         }
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operator_policies') WHERE name='pattern_syntax')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE operator_policies ADD COLUMN pattern_syntax INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='provider_id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT", [])?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('repositories') WHERE name='is_git')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute(
+                "ALTER TABLE repositories ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
         }
         approvals::migrate_legacy_policy_patterns(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
@@ -428,9 +581,13 @@ impl Core {
     }
 
     fn state(&self, task: &str, state: &str, reason: &str) -> Result<()> {
+        self.state_with_code(task, state, reason, "other")
+    }
+
+    fn state_with_code(&self, task: &str, state: &str, reason: &str, code: &str) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        transition(&tx, task, state, reason)?;
+        transition_with_code(&tx, task, state, reason, code)?;
         tx.commit()?;
         self.changed();
         Ok(())
