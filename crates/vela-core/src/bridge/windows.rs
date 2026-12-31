@@ -129,8 +129,12 @@ fn run_wsl(
     crate::workspace::run_bounded(command, timeout, WSL_OUTPUT_CAP, WSL_OUTPUT_CAP).map_err(
         |error| {
             if started.elapsed() >= timeout {
+                // Keep the original error: it carries terminate/kill
+                // failures, unreaped state and the stderr tail, which
+                // must not be swallowed by the friendlier wording
+                // (issue #434).
                 anyhow::anyhow!(
-                    "{distro}：{action}超过 {} 秒未完成，已终止；请确认该 WSL 发行版能正常启动后重试",
+                    "{distro}：{action}超过 {} 秒未完成，已终止；请确认该 WSL 发行版能正常启动后重试（{error:#}）",
                     timeout.as_secs()
                 )
             } else {
