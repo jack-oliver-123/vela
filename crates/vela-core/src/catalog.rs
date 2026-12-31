@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -237,9 +238,17 @@ impl Core {
             let mut file = File::open(&path)
                 .with_context(|| format!("无法打开程序组件 {}", path.display()))?;
             hash.update(file.metadata()?.len().to_le_bytes());
-            std::io::copy(&mut file, &mut hash)?;
+            let mut buffer = [0u8; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => hash.update(&buffer[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
         }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(hex::encode(hash.finalize()))
     }
 
     pub fn add_engine(&self, name: &str, command: &Path, args: &[String]) -> Result<String> {

@@ -2,6 +2,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -33,12 +34,18 @@ fn pinned_adapter(path: &Path, expected: &str) -> Result<()> {
         "explicit local ACP executable is required"
     );
     let mut hash = Sha256::new();
-    std::io::copy(
-        &mut fs::File::open(path).context("cannot read adapter")?,
-        &mut hash,
-    )?;
+    let mut file = fs::File::open(path).context("cannot read adapter")?;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
     ensure!(
-        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected),
+        hex::encode(hash.finalize()).eq_ignore_ascii_case(expected),
         "adapter SHA-256 changed"
     );
     Ok(())
@@ -56,13 +63,13 @@ fn live_runner_guards_platform_authorization_and_exact_executable_digest() -> Re
     require_live_authorization(true, true, true)?;
     let temp = tempfile::tempdir()?;
     let adapter = temp.path().join("never-executed.exe");
-    fs::write(&adapter, "fixed non-executable fixture")?;
-    let digest = format!("{:x}", Sha256::digest(b"fixed non-executable fixture"));
+    fs::write(&adapter, [b'x'; 10_000])?;
+    let digest = "e4ee97ec252749d2096447e849628d0d7734f51700416eefbb33574bf0b3ee75";
     assert!(pinned_adapter(&adapter, "").is_err());
     assert!(pinned_adapter(&adapter, &"0".repeat(64)).is_err());
-    pinned_adapter(&adapter, &digest)?;
+    pinned_adapter(&adapter, digest)?;
     fs::write(&adapter, "changed bytes")?;
-    assert!(pinned_adapter(&adapter, &digest).is_err());
+    assert!(pinned_adapter(&adapter, digest).is_err());
     Ok(())
 }
 

@@ -361,6 +361,22 @@ async function main() {
           return liveEngines[index];
         }
         case 'vela_policies': return [];
+        case 'vela_merge_queue': return {
+          repo: args.repo, target: 'main', targetHead: '1234567', merging: null,
+          targetCommits: [{sha:'1111111',subject:'init'},{sha:'1234567',subject:'base'}],
+          entries: [
+            {task:'t1',title:'修复登录 Alpha',active:true,branch:'auth/alpha',head:'a'.repeat(40),
+             base:'1234567',baseIndex:1,commits:[{sha:'aaaaaaa',subject:'修复登录'}],
+             commitCount:1,additions:12,deletions:3,status:'queued',conflictFiles:[],position:1,lane:1},
+            {task:null,title:null,active:false,branch:'auth/archive',head:'b'.repeat(40),
+             base:'1111111',baseIndex:0,commits:[{sha:'bbbbbbb',subject:'归档提交'}],
+             commitCount:1,additions:4,deletions:1,status:'merged',conflictFiles:[],position:null,lane:2},
+          ],
+          message: null,
+        };
+        case 'vela_merge_queue_enqueue':
+        case 'vela_merge_queue_dequeue':
+        case 'vela_merge_queue_run': return null;
         case 'vela_preview': return ['hash-' + args.repo, '{}'];
         case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
         case 'vela_preview_task_graph':

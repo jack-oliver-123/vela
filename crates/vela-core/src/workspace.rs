@@ -809,11 +809,21 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
         if path.try_exists()? {
-            ensure!(
-                path.is_file() && path.metadata()?.len() <= 8192,
-                "钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"
-            );
-            let text = fs::read_to_string(path)?;
+            // 与 .vela.yaml 同口径的有界普通文件读取（issue #442）：
+            // safe_path 的链接检查与按路径 read_to_string 之间有
+            // TOCTOU 窗口，并发写者可把钩子换成 FIFO（永久阻塞）、
+            // 指向工作区外的链接（外部文件首行成为钩子命令）或
+            // 大文件（8192 上限查的是换之前的 inode，读取无界）。
+            // read_regular_bytes 逐级钉住句柄拒绝链接/非普通文件，
+            // 读取本身封顶 8192 字节。
+            let bytes = crate::kernel::read_regular_bytes(
+                root,
+                &path,
+                8192,
+                &format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"),
+            )?;
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"))?;
             let command = text.trim();
             ensure!(
                 !command.is_empty() && !command.contains(['\r', '\n', '\0']),
@@ -875,7 +885,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         });
         ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
-    Ok((config, format!("{:x}", hash.finalize())))
+    Ok((config, hex::encode(hash.finalize())))
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -1746,17 +1756,27 @@ fn git_impl_bytes(
     readonly: bool,
     objects: ObjectDirs<'_>,
 ) -> Result<Vec<u8>> {
-    // `config` only reads/writes config values and `init` may run before a
-    // repository exists; neither executes configured commands. Every other
-    // command first neutralizes the repository-local execution surface so
-    // status/add/checkout/rebase/push cannot run repository commands
-    // before the user approves anything.
-    let neutralizers = if matches!(args.first(), Some(&"config" | &"init")) {
-        Vec::new()
+    git_raw_bytes(
+        path,
+        args,
+        index,
+        readonly,
+        &git_neutralizers(path, args)?,
+        objects,
+    )
+}
+
+/// `config` only reads/writes config values and `init` may run before a
+/// repository exists; neither executes configured commands. Every other
+/// command first neutralizes the repository-local execution surface so
+/// status/add/checkout/rebase/push cannot run repository commands
+/// before the user approves anything.
+fn git_neutralizers(path: &Path, args: &[&str]) -> Result<Vec<String>> {
+    if matches!(args.first(), Some(&"config" | &"init")) {
+        Ok(Vec::new())
     } else {
-        local_config_neutralizers(path)?
-    };
-    git_raw_bytes(path, args, index, readonly, &neutralizers, objects)
+        local_config_neutralizers(path)
+    }
 }
 
 fn git_raw(
@@ -1778,14 +1798,14 @@ fn git_raw(
     .to_string())
 }
 
-fn git_raw_bytes(
+fn git_command(
     path: &Path,
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
     neutralizers: &[String],
     objects: ObjectDirs<'_>,
-) -> Result<Vec<u8>> {
+) -> Result<Command> {
     // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
     // credential helpers find their config; the execution-surface
     // variables below are still removed explicitly.
@@ -1877,10 +1897,14 @@ fn git_raw_bytes(
     if let Some(temp_objects) = objects {
         child.env("GIT_OBJECT_DIRECTORY", temp_objects);
     }
-    // Bounded run: a hung git (network push, credential helper) or an
-    // unbounded diff must not hold `workspace_lock` — and thereby starve
-    // stop — forever, nor buffer output without limit. Network
-    // subcommands get a longer deadline than local ones.
+    Ok(child)
+}
+
+/// Bounded run: a hung git (network push, credential helper) or an
+/// unbounded diff must not hold `workspace_lock` — and thereby starve
+/// stop — forever, nor buffer output without limit. Network
+/// subcommands get a longer deadline than local ones.
+fn git_bounded(command: &mut Command, args: &[&str]) -> Result<BoundedOutput> {
     let timeout = if matches!(
         args.first(),
         Some(&"push" | &"fetch" | &"pull" | &"clone" | &"ls-remote")
@@ -1889,8 +1913,20 @@ fn git_raw_bytes(
     } else {
         Duration::from_secs(180)
     };
-    let output = run_bounded(&mut child, timeout, 64 * 1024 * 1024, 1024 * 1024)
-        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))?;
+    run_bounded(command, timeout, 64 * 1024 * 1024, 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))
+}
+
+fn git_raw_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+    objects: ObjectDirs<'_>,
+) -> Result<Vec<u8>> {
+    let mut child = git_command(path, args, index, readonly, neutralizers, objects)?;
+    let output = git_bounded(&mut child, args)?;
     if !output.status.success() {
         bail!(
             "Git {}：{}",
@@ -1899,6 +1935,22 @@ fn git_raw_bytes(
         );
     }
     Ok(output.stdout)
+}
+
+/// Variant for Git commands whose non-zero exit carries meaningful stdout
+/// (e.g. `merge-tree --write-tree --name-only` exits 1 and prints conflicted
+/// paths). Uses the same command construction, config neutralizers and bounded
+/// run as `git`, but lets the caller inspect the exit status; timeouts and
+/// output overflow remain loud errors.
+pub(crate) fn git_raw_output(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let neutralizers = git_neutralizers(path, args)?;
+    let mut child = git_command(path, args, None, false, &neutralizers, None)?;
+    let output = git_bounded(&mut child, args)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -2385,11 +2437,10 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
 /// credential line — an identical over-long line in a protected
 /// source and a candidate is a copy, not a coincidence.
 fn long_line_token(digest: &[u8], trimmed_len: usize) -> String {
-    format!("\u{1}long-line-sha256:{}:{trimmed_len}", hex(digest))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    format!(
+        "\u{1}long-line-sha256:{}:{trimmed_len}",
+        hex::encode(digest)
+    )
 }
 
 /// Merge one physical line into a content map keyed by canonical
@@ -2749,7 +2800,7 @@ fn file_sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// One fingerprinted protected source: size for exact-copy hashing and
@@ -3105,7 +3156,7 @@ fn source_prints_from_entries<
             path: path.clone(),
             lines,
             oid: Some(oid.clone()),
-            sha256: Some(format!("{:x}", Sha256::digest(&content))),
+            sha256: Some(hex::encode(Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -4237,7 +4288,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
         base,
         "--",
     ])?;
-    let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    let sha256 = hex::encode(Sha256::digest(diff.as_bytes()));
     Ok(ReviewDiff {
         files,
         diff,
@@ -4664,6 +4715,64 @@ mod config_load_tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join(".vela.yaml"), config)?;
         load(dir.path())
+    }
+
+    #[test]
+    fn hooks_load_only_as_bounded_utf8_regular_files() -> Result<()> {
+        // Issue #442: 钩子读取接入 read_regular_bytes 后，正常钩子
+        // 照常加载；超限、非 UTF-8、目录形态一律拒绝，不再有
+        // 「检查时是小文件、读取时被换掉」的窗口。
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        fs::write(hooks.join("PreTaskExec"), "  echo before  \n")?;
+        let (config, _) = load(dir.path())?;
+        assert_eq!(
+            config.hooks.get("PreTaskExec").map(String::as_str),
+            Some("echo before")
+        );
+
+        fs::write(hooks.join("PreTaskExec"), "x".repeat(8193))?;
+        assert!(load(dir.path()).is_err(), "超过 8192 字节的钩子必须拒绝");
+
+        fs::write(hooks.join("PreTaskExec"), [0xff, 0xfe])?;
+        assert!(load(dir.path()).is_err(), "非 UTF-8 钩子必须拒绝");
+
+        fs::remove_file(hooks.join("PreTaskExec"))?;
+        fs::create_dir(hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err(), "目录形态的钩子必须拒绝");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_reject_symlink_to_outside_file() -> Result<()> {
+        // Issue #442: 钩子是链接时不得读出工作区外文件内容当命令。
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("evil"), "echo outside\n")?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        std::os::unix::fs::symlink(outside.path().join("evil"), hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_reject_fifo_without_blocking() -> Result<()> {
+        // Issue #442: 钩子被换成 FIFO 时必须立即拒绝，不能在
+        // 信任预览/任务启动路径上永久阻塞。
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        let fifo = hooks.join("PreTaskExec");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: name 是 NUL 结尾的路径字符串，mkfifo 只读它。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(load(dir.path()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -5116,7 +5225,7 @@ mod review_diff_tests {
         assert!(review.diff.contains("+changed"));
         assert_eq!(
             review.sha256,
-            format!("{:x}", Sha256::digest(review.diff.as_bytes()))
+            hex::encode(Sha256::digest(review.diff.as_bytes()))
         );
         Ok(())
     }

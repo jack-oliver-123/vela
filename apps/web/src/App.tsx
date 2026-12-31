@@ -18,6 +18,7 @@ import { useOperationChannel, useTaskOperations } from './app/useOperationChanne
 import { WindowTitlebar } from './components/layout/WindowTitlebar';
 import { ChatView } from './components/ChatView';
 import { HomeView } from './components/HomeView';
+import { MergeQueueView } from './components/MergeQueueView';
 import { ReviewView } from './components/ReviewView';
 import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -44,6 +45,7 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode());
   const [material, setMaterial] = useState<MaterialMode>(() => readMaterialMode());
   const [isDark, setIsDark] = useState(false);
+  const [mergeQueueOpen, setMergeQueueOpen] = useState(false);
   const [observabilityOpen, setObservabilityOpen] = useState(false);
 
   const {
@@ -52,7 +54,7 @@ export default function App() {
     draftScope, refreshAll, inboxStatus, snapshotStatus, revisions, error, setError, syncError, setSyncError,
   } = workspace;
   const { busy, lifecycleBusy, retrySyncRefresh, inlineReviewScope } = channel;
-  const { stream, approvals } = projection;
+  const { stream, approvals, complete } = projection;
   const { initialPromptFailure, retryInitialPrompt, reviewOpen } = navigation;
 
   // Keep appearance & window focus state synced (Mica inactive fallback + reduced transparency).
@@ -88,12 +90,14 @@ export default function App() {
         selectedTask={selectedTask}
         sidebarCollapsed={navigation.sidebar.collapsed}
         reviewOpen={reviewOpen}
+        mergeQueueOpen={mergeQueueOpen}
         observabilityOpen={observabilityOpen}
         isDark={isDark}
         onToggleSidebar={navigation.sidebar.onToggle}
         onOpenQuickSwitch={navigation.sidebar.onOpenQuickSwitch}
         onNewSession={navigation.newSession}
         onToggleReview={navigation.toggleReview}
+        onToggleMergeQueue={() => setMergeQueueOpen((v) => !v)}
         onToggleObservability={() => setObservabilityOpen((open) => !open)}
         onToggleTheme={handleToggleTheme}
       />
@@ -118,7 +122,19 @@ export default function App() {
           data-home={!selectedTask && !selectedTaskId ? 'true' : undefined}
           data-sidebar-collapsed={navigation.sidebar.collapsed ? 'true' : undefined}
         >
-          {selectedTask && actions ? (
+          {mergeQueueOpen ? (
+            <MergeQueueView
+              repo={selectedTask?.repo ?? selectedRepoId ?? repos[0]?.id ?? ''}
+              revisions={revisions}
+              busy={busy}
+              run={channel.run}
+              onOpenTask={(id) => {
+                setMergeQueueOpen(false);
+                navigation.navigateSession(id);
+              }}
+              onClose={() => setMergeQueueOpen(false)}
+            />
+          ) : selectedTask && actions ? (
             <ReviewSplit
               conversation={(
                 <div
@@ -126,6 +142,11 @@ export default function App() {
                   data-quick-switch-approval={approvals?.length ? true : undefined}
                 >
                   {projection.error && <div role="alert" className="px-4 py-1 text-sm text-danger">{projection.error}</div>}
+                  {!complete && (
+                    <div role="status" className="shrink-0 border-b border-border px-4 py-1.5 text-center text-xs text-muted-foreground">
+                      历史同步中…
+                    </div>
+                  )}
                   {initialPromptFailure && (
                     <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                       <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>

@@ -257,6 +257,12 @@ impl Core {
             "UPDATE tasks SET slot=NULL,worktree_path=NULL,ports_json='{}' WHERE id=?",
             [key],
         )?;
+        // 归档任务不会再参与合并队列：清理残留条目，避免归档后卡住队首。
+        tx.execute(
+            "DELETE FROM merge_queue WHERE repo_id=(SELECT repo_id FROM tasks WHERE id=?1) \
+             AND branch=(SELECT branch_name FROM tasks WHERE id=?1)",
+            [key],
+        )?;
         tx.commit()?;
         self.changed();
         Ok(())

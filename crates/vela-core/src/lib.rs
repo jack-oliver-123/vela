@@ -23,6 +23,7 @@ pub mod mcp;
 #[cfg(windows)]
 pub mod mcp_pipe;
 pub mod mcp_server;
+pub mod merge_queue;
 mod operations;
 mod personal;
 mod projection;
@@ -375,6 +376,8 @@ pub struct Core {
     workspace_lock: Mutex<()>,
     verification_batch: Mutex<()>,
     verification_batch_executing: AtomicBool,
+    // 合并队列当前正在集成的 (repo_id, branch)，仅用于快照展示与并发互斥。
+    merge_merging: Mutex<Option<(String, String)>>,
 }
 
 /// 事件追加的唯一入口在 event_log module（issue #238），此处转发
@@ -430,6 +433,7 @@ impl Core {
         let db = Connection::open(home.join("native.db"))?;
         db.execute_batch(include_str!("../sql/001_init.sql"))?;
         db.execute_batch(include_str!("../sql/002_providers.sql"))?;
+        db.execute_batch(include_str!("../sql/003_merge_queue_report.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_profiles') WHERE name='env_json')", [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE engine_profiles ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'", [])?;
         }
@@ -471,6 +475,7 @@ impl Core {
             workspace_lock: Mutex::new(()),
             verification_batch: Mutex::new(()),
             verification_batch_executing: AtomicBool::new(false),
+            merge_merging: Mutex::default(),
         });
         core.recover_archives()?;
         let mut db = core.db()?;
@@ -480,6 +485,7 @@ impl Core {
             "UPDATE verification_batch SET phase='interrupted' WHERE phase='running'",
             [],
         )?;
+        queue::reconcile_unconfirmed(&tx)?;
         let interrupted = tx
             .prepare("SELECT id,engine_id,state FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
             .query_map([], |row| {
