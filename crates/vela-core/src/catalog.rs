@@ -957,11 +957,16 @@ fn ensure_native_git_common_dir(root: &Path) -> Result<()> {
 }
 
 /// 写探针：只创建并立即删除一个隐藏临时文件，读得见不代表能写。
-fn ensure_writable_dir(path: &Path) -> Result<()> {
+/// 注册、普通文件夹建任务与 wake 共用同一口径（issue #460）：tempfile
+/// 用随机后缀独占创建（O_EXCL / CREATE_NEW），并发探针互不撞名，
+/// NamedTempFile 析构即删，不留残留文件；只读判定以真实创建结果为准，
+/// 不看权限位（Windows 目录只读属性不挡建文件、ACL 拒绝才算数，
+/// Unix root 等特权下权限位同样不作数）。
+pub(crate) fn ensure_writable_dir(path: &Path) -> Result<()> {
     let probe = tempfile::Builder::new()
         .prefix(".vela-probe-")
         .tempfile_in(path)
-        .with_context(|| format!("目录不可写：{}", path.display()))?;
+        .with_context(|| format!("目录不可写：{}，请恢复该目录的写权限后重试", path.display()))?;
     drop(probe);
     Ok(())
 }

@@ -4346,6 +4346,108 @@ fn plain_folder_can_register_and_create_task_without_git() -> Result<()> {
     Ok(())
 }
 
+/// 把目录改成只读/恢复可写，供 issue #460 回归使用。Windows 目录
+/// 只读属性不挡建文件，必须用 ACL 拒绝写；Unix 用权限位。
+#[cfg(unix)]
+fn set_dir_writable(path: &Path, writable: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_dir_writable(path: &Path, writable: bool) -> Result<()> {
+    // Everyone(S-1-1-0) 拒绝写：对目录即拒绝新建文件，管理员同样受
+    // 拒绝 ACE 约束；恢复时移除该拒绝项。
+    let args: &[&str] = if writable {
+        &["/remove:d", "*S-1-1-0"]
+    } else {
+        &["/deny", "*S-1-1-0:(OI)(CI)(W)"]
+    };
+    let output = Command::new("icacls").arg(path).args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "icacls {args:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_dir_writable(_path: &Path, _writable: bool) -> Result<()> {
+    Ok(())
+}
+
+#[test]
+fn plain_folder_create_and_wake_recheck_writable() -> Result<()> {
+    // Issue #460：注册后目录变只读，建任务与 wake 必须当场拒绝，
+    // 不能等执行阶段才失败；sleep 不要求可写，恢复可写后正常。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    let sleeping = core.create_with_engine(&repo_id, "待唤醒", false, None)?;
+    let awake = core.create_with_engine(&repo_id, "待休眠", false, None)?;
+    core.sleep(&sleeping)?;
+
+    set_dir_writable(&root, false)?;
+    // 特权环境（Unix root 等）下权限位挡不住建文件，无法模拟只读：
+    // 先独立验证目录确实不可写，不能则恢复并跳过，避免假红。
+    let manual = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(".vela-readonly-check"));
+    if manual.is_ok() {
+        drop(manual);
+        set_dir_writable(&root, true)?;
+        fs::remove_file(root.join(".vela-readonly-check"))?;
+        return Ok(());
+    }
+    // 先收集结果、恢复可写再断言，断言失败也不把只读目录留给清理。
+    let create_error = match core.create_with_engine(&repo_id, "只读新建", false, None) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    let wake_error = match core.wake(&sleeping) {
+        Ok(()) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    let sleep_result = core.sleep(&awake);
+    let task_count = core.tasks()?.len();
+    let sleeping_state = core.task(&sleeping)?.state;
+    set_dir_writable(&root, true)?;
+
+    assert!(
+        create_error.contains("不可写") && create_error.contains("写权限"),
+        "unexpected error: {create_error}"
+    );
+    assert!(
+        wake_error.contains("不可写") && wake_error.contains("写权限"),
+        "unexpected error: {wake_error}"
+    );
+    assert_eq!(task_count, 2, "只读建任务失败不得留下任务行");
+    assert_eq!(sleeping_state, "SLEEPING_DONE", "wake 失败不得改状态");
+    sleep_result?;
+    // 恢复可写后 wake 与建任务都正常，且写探针不留残留文件。
+    core.wake(&sleeping)?;
+    core.create_with_engine(&repo_id, "恢复后新建", false, None)?;
+    let residue: Vec<_> = fs::read_dir(&root)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".vela-probe-"))
+        .collect();
+    assert!(residue.is_empty(), "写探针残留文件：{residue:?}");
+    Ok(())
+}
+
 #[test]
 fn session_workspace_scaffolds_plain_folder_on_first_message() -> Result<()> {
     let home = tempfile::tempdir()?;
