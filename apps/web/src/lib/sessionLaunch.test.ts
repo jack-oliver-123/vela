@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   canLaunchSession,
+  branchListStatus,
   canOfferSessionLaunch,
+  effectiveManagedMode,
+  isolationAvailable,
   composerBlockReason,
   homepageShowsAddRepoCard,
   launchSession,
@@ -26,6 +29,30 @@ describe('会话启动', () => {
     expect(canLaunchSession('修复回归', true, 'failed', false)).toBe(false);
     expect(canLaunchSession('修复回归', true, undefined, false)).toBe(false);
     expect(canLaunchSession('修复回归', true, 'verified', true)).toBe(false);
+  });
+
+  it('未绑定仓库或普通文件夹时隔离不可用，开关不显示为选中（#462）', () => {
+    expect(isolationAvailable(null)).toBe(false);
+    expect(isolationAvailable({ isGit: false })).toBe(false);
+    expect(isolationAvailable({ isGit: true })).toBe(true);
+    expect(effectiveManagedMode(true, null)).toBe(false);
+    expect(effectiveManagedMode(true, { isGit: false })).toBe(false);
+    expect(effectiveManagedMode(true, { isGit: true })).toBe(true);
+    expect(effectiveManagedMode(false, { isGit: true })).toBe(false);
+  });
+
+  it('普通文件夹残留 managed=true 时分支状态为 unavailable，不永久 loading（#462）', () => {
+    const effectiveManaged = effectiveManagedMode(true, { isGit: false });
+    expect(branchListStatus({ effectiveManaged, trusted: true, loaded: null }))
+      .toBe('unavailable');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: null }))
+      .toBe('loading');
+    expect(branchListStatus({ effectiveManaged: true, trusted: false, loaded: null }))
+      .toBe('unavailable');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: { error: true } }))
+      .toBe('error');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: { error: false } }))
+      .toBe('ready');
   });
 
   it('没有仓库时首页仍显示任务输入，添加仓库卡只在主动打开时出现', () => {

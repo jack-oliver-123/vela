@@ -4491,6 +4491,106 @@ fn git_repo_still_registers_as_git() -> Result<()> {
 }
 
 #[test]
+fn git_subdirectory_is_not_silently_expanded_to_repo_root() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let sub = git_repo.path().join("src").join("nested");
+    fs::create_dir_all(&sub)?;
+    let core = Core::open(home.path().into())?;
+    let error = core.register(&sub).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("子目录"),
+        "子目录注册必须响亮拒绝并指明仓库根：{error:#}"
+    );
+    assert!(core.repositories()?.is_empty(), "拒绝后不得留下登记行");
+    // 明确选择仓库根仍可正常接入。
+    let repo_id = core.register(git_repo.path())?;
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    Ok(())
+}
+
+#[test]
+fn session_workspace_slug_cannot_escape_sessions_dir() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let sessions = super::catalog::canonical_root(home.path())?.join("sessions");
+    let mut roots = Vec::new();
+    for hint in [
+        "../../etc/passwd",
+        "..\\..\\windows\\system32",
+        "///",
+        "a/b\\c:d*e?f\"g<h>i|j",
+        "..",
+    ] {
+        let repo_id = core.session_workspace(hint)?;
+        let root = core
+            .repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .root;
+        assert_eq!(
+            root.parent(),
+            Some(sessions.as_path()),
+            "hint {hint:?} 逃逸会话目录"
+        );
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(['/', '\\', ':']) && !name.starts_with('.'),
+            "hint {hint:?} 生成了不安全目录名 {name}"
+        );
+        assert!(root.is_dir());
+        roots.push(root);
+    }
+    roots.sort();
+    roots.dedup();
+    assert_eq!(roots.len(), 5, "不同会话不得共用同一目录");
+    Ok(())
+}
+
+#[test]
+fn is_git_migration_is_idempotent_on_reopen() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let legacy_root = tempfile::tempdir()?;
+    // 预置 #448 之前的旧库：repositories 没有 is_git 列。
+    {
+        let db = rusqlite::Connection::open(home.path().join("native.db"))?;
+        db.execute_batch(
+            "CREATE TABLE repositories (\
+               id TEXT PRIMARY KEY, name TEXT NOT NULL,\
+               root_path TEXT NOT NULL UNIQUE, env_kind TEXT NOT NULL,\
+               wsl_distro TEXT, default_base_ref TEXT NOT NULL DEFAULT 'HEAD',\
+               trusted_config_hash TEXT, trusted_at INTEGER,\
+               created_at INTEGER NOT NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('legacy','legacy',?1,?2,1)",
+            rusqlite::params![
+                legacy_root.path().display().to_string(),
+                if cfg!(windows) { "windows" } else { "wsl" }
+            ],
+        )?;
+    }
+    for round in 0..2 {
+        let core = Core::open(home.path().into())?;
+        let repos = core.repositories()?;
+        assert_eq!(repos.len(), 1, "第 {round} 次打开不得重复登记");
+        assert!(
+            repos[0].is_git,
+            "旧行迁移后默认按 Git 仓库（第 {round} 次打开）"
+        );
+        drop(core);
+    }
+    Ok(())
+}
+
+#[test]
 fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = tempfile::tempdir()?;
@@ -4909,4 +5009,9 @@ fn windows_canonical_root_normalizes_verbatim_prefixes() {
         normalize_windows_canonical(r"C:\Users\Jack\project"),
         Path::new(r"C:\Users\Jack\project")
     );
+    // 超过 MAX_PATH 时保留 verbatim 前缀，长路径语义不丢失（#462）。
+    let long = format!(r"\\?\C:\{}", "a".repeat(260));
+    assert_eq!(normalize_windows_canonical(&long), Path::new(&long));
+    let long_unc = format!(r"\\?\UNC\server\share\{}", "b".repeat(260));
+    assert_eq!(normalize_windows_canonical(&long_unc), Path::new(&long_unc));
 }

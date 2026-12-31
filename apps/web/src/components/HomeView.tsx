@@ -12,9 +12,12 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
+  branchListStatus,
   canOfferSessionLaunch,
   composerBlockReason,
+  effectiveManagedMode,
   homepageShowsAddRepoCard,
+  isolationAvailable,
 } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
@@ -91,7 +94,8 @@ export function HomeView({
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
   // 普通文件夹没有仓库配置与钩子，不需要信任预览；Git 仓库沿用原信任门禁。
   const trusted = !!selectedRepo && (selectedRepo.isGit === false || (!!preview && selectedRepo.trusted === preview.hash));
-  const effectiveManaged = managed && selectedRepo?.isGit !== false;
+  // 未绑定仓库或普通文件夹时隔离不可用，UI 一律按生效模式显示（#462）。
+  const effectiveManaged = effectiveManagedMode(managed, selectedRepo);
 
   useEffect(() => {
     if (!effectiveManaged || !trusted || !selectedRepoId || selectedRepo?.isGit === false) return;
@@ -117,14 +121,11 @@ export function HomeView({
       ? baseRef.slice('refs/heads/'.length)
       : baseRef
     : 'HEAD';
-  const branchStatus: 'loading' | 'error' | 'ready' | 'unavailable' =
-    !managed || !trusted
-      ? 'unavailable'
-      : localBranches
-        ? localBranches.error
-          ? 'error'
-          : 'ready'
-        : 'loading';
+  const branchStatus = branchListStatus({
+    effectiveManaged,
+    trusted,
+    loaded: localBranches,
+  });
   const branchLabel =
     branchStatus === 'ready'
       ? branchShort
@@ -426,10 +427,10 @@ export function HomeView({
                         }}
                         className="inline-flex h-7 max-w-[230px] items-center gap-1.5 rounded-full bg-muted px-2.5 text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-active hover:text-foreground disabled:opacity-40"
                       >
-                        {managed ? <GitBranch size={13} /> : <Folder size={13} />}
+                        {effectiveManaged ? <GitBranch size={13} /> : <Folder size={13} />}
                         <span className="truncate">
                           {selectedRepo?.name ?? '选择仓库'}
-                          {managed && branchLabel && (
+                          {effectiveManaged && branchLabel && (
                             <>
                               <span className="mx-1 text-faint">·</span>
                               <span>{branchLabel}</span>
@@ -451,7 +452,7 @@ export function HomeView({
                         }}
                         repos={repos}
                         selectedRepoId={selectedRepoId}
-                        selectedIsGit={selectedRepo?.isGit !== false}
+                        selectedIsGit={isolationAvailable(selectedRepo)}
                         onSelectRepo={(id) => {
                           if (id === selectedRepoId) return;
                           setBranch('');
@@ -560,7 +561,7 @@ export function HomeView({
               </p>
             ) : selectedRepoId ? (
               <p className="mt-3 text-center text-[11px] text-muted-foreground">
-                {managed
+                {effectiveManaged
                   ? branchStatus === 'error'
                     ? '无法读取本地分支；仍可从当前检出开始。'
                     : '基准分支只决定隔离工作树从哪里开始，不改变交付目标。'

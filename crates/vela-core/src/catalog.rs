@@ -708,7 +708,22 @@ impl Core {
     pub fn register(&self, path: &Path) -> Result<String> {
         ensure!(path.is_dir(), "目录不存在或不是文件夹：{}", path.display());
         let (root, is_git) = match git(path, &["rev-parse", "--show-toplevel"]) {
-            Ok(top) => (PathBuf::from(top), true),
+            Ok(top) => {
+                let root = PathBuf::from(top);
+                // 选子目录不得静默扩大成仓库根：信任预览与 Agent 工作范围
+                // 都以登记根为准，用户须明确选择仓库根接入（issue #462）。
+                // 按 canonical 比较，符号链接/junction 指向根目录仍放行。
+                let selected = canonical_root(path)
+                    .with_context(|| format!("无法访问目录：{}", path.display()))?;
+                let canonical = canonical_root(&root)
+                    .with_context(|| format!("无法访问仓库根目录：{}", root.display()))?;
+                ensure!(
+                    selected == canonical,
+                    "所选目录是 Git 仓库的子目录，仓库根为 {}；请直接选择仓库根目录接入",
+                    root.display()
+                );
+                (root, true)
+            }
             Err(error) => {
                 // 先 canonicalize 再查祖先：经符号链接/junction 指向真实仓库时，
                 // 词法祖先上看不到 .git，真实祖先才作数（issue #457）。
@@ -1156,7 +1171,9 @@ fn empty_session_scaffold(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致；
-/// 只剥盘符形式，UNC 转回 `\\server\share`，不破坏长路径语义。
+/// 只剥盘符形式，UNC 转回 `\\server\share`。剥后长度达到 MAX_PATH
+/// （260，含结尾 NUL）时保留 verbatim 前缀，否则长路径语义丢失、
+/// 后续文件操作会失败（issue #462）。
 pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(path)?;
     #[cfg(windows)]
@@ -1168,12 +1185,22 @@ pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn normalize_windows_canonical(text: &str) -> PathBuf {
+    // MAX_PATH=260 含结尾 NUL：普通形式须短于 260 个 UTF-16 单元。
+    let fits_max_path = |candidate: &str| candidate.encode_utf16().count() < 260;
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+        let unc = format!(r"\\{rest}");
+        if fits_max_path(&unc) {
+            return PathBuf::from(unc);
+        }
+        return PathBuf::from(text);
     }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && fits_max_path(rest)
+        {
             return PathBuf::from(rest);
         }
     }

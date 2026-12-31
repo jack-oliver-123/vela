@@ -91,3 +91,37 @@ export async function rollbackSessionWorkspace(
     return scope ? { scope, repoId } : null;
   }
 }
+
+/**
+ * 隔离工作树只对已选中的 Git 仓库可用：未绑定仓库或普通文件夹时
+ * 开关不得显示为可用/选中（issue #462 第 1 条）。
+ */
+export function isolationAvailable(
+  selectedRepo: { isGit?: boolean } | null,
+): boolean {
+  return !!selectedRepo && selectedRepo.isGit !== false;
+}
+
+export function effectiveManagedMode(
+  managed: boolean,
+  selectedRepo: { isGit?: boolean } | null,
+): boolean {
+  return managed && isolationAvailable(selectedRepo);
+}
+
+export type BranchListStatus = 'loading' | 'error' | 'ready' | 'unavailable';
+
+/**
+ * 分支弹层状态必须按生效的隔离模式判断：普通文件夹即使开关状态
+ * 残留 managed=true，也不会去读分支，状态只能是 unavailable，
+ * 不能永久停在 loading（issue #462 第 2 条）。
+ */
+export function branchListStatus(input: {
+  effectiveManaged: boolean;
+  trusted: boolean;
+  loaded: { error: boolean } | null;
+}): BranchListStatus {
+  if (!input.effectiveManaged || !input.trusted) return 'unavailable';
+  if (!input.loaded) return 'loading';
+  return input.loaded.error ? 'error' : 'ready';
+}
