@@ -409,7 +409,10 @@ fn check_versions() -> Result<()> {
 ///   including argument keys against the Rust parameter names under
 ///   Tauri's camelCase convention (`run_id` is sent as `runId`);
 ///   `Option<...>` parameters may be omitted, required ones may not,
-///   and unknown keys are rejected;
+///   and unknown keys are rejected; a required argument only counts
+///   as sent when every branch of a conditional spread provides it
+///   (issue #329), so `...(cond ? { task } : {})` does not satisfy
+///   a required `task`;
 /// - the command names the ade-browser fixture mocks, which must all
 ///   still exist on the desktop side.
 ///
@@ -429,6 +432,14 @@ const IPC_RETAINED_COMMANDS: &[&str] = &[
 
 /// (camelCase argument name, may be omitted because it is `Option`).
 type IpcParams = Vec<(String, bool)>;
+
+/// Argument keys of an invoke object or spread expression:
+/// (keys it can contribute, keys it always contributes). Unknown-key
+/// and duplicate checks use the first list, so a misspelled key in
+/// any conditional branch is caught; the required-argument check
+/// uses the second, so a key that only some branches provide does
+/// not satisfy a required parameter (issue #329).
+type IpcKeys = (Vec<String>, Vec<String>);
 
 fn check_ipc_contract() -> Result<()> {
     let root = workspace_root()?;
@@ -516,7 +527,7 @@ fn check_ipc_contract_texts(
 
     let mut invoked: BTreeSet<String> = BTreeSet::new();
     for (source, text) in frontend {
-        for (name, keys) in parse_frontend_invokes(source, text)? {
+        for (name, (possible, guaranteed)) in parse_frontend_invokes(source, text)? {
             invoked.insert(name.clone());
             let Some(params) = handler.get(&name) else {
                 errors.push(format!(
@@ -524,24 +535,32 @@ fn check_ipc_contract_texts(
                 ));
                 continue;
             };
-            let sent: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
-            if sent.len() != keys.len() {
+            let sent: BTreeSet<&str> = possible.iter().map(String::as_str).collect();
+            if sent.len() != possible.len() {
                 errors.push(format!(
                     "{source}: invoke('{name}') sends a duplicate argument"
                 ));
             }
-            for key in &keys {
+            for key in &possible {
                 if !params.iter().any(|(param, _)| param == key) {
                     errors.push(format!(
                         "{source}: invoke('{name}') sends unknown argument '{key}'"
                     ));
                 }
             }
+            let always: BTreeSet<&str> = guaranteed.iter().map(String::as_str).collect();
             for (param, optional) in params {
-                if !optional && !sent.contains(param.as_str()) {
-                    errors.push(format!(
-                        "{source}: invoke('{name}') omits required argument '{param}'"
-                    ));
+                if !optional && !always.contains(param.as_str()) {
+                    if sent.contains(param.as_str()) {
+                        errors.push(format!(
+                            "{source}: invoke('{name}') only sends required \
+                             argument '{param}' conditionally"
+                        ));
+                    } else {
+                        errors.push(format!(
+                            "{source}: invoke('{name}') omits required argument '{param}'"
+                        ));
+                    }
                 }
             }
         }
@@ -798,7 +817,7 @@ fn parse_registered_explicit(commands_rs: &str) -> BTreeSet<String> {
     registered
 }
 
-fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<String>)>> {
+fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, IpcKeys)>> {
     let bytes = text.as_bytes();
     let mut invokes = Vec::new();
     let mut index = 0usize;
@@ -847,11 +866,11 @@ fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<S
         let name = &args[1..1 + name_end];
         let rest = args[1 + name_end + 1..].trim_start();
         let keys = if rest.is_empty() {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else if let Some(object) = rest.strip_prefix(',') {
             let object = object.trim_start();
             if object.is_empty() {
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else if object.starts_with('{') {
                 let Some((inner, _)) = balanced_inner(object, 0, b'{', b'}') else {
                     bail!("{source}: cannot parse invoke('{name}') arguments");
@@ -871,15 +890,18 @@ fn parse_frontend_invokes(source: &str, text: &str) -> Result<Vec<(String, Vec<S
     Ok(invokes)
 }
 
-fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
+fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<IpcKeys> {
+    let mut possible = Vec::new();
+    let mut guaranteed = Vec::new();
     for segment in split_top_level(inner) {
         let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
         if let Some(spread) = segment.strip_prefix("...") {
-            keys.extend(parse_spread_keys(source, command, spread)?);
+            let (spread_possible, spread_guaranteed) = parse_spread_keys(source, command, spread)?;
+            possible.extend(spread_possible);
+            guaranteed.extend(spread_guaranteed);
             continue;
         }
         let first = segment.as_bytes()[0];
@@ -888,7 +910,8 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
             let Some(end) = segment[1..].find(quote) else {
                 bail!("{source}: unterminated key in invoke('{command}')");
             };
-            keys.push(segment[1..1 + end].to_string());
+            possible.push(segment[1..1 + end].to_string());
+            guaranteed.push(segment[1..1 + end].to_string());
             continue;
         }
         let ident_len = segment
@@ -898,19 +921,45 @@ fn parse_object_keys(source: &str, command: &str, inner: &str) -> Result<Vec<Str
         if ident_len == 0 || !(rest.is_empty() || rest.starts_with(':')) {
             bail!("{source}: cannot parse argument '{segment}' in invoke('{command}')");
         }
-        keys.push(segment[..ident_len].to_string());
+        possible.push(segment[..ident_len].to_string());
+        guaranteed.push(segment[..ident_len].to_string());
     }
-    Ok(keys)
+    Ok((possible, guaranteed))
 }
 
-/// Keys a spread can contribute. Conditional spreads such as
+/// Keys of an either-branch spread (`cond ? a : b`, `a || b`,
+/// `a ?? b`): either branch may be the one spread at runtime, so
+/// the possible keys are the union and the guaranteed keys are the
+/// intersection of what each branch always contributes.
+fn either_branch_keys(left: IpcKeys, right: IpcKeys) -> IpcKeys {
+    let (mut possible, left_guaranteed) = left;
+    let (right_possible, right_guaranteed) = right;
+    for key in right_possible {
+        if !possible.contains(&key) {
+            possible.push(key);
+        }
+    }
+    let mut guaranteed: Vec<String> = Vec::new();
+    for key in left_guaranteed {
+        if right_guaranteed.contains(&key) && !guaranteed.contains(&key) {
+            guaranteed.push(key);
+        }
+    }
+    (possible, guaranteed)
+}
+
+/// Keys a spread can contribute, and keys it always contributes.
+/// Conditional spreads such as
 /// `...(baseRef === undefined ? {} : { baseRef })` carry their keys
 /// in the branch object literals, and every branch must be checked:
 /// reading only the first literal lets a misspelled key in a later
-/// branch pass. A branch that is not an object literal (or a nested
-/// conditional of literals) cannot be checked and is rejected, as
-/// is `cond || { ... }`, where the truthy side would be spread.
-fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<Vec<String>> {
+/// branch pass, and counting the branch union toward required
+/// arguments lets a key that one branch omits pass as sent
+/// (issue #329). A branch that is not an object literal (or a
+/// nested conditional of literals) cannot be checked and is
+/// rejected, as is `cond || { ... }`, where the truthy side would
+/// be spread.
+fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<IpcKeys> {
     let mut expr = expr.trim();
     while expr.starts_with('(') {
         let Some((inner, after)) = balanced_inner(expr, 0, b'(', b')') else {
@@ -922,29 +971,23 @@ fn parse_spread_keys(source: &str, command: &str, expr: &str) -> Result<Vec<Stri
         expr = inner.trim();
     }
     if let Some((then_branch, else_branch)) = split_top_level_ternary(expr) {
-        let mut keys = parse_spread_keys(source, command, then_branch)?;
-        for key in parse_spread_keys(source, command, else_branch)? {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        return Ok(keys);
+        let then_keys = parse_spread_keys(source, command, then_branch)?;
+        let else_keys = parse_spread_keys(source, command, else_branch)?;
+        return Ok(either_branch_keys(then_keys, else_keys));
     }
     for operator in ["||", "??"] {
         if let Some(at) = find_top_level_operator(expr, operator) {
-            let mut keys = parse_spread_keys(source, command, &expr[..at])?;
-            for key in parse_spread_keys(source, command, &expr[at + 2..])? {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-            return Ok(keys);
+            let left_keys = parse_spread_keys(source, command, &expr[..at])?;
+            let right_keys = parse_spread_keys(source, command, &expr[at + 2..])?;
+            return Ok(either_branch_keys(left_keys, right_keys));
         }
     }
     if let Some(at) = find_top_level_operator(expr, "&&") {
         // `cond && { ... }` spreads the literal or a falsy value,
-        // which contributes no keys.
-        return parse_spread_keys(source, command, &expr[at + 2..]);
+        // which contributes no keys, so nothing it carries is
+        // guaranteed even though every key must still be known.
+        let (possible, _) = parse_spread_keys(source, command, &expr[at + 2..])?;
+        return Ok((possible, Vec::new()));
     }
     if expr.starts_with('{') {
         let Some((inner, after)) = balanced_inner(expr, 0, b'{', b'}') else {
@@ -1205,62 +1248,162 @@ fn check_verify_config() -> Result<()> {
 }
 
 fn check_verify_config_text(text: &str) -> Result<()> {
+    // Exact expectation table (issue #378): substring matching let
+    // `echo '<needle>'`, `... || true`, `false && ...`, an
+    // `optional: true` step, a narrowed `-p xtask` cargo run, or a
+    // deleted `when` pattern pass while local verify went green
+    // without running the gate. Each required step must therefore
+    // match its shipped `when` set exactly, its `run` must split on
+    // `&&` into exactly the shipped command segments (so `||`, `;`,
+    // echo/comment mentions and extra or missing flags all fail),
+    // and it must not be weakened by `optional` or redirected by
+    // `cwd`. Extra steps are allowed: they cannot weaken a required
+    // step that is present in this exact form. Changing a shipped
+    // gate deliberately means updating this table in the same PR.
+    const RUST_WHEN: &[&str] = &[
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/**",
+        "crates/**",
+        "tools/**",
+    ];
+    const FRONTEND_WHEN: &[&str] = &["apps/web/**", ".nvmrc"];
+    const REPO_WHEN: &[&str] = &[
+        ".github/**",
+        ".vela.yaml",
+        "*.md",
+        "**/*.md",
+        "docs/**",
+        "apps/**",
+        "crates/**",
+        "Cargo.toml",
+        ".nvmrc",
+        ".gitattributes",
+        ".gitignore",
+        "LICENSE",
+    ];
+    const XTASK_WHEN: &[&str] = &["tools/xtask/**"];
+    const REPO_RUN: &[&str] = &[
+        "cargo +nightly run --locked -p xtask -- check-versions",
+        "cargo +nightly run --locked -p xtask -- check-ipc-contract",
+        "cargo +nightly run --locked -p xtask -- check-workflow-pins",
+        "cargo +nightly run --locked -p xtask -- check-release-workflow",
+        "cargo +nightly run --locked -p xtask -- check-verify-config",
+    ];
+    const XTASK_RUN: &[&str] = &["cargo +nightly test --locked -p xtask"];
+    // (label, when set, command segments)
+    type ExpectedStep = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let tiers: [(&str, &[ExpectedStep]); 2] = [
+        (
+            "fast",
+            &[
+                (
+                    "Rust workspace check",
+                    RUST_WHEN,
+                    &["cargo +nightly check --workspace --all-targets --locked"],
+                ),
+                (
+                    "frontend typecheck",
+                    FRONTEND_WHEN,
+                    &[
+                        "pnpm --dir apps/web install --frozen-lockfile",
+                        "pnpm --dir apps/web typecheck",
+                    ],
+                ),
+                ("repository checks", REPO_WHEN, REPO_RUN),
+                ("xtask checker tests", XTASK_WHEN, XTASK_RUN),
+            ],
+        ),
+        (
+            "full",
+            &[
+                (
+                    "Rust build and tests",
+                    RUST_WHEN,
+                    &[
+                        "cargo +nightly build --release --locked -p vela-native",
+                        "cargo +nightly test --release --workspace --locked -- --test-threads=1",
+                    ],
+                ),
+                (
+                    "frontend full check",
+                    FRONTEND_WHEN,
+                    &[
+                        "pnpm --dir apps/web install --frozen-lockfile",
+                        "pnpm --dir apps/web typecheck",
+                        "pnpm --dir apps/web test",
+                        "pnpm --dir apps/web build",
+                    ],
+                ),
+                ("repository checks", REPO_WHEN, REPO_RUN),
+                ("xtask checker tests", XTASK_WHEN, XTASK_RUN),
+            ],
+        ),
+    ];
+
     let doc = parse_yaml(text, ".vela.yaml")?;
     let verify = yget(&doc, "verify").context(".vela.yaml missing verify")?;
-    for tier in ["fast", "full"] {
+    for (tier, expected_steps) in tiers {
         let list = yget(verify, tier)
             .and_then(YamlValue::as_sequence)
             .with_context(|| format!(".vela.yaml verify.{tier} must be a step sequence"))?;
-        let steps: Vec<(Vec<String>, String)> = list
-            .iter()
-            .map(|step| {
-                let when = yget(step, "when")
-                    .and_then(YamlValue::as_sequence)
-                    .map(|patterns| {
-                        patterns
-                            .iter()
-                            .filter_map(|pattern| pattern.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (when, step_run(step).to_owned())
-            })
-            .collect();
-        let covered = |pattern: &str, needles: &[&str]| {
-            steps.iter().any(|(when, run)| {
-                when.iter().any(|entry| entry == pattern)
-                    && needles.iter().all(|needle| run.contains(needle))
-            })
-        };
-        let repo_checks = [
-            "check-workflow-pins",
-            "check-release-workflow",
-            "check-verify-config",
-        ];
-        if !covered("apps/web/**", &["pnpm --dir apps/web typecheck"]) {
-            bail!("verify.{tier} must typecheck the frontend on apps/web/** changes");
-        }
-        if tier == "full"
-            && !covered(
-                "apps/web/**",
-                &["pnpm --dir apps/web test", "pnpm --dir apps/web build"],
-            )
-        {
-            bail!("verify.full must test and build the frontend on apps/web/** changes");
-        }
-        if !covered(".github/**", &repo_checks) {
-            bail!("verify.{tier} must run the repository checks on .github/** changes");
-        }
-        if !covered("*.md", &repo_checks) {
-            bail!("verify.{tier} must run the repository checks on *.md changes");
-        }
-        let rust_needle = if tier == "fast" {
-            "cargo +nightly check"
-        } else {
-            "cargo +nightly test"
-        };
-        if !covered("crates/**", &[rust_needle]) {
-            bail!("verify.{tier} must run `{rust_needle}` on crates/** changes");
+        for (label, expected_when, expected_segments) in expected_steps {
+            let present = list.iter().any(|step| {
+                // `optional: true` steps do not fail acceptance
+                // (jobs.rs), and a `cwd` redirect runs the gate
+                // somewhere other than the repository root; either
+                // one disqualifies the step. A non-boolean optional
+                // is rejected by the core Step parser, so only an
+                // absent key or a real `false` qualifies here.
+                let optional_ok = match yget(step, "optional") {
+                    None => true,
+                    Some(value) => value.as_bool() == Some(false),
+                };
+                let cwd_ok = match yget(step, "cwd") {
+                    None => true,
+                    Some(value) => value.is_null(),
+                };
+                if !optional_ok || !cwd_ok {
+                    return false;
+                }
+                // Every `when` entry must be a string and the set
+                // must match exactly: no deleted pattern, no
+                // duplicate standing in for a deleted one.
+                let Some(when) = yget(step, "when").and_then(YamlValue::as_sequence) else {
+                    return false;
+                };
+                let mut patterns: Vec<&str> = Vec::with_capacity(when.len());
+                for pattern in when {
+                    let Some(pattern) = pattern.as_str() else {
+                        return false;
+                    };
+                    patterns.push(pattern);
+                }
+                patterns.sort_unstable();
+                let mut expected: Vec<&str> = expected_when.to_vec();
+                expected.sort_unstable();
+                if patterns != expected {
+                    return false;
+                }
+                // Split on `&&` only and compare segment for
+                // segment, so `|| true`, `; true`, `echo '<cmd>'`,
+                // a leading `false &&` and narrowed flags cannot
+                // impersonate the shipped command.
+                let Some(run) = yget(step, "run").and_then(YamlValue::as_str) else {
+                    return false;
+                };
+                let segments: Vec<&str> = run.split("&&").map(str::trim).collect();
+                segments == *expected_segments
+            });
+            if !present {
+                bail!(
+                    "verify.{tier} must keep the {label} step exactly: when {expected_when:?}, run segments {expected_segments:?}, not optional, no cwd"
+                );
+            }
         }
     }
     Ok(())
@@ -7899,7 +8042,7 @@ fn check_release_workflow() -> Result<()> {
 const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
     (
         "release.yml",
-        "4076a7f7a2de2539f391d004a4b49d83a7fdc617d810bf76d620ce9a5f27663d",
+        "a59a4a326e67b03d0f956a837837afda7a76b9790f9808dc41dc6427d8f67179",
     ),
     (
         "ci.yml",
@@ -8312,33 +8455,42 @@ const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
             "title=\"Vela ${RELEASE_VERSION}（尝鲜版）\"",
             "else",
             "header=\"> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。\"",
-            "channel_flags=(--latest)",
+            "channel_flags=(--prerelease=false --latest)",
             "title=\"Vela ${RELEASE_VERSION}\"",
             "fi",
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
-            "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
-            "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
-            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "echo \"Release $RELEASE_TAG already exists; completing assets and forcing channel markers.\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
+            "existing_lines=\"$assets_json\"",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
             "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
             "[ \"$name\" = \"$base\" ] || continue",
             "if [ \"$state\" = \"uploaded\" ]; then",
             "uploaded=1",
             "else",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "asset_id=\"${api_url##*/}\"",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
+            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
+            "exit 1",
+            "fi",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
             "fi",
             "done <<< \"$existing_lines\"",
             "if [ -z \"$uploaded\" ]; then",
             "gh release upload \"$RELEASE_TAG\" \"$asset\"",
             "fi",
             "done",
-            "if [ \"$is_draft\" = \"true\" ]; then",
-            "gh release edit \"$RELEASE_TAG\" --draft=false",
-            "fi",
+            "# An existing release may have been created by hand or",
+            "# edited after a previous run, so force the channel",
+            "# markers (and title) to match this run instead of",
+            "# trusting its current prerelease/latest state.",
+            "gh release edit \"$RELEASE_TAG\" --draft=false --title \"$title\" \"${channel_flags[@]}\"",
             "elif grep -qi \"release not found\" \"$view_err\"; then",
             "gh release create \"$RELEASE_TAG\" \\",
             "\"$zip\" \"$sha_asset\" \\",
@@ -8904,7 +9056,7 @@ fn check_release_workflow_docs(
     let publish_lines: Vec<&str> = publish_runs.lines().map(str::trim).collect();
     for required in [
         "channel_flags=(--prerelease --latest=false)",
-        "channel_flags=(--latest)",
+        "channel_flags=(--prerelease=false --latest)",
         "gh release create \"$RELEASE_TAG\" \\",
         "--generate-notes \\",
         "--target \"$RELEASE_SHA\" \\",
@@ -8950,33 +9102,42 @@ fn check_release_workflow_docs(
             "title=\"Vela ${RELEASE_VERSION}（尝鲜版）\"",
             "else",
             "header=\"> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。\"",
-            "channel_flags=(--latest)",
+            "channel_flags=(--prerelease=false --latest)",
             "title=\"Vela ${RELEASE_VERSION}\"",
             "fi",
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
-            "echo \"Release $RELEASE_TAG already exists; completing missing assets only.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')\"",
-            "is_draft=\"$(printf '%s\\n' \"$assets_json\" | sed -n '1p')\"",
-            "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +3)\"",
+            "echo \"Release $RELEASE_TAG already exists; completing assets and forcing channel markers.\"",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
+            "existing_lines=\"$assets_json\"",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
             "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name url; do",
+            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
             "[ \"$name\" = \"$base\" ] || continue",
             "if [ \"$state\" = \"uploaded\" ]; then",
             "uploaded=1",
             "else",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}\"",
+            "asset_id=\"${api_url##*/}\"",
+            "asset_id_bad=\"\"",
+            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
+            "if [ -n \"$asset_id_bad\" ]; then",
+            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
+            "exit 1",
+            "fi",
+            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
             "fi",
             "done <<< \"$existing_lines\"",
             "if [ -z \"$uploaded\" ]; then",
             "gh release upload \"$RELEASE_TAG\" \"$asset\"",
             "fi",
             "done",
-            "if [ \"$is_draft\" = \"true\" ]; then",
-            "gh release edit \"$RELEASE_TAG\" --draft=false",
-            "fi",
+            "# An existing release may have been created by hand or",
+            "# edited after a previous run, so force the channel",
+            "# markers (and title) to match this run instead of",
+            "# trusting its current prerelease/latest state.",
+            "gh release edit \"$RELEASE_TAG\" --draft=false --title \"$title\" \"${channel_flags[@]}\"",
             "elif grep -qi \"release not found\" \"$view_err\"; then",
             "gh release create \"$RELEASE_TAG\" \\",
             "\"$zip\" \"$sha_asset\" \\",
@@ -9154,72 +9315,418 @@ fn check_uses_pinned(name: &str, node: &YamlValue) -> Result<()> {
     }
 }
 
+fn yaml_scalar_string(value: &YamlValue) -> Option<String> {
+    match value {
+        YamlValue::String(text) => Some(text.clone()),
+        YamlValue::Number(number) => Some(number.to_string()),
+        YamlValue::Bool(flag) => Some(flag.to_string()),
+        YamlValue::Tagged(tagged) => yaml_scalar_string(&tagged.value),
+        _ => None,
+    }
+}
+
+/// A `runs-on:` value (string, label sequence, or `{labels: [...]}`
+/// mapping) must not float on a `-latest` runner image. Checking the
+/// parsed value catches `windows-latest # comment`, which a line
+/// suffix scan let through because the line no longer ended with
+/// `-latest` (issue #331).
+fn check_runs_on(name: &str, value: &YamlValue) -> Result<()> {
+    match value {
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_runs_on(name, item)?;
+            }
+            Ok(())
+        }
+        YamlValue::Mapping(_) => match yget(value, "labels") {
+            Some(labels) => check_runs_on(name, labels),
+            None => Ok(()),
+        },
+        YamlValue::Tagged(tagged) => check_runs_on(name, &tagged.value),
+        _ => {
+            let Some(runner) = yaml_scalar_string(value) else {
+                bail!("{name} runs-on value must be a string or label sequence");
+            };
+            let runner = runner.trim();
+            // An expression (`${{ matrix.os }}`, reusable-workflow
+            // inputs) hides the actual label from this check, and
+            // runner labels are case-insensitive, so `WINDOWS-LATEST`
+            // floats just as surely as `windows-latest` (PR #471
+            // review). Shipped workflows use literal labels.
+            if runner.contains("${{") {
+                bail!(
+                    "{name} runs-on must be a literal pinned label, \
+                     not an expression: {runner}"
+                );
+            }
+            if runner.to_ascii_lowercase().ends_with("-latest") {
+                bail!("{name} runner must be pinned, not floating: {runner}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Floating channel names that must never select a toolchain:
+/// bare `nightly`/`stable`/`beta` and dated-looking variants that
+/// are not an exact `nightly-YYYY-MM-DD` (a target suffix after an
+/// exact date, e.g. `nightly-2026-12-23-x86_64-pc-windows-msvc`,
+/// is still pinned).
+fn is_floating_toolchain(value: &str) -> bool {
+    if is_pinned_toolchain(value) {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("nightly-") {
+        if let Some(date) = rest.get(..10) {
+            if is_pinned_toolchain(&format!("nightly-{date}")) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if matches!(value, "nightly" | "stable" | "beta")
+        || value.starts_with("stable-")
+        || value.starts_with("beta-")
+    {
+        return true;
+    }
+    // Version channels float too: `1` and `1.100` track the newest
+    // matching release (optionally with a target suffix), unlike an
+    // exact `1.100.1`. The assignment path already rejected these;
+    // `cargo +1.100` / `rustup run 1.100` slipped through (PR #471
+    // review).
+    let channel = value.split('-').next().unwrap_or(value);
+    let parts: Vec<&str> = channel.split('.').collect();
+    (parts.len() == 1 || parts.len() == 2)
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn shell_token_base(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+/// Reject `RUSTUP_TOOLCHAIN=<floating>` assignments in a run script
+/// (POSIX `export RUSTUP_TOOLCHAIN=nightly`, PowerShell
+/// `$env:RUSTUP_TOOLCHAIN = 'stable'`, ...), which override the
+/// job's pinned env just as surely as deleting it (issue #331).
+fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
+    let mut rest = line;
+    while let Some(index) = rest.find("RUSTUP_TOOLCHAIN") {
+        let after = rest[index + "RUSTUP_TOOLCHAIN".len()..].trim_start();
+        if let Some(value) = after.strip_prefix('=') {
+            // `==` is a comparison, not an assignment.
+            if !value.starts_with('=') {
+                let value = value.trim_start().trim_start_matches(['"', '\'']);
+                let assigned: String = value
+                    .chars()
+                    .take_while(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+')
+                    })
+                    .collect();
+                if !assigned.is_empty() && !is_pinned_toolchain(&assigned) {
+                    bail!(
+                        "{name} run script assigns floating \
+                         RUSTUP_TOOLCHAIN={assigned}; keep the pinned job env"
+                    );
+                }
+            }
+        }
+        rest = &rest[index + "RUSTUP_TOOLCHAIN".len()..];
+    }
+    Ok(())
+}
+
+/// Check one parsed `run:` script: clippy must carry a real
+/// `--locked` token (before any `--` separator, comments stripped),
+/// and no command may select a floating toolchain via `+nightly`,
+/// `rustup run nightly`, or a `RUSTUP_TOOLCHAIN=` assignment.
+fn check_run_script(name: &str, script: &str) -> Result<()> {
+    // Join `\` (POSIX) and backtick (PowerShell) line continuations
+    // first: checking physical lines let `cargo \` / `clippy ...`
+    // split the tokens this check looks for across lines (PR #471
+    // review). A comment line never continues, so joining must not
+    // swallow the line after a comment that ends in a backslash.
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for physical in script.lines() {
+        let trimmed_end = physical.trim_end();
+        let continues = !trimmed_end.trim_start().starts_with('#')
+            && (trimmed_end.ends_with('\\') || trimmed_end.ends_with('`'));
+        if continues {
+            pending.push_str(&trimmed_end[..trimmed_end.len() - 1]);
+            pending.push(' ');
+        } else {
+            pending.push_str(physical);
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+    for line in &logical_lines {
+        let line = strip_shell_comment(line);
+        check_rustup_assignment(name, line)?;
+        for segment in line.split([';', '|', '&']) {
+            let tokens: Vec<&str> = segment
+                .split_whitespace()
+                .map(|token| {
+                    token.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | ','))
+                })
+                .filter(|token| !token.is_empty())
+                .collect();
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            // Quoted text in an echo is not a command invocation.
+            if matches!(
+                shell_token_base(first).to_ascii_lowercase().as_str(),
+                "echo" | "printf" | "write-host" | "write-output"
+            ) {
+                continue;
+            }
+            // A bare `+<digits>` is only a toolchain selector next
+            // to cargo/rustup; elsewhere it is `tail -n +2` or
+            // arithmetic and must not be rejected.
+            let toolchain_context = tokens.iter().any(|token| {
+                matches!(
+                    shell_token_base(token).to_ascii_lowercase().as_str(),
+                    "cargo" | "cargo.exe" | "rustup" | "rustup.exe"
+                )
+            });
+            for token in &tokens {
+                if let Some(toolchain) = token.strip_prefix('+') {
+                    let named_channel = toolchain
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic());
+                    if is_floating_toolchain(toolchain) && (named_channel || toolchain_context) {
+                        bail!(
+                            "{name} bare +{toolchain} overrides the pinned \
+                             RUSTUP_TOOLCHAIN; use plain cargo"
+                        );
+                    }
+                }
+            }
+            if tokens.iter().any(|token| {
+                let base = shell_token_base(token);
+                base.eq_ignore_ascii_case("rustup") || base.eq_ignore_ascii_case("rustup.exe")
+            }) && tokens.iter().any(|token| is_floating_toolchain(token))
+            {
+                bail!(
+                    "{name} rustup command selects a floating toolchain; \
+                     keep the pinned RUSTUP_TOOLCHAIN"
+                );
+            }
+            let runs_cargo = tokens.iter().any(|token| {
+                let base = shell_token_base(token);
+                base.eq_ignore_ascii_case("cargo") || base.eq_ignore_ascii_case("cargo.exe")
+            });
+            if runs_cargo && tokens.contains(&"clippy") {
+                let locked = tokens
+                    .iter()
+                    .take_while(|token| **token != "--")
+                    .any(|token| *token == "--locked");
+                if !locked {
+                    bail!(
+                        "{name} clippy must run with --locked so it checks \
+                         the shipped dependency set"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate every pin-shaped value that appears anywhere in the
+/// parsed tree, wherever it sits (flow style, quoted keys, nested
+/// `with:`/`env:` blocks): present values must be exact, `runs-on`
+/// must not float, `node-version-file` may only point at the
+/// repo's `.nvmrc`, and `run:` scripts go through
+/// `check_run_script`. Digit-led `version:` values are collected
+/// as pnpm pins for the `packageManager` cross-check.
+fn check_pin_values(name: &str, node: &YamlValue, pnpm_versions: &mut Vec<String>) -> Result<()> {
+    match node {
+        YamlValue::Mapping(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    Some("runs-on") => check_runs_on(name, value)?,
+                    Some("toolchain" | "RUSTUP_TOOLCHAIN") => {
+                        let pinned = yaml_scalar_string(value)
+                            .is_some_and(|text| is_pinned_toolchain(text.trim()));
+                        if !pinned {
+                            bail!(
+                                "{name} Rust toolchain must be exact \
+                                 (x.y.z or nightly-YYYY-MM-DD): {value:?}"
+                            );
+                        }
+                    }
+                    Some("node-version") => {
+                        let exact = yaml_scalar_string(value)
+                            .is_some_and(|text| is_exact_version(text.trim()));
+                        if !exact {
+                            bail!("{name} node-version must be exact (x.y.z): {value:?}");
+                        }
+                    }
+                    Some("node-version-file") => {
+                        if yaml_scalar_string(value).as_deref() != Some(".nvmrc") {
+                            bail!(
+                                "{name} node-version-file must point at the \
+                                 pinned .nvmrc: {value:?}"
+                            );
+                        }
+                    }
+                    Some("version") => {
+                        if let Some(text) = yaml_scalar_string(value) {
+                            let text = text.trim();
+                            if text.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+                                if !is_exact_version(text) {
+                                    bail!("{name} tool version must be exact (x.y.z): {text}");
+                                }
+                                pnpm_versions.push(text.to_owned());
+                            }
+                        }
+                    }
+                    Some("run") => {
+                        if let Some(script) = value.as_str() {
+                            check_run_script(name, script)?;
+                        }
+                    }
+                    _ => {}
+                }
+                check_pin_values(name, value, pnpm_versions)?;
+            }
+            Ok(())
+        }
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_pin_values(name, item, pnpm_versions)?;
+            }
+            Ok(())
+        }
+        YamlValue::Tagged(tagged) => check_pin_values(name, &tagged.value, pnpm_versions),
+        _ => Ok(()),
+    }
+}
+
+/// Structural presence checks (issue #331): validating only the
+/// values that appear let a deleted pin pass silently — a
+/// `dtolnay/rust-toolchain` step without `with.toolchain` falls
+/// back to floating stable, a job without `env.RUSTUP_TOOLCHAIN`
+/// lets the Windows test scripts pull floating nightly, and a
+/// `pnpm/action-setup` step without `with.version` made the pnpm
+/// consistency check pass vacuously. Each such step must carry its
+/// pin, the job env must exist and agree with the toolchain step,
+/// and `actions/setup-node` must pin via exact `node-version` or
+/// `node-version-file: .nvmrc` (the shipped shape).
+fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
+    let Some(jobs) = yget(doc, "jobs") else {
+        return Ok(());
+    };
+    let Some(jobs) = jobs.as_mapping() else {
+        bail!("{name} jobs must be a mapping");
+    };
+    for (job_key, job) in jobs {
+        let job_name = job_key.as_str().unwrap_or("?");
+        let job_toolchain = yget(job, "env")
+            .and_then(|env| yget(env, "RUSTUP_TOOLCHAIN"))
+            .and_then(yaml_scalar_string);
+        let Some(steps) = yget(job, "steps") else {
+            continue;
+        };
+        let Some(steps) = steps.as_sequence() else {
+            bail!("{name} job `{job_name}` steps must be a sequence");
+        };
+        for step in steps {
+            if let Some(step_toolchain) = yget(step, "env")
+                .and_then(|env| yget(env, "RUSTUP_TOOLCHAIN"))
+                .and_then(yaml_scalar_string)
+            {
+                if let Some(job_toolchain) = &job_toolchain {
+                    if step_toolchain.trim() != job_toolchain.trim() {
+                        bail!(
+                            "{name} job `{job_name}` step RUSTUP_TOOLCHAIN \
+                             {step_toolchain} disagrees with job env {job_toolchain}"
+                        );
+                    }
+                }
+            }
+            let uses = step_uses(step);
+            let action = uses.split('@').next().unwrap_or("").to_ascii_lowercase();
+            let with = yget(step, "with");
+            let with_value = |key: &str| {
+                with.and_then(|with| yget(with, key))
+                    .and_then(yaml_scalar_string)
+            };
+            match action.as_str() {
+                "dtolnay/rust-toolchain" => {
+                    let Some(toolchain) = with_value("toolchain") else {
+                        bail!(
+                            "{name} job `{job_name}` dtolnay/rust-toolchain \
+                             step must pin with.toolchain; without it the \
+                             action falls back to floating stable"
+                        );
+                    };
+                    let Some(job_toolchain) = &job_toolchain else {
+                        bail!(
+                            "{name} job `{job_name}` must pin \
+                             env.RUSTUP_TOOLCHAIN to match toolchain \
+                             {toolchain}; without it test scripts fall \
+                             back to floating nightly"
+                        );
+                    };
+                    if toolchain.trim() != job_toolchain.trim() {
+                        bail!(
+                            "{name} job `{job_name}` toolchain {toolchain} \
+                             disagrees with env.RUSTUP_TOOLCHAIN {job_toolchain}"
+                        );
+                    }
+                }
+                "pnpm/action-setup"
+                    if !with_value("version")
+                        .is_some_and(|version| is_exact_version(version.trim())) =>
+                {
+                    // Presence alone is not a pin: `latest`, an
+                    // expression or an empty string float just like a
+                    // deleted version, and the generic `version:`
+                    // scan only collects digit-led values, so the
+                    // packageManager cross-check passed vacuously
+                    // (PR #471 review). Scoped to this step so
+                    // release.yml's `version: ${{ ... }}` output,
+                    // which is not a tool pin, stays allowed.
+                    bail!(
+                        "{name} job `{job_name}` pnpm/action-setup step \
+                         must pin with.version to an exact x.y.z; \
+                         without it the pnpm version floats"
+                    );
+                }
+                "actions/setup-node"
+                    if with_value("node-version").is_none()
+                        && with_value("node-version-file").is_none() =>
+                {
+                    bail!(
+                        "{name} job `{job_name}` actions/setup-node step \
+                         must pin node-version or node-version-file: \
+                         .nvmrc; without either the Node version floats"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns the pnpm versions the workflow pins, for cross-checking
 /// against `packageManager`.
 fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
     let doc = parse_yaml(text, name)?;
     check_uses_pinned(name, &doc)?;
     let mut pnpm_versions = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let trimmed = line.trim().trim_start_matches("- ").trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let at = format!("{name}:{}", index + 1);
-        if let Some(value) = trimmed.strip_prefix("uses:") {
-            let value = value.trim();
-            if value.starts_with("./") {
-                continue;
-            }
-            let pinned = value.rsplit_once('@').is_some_and(|(_, reference)| {
-                let sha = reference.split_whitespace().next().unwrap_or("");
-                sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
-            });
-            if !pinned {
-                bail!("{at} action must be pinned to a full commit SHA: {value}");
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("runs-on:") {
-            if value.trim().ends_with("-latest") {
-                bail!("{at} runner must be pinned, not floating: {}", value.trim());
-            }
-        }
-        for key in ["toolchain:", "RUSTUP_TOOLCHAIN:"] {
-            if let Some(value) = trimmed.strip_prefix(key) {
-                if !is_pinned_toolchain(value.trim()) {
-                    bail!(
-                        "{at} Rust toolchain must be exact (x.y.z or                          nightly-YYYY-MM-DD): {}",
-                        value.trim()
-                    );
-                }
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("node-version:") {
-            if !is_exact_version(value.trim()) {
-                bail!("{at} node-version must be exact (x.y.z): {}", value.trim());
-            }
-        }
-        if let Some(value) = trimmed.strip_prefix("version:") {
-            let value = value.trim();
-            if value.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-                if !is_exact_version(value) {
-                    bail!("{at} tool version must be exact (x.y.z): {value}");
-                }
-                pnpm_versions.push(value.to_owned());
-            }
-        }
-        if (trimmed.contains("cargo +nightly") && !trimmed.contains("cargo +nightly-"))
-            || trimmed.contains("cargo +stable")
-        {
-            bail!(
-                "{at} bare cargo +nightly/+stable overrides the pinned                  RUSTUP_TOOLCHAIN; use plain cargo"
-            );
-        }
-        if trimmed.contains("cargo") && trimmed.contains("clippy") && !trimmed.contains("--locked")
-        {
-            bail!("{at} clippy must run with --locked so it checks the shipped dependency set");
-        }
-    }
+    check_pin_values(name, &doc, &mut pnpm_versions)?;
+    check_job_pins(name, &doc)?;
     Ok(pnpm_versions)
 }
 
@@ -9506,21 +10013,61 @@ fn verify_zip(zip_path: &Path, expected: Option<(&str, &str)>) -> Result<()> {
     smoke_package(&root_dir, expected)
 }
 
-struct PortableLock(PathBuf);
+// The packaging lock is an OS advisory lock on a file inside the lock
+// directory, not the directory's existence. The previous create_dir lock
+// was only removed by Drop, so a crashed or killed build left the
+// directory behind and every later run failed to acquire, never reaching
+// the crash heal. An OS lock is released by the kernel when the holder
+// exits for any reason, so residue from a dead run (including a legacy
+// empty lock directory) never blocks the next run, while a live holder
+// still excludes concurrent same-name builds. The lock directory and file
+// are deliberately never deleted: unlinking a lock file a contender has
+// already opened would let two holders lock different files.
+struct PortableLock {
+    file: fs::File,
+}
 
 impl PortableLock {
     fn acquire(dir: &Path, name: &str) -> Result<Self> {
-        let path = dir.join(format!(".{name}.packaging-lock"));
-        fs::create_dir(&path)
-            .with_context(|| format!("acquire packaging lock {}", path.display()))?;
-        Ok(Self(path))
+        let lock_dir = dir.join(format!(".{name}.packaging-lock"));
+        fs::create_dir_all(&lock_dir)
+            .with_context(|| format!("create packaging lock directory {}", lock_dir.display()))?;
+        let path = lock_dir.join("owner.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open packaging lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(fs::TryLockError::WouldBlock) => bail!(
+                "another build-portable for {name} is already running \
+                 (packaging lock {} is held); wait for it to finish",
+                path.display()
+            ),
+            Err(fs::TryLockError::Error(error)) => {
+                Err(error).context(format!("acquire packaging lock {}", path.display()))
+            }
+        }
     }
 }
 
 impl Drop for PortableLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        let _ = self.file.unlock();
     }
+}
+
+// Acquire the packaging lock and heal the flat outputs from the pointer
+// before any build step runs, so a previous crash is repaired even if
+// this run's frontend or cargo build then fails, instead of the flat
+// outputs staying half-switched until a whole rebuild succeeds.
+fn lock_and_heal_portable(release: &Path, name: &str) -> Result<PortableLock> {
+    let lock = PortableLock::acquire(release, name)?;
+    heal_portable_outputs(release, name)?;
+    Ok(lock)
 }
 
 // Each rename is same-volume. Multiple paths do not form an atomic filesystem
@@ -9623,7 +10170,8 @@ fn publish_portable_pointer(
 // flat outputs back, so restore the previous pointer to match. A crash
 // between the two steps leaves the pointer naming a complete generation
 // with flat outputs possibly behind or partial; the next run heals the
-// flat outputs from the pointer before publishing anything new.
+// flat outputs from the pointer under the packaging lock before building
+// anything new (lock_and_heal_portable), and again here before publishing.
 fn publish_portable_outputs(pending: &Path, release: &Path, name: &str) -> Result<()> {
     heal_portable_outputs(release, name)?;
     let generation = snapshot_portable_generation(pending, release)?;
@@ -10006,6 +10554,14 @@ fn build_portable(args: &[String]) -> Result<()> {
         bail!("build the native package on Windows x64");
     }
 
+    // Lock and heal first: a crashed previous run's flat outputs are
+    // repaired before (and regardless of) this run's build steps, and a
+    // concurrent same-label build fails fast instead of after building.
+    let release_dir = root.join("release");
+    let name = format!("vela-{label}-win-x64");
+    fs::create_dir_all(&release_dir)?;
+    let _lock = lock_and_heal_portable(&release_dir, &name)?;
+
     let target_dir = cargo_target_dir(&root)?;
     let wsl_candidates = [
         root.join("target/wsl/vela-wsl"),
@@ -10084,10 +10640,6 @@ fn build_portable(args: &[String]) -> Result<()> {
         );
     }
 
-    let release_dir = root.join("release");
-    let name = format!("vela-{label}-win-x64");
-    fs::create_dir_all(&release_dir)?;
-    let _lock = PortableLock::acquire(&release_dir, &name)?;
     let pending = tempfile::Builder::new()
         .prefix(".vela-package-")
         .tempdir_in(&release_dir)?;
@@ -10492,6 +11044,84 @@ mod tests {
     }
 
     #[test]
+    fn ipc_contract_conditional_spread_cannot_satisfy_required_argument() {
+        // Issue #329: the branch union containing a required key
+        // used to pass even when one branch omits it, so the call
+        // only failed at runtime. `task` and `runId` are required,
+        // `note` is optional.
+        for object in [
+            // Unconditional spread and literal keys always send.
+            "{ runId, ...{ task } }",
+            "{ ...{ task, runId } }",
+            // Every branch provides the required key.
+            "{ runId, ...(flag ? { task } : { task }) }",
+            "{ runId, ...(flag ? { task, note } : { task }) }",
+            // Conditional spreads carrying only the optional key.
+            "{ task, runId, ...(flag ? { note } : {}) }",
+            "{ task, runId, ...(flag && { note }) }",
+            "{ ...{ ...(flag ? { note } : {}), task }, runId }",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace("{ task, runId }", object);
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_ok(),
+                "frontend must be accepted: {frontend}"
+            );
+        }
+        for object in [
+            // One ternary branch omits the required key.
+            "{ runId, ...(flag ? { task } : {}) }",
+            "{ runId, ...(flag ? {} : { task }) }",
+            "{ task, ...(flag ? { runId } : { note }) }",
+            // `&&` may spread a falsy value instead of the literal.
+            "{ runId, ...(flag && { task }) }",
+            // `||` / `??` may pick the branch without the key.
+            "{ runId, ...({ task } || {}) }",
+            "{ runId, ...({} || { task }) }",
+            "{ runId, ...({ task } ?? {}) }",
+            "{ runId, ...({} ?? { task }) }",
+            // Conditional required key nested in an unconditional
+            // spread, and `&&` nested in a ternary branch.
+            "{ runId, ...{ ...(flag ? { task } : {}) } }",
+            "{ runId, ...(flag ? (other && { task }) : { task }) }",
+        ] {
+            let frontend = IPC_FRONTEND_OK.replace("{ task, runId }", object);
+            assert!(
+                ipc_contract(
+                    IPC_CATALOG_OK,
+                    IPC_COMMANDS_OK,
+                    &frontend,
+                    "",
+                    &["vela_retained"],
+                )
+                .is_err(),
+                "frontend must be rejected: {frontend}"
+            );
+        }
+        let frontend =
+            IPC_FRONTEND_OK.replace("{ task, runId }", "{ runId, ...(flag ? { task } : {}) }");
+        let error = ipc_contract(
+            IPC_CATALOG_OK,
+            IPC_COMMANDS_OK,
+            &frontend,
+            "",
+            &["vela_retained"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("only sends required argument 'task' conditionally"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn ipc_contract_rejects_unregistered_explicit_command() {
         let commands = IPC_COMMANDS_OK.replace("vela_beta,\n", "");
         assert!(ipc_contract(
@@ -10532,18 +11162,39 @@ mod tests {
         .is_err());
     }
 
+    /// Shipped workflow shape: job env pins RUSTUP_TOOLCHAIN, the
+    /// dtolnay step repeats it as with.toolchain, pnpm pins
+    /// with.version, setup-node reads node-version-file: .nvmrc.
+    const WORKFLOW_PINS_OK: &str = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
+        RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
+        actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
+        - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        \
+        with:\n          toolchain: nightly-2026-12-23\n          components: rustfmt, clippy\n      \
+        - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n        \
+        with:\n          version: 11.29.1\n      \
+        - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n        \
+        with:\n          node-version-file: .nvmrc\n      \
+        - run: cargo clippy --release --locked --workspace -- -D warnings\n";
+
     #[test]
     fn workflow_pins_check_accepts_pinned_refs() {
-        let ok = "jobs:\n  build:\n    runs-on: windows-2025\n    env:\n      \
-                      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n    steps:\n      - uses: \
-                      actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n      \
-                      - uses: ./.github/workflows/ci.yml\n        with:\n          \
-                      toolchain: 1.100.1\n          version: 11.29.1\n      - run: cargo \
-                      clippy --release --locked --workspace -- -D warnings\n";
         assert_eq!(
-            check_workflow_pins_text("ci.yml", ok).unwrap(),
+            check_workflow_pins_text("ci.yml", WORKFLOW_PINS_OK).unwrap(),
             vec!["11.29.1".to_owned()]
         );
+        // Exact node-version and a runs-on label sequence are the
+        // other shipped-compatible shapes.
+        let ok = WORKFLOW_PINS_OK
+            .replace("runs-on: windows-2025", "runs-on: [windows-2025]")
+            .replace("node-version-file: .nvmrc", "node-version: 24.24.0");
+        assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
+        // `chmod +x`, `tail -n +3` and an exact `+x.y.z` selector
+        // are not floating toolchains.
+        let ok = WORKFLOW_PINS_OK.replace(
+            "cargo clippy --release --locked --workspace -- -D warnings",
+            "chmod +x tool; tail -n +3 log; cargo +1.100.1 clippy --locked",
+        );
+        assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
     }
 
     #[test]
@@ -10567,6 +11218,174 @@ mod tests {
             assert!(
                 check_workflow_pins_text("ci.yml", bad).is_err(),
                 "must reject: {bad}"
+            );
+        }
+    }
+
+    /// Issue #331: deleting or repointing a pin must not pass just
+    /// because the remaining values are well-formed, and comment /
+    /// substring tricks must not satisfy the run-script checks.
+    #[test]
+    fn workflow_pins_check_rejects_deleted_or_repointed_pins() {
+        let mutations: Vec<(&str, String)> = vec![
+            (
+                "deleted toolchain",
+                WORKFLOW_PINS_OK.replace("          toolchain: nightly-2026-12-23\n", ""),
+            ),
+            (
+                "deleted RUSTUP_TOOLCHAIN",
+                WORKFLOW_PINS_OK
+                    .replace("    env:\n      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n", ""),
+            ),
+            (
+                "toolchain disagrees with RUSTUP_TOOLCHAIN",
+                WORKFLOW_PINS_OK.replace("toolchain: nightly-2026-12-23", "toolchain: 1.100.1"),
+            ),
+            (
+                "deleted pnpm version",
+                WORKFLOW_PINS_OK.replace("          version: 11.29.1\n", ""),
+            ),
+            (
+                "node-version-file repointed",
+                WORKFLOW_PINS_OK.replace(
+                    "node-version-file: .nvmrc",
+                    "node-version-file: other.nvmrc",
+                ),
+            ),
+            (
+                "setup-node without any pin",
+                WORKFLOW_PINS_OK.replace("          node-version-file: .nvmrc\n", ""),
+            ),
+            (
+                "runs-on floating behind comment",
+                WORKFLOW_PINS_OK
+                    .replace("runs-on: windows-2025", "runs-on: windows-latest # pinned"),
+            ),
+            (
+                "runs-on floating in label sequence",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on: [self-hosted, windows-latest]",
+                ),
+            ),
+            (
+                "clippy --locked only in comment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace",
+                    "cargo clippy --release --workspace # --locked",
+                ),
+            ),
+            (
+                "clippy --locked after -- separator",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "cargo clippy --release --workspace -- --locked -D warnings",
+                ),
+            ),
+            (
+                "cargo +stable",
+                WORKFLOW_PINS_OK.replace("cargo clippy", "cargo +stable clippy"),
+            ),
+            (
+                "quoted cargo +nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "cargo \"+nightly\" build --locked",
+                ),
+            ),
+            (
+                "rustup run nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup run nightly cargo build --locked",
+                ),
+            ),
+            (
+                "RUSTUP_TOOLCHAIN assignment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "RUSTUP_TOOLCHAIN=nightly cargo build --locked",
+                ),
+            ),
+            (
+                "pnpm version latest",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: latest"),
+            ),
+            (
+                "pnpm version expression",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ${{ vars.pnpm }}"),
+            ),
+            (
+                "pnpm version empty",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "version: ''"),
+            ),
+            (
+                "cargo +1.100 version channel",
+                WORKFLOW_PINS_OK.replace("cargo clippy", "cargo +1.100 clippy"),
+            ),
+            (
+                "rustup run 1.100 version channel",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup run 1.100 cargo build --locked",
+                ),
+            ),
+            (
+                "rustup.exe run nightly",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "rustup.exe run nightly cargo build --locked",
+                ),
+            ),
+            (
+                "clippy split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo \\\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "rustup split by backslash continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          rustup \\\n          run nightly cargo build --locked\n",
+                ),
+            ),
+            (
+                "clippy split by PowerShell backtick continuation",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+                    "- run: |\n          cargo `\n          clippy --workspace -- -D warnings\n",
+                ),
+            ),
+            (
+                "runs-on matrix expression",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: ${{ matrix.os }}"),
+            ),
+            (
+                "runs-on uppercase floating",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "runs-on: WINDOWS-LATEST"),
+            ),
+            (
+                "runs-on uppercase floating in label sequence",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on: [self-hosted, Windows-Latest]",
+                ),
+            ),
+            (
+                "PowerShell RUSTUP_TOOLCHAIN assignment",
+                WORKFLOW_PINS_OK.replace(
+                    "cargo clippy --release --locked --workspace -- -D warnings",
+                    "$env:RUSTUP_TOOLCHAIN = 'stable'; cargo build --locked",
+                ),
+            ),
+        ];
+        for (label, bad) in mutations {
+            assert_ne!(bad, WORKFLOW_PINS_OK, "mutation did not apply: {label}");
+            assert!(
+                check_workflow_pins_text("ci.yml", &bad).is_err(),
+                "must reject: {label}"
             );
         }
     }
@@ -11573,6 +12392,12 @@ mod tests {
     #[test]
     fn shipped_verify_config_covers_frontend_workflows_and_docs() {
         check_verify_config_text(REAL_VELA_YAML).unwrap();
+        // An extra step cannot weaken a required step present in
+        // exact form, so it stays allowed.
+        let extra_step = format!(
+            "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n      optional: true\n"
+        );
+        check_verify_config_text(&extra_step).unwrap();
         for mutated in [
             REAL_VELA_YAML.replace("pnpm --dir apps/web typecheck", "echo skip"),
             REAL_VELA_YAML.replace("pnpm --dir apps/web build", "echo skip"),
@@ -11580,10 +12405,89 @@ mod tests {
             REAL_VELA_YAML.replace("\".github/**\"", "\".github/workflows/**\""),
             REAL_VELA_YAML.replace("\"*.md\"", "\"*.txt\""),
             REAL_VELA_YAML.replace("check-workflow-pins", "echo skip"),
+            // Issue #378: optional steps do not fail acceptance, so
+            // marking a gate step optional (or redirecting its cwd)
+            // must not satisfy the checker.
+            REAL_VELA_YAML.replacen(
+                "run: \"pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck\"",
+                "run: \"pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web typecheck\"\n      optional: true",
+                1,
+            ),
+            REAL_VELA_YAML.replacen(
+                "run: \"cargo +nightly test --locked -p xtask\"",
+                "run: \"cargo +nightly test --locked -p xtask\"\n      cwd: tools",
+                1,
+            ),
+            // Shell wrapping must not impersonate the command:
+            // echo mentions, `|| true`, `; true`, a leading
+            // `false &&`, and a comment after the real command.
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck",
+                "echo 'pnpm --dir apps/web typecheck'",
+            ),
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck\"",
+                "pnpm --dir apps/web typecheck || true\"",
+            ),
+            REAL_VELA_YAML.replace(
+                "pnpm --dir apps/web typecheck\"",
+                "pnpm --dir apps/web typecheck; true\"",
+            ),
+            REAL_VELA_YAML.replace(
+                "run: \"pnpm --dir apps/web install",
+                "run: \"false && pnpm --dir apps/web install",
+            ),
+            // All five repository checks are required, not three.
+            REAL_VELA_YAML.replace(
+                "cargo +nightly run --locked -p xtask -- check-versions && ",
+                "",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly run --locked -p xtask -- check-ipc-contract && ",
+                "",
+            ),
+            // Deleting a key `when` pattern unhooks the gate from
+            // that surface (`.vela.yaml` itself included).
+            REAL_VELA_YAML.replace("\".vela.yaml\", ", ""),
+            REAL_VELA_YAML.replace(", \".nvmrc\"]", "]"),
+            REAL_VELA_YAML.replace("\"apps/**\", ", ""),
+            REAL_VELA_YAML.replace("\"docs/**\", ", ""),
+            REAL_VELA_YAML.replace(
+                "\"crates/**\", \"Cargo.toml\", \".nvmrc\"",
+                "\"crates/**\", \".nvmrc\"",
+            ),
+            REAL_VELA_YAML.replace("\"tools/xtask/**\"", "\"tools/**\""),
+            // Rust scope and flags are exact: no narrowing to one
+            // package, no dropped --locked/--all-targets, full
+            // keeps the vela-native build segment.
+            REAL_VELA_YAML.replace(
+                "cargo +nightly check --workspace --all-targets --locked",
+                "cargo +nightly check -p xtask",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly check --workspace --all-targets --locked",
+                "cargo +nightly check --workspace --locked",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly test --release --workspace --locked",
+                "cargo +nightly test --release --workspace",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly build --release --locked -p vela-native && ",
+                "",
+            ),
+            REAL_VELA_YAML.replace(
+                "cargo +nightly test --locked -p xtask",
+                "cargo +nightly test -p xtask",
+            ),
+            // A duplicated pattern must not stand in for a deleted
+            // one, and non-string patterns do not count.
+            REAL_VELA_YAML.replace("\".vela.yaml\"", "\".github/**\""),
+            REAL_VELA_YAML.replace("\"apps/web/**\"", "123"),
         ] {
             assert!(
                 check_verify_config_text(&mutated).is_err(),
-                "must reject verify config mutation"
+                "must reject verify config mutation: {mutated}"
             );
         }
         assert!(parse_args("check-verify-config", &owned(&["extra"]), &[], &[], 0).is_err());
@@ -11694,6 +12598,81 @@ mod tests {
             REAL_ACCEPTANCE_YML
         )
         .is_err());
+    }
+
+    #[test]
+    fn publish_asset_recovery_keeps_first_asset_and_deletes_by_api_id() {
+        // #359: the asset list must not drop its first entry
+        // (the old isDraft-prefixed form lost it to an
+        // off-by-one tail), and .url is the browser download
+        // URL (last segment is the file name), so deleting by
+        // it 404s. The recovery path must read .apiUrl and
+        // keep every asset line (#360 removed the isDraft
+        // prefix, so the list is used whole).
+        for required in [
+            "[.state, .name, .apiUrl] | @tsv",
+            "existing_lines=\"$assets_json\"",
+            "read -r state name api_url",
+            "releases/assets/${asset_id}",
+        ] {
+            assert!(
+                REAL_RELEASE_YML.contains(required),
+                "release.yml publish recovery must contain `{required}`"
+            );
+        }
+        for mutated in [
+            REAL_RELEASE_YML.replace(
+                "existing_lines=\"$assets_json\"",
+                "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +2)\"",
+            ),
+            REAL_RELEASE_YML.replace(".apiUrl", ".url"),
+        ] {
+            assert_ne!(mutated, REAL_RELEASE_YML);
+            assert!(
+                check_release_workflow_docs(&mutated, REAL_CI_YML, REAL_ACCEPTANCE_YML).is_err(),
+                "publish recovery mutation must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_release_forces_channel_markers() {
+        // #360: an existing release (created by hand or edited
+        // after a previous run) must not keep its own
+        // prerelease/latest state: beta could pose as Latest
+        // and stable could stay a prerelease. The existing
+        // branch must unconditionally edit draft/title/channel
+        // flags, and the stable flags must clear prerelease.
+        for required in [
+            "channel_flags=(--prerelease --latest=false)",
+            "channel_flags=(--prerelease=false --latest)",
+            "gh release edit \"$RELEASE_TAG\" --draft=false --title \"$title\" \"${channel_flags[@]}\"",
+        ] {
+            assert!(
+                REAL_RELEASE_YML.contains(required),
+                "release.yml publish must contain `{required}`"
+            );
+        }
+        for mutated in [
+            REAL_RELEASE_YML.replace(
+                "gh release edit \"$RELEASE_TAG\" --draft=false --title \"$title\" \"${channel_flags[@]}\"",
+                "gh release edit \"$RELEASE_TAG\" --draft=false",
+            ),
+            REAL_RELEASE_YML.replace(
+                "channel_flags=(--prerelease=false --latest)",
+                "channel_flags=(--latest)",
+            ),
+            REAL_RELEASE_YML.replace(
+                "channel_flags=(--prerelease --latest=false)",
+                "channel_flags=(--prerelease)",
+            ),
+        ] {
+            assert_ne!(mutated, REAL_RELEASE_YML);
+            assert!(
+                check_release_workflow_docs(&mutated, REAL_CI_YML, REAL_ACCEPTANCE_YML).is_err(),
+                "channel marker mutation must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -14504,6 +15483,50 @@ mod portable_promotion_tests {
         heal_portable_outputs(release.path(), "fixture")?;
         assert_flat_generation(release.path(), "new")?;
         assert_eq!(current_zip(release.path(), &pointer)?, "new zip");
+        Ok(())
+    }
+
+    #[test]
+    fn crashed_run_lock_residue_does_not_block_next_acquire() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        // Residue of a crashed legacy run: the empty lock directory a
+        // create_dir lock left behind when Drop never ran. It must not
+        // block the next run from reaching the heal.
+        fs::create_dir(release.path().join(".fixture.packaging-lock"))?;
+        let lock = PortableLock::acquire(release.path(), "fixture")?;
+        // A live holder still excludes a concurrent build.
+        assert!(PortableLock::acquire(release.path(), "fixture").is_err());
+        drop(lock);
+        // The lock directory and owner.lock stay behind by design, but
+        // with no live holder they must not block reacquiring.
+        assert!(release
+            .path()
+            .join(".fixture.packaging-lock/owner.lock")
+            .is_file());
+        assert!(PortableLock::acquire(release.path(), "fixture").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_and_heal_repairs_flat_outputs_before_any_build() -> Result<()> {
+        let release = tempfile::tempdir()?;
+        let pending = stage_pending(release.path(), "old")?;
+        publish_portable_outputs(pending.path(), release.path(), "fixture")?;
+
+        // Crash after the pointer commit, during the flat promotion, with
+        // the packaging lock directory left behind.
+        let pending = stage_pending(release.path(), "new")?;
+        let generation = snapshot_portable_generation(pending.path(), release.path())?;
+        publish_portable_pointer(generation, release.path(), "fixture")?;
+        fs::remove_file(release.path().join("fixture.zip"))?;
+        fs::create_dir(release.path().join(".fixture.packaging-lock"))?;
+
+        // The next run locks and heals up front, before building, so the
+        // flat outputs are whole again even if its build then fails.
+        let lock = lock_and_heal_portable(release.path(), "fixture")?;
+        assert_flat_generation(release.path(), "new")?;
+        assert!(PortableLock::acquire(release.path(), "fixture").is_err());
+        drop(lock);
         Ok(())
     }
 }

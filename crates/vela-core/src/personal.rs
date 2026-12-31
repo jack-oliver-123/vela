@@ -256,7 +256,7 @@ fn window(hit: &Hit<'_>, budget: usize, out: &mut String) {
 }
 
 fn render_hits(location: &str, hits: &[Hit<'_>]) -> Result<String> {
-    let mut out = String::from("\n\n记忆（仅参考）：");
+    let mut out = String::from("\n\nMemory (reference only):");
     // Leave room for the JSON quotes around the serialized suffix.
     let mut remaining = CONTEXT_LIMIT - 2 - encoded_len(&out);
     let mut sizes = [0; 3];
@@ -582,7 +582,108 @@ impl Core {
         Ok(())
     }
 
+    /// Bot 记忆索引路径：`bots/<botId>/projects/<repoId>/memory/INDEX.md`。
+    pub(super) fn bot_memory_location(&self, bot_id: &str, repo_id: &str) -> Result<String> {
+        crate::bots::bot_memory_location(&*self.db()?, bot_id, repo_id)
+    }
+
+    pub(super) fn bot_memory_status_inner(
+        &self,
+        bot_id: &str,
+        repo_id: &str,
+    ) -> Result<MemoryStatus> {
+        let location = self.bot_memory_location(bot_id, repo_id)?;
+        let (bytes, text) = read_index(&safe_path(&self.home, &location)?)?;
+        Ok(MemoryStatus {
+            location,
+            bytes,
+            entries: text
+                .as_ref()
+                .map(|s| s.lines().filter(|line| !line.trim().is_empty()).count()),
+            warning: bytes >= 12 * 1024,
+            oversized: text.is_none(),
+        })
+    }
+
+    pub(super) fn bot_memory_inner(&self, bot_id: &str, repo_id: &str) -> Result<String> {
+        let location = self.bot_memory_location(bot_id, repo_id)?;
+        read_index(&safe_path(&self.home, &location)?)?
+            .1
+            .context(OVERSIZED)
+    }
+
+    /// Bot 记忆写入：沿用 `expected` 乐观并发确认与 16 KiB 上限，
+    /// 由用户显式调用，不写入个人共享记忆。
+    pub(super) fn bot_save_memory_inner(
+        &self,
+        bot_id: &str,
+        repo_id: &str,
+        expected: &str,
+        content: &str,
+    ) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        let location = self.bot_memory_location(bot_id, repo_id)?;
+        let path = safe_path(&self.home, &location)?;
+        let current = read_index(&path)?.1.context(OVERSIZED)?;
+        ensure!(current == expected, "记忆已在别处修改，请重新加载");
+        ensure!(content.len() <= MEMORY_LIMIT, "记忆索引不能超过 16 KiB");
+        let parent = path.parent().context("记忆目录无效")?;
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(content.as_bytes())?;
+        ensure!(
+            read_index(&path)?.1.context(OVERSIZED)? == expected,
+            "记忆已在别处修改，请重新加载"
+        );
+        file.persist(path)?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Bot 任务专属记忆上下文：只读取自身 `bots/<id>/projects/<repo>/memory/INDEX.md`，
+    /// 不回退到个人共享记忆或项目记忆。
+    pub(super) fn bot_memory_context(
+        &self,
+        bot_id: &str,
+        task: &str,
+        turn: &str,
+        query: &str,
+    ) -> Result<String> {
+        if !self.memory_enabled(task)? {
+            return Ok(String::new());
+        }
+        let repo_id: String =
+            self.db()?
+                .query_row("SELECT repo_id FROM tasks WHERE id=?1", [task], |row| {
+                    row.get(0)
+                })?;
+        let location = self.bot_memory_location(bot_id, &repo_id)?;
+        let (bytes, text) = read_index(&safe_path(&self.home, &location)?)?;
+        let Some(index) = text else {
+            self.memory_warning(task, turn, true, &location, bytes)?;
+            return Ok(String::new());
+        };
+        let folded = query.to_ascii_lowercase();
+        let query: HashSet<_> = terms(&folded).map(|(_, term)| term).collect();
+        if query.is_empty() {
+            return Ok(String::new());
+        }
+        let hits = matches(&index, &query);
+        if hits.is_empty() {
+            Ok(String::new())
+        } else {
+            render_hits(&location, &hits)
+        }
+    }
+
     pub(super) fn memory_context(&self, task: &str, turn: &str, query: &str) -> Result<String> {
+        let bot_id = {
+            let db = self.db()?;
+            crate::bots::bot_for_task(&db, task)?
+        };
+        if let Some(bot_id) = bot_id {
+            return self.bot_memory_context(&bot_id, task, turn, query);
+        }
         if !self.memory_enabled(task)? {
             return Ok(String::new());
         }

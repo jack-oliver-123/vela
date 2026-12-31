@@ -38,6 +38,11 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
     Reserve { lease: Lease },
+    // The caller proved the reserved attempt never started (for example,
+    // persisting the reservation failed before dispatch), so the step goes
+    // back to pending instead of unknown. The attempt number stays consumed:
+    // the reservation was recorded, only its execution never happened.
+    ReserveRolledBack { lease: Lease },
     Finish { lease: Lease, outcome: Outcome },
     Retry { node: String },
     Restarted,
@@ -205,9 +210,10 @@ impl Scheduler {
             .map(|&position| self.statuses()[position])
     }
 
-    // Each outstanding attempt needs one result. New attempts need two events
-    // (reserve and result), plus one shared restart marker for all running work.
-    fn admission_slots(&self) -> usize {
+    // Each outstanding attempt needs one settling event (finish or reserve
+    // rollback). New attempts need two events (reserve and settling), plus
+    // one shared restart marker for all running work.
+    pub(crate) fn admission_slots(&self) -> usize {
         let occupied = self.occupied();
         let remaining = MAX_EVENTS.saturating_sub(self.journal.events.len() + occupied + 1);
         (remaining / 2).min(self.journal.max_parallel.saturating_sub(occupied))
@@ -270,6 +276,15 @@ impl Scheduler {
                 state.phase = Phase::Running(lease.clone());
                 self.used_tokens.insert(lease.token.clone());
             }
+            Change::ReserveRolledBack { lease } => {
+                let idx = self.node(&lease.node)?;
+                let state = &mut self.nodes[idx];
+                ensure!(
+                    matches!(&state.phase, Phase::Running(active) if active == lease),
+                    "未找到匹配的运行中尝试"
+                );
+                state.phase = Phase::Pending;
+            }
             Change::Finish { lease, outcome } => {
                 let idx = self.node(&lease.node)?;
                 let state = &mut self.nodes[idx];
@@ -323,6 +338,16 @@ impl Scheduler {
         self.nodes
             .iter()
             .any(|node| matches!(node.phase, Phase::Running(_)))
+    }
+
+    pub(crate) fn has_ready_step(&self) -> bool {
+        self.statuses().contains(&Status::Ready)
+    }
+
+    pub(crate) fn has_unreconciled_lease(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.phase, Phase::Unreconciled(_)))
     }
 
     fn node(&self, id: &str) -> Result<usize> {
@@ -562,6 +587,36 @@ mod tests {
             change: Change::Restarted,
         });
         assert!(Scheduler::restore(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn rolled_back_reserve_returns_to_pending_and_consumes_the_attempt() {
+        let mut scheduler = diamond(2);
+        let seed = reserve(&mut scheduler, "seed", 1);
+        // Only the exact reserved lease can roll back.
+        reject(
+            &mut scheduler,
+            Change::ReserveRolledBack {
+                lease: Lease {
+                    node: "seed".into(),
+                    attempt: 1,
+                    token: "other".into(),
+                },
+            },
+        );
+        apply(&mut scheduler, Change::ReserveRolledBack { lease: seed });
+        assert_eq!(scheduler.status("seed"), Some(Status::Ready));
+        assert_eq!(scheduler.ready_to_reserve(), ["seed", "independent"]);
+        // The journal roundtrip keeps the step pending and the attempt
+        // consumed, so the next reservation is attempt 2, never a replay
+        // of the rolled-back attempt.
+        let mut restored = Scheduler::restore(&scheduler.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.status("seed"), Some(Status::Ready));
+        let again = reserve(&mut restored, "seed", 2);
+        finish(&mut restored, again.clone(), Outcome::Succeeded);
+        // A finished attempt can no longer roll back.
+        reject(&mut restored, Change::ReserveRolledBack { lease: again });
+        assert_eq!(restored.status("seed"), Some(Status::Succeeded));
     }
 
     #[test]

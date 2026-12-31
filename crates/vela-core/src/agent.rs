@@ -129,6 +129,9 @@ impl crate::Work for Mock {
         )?;
         Ok(crate::FollowUpDelivery::Confirmed)
     }
+    fn accepts_steer(&self) -> bool {
+        true
+    }
     fn steer(&mut self, request: &str, text: &str) -> Result<()> {
         send(
             &self.stdin,

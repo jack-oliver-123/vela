@@ -435,9 +435,9 @@
     min-width: 0;
   }
 
-  /* Single collapsible sidebar — 228px -> 0px */
+  /* Single collapsible sidebar — var(--sidebar-width, 228px) -> 0px */
   .vela-sidebar {
-    width: 228px;
+    width: var(--sidebar-width, 228px);
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -448,6 +448,17 @@
       width 240ms var(--ease-drawer),
       opacity 180ms var(--ease-out),
       visibility 0s linear 0s;
+  }
+  .vela-sidebar[data-resizing="true"] {
+    transition: none;
+  }
+  .vela-sidebar-resize {
+    background: transparent;
+    transition: background-color 150ms var(--ease-out);
+  }
+  .vela-sidebar-resize:hover,
+  .vela-sidebar-resize:focus-visible {
+    background: var(--specular);
   }
   .vela-sidebar[data-collapsed="true"] {
     width: 0;

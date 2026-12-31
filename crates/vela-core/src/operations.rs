@@ -14,13 +14,26 @@ macro_rules! operation_catalog {
                 repositories {
                     [vela_repositories] repositories() -> Vec<$crate::Repository>;
                     [vela_register] register(path: &Path => PathBuf; borrow) -> String;
+                    [vela_session_workspace] session_workspace(hint: &str => String; borrow) -> String;
                     [vela_preview] preview(repo: &str => String; borrow) -> (String, String);
                     [vela_trust] trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
                     [vela_local_branch_refs] local_branch_refs(repo: &str => String; borrow) -> Vec<String>;
                 }
+                bots {
+                    [vela_bots] bots() -> Vec<$crate::Bot>;
+                    [vela_bot_tasks] bot_tasks() -> Vec<$crate::BotTask>;
+                    [vela_bot_create] bot_create(name: &str => String; borrow, role: &str => String; borrow, model: Option<&str> => Option<String>; as_deref, permission: &str => String; borrow) -> $crate::Bot;
+                    [vela_bot_update] bot_update(id: &str => String; borrow, name: &str => String; borrow, role: &str => String; borrow, model: Option<&str> => Option<String>; as_deref, permission: &str => String; borrow, enabled: bool => bool) -> $crate::Bot;
+                    [vela_bot_delete] bot_delete(id: &str => String; borrow) -> ();
+                    [vela_bot_chat] bot_chat(bot_id: &str => String; borrow, repo: &str => String; borrow) -> String;
+                    [vela_bot_memory_status] bot_memory_status(bot_id: &str => String; borrow, repo: &str => String; borrow) -> $crate::MemoryStatus;
+                    [vela_bot_memory] bot_memory(bot_id: &str => String; borrow, repo: &str => String; borrow) -> String;
+                    [vela_bot_save_memory] bot_save_memory(bot_id: &str => String; borrow, repo: &str => String; borrow, expected: &str => String; borrow, content: &str => String; borrow) -> ();
+                }
                 tasks {
                     [vela_tasks] tasks() -> Vec<$crate::Task>;
                     [vela_events] events_page(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
+                    [vela_events_tail] events_tail(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
                     [] create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
                     [] create_with_engine(
                         repo: &str => String; borrow,
@@ -49,6 +62,26 @@ macro_rules! operation_catalog {
                     [vela_remove_engine] remove_engine(id: &str => String; borrow) -> ();
                     // Internal deadlines plus 60s for startup and profile checks.
                     [vela_probe_engine] probe_engine(id: &str => String; borrow) -> $crate::Engine, timeout 180;
+                }
+                providers {
+                    [] providers() -> Vec<$crate::provider::Provider>;
+                    [] save_provider(input: $crate::provider::ProviderInput => $crate::provider::ProviderInput) -> $crate::provider::Provider;
+                    [] delete_provider(id: &str => String; borrow) -> ();
+                    [] set_provider_api_key(id: &str => String; borrow, api_key: &str => String; borrow) -> ();
+                    [] create_preset_provider(preset_id: &str => String; borrow, api_key: Option<String> => Option<String>) -> $crate::provider::Provider;
+                    [] test_provider(id: &str => String; borrow) -> $crate::provider::ProviderTestResult, timeout 180;
+                    [] default_model() -> Option<$crate::provider::ModelSelection>;
+                    [] set_default_model(selection: $crate::provider::ModelSelection => $crate::provider::ModelSelection) -> ();
+                    [] task_model(task: &str => String; borrow) -> Option<$crate::provider::ModelSelection>;
+                    [] set_task_model(task: &str => String; borrow, selection: $crate::provider::ModelSelection => $crate::provider::ModelSelection) -> ();
+                    [] task_reasoning_effort(task: &str => String; borrow) -> Option<String>;
+                    [] set_task_reasoning_effort(task: &str => String; borrow, effort: Option<&str> => Option<String>; as_deref) -> ();
+                    [] provider_api_key(id: &str => String; borrow) -> Option<String>;
+                    [] sync_providers_from_host(
+                        providers: Vec<$crate::provider::Provider> => Vec<$crate::provider::Provider>,
+                        secrets: Vec<$crate::provider::ProviderSecret> => Vec<$crate::provider::ProviderSecret>,
+                        default_model: Option<$crate::provider::ModelSelection> => Option<$crate::provider::ModelSelection>
+                    ) -> ();
                 }
                 mcp {
                     [vela_mcp_servers] mcp_servers() -> Vec<$crate::McpServer>;

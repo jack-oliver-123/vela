@@ -31,7 +31,26 @@ pub(crate) fn read_page(
     let mut stmt = db.prepare(
         "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
     )?;
-    let mut rows = stmt.query(params![task, cursor, limit])?;
+    let rows = stmt.query(params![task, cursor, limit])?;
+    read_events(task, rows)
+}
+
+/// 只取游标之后最新的一页，按时间正序交给运行概览。
+pub(crate) fn read_tail(
+    db: &Connection,
+    task: &str,
+    cursor: i64,
+    limit: i64,
+) -> Result<Vec<Event>> {
+    let mut stmt = db.prepare(
+        "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq DESC LIMIT ?",
+    )?;
+    let mut events = read_events(task, stmt.query(params![task, cursor, limit])?)?;
+    events.reverse();
+    Ok(events)
+}
+
+fn read_events(task: &str, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Event>> {
     let mut result = vec![];
     while let Some(row) = rows.next()? {
         result.push(Event {
@@ -228,12 +247,13 @@ pub(crate) fn conversation(
         UntaggedTurns::Exclude => "<>",
     };
     let sql = format!(
-        "SELECT json_extract(payload_json,'$.role'),json_extract(payload_json,'$.chunk'),\
+        "SELECT CASE WHEN kind='prompt.steered' THEN 'user' ELSE json_extract(payload_json,'$.role') END,
+         CASE WHEN kind='prompt.steered' THEN json_extract(payload_json,'$.text') ELSE json_extract(payload_json,'$.chunk') END,\
          json_extract(payload_json,'$.turnId') FROM events
-         WHERE task_id=?1 AND kind='message.delta' \
+         WHERE task_id=?1 AND (kind='prompt.steered' OR
+             (kind='message.delta' AND json_extract(payload_json,'$.role') IN ('user','agent'))) \
          AND json_extract(payload_json,'$.turnId') {operator} ?2
-         AND seq > ?3
-         AND json_extract(payload_json,'$.role') IN ('user','agent') ORDER BY seq"
+         AND seq > ?3 ORDER BY seq"
     );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map(params![task, excluded_turn, after_seq], |row| {
