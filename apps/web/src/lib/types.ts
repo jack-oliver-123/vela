@@ -323,7 +323,7 @@ export interface MergeQueueEntry {
   commitCount: number;
   additions: number;
   deletions: number;
-  status: 'merged' | 'conflicts' | 'merging' | 'queued' | 'ready';
+  status: 'merged' | 'conflicts' | 'missing' | 'merging' | 'queued' | 'ready';
   conflictFiles: string[];
   position: number | null;
   lane: number;

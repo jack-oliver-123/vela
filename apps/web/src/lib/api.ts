@@ -188,6 +188,6 @@ export const api = {
     invoke<boolean>('vela_terminal_close', { task, reason }),
   mergeQueue: (repo: string) => invoke<MergeQueueSnapshot>('vela_merge_queue', { repo }),
   mergeQueueEnqueue: (task: string) => invoke<void>('vela_merge_queue_enqueue', { task }),
-  mergeQueueDequeue: (task: string) => invoke<void>('vela_merge_queue_dequeue', { task }),
+  mergeQueueDequeue: (key: string) => invoke<void>('vela_merge_queue_dequeue', { task: key }),
   mergeQueueRun: (repo: string) => invoke<void>('vela_merge_queue_run', { repo }),
 };

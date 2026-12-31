@@ -1,10 +1,11 @@
 //! 合并队列：把受管任务分支按入队顺序集成到主仓库当前分支。
 //!
 //! 快照显示目标分支的首父提交图、每个任务分支相对目标的提交与增删统计，
-//! 以及状态（`merged` / `conflicts` / `merging` / `queued` / `ready`）。
+//! 以及状态（`merged` / `conflicts` / `missing` / `merging` / `queued` / `ready`）。
 //! 归档任务只参与图展示（`active: false`，`task` 与 `title` 为 `None`）：
-//! 只有未归档的受管任务可以入队、审批和集成。所有 Git 调用都经
-//! `workspace` 包装器，审批必须显式通过，绝不删除用户分支或工作树。
+//! 只有未归档的受管任务可以入队、审批和集成。审批同时绑定目标 HEAD 与
+//! 分支 HEAD，集成前复核队列成员、当前分支与被忽略文件碰撞。所有 Git 调用
+//! 都经 `workspace` 包装器，审批必须显式通过，绝不删除用户分支或工作树。
 
 use crate::{
     delivery, event_log, jobs,
@@ -18,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, fs, path::Path, sync::Arc, time::Duration};
 
-const MAX_TARGET_COMMITS: usize = 20;
+const MAX_TARGET_COMMITS: usize = 48;
 const MAX_BRANCH_COMMITS: usize = 16;
 const MAX_CONFLICT_FILES: usize = 20;
+const MAX_SNAPSHOT_BRANCHES: usize = 24;
+const MAX_REPORT_LINES: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,27 +194,30 @@ fn assign_lanes(entries: &mut [MergeQueueEntry]) {
     }
 }
 
-fn target_branch(root: &Path, default_base_ref: &str) -> Result<String> {
+/// 当前检出分支；游离 HEAD 返回 `"HEAD"`，避免把目标显示成默认分支却快进到游离提交。
+fn target_branch(root: &Path) -> Result<String> {
     let current = git(root, &["branch", "--show-current"])?;
     if !current.is_empty() && !current.starts_with('-') {
         return Ok(current);
     }
-    let fallback = default_base_ref
-        .strip_prefix("origin/")
-        .unwrap_or(default_base_ref);
-    Ok(if fallback.is_empty() {
-        "main".to_owned()
-    } else {
-        fallback.to_owned()
-    })
+    Ok("HEAD".to_owned())
 }
 
-fn default_base_ref(db: &Connection, repo_id: &str) -> Result<String> {
-    Ok(db.query_row(
-        "SELECT default_base_ref FROM repositories WHERE id=?1",
-        [repo_id],
-        |row| row.get(0),
-    )?)
+fn current_branch(root: &Path) -> Result<String> {
+    git(root, &["branch", "--show-current"])
+}
+
+/// 只解析本地 `refs/heads/<branch>`，避免分支名与标签或任意修订冲突。
+fn resolve_branch_head(root: &Path, branch: &str) -> Result<String> {
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
 }
 
 fn queued_branches(db: &Connection, repo_id: &str) -> Result<Vec<String>> {
@@ -221,6 +227,14 @@ fn queued_branches(db: &Connection, repo_id: &str) -> Result<Vec<String>> {
         .query_map([repo_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn is_queued(core: &Core, repo_id: &str, branch: &str) -> Result<bool> {
+    Ok(core.db()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_queue WHERE repo_id=?1 AND branch=?2)",
+        params![repo_id, branch],
+        |row| row.get::<_, bool>(0),
+    )?)
 }
 
 fn queue_positions(
@@ -273,6 +287,24 @@ fn branch_sources(db: &Connection, repo_id: &str) -> Result<Vec<BranchSource>> {
     Ok(sources)
 }
 
+/// 入队分支与活跃任务优先展示，防止归档任务挤占上限导致队首不可见。
+fn select_snapshot_sources(
+    mut sources: Vec<BranchSource>,
+    positions: &std::collections::HashMap<String, u64>,
+) -> (Vec<BranchSource>, bool) {
+    sources.sort_by(|a, b| {
+        let rank = |source: &BranchSource| match positions.get(&source.branch) {
+            Some(position) => (0u8, *position),
+            None if source.active => (1, 0),
+            None => (2, 0),
+        };
+        rank(a).cmp(&rank(b)).then(a.branch.cmp(&b.branch))
+    });
+    let truncated = sources.len() > MAX_SNAPSHOT_BRANCHES;
+    sources.truncate(MAX_SNAPSHOT_BRANCHES);
+    (sources, truncated)
+}
+
 fn active_task_for_branch(core: &Core, repo_id: &str, branch: &str) -> Result<Option<Task>> {
     Ok(core
         .tasks()?
@@ -280,15 +312,104 @@ fn active_task_for_branch(core: &Core, repo_id: &str, branch: &str) -> Result<Op
         .find(|task| task.repo == repo_id && task.branch == branch && task.managed))
 }
 
+/// 集成检查步骤先于审批解析：审批文案只承诺真实会执行的检查。
+fn merge_queue_steps(config: &workspace::Config) -> Result<&[workspace::Step]> {
+    if config.verify.contains_key("integration") {
+        delivery::integration_steps(config)
+    } else {
+        Ok(&[])
+    }
+}
+
+fn approval_target(
+    branch: &str,
+    branch_head: &str,
+    target: &str,
+    target_head: &str,
+    steps: &[workspace::Step],
+) -> String {
+    let checks = if steps.is_empty() {
+        "合并".to_owned()
+    } else {
+        format!(
+            "合并 + {}",
+            steps
+                .iter()
+                .map(|step| step.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        )
+    };
+    format!("merge-queue:{branch}@{branch_head} → {target}@{target_head}：{checks}")
+}
+
+/// 本地被 Git 忽略的未跟踪文件（展开忽略目录，逐文件列出）。
+fn ignored_untracked_paths(root: &Path) -> Result<HashSet<String>> {
+    let listed = git(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    Ok(listed
+        .split_terminator('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn changed_paths(root: &Path, old: &str, new: &str) -> Result<HashSet<String>> {
+    let listed = git(root, &["diff", "--name-only", "-z", old, new])?;
+    Ok(listed
+        .split_terminator('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// 快进会覆盖与被忽略本地文件同名的路径；命中时响亮报错，绝不静默覆盖。
+fn ensure_no_ignored_collisions(root: &Path, old: &str, new: &str) -> Result<()> {
+    let ignored = ignored_untracked_paths(root)?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let changed = changed_paths(root, old, new)?;
+    let mut hits: Vec<String> = ignored.intersection(&changed).cloned().collect();
+    hits.sort();
+    ensure!(
+        hits.is_empty(),
+        "以下被忽略的本地文件会被合并覆盖，请先备份或移走：{}",
+        hits.iter()
+            .take(MAX_CONFLICT_FILES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、")
+    );
+    Ok(())
+}
+
+fn dequeue_by_branch(core: &Core, repo_id: &str, branch: &str) -> Result<()> {
+    let removed = core.db()?.execute(
+        "DELETE FROM merge_queue WHERE repo_id=?1 AND branch=?2",
+        params![repo_id, branch],
+    )?;
+    ensure!(removed == 1, "分支不在合并队列中：{branch}");
+    if let Some(task) = active_task_for_branch(core, repo_id, branch)? {
+        core.event(&task.id, "merge_queue.dequeued", json!({"branch":branch}))?;
+    }
+    Ok(())
+}
+
 impl Core {
     pub fn merge_queue(&self, repo: &str) -> Result<MergeQueueSnapshot> {
-        let _guard = self.workspace_lock()?;
+        // 纯只读快照：不持有 workspace_lock，逐个分支的 Git 读取不会阻塞提交或归档。
         let repository = self.repo(repo)?;
         let root = repository.root;
-        let target = {
-            let db = self.db()?;
-            target_branch(&root, &default_base_ref(&db, &repository.id)?)?
-        };
+        let target = target_branch(&root)?;
         let target_head = git(&root, &["rev-parse", "HEAD"])?;
         let log = git(
             &root,
@@ -309,7 +430,7 @@ impl Core {
             .lock()
             .map_err(|_| anyhow!("合并队列锁异常"))?
             .as_ref()
-            .filter(|(id, _)| id == &repository.id)
+            .filter(|(id, branch)| id == &repository.id && !branch.is_empty())
             .map(|(_, branch)| branch.clone());
 
         let (sources, positions) = {
@@ -328,15 +449,40 @@ impl Core {
             }
             (sources, positions)
         };
+        let (sources, truncated) = select_snapshot_sources(sources, &positions);
 
         let mut entries = Vec::with_capacity(sources.len());
         for source in sources {
-            let base = match git(&root, &["merge-base", &target, &source.branch]) {
-                Ok(base) => base,
-                // 分支在读取期间被删除或不是有效提交：仅跳过该分支的图展示。
+            let position = positions.get(&source.branch).copied();
+            let head = match resolve_branch_head(&root, &source.branch) {
+                Ok(head) => head,
+                // 已删分支若仍在队列中，保留占位行以便出队，绝不卡住队首。
+                Err(_) if position.is_some() => {
+                    entries.push(MergeQueueEntry {
+                        task: source.task,
+                        title: source.title,
+                        active: source.active,
+                        branch: source.branch,
+                        head: String::new(),
+                        base: String::new(),
+                        base_index: 0,
+                        commits: Vec::new(),
+                        commit_count: 0,
+                        additions: 0,
+                        deletions: 0,
+                        status: "missing".into(),
+                        conflict_files: Vec::new(),
+                        position,
+                        lane: 0,
+                    });
+                    continue;
+                }
                 Err(_) => continue,
             };
-            let head = git(&root, &["rev-parse", &source.branch])?;
+            let base = match git(&root, &["merge-base", &target, &head]) {
+                Ok(base) => base,
+                Err(_) => continue,
+            };
             let commit_count = git(&root, &["rev-list", "--count", &format!("{base}..{head}")])?
                 .parse::<u64>()
                 .context("rev-list --count 输出无效")?;
@@ -360,13 +506,12 @@ impl Core {
                 .position(|commit| commit.sha == base_short)
                 .unwrap_or(0);
 
-            let ancestor = is_ancestor(&root, &source.branch, &target)?;
+            let ancestor = is_ancestor(&root, &head, &target)?;
             let conflict_files = if ancestor {
                 Vec::new()
             } else {
-                merge_tree_conflicts(&root, &target, &source.branch)?
+                merge_tree_conflicts(&root, &target, &head)?
             };
-            let position = positions.get(&source.branch).copied();
             let status = derive_status(
                 ancestor,
                 !conflict_files.is_empty(),
@@ -393,7 +538,14 @@ impl Core {
             });
         }
         assign_lanes(&mut entries);
-        let message = event_log::latest_merge_queue_report(&*self.db()?, &repository.id)?;
+        let mut message = event_log::latest_merge_queue_report(&*self.db()?, &repository.id)?;
+        if truncated {
+            let note = format!("仅显示前 {MAX_SNAPSHOT_BRANCHES} 个分支");
+            message = Some(match message {
+                Some(report) => format!("{report}（{note}）"),
+                None => note,
+            });
+        }
         Ok(MergeQueueSnapshot {
             repo: repository.id,
             target,
@@ -408,6 +560,10 @@ impl Core {
     pub fn merge_queue_enqueue(&self, task: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
         let task = self.commit_task(task)?;
+        ensure!(
+            task.managed && task.slot.is_some() && task.state != "SLEEPING_DONE",
+            "只有活跃的受管任务可以入队"
+        );
         let root = self.repo(&task.repo)?.root;
         ensure!(
             workspace::local_branch_refs(&root)?.contains(&format!("refs/heads/{}", task.branch)),
@@ -435,32 +591,36 @@ impl Core {
         Ok(())
     }
 
-    pub fn merge_queue_dequeue(&self, task: &str) -> Result<()> {
+    /// 接受任务 ID 或分支名：归档任务与已删分支的残留条目也能出队，不卡住队首。
+    pub fn merge_queue_dequeue(&self, key: &str) -> Result<()> {
         let _guard = self.workspace_lock()?;
-        let task = self.task(task)?;
-        let removed = self.db()?.execute(
-            "DELETE FROM merge_queue WHERE repo_id=?1 AND branch=?2",
-            params![task.repo, task.branch],
-        )?;
-        ensure!(removed == 1, "任务不在合并队列中：{}", task.branch);
-        self.event(
-            &task.id,
-            "merge_queue.dequeued",
-            json!({"branch":task.branch}),
-        )?;
+        if let Some(task) = self.tasks()?.into_iter().find(|task| task.id == key) {
+            return dequeue_by_branch(self, &task.repo, &task.branch);
+        }
+        let repo_ids = {
+            let db = self.db()?;
+            let mut stmt =
+                db.prepare("SELECT DISTINCT repo_id FROM merge_queue WHERE branch=?1")?;
+            let rows = stmt
+                .query_map([key], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        ensure!(!repo_ids.is_empty(), "任务或分支不在合并队列中：{key}");
+        for repo_id in repo_ids {
+            dequeue_by_branch(self, &repo_id, key)?;
+        }
         Ok(())
     }
 
     pub fn merge_queue_run(self: &Arc<Self>, repo: &str) -> Result<()> {
         let repository = self.repo(repo)?;
+        let root = repository.root;
         let first = {
             let _guard = self.workspace_lock()?;
             queued_branches(&*self.db()?, &repository.id)?
                 .into_iter()
                 .next()
-        };
-        let Some(branch) = first else {
-            return Ok(());
         };
         {
             let mut merging = self
@@ -468,11 +628,11 @@ impl Core {
                 .lock()
                 .map_err(|_| anyhow!("合并队列锁异常"))?;
             ensure!(merging.is_none(), "合并队列正在运行");
-            *merging = Some((repository.id.clone(), branch));
+            // 空队列也占位（空分支名不对外显示），避免并发启动两次运行。
+            *merging = Some((repository.id.clone(), first.unwrap_or_default()));
         }
         let core = self.clone();
         let repo_id = repository.id;
-        let root = repository.root;
         std::thread::spawn(move || {
             if let Err(error) = core.run_merge_queue(&repo_id, &root) {
                 eprintln!("合并队列运行失败：{error:#}");
@@ -483,20 +643,23 @@ impl Core {
 
     fn run_merge_queue(self: &Arc<Self>, repo_id: &str, root: &Path) -> Result<()> {
         let mut last_task: Option<String> = None;
-        let outcome = (|| -> Result<(bool, String)> {
-            let (target, queue) = {
+        let outcome = (|| -> Result<(bool, Vec<String>)> {
+            let target = target_branch(root)?;
+            ensure!(target != "HEAD", "主仓库处于游离 HEAD，请先切回目标分支");
+            let initial = {
                 let _guard = self.workspace_lock()?;
-                let db = self.db()?;
-                let target = target_branch(root, &default_base_ref(&db, repo_id)?)?;
-                let queue = queued_branches(&db, repo_id)?;
-                (target, queue)
+                queued_branches(&*self.db()?, repo_id)?
             };
-            if queue.is_empty() {
-                return Ok((true, "合并队列为空".into()));
+            if initial.is_empty() {
+                return Ok((true, vec!["合并队列为空".into()]));
             }
-            let mut ok = true;
-            let mut report = String::new();
-            for branch in queue {
+            let mut reports = Vec::new();
+            for branch in initial {
+                // 每处理一个分支都复核队列成员，运行中出队立即生效。
+                if !is_queued(self, repo_id, &branch)? {
+                    reports.push(format!("{branch} 已出队，跳过"));
+                    continue;
+                }
                 *self
                     .merge_merging
                     .lock()
@@ -515,22 +678,41 @@ impl Core {
                         )?;
                     }
                 }
-                report = result.report;
-                ok = result.ok;
+                let ok = result.ok;
+                reports.push(result.report);
                 if !ok {
-                    break;
+                    return Ok((false, reports));
                 }
             }
-            Ok((ok, report))
+            Ok((true, reports))
         })();
         *self
             .merge_merging
             .lock()
             .map_err(|_| anyhow!("合并队列锁异常"))? = None;
         let (ok, report) = match outcome {
-            Ok(value) => value,
+            Ok((ok, reports)) => {
+                let report = if reports.len() > MAX_REPORT_LINES {
+                    format!(
+                        "…\n{}",
+                        reports[reports.len() - MAX_REPORT_LINES..].join("\n")
+                    )
+                } else {
+                    reports.join("\n")
+                };
+                (ok, report)
+            }
             Err(error) => (false, format!("合并队列运行失败：{error:#}")),
         };
+        // 无论是否有可归属任务，运行报告都要落盘供快照展示（不吞失败）。
+        if let Err(error) = self.db()?.execute(
+            "INSERT INTO merge_queue_report(repo_id, ok, report, updated_at) \
+             VALUES (?1,?2,?3,?4) ON CONFLICT(repo_id) DO UPDATE SET \
+             ok=excluded.ok, report=excluded.report, updated_at=excluded.updated_at",
+            params![repo_id, ok as i64, report, crate::now()],
+        ) {
+            eprintln!("合并队列报告保存失败：{error:#}");
+        }
         if let Some(task) = last_task {
             if let Err(error) = self.event(
                 &task,
@@ -578,13 +760,15 @@ fn merge_one(
         }
         Err(error) => return failure(format!("读取任务失败：{error:#}"), None),
     };
-    let checked = (|| -> Result<(String, Vec<String>)> {
+    let checked = (|| -> Result<(String, String, Vec<String>)> {
         let _guard = core.workspace_lock()?;
-        let head = git(root, &["rev-parse", "HEAD"])?;
-        let files = merge_tree_conflicts(root, target, branch)?;
-        Ok((head, files))
+        let target_head = git(root, &["rev-parse", "HEAD"])?;
+        let branch_head = resolve_branch_head(root, branch)
+            .with_context(|| format!("分支 {branch} 不存在，请先出队或恢复分支"))?;
+        let files = merge_tree_conflicts(root, &target_head, &branch_head)?;
+        Ok((target_head, branch_head, files))
     })();
-    let (current_head, conflicts) = match checked {
+    let (current_head, branch_head, conflicts) = match checked {
         Ok(value) => value,
         Err(error) => return failure(format!("{branch} 冲突检查失败：{error:#}"), Some(task.id)),
     };
@@ -604,6 +788,24 @@ fn merge_one(
             conflict_files: conflicts,
         };
     }
+    let config = match core.trusted_config(&task.repo) {
+        Ok(config) => config,
+        Err(error) => {
+            return failure(
+                format!("{branch} 读取仓库配置失败：{error:#}"),
+                Some(task.id),
+            )
+        }
+    };
+    let steps = match merge_queue_steps(&config) {
+        Ok(steps) => steps,
+        Err(error) => {
+            return failure(
+                format!("{branch} 集成检查配置无效：{error:#}"),
+                Some(task.id),
+            )
+        }
+    };
 
     let (work, cancelled, done) = cancel_channel();
     let turn = crate::id();
@@ -615,10 +817,9 @@ fn merge_one(
         );
     }
     let result = (|| -> Result<String> {
-        let approval_target =
-            format!("merge-queue:{branch} → {target}@{current_head}：合并 + build + test");
+        let target_text = approval_target(branch, &branch_head, target, &current_head, steps);
         let decision = core
-            .request_approval(&task.id, Some(&turn), &crate::id(), &approval_target)?
+            .request_approval(&task.id, Some(&turn), &crate::id(), &target_text)?
             .blocking_recv()
             .context("审批取消")?;
         ensure!(
@@ -626,8 +827,20 @@ fn merge_one(
             "合并未获批准"
         );
         ensure!(!cancelled.is_cancelled(), "操作已取消");
-        let new_head =
-            merge_branch_in_temp(core, &task, root, target, &current_head, branch, &cancelled)?;
+        ensure!(is_queued(core, repo_id, branch)?, "分支已出队，停止合并");
+        let new_head = merge_branch_in_temp(
+            core,
+            &task,
+            &config,
+            root,
+            &MergePlan {
+                target,
+                target_head: &current_head,
+                branch_head: &branch_head,
+                steps,
+            },
+            &cancelled,
+        )?;
         core.db()?.execute(
             "DELETE FROM merge_queue WHERE repo_id=?1 AND branch=?2",
             params![repo_id, branch],
@@ -664,41 +877,110 @@ fn merge_one(
     }
 }
 
+/// 临时合并区 RAII 清理：无论合并或检查在哪一步失败，都不残留孤立的 worktree 注册。
+struct TempWorktree<'a> {
+    root: &'a Path,
+    folder: &'a Path,
+    path: std::path::PathBuf,
+    directory: String,
+    removed: bool,
+}
+
+impl TempWorktree<'_> {
+    fn verify_ownership(&self) -> Result<()> {
+        ensure!(
+            self.path.parent() == Some(self.folder)
+                && !workspace::linked(&self.path.symlink_metadata()?)
+                && fs::canonicalize(&self.path)?.parent()
+                    == Some(fs::canonicalize(self.folder)?.as_path()),
+            "无法确认临时合并区归属：{}",
+            self.directory
+        );
+        Ok(())
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        self.verify_ownership()?;
+        git(
+            self.root,
+            &["worktree", "remove", "--force", &self.directory],
+        )?;
+        self.removed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempWorktree<'_> {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = self.remove();
+        }
+    }
+}
+
+/// 已审批的合并计划：目标分支、目标 HEAD、固定分支 HEAD 与实际会跑的集成步骤。
+struct MergePlan<'a> {
+    target: &'a str,
+    target_head: &'a str,
+    branch_head: &'a str,
+    steps: &'a [workspace::Step],
+}
+
+/// 在临时合并区合并已审批的固定分支提交，执行已配置的集成检查，最后快进目标分支。
 fn merge_branch_in_temp(
     core: &Core,
     task: &Task,
+    config: &workspace::Config,
     root: &Path,
-    target: &str,
-    target_head: &str,
-    branch: &str,
+    plan: &MergePlan<'_>,
     cancel: &CancelSignal,
 ) -> Result<String> {
-    let config = core.trusted_config(&task.repo)?;
-    let steps: &[workspace::Step] = if config.verify.contains_key("integration") {
-        delivery::integration_steps(&config)?
-    } else {
-        &[]
-    };
+    let target = plan.target;
+    let target_head = plan.target_head;
+    let branch_head = plan.branch_head;
+    let steps = plan.steps;
     let folder = workspace::safe_path(&core.home, "wt")?;
     let path = folder.join(&crate::id()[..8]);
     ensure!(!path.try_exists()?, "临时合并区已存在");
-    let directory = path.to_str().context("合并区路径无效")?;
+    let directory = path.to_str().context("合并区路径无效")?.to_owned();
     {
         let _guard = core.workspace_lock()?;
+        ensure!(!cancel.is_cancelled(), "操作已取消");
+        ensure!(
+            is_queued(core, &task.repo, &task.branch)?,
+            "审批期间分支已出队，停止合并"
+        );
         ensure!(
             git(root, &["status", "--porcelain"])?.is_empty(),
             "主仓库有未提交改动，无法更新 {target}"
         );
         ensure!(
-            git(root, &["rev-parse", "HEAD"])? == target_head
-                && git(root, &["branch", "--show-current"])? == target,
+            git(root, &["rev-parse", "HEAD"])? == target_head && current_branch(root)? == target,
             "审批后目标分支已变化，请重新确认"
+        );
+        ensure!(
+            resolve_branch_head(root, &task.branch)? == branch_head,
+            "审批后分支内容已变化，请重新确认"
+        );
+        ensure!(
+            merge_tree_conflicts(root, target_head, branch_head)?.is_empty(),
+            "审批后合并出现冲突，请重新确认"
         );
         git(
             root,
-            &["worktree", "add", "--detach", directory, target_head],
+            &["worktree", "add", "--detach", &directory, target_head],
         )?;
     }
+    let mut temp = TempWorktree {
+        root,
+        folder: &folder,
+        path: path.clone(),
+        directory: directory.clone(),
+        removed: false,
+    };
     let merged = (|| -> Result<String> {
         git(
             &path,
@@ -710,7 +992,7 @@ fn merge_branch_in_temp(
                 "merge",
                 "--no-ff",
                 "--no-edit",
-                branch,
+                branch_head,
             ],
         )
         .context("Git 合并冲突或执行失败")?;
@@ -740,25 +1022,29 @@ fn merge_branch_in_temp(
         }
         git(&path, &["rev-parse", "HEAD"])
     })();
-    ensure!(
-        path.parent() == Some(folder.as_path())
-            && !workspace::linked(&path.symlink_metadata()?)
-            && fs::canonicalize(&path)?.parent() == Some(fs::canonicalize(&folder)?.as_path()),
-        "无法确认临时合并区归属：{directory}"
-    );
-    git(root, &["worktree", "remove", "--force", directory])
+    temp.remove()
         .with_context(|| format!("临时合并区清理失败：{directory}，结果：{merged:?}"))?;
     let new_head = merged?;
     {
         let _guard = core.workspace_lock()?;
+        ensure!(!cancel.is_cancelled(), "操作已取消");
+        ensure!(
+            is_queued(core, &task.repo, &task.branch)?,
+            "审批期间分支已出队，停止合并"
+        );
         ensure!(
             git(root, &["status", "--porcelain"])?.is_empty(),
             "主仓库有未提交改动，无法更新 {target}"
         );
         ensure!(
-            git(root, &["rev-parse", "HEAD"])? == target_head,
-            "审批后目标分支已变化，请重新确认"
+            git(root, &["rev-parse", "HEAD"])? == target_head && current_branch(root)? == target,
+            "审批后目标分支或当前分支已变化，请重新确认"
         );
+        ensure!(
+            resolve_branch_head(root, &task.branch)? == branch_head,
+            "审批后分支内容已变化，请重新确认"
+        );
+        ensure_no_ignored_collisions(root, target_head, &new_head)?;
         git(root, &["merge", "--ff-only", &new_head])?;
     }
     Ok(new_head)
@@ -865,6 +1151,67 @@ mod tests {
                 ("vela/task-ready", 3),
                 ("vela/task-archived", 4),
             ]
+        );
+    }
+
+    #[test]
+    fn snapshot_sources_cap_keeps_queue_head_and_active_tasks() {
+        let mut sources: Vec<BranchSource> = (0..30)
+            .map(|index| BranchSource {
+                branch: format!("vela/task-{index:02}"),
+                task: Some(format!("task-{index:02}")),
+                title: None,
+                active: index % 2 == 0,
+            })
+            .collect();
+        sources.push(BranchSource {
+            branch: "vela/task-queued".into(),
+            task: None,
+            title: None,
+            active: false,
+        });
+        let mut positions = std::collections::HashMap::new();
+        positions.insert("vela/task-queued".to_owned(), 1);
+        let (selected, truncated) = select_snapshot_sources(sources, &positions);
+        assert!(truncated);
+        assert_eq!(selected.len(), MAX_SNAPSHOT_BRANCHES);
+        // 入队分支排在最前，不会因上限被裁掉。
+        assert_eq!(selected[0].branch, "vela/task-queued");
+        assert!(selected[1].active);
+    }
+
+    #[test]
+    fn approval_target_pins_both_heads_and_matches_steps() {
+        let branch = "vela/task-a";
+        let branch_sha = "a".repeat(40);
+        let target_sha = "b".repeat(40);
+        assert_eq!(
+            approval_target(branch, &branch_sha, "main", &target_sha, &[]),
+            format!("merge-queue:{branch}@{branch_sha} → main@{target_sha}：合并")
+        );
+        let steps = vec![
+            workspace::Step {
+                name: "build".into(),
+                run: "echo build".into(),
+                cwd: None,
+                timeout_sec: None,
+                when: Vec::new(),
+                optional: false,
+                artifacts: Vec::new(),
+            },
+            workspace::Step {
+                name: "test".into(),
+                run: "echo test".into(),
+                cwd: None,
+                timeout_sec: None,
+                when: Vec::new(),
+                optional: false,
+                artifacts: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            approval_target(branch, &branch_sha, "main", &target_sha, &steps),
+            format!("merge-queue:{branch}@{branch_sha} → main@{target_sha}：合并 + build + test")
         );
     }
 }

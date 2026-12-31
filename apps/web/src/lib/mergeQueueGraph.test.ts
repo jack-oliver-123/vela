@@ -135,8 +135,11 @@ describe('merge queue headline', () => {
     expect(summarizeMergeQueue(snapshot({
       entries: [entry({ status: 'merged', position: null }), entry({ status: 'merged', position: null, lane: 2 }), entry({ status: 'merged', position: null, lane: 3 })],
     })).headline).toBe('已合并 3');
+    expect(summarizeMergeQueue(snapshot({
+      entries: [entry({ status: 'missing', position: 1 })],
+    })).headline).toBe('1 个分支缺失');
     expect(summarizeMergeQueue(snapshot())).toEqual({
-      merging: 0, conflicts: 0, merged: 0, queued: 0, headline: '暂无队列',
+      merging: 0, conflicts: 0, missing: 0, merged: 0, queued: 0, headline: '暂无队列',
     });
   });
 });

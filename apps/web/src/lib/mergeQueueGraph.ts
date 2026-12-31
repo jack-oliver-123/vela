@@ -73,6 +73,7 @@ export interface MergeQueueGraph {
 export interface MergeQueueSummary {
   merging: number;
   conflicts: number;
+  missing: number;
   merged: number;
   queued: number;
   headline: string;
@@ -83,7 +84,7 @@ function shortSha(sha: string): string {
 }
 
 function branchColor(entry: MergeQueueEntry, laneIdx: number): string {
-  if (entry.status === 'conflicts') return 'var(--color-danger)';
+  if (entry.status === 'conflicts' || entry.status === 'missing') return 'var(--color-danger)';
   return MERGE_QUEUE_COLORS[laneIdx % MERGE_QUEUE_COLORS.length];
 }
 
@@ -208,6 +209,7 @@ export function buildMergeQueueGraph(snapshot: MergeQueueSnapshot): MergeQueueGr
 export function summarizeMergeQueue(snapshot: MergeQueueSnapshot): MergeQueueSummary {
   let merging = 0;
   let conflicts = 0;
+  let missing = 0;
   let merged = 0;
   let queued = 0;
   let mergingPosition = 0;
@@ -220,6 +222,8 @@ export function summarizeMergeQueue(snapshot: MergeQueueSnapshot): MergeQueueSum
       mergingPosition = entry.position ?? merging;
     } else if (entry.status === 'conflicts') {
       conflicts++;
+    } else if (entry.status === 'missing') {
+      missing++;
     } else if (entry.status === 'merged') {
       merged++;
     } else if (entry.status === 'queued') {
@@ -231,6 +235,8 @@ export function summarizeMergeQueue(snapshot: MergeQueueSnapshot): MergeQueueSum
   let headline = '暂无队列';
   if (merging > 0 || snapshot.merging) {
     headline = `合并中 ${Math.min(Math.max(mergingPosition, 1), total)}/${total}`;
+  } else if (missing > 0) {
+    headline = `${missing} 个分支缺失`;
   } else if (conflicts > 0) {
     headline = `${conflicts} 处冲突`;
   } else if (queued > 0) {
@@ -239,5 +245,5 @@ export function summarizeMergeQueue(snapshot: MergeQueueSnapshot): MergeQueueSum
     headline = `已合并 ${merged}`;
   }
 
-  return { merging, conflicts, merged, queued, headline };
+  return { merging, conflicts, missing, merged, queued, headline };
 }

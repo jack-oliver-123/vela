@@ -116,18 +116,15 @@ pub(crate) fn latest_any(db: &Connection, task: &str) -> Result<Option<Event>> {
         .optional()?)
 }
 
-/// 某仓库最近一次合并队列运行报告（`merge_queue.finished` 的 `report`）。
+/// 某仓库最近一次合并队列运行报告（包括空队列与无可归属任务的失败）。
 pub(crate) fn latest_merge_queue_report(db: &Connection, repo: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT json_extract(payload_json,'$.report') FROM events \
-             WHERE kind='merge_queue.finished' AND task_id IN (SELECT id FROM tasks WHERE repo_id=?1) \
-             ORDER BY seq DESC LIMIT 1",
+            "SELECT report FROM merge_queue_report WHERE repo_id=?1",
             [repo],
-            |row| row.get::<_, Option<String>>(0),
+            |row| row.get(0),
         )
-        .optional()?
-        .flatten())
+        .optional()?)
 }
 
 /// 某任务是否存在某类事件。

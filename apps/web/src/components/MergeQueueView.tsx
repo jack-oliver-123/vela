@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { GitBranch, X } from 'lucide-react';
+import type { SnapshotRevision } from '../app/snapshotRefresh';
 import { api } from '../lib/api';
 import { buildMergeQueueGraph, summarizeMergeQueue } from '../lib/mergeQueueGraph';
 import type { MergeQueueEntry, MergeQueueSnapshot } from '../lib/types';
@@ -8,7 +9,7 @@ import { Button } from './ui/button';
 
 interface MergeQueueViewProps {
   repo: string;
-  refreshTick: number;
+  revisions: SnapshotRevision;
   busy: boolean;
   run: (action: () => Promise<void>) => Promise<boolean>;
   onOpenTask: (taskId: string) => void;
@@ -22,6 +23,7 @@ const STATUS_LABEL: Record<
   queued: { label: '排队中', variant: 'secondary' },
   merging: { label: '合并中', variant: 'info' },
   conflicts: { label: '冲突', variant: 'danger' },
+  missing: { label: '分支缺失', variant: 'danger' },
   merged: { label: '已合并', variant: 'success' },
   ready: { label: '待入队', variant: 'outline' },
 };
@@ -32,13 +34,14 @@ function shortLabel(text: string, max = 26): string {
 
 export function MergeQueueView({
   repo,
-  refreshTick,
+  revisions,
   busy,
   run,
   onOpenTask,
   onClose,
 }: MergeQueueViewProps) {
   const requestId = useRef(0);
+  const refreshTick = useSyncExternalStore(revisions.subscribe, revisions.read);
   const [retryTick, setRetryTick] = useState(0);
   const [snapshot, setSnapshot] = useState<MergeQueueSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,9 +84,7 @@ export function MergeQueueView({
       }),
     })) ?? [];
   }, [graph]);
-  const enqueued = snapshot?.entries.some(
-    (entry) => entry.position !== null || entry.status === 'queued' || entry.status === 'merging',
-  ) ?? false;
+  const enqueued = snapshot?.entries.some((entry) => entry.position !== null) ?? false;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-subtle/60">
@@ -267,13 +268,13 @@ export function MergeQueueView({
                             入队
                           </Button>
                         )}
-                        {entry.status === 'queued' && task && (
+                        {entry.position !== null && (
                           <Button
                             type="button"
                             size="sm"
                             variant="ghost"
                             disabled={busy}
-                            onClick={() => void run(() => api.mergeQueueDequeue(task))}
+                            onClick={() => void run(() => api.mergeQueueDequeue(entry.branch))}
                           >
                             出队
                           </Button>
