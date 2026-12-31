@@ -6,6 +6,8 @@ import {
   homepageShowsAddRepoCard,
   launchSession,
   NEED_REPO_TO_START,
+  reusablePendingSessionWorkspace,
+  rollbackSessionWorkspace,
   previewForRepository,
 } from './sessionLaunch';
 
@@ -54,6 +56,24 @@ describe('会话启动', () => {
     await expect(launchSession(() => Promise.reject(new Error('创建失败')), send))
       .rejects.toThrow('创建失败');
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('回滚失败留下的会话工作区只在同一环境复用（#461）', () => {
+    const pending = { scope: 'windows\0C:\\home', repoId: 'repo-1' };
+    expect(reusablePendingSessionWorkspace(pending, 'windows\0C:\\home')).toBe('repo-1');
+    expect(reusablePendingSessionWorkspace(pending, 'wsl\0/home')).toBeNull();
+    expect(reusablePendingSessionWorkspace(pending, null)).toBeNull();
+    expect(reusablePendingSessionWorkspace(null, 'windows\0C:\\home')).toBeNull();
+  });
+
+  it('建任务失败回滚会话工作区，回滚失败才留待复用（#461）', async () => {
+    const discard = vi.fn(async () => undefined);
+    await expect(rollbackSessionWorkspace('repo-1', 'scope', discard)).resolves.toBeNull();
+    expect(discard).toHaveBeenCalledWith('repo-1');
+    const failing = vi.fn(async () => { throw new Error('删除失败'); });
+    await expect(rollbackSessionWorkspace('repo-1', 'scope', failing))
+      .resolves.toEqual({ scope: 'scope', repoId: 'repo-1' });
+    await expect(rollbackSessionWorkspace('repo-1', null, failing)).resolves.toBeNull();
   });
 
   it('首条消息失败时保留既有会话 ID，重试不创建新会话', async () => {

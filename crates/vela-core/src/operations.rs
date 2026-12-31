@@ -15,6 +15,7 @@ macro_rules! operation_catalog {
                     [vela_repositories] repositories() -> Vec<$crate::Repository>;
                     [vela_register] register(path: &Path => PathBuf; borrow) -> String;
                     [vela_session_workspace] session_workspace(hint: &str => String; borrow) -> String;
+                    [vela_discard_session_workspace] discard_session_workspace(repo: &str => String; borrow) -> ();
                     [vela_preview] preview(repo: &str => String; borrow) -> (String, String);
                     [vela_trust] trust(repo: &str => String; borrow, hash: &str => String; borrow) -> ();
                     [vela_local_branch_refs] local_branch_refs(repo: &str => String; borrow) -> Vec<String>;
