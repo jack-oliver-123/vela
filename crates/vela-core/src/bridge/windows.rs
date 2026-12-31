@@ -132,9 +132,11 @@ fn run_wsl(
                 // Keep the original error: it carries terminate/kill
                 // failures, unreaped state and the stderr tail, which
                 // must not be swallowed by the friendlier wording
-                // (issue #434).
+                // (issue #434). The outer wording must not claim the
+                // child was terminated either; only the original error
+                // states how termination actually went.
                 anyhow::anyhow!(
-                    "{distro}：{action}超过 {} 秒未完成，已终止；请确认该 WSL 发行版能正常启动后重试（{error:#}）",
+                    "{distro}：{action}超过 {} 秒未完成；请确认该 WSL 发行版能正常启动后重试（{error:#}）",
                     timeout.as_secs()
                 )
             } else {
