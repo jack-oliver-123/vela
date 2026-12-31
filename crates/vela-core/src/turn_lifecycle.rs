@@ -31,7 +31,7 @@ use serde_json::json;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -364,9 +364,75 @@ impl Core {
             if pre_cancelled_turn.is_some() {
                 self.changed();
             }
-            guard = Some(self.workspace_lock()?);
+            match self.workspace_lock() {
+                Ok(lock) => guard = Some(lock),
+                Err(error) => {
+                    self.drop_pre_cancelled_placeholder(task, pre_cancelled_turn.as_deref());
+                    return Err(error);
+                }
+            }
         }
         let guard = guard.expect("workspace lock held");
+        let result = self.interrupt_bookkeeping(
+            task,
+            turn,
+            kind,
+            reason,
+            guard,
+            pre_cancelled_turn.as_deref(),
+        );
+        if result.is_err() {
+            self.drop_pre_cancelled_placeholder(task, pre_cancelled_turn.as_deref());
+        }
+        result
+    }
+
+    /// 预取消后 bookkeeping 失败的兜底（issue #428）：引擎/MCP 已
+    /// 取消，占位若保留，settle/complete/decide/内核复查全被
+    /// `cancelled` 挡住，持续性错误（如 DB 损坏）下任务楔死到
+    /// 进程重启。不能回滚 `cancelled`——那会让审批裁决重新落
+    /// grant、内核工具复查重新通过，等于复活已停止的回合。故
+    /// 直接移除该回合占位（pending/队列随占位 drop，等待方收到
+    /// 关闭），bookkeeping 错误仍由调用方响亮返回；DB 状态未
+    /// 迁移、队列事件未结算的问题在下次操作或重启恢复时暴露，
+    /// 不靠占位掩盖。teardown 中的占位归另一路 stop 所有（由它
+    /// 移除），不抢先移除；turn 已被新回合取代时也不动新占位。
+    fn drop_pre_cancelled_placeholder(&self, task: &str, pre_cancelled_turn: Option<&str>) {
+        let Some(cancelled) = pre_cancelled_turn else {
+            return;
+        };
+        let removed = {
+            let Ok(mut active) = self.active() else {
+                return;
+            };
+            if active.get(task).is_some_and(|entry| {
+                entry.turn == cancelled && entry.cancelled && !entry.teardown
+            }) {
+                active.remove(task);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.changed();
+        }
+    }
+
+    /// interrupt 的结算 bookkeeping 与 teardown：调用方已持有
+    /// `workspace_lock`；`pre_cancelled_turn` 为预取消路径已取消
+    /// 的回合（无预取消为 None）。本函数任一步失败时，非预取消
+    /// 路径占位与引擎都完好，stop 可重试；预取消路径的占位由
+    /// 调用方兜底移除（issue #428）。
+    fn interrupt_bookkeeping(
+        &self,
+        task: &str,
+        turn: Option<&str>,
+        kind: &str,
+        reason: &str,
+        guard: MutexGuard<'_, ()>,
+        pre_cancelled_turn: Option<&str>,
+    ) -> Result<()> {
         let mut active = self.active()?;
         if turn
             .is_some_and(|expected| !active.get(task).is_some_and(|entry| entry.turn == expected))
@@ -376,9 +442,9 @@ impl Core {
         // The pre-cancelled turn may already have settled and been
         // removed (or replaced by a newer turn) while we waited for the
         // lock; that stop already took effect.
-        if let Some(cancelled) = &pre_cancelled_turn {
+        if let Some(cancelled) = pre_cancelled_turn {
             match active.get(task) {
-                Some(entry) if &entry.turn == cancelled => {}
+                Some(entry) if entry.turn == cancelled => {}
                 _ => return Ok(()),
             }
         }
@@ -468,8 +534,10 @@ impl Core {
         // 占位先不移除：取走 work/mcp/pending 后保留 cancelled
         // 占位到引擎取消完成，同任务 prompt/archive/commit 仍被
         // 占位挡住，不与未取消的旧引擎同工作树并发。标记在事务
-        // 提交后、放占位锁前落下：bookkeeping 失败时不楔死任务，
-        // stop 可重试；放锁后 decide/内核复查立即失效。
+        // 提交后、放占位锁前落下：非预取消路径 bookkeeping 失败
+        // 时标记未落、引擎未取消，stop 可重试；预取消路径失败
+        // 由调用方移除占位兜底（issue #428）。放锁后 decide/
+        // 内核复查立即失效。
         let entry = active.get_mut(task).context("任务未运行")?;
         entry.cancelled = true;
         entry.teardown = true;
@@ -580,7 +648,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct DummyWork;
     impl jobs::Work for DummyWork {
@@ -725,6 +793,56 @@ mod tests {
         // 参与者结算不得移除 teardown 占位。
         assert!(!core.settle_turn("task", "turn-1", |_| Ok(())).unwrap());
         assert!(core.has_active_turn("task").unwrap());
+    }
+
+    struct FlagWork(Arc<AtomicBool>);
+    impl jobs::Work for FlagWork {
+        fn cancel(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn join(self) {}
+    }
+
+    #[test]
+    fn pre_cancelled_bookkeeping_failure_does_not_wedge_task() {
+        let (_home, core) = core();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        core.begin_turn("task", Box::new(FlagWork(cancelled.clone())), "turn-1".into())
+            .unwrap();
+        // 占住 workspace_lock 迫使 stop 走预取消路径；任务行不
+        // 存在使随后 bookkeeping 的 engine 查询失败（失败注入，
+        // issue #428）。
+        let guard = core.workspace_lock().unwrap();
+        let stopper = {
+            let core = core.clone();
+            std::thread::spawn(move || core.stop("task"))
+        };
+        // 等预取消落下（引擎已取消）再放锁，bookkeeping 随后
+        // 失败；占位必须被兜底移除，不能楔死任务。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cancelled.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "预取消未发生");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(guard);
+        assert!(stopper.join().unwrap().is_err());
+        assert!(!core.has_active_turn("task").unwrap());
+        // 新回合可进入，任务未被 cancelled 占位永久挡住。
+        core.begin_turn("task", Box::new(DummyWork), "turn-2".into())
+            .unwrap();
+        assert!(core.is_turn_current("task", "turn-2").unwrap());
+    }
+
+    #[test]
+    fn bookkeeping_failure_without_pre_cancel_keeps_placeholder() {
+        let (_home, core) = core();
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+            .unwrap();
+        // 无任务行使 bookkeeping 失败；非预取消路径引擎未取消、
+        // cancelled 未置位，占位保留供 stop 重试/正常结算。
+        assert!(core.stop("task").is_err());
+        assert!(core.has_active_turn("task").unwrap());
+        assert!(core.is_turn_current("task", "turn-1").unwrap());
     }
 
     #[test]
