@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import type { SnapshotRevision } from '../app/snapshotRefresh';
 import {
   Activity,
   AlertTriangle,
@@ -34,7 +35,7 @@ interface AgentObservabilityStackProps {
   tasks: Task[];
   selectedTaskId: string | null;
   scope: string | null;
-  refreshTick: number;
+  revisions: SnapshotRevision;
   onClose: () => void;
   onSelectTask: (id: string) => void;
 }
@@ -47,7 +48,7 @@ export function AgentObservabilityStack({
   tasks,
   selectedTaskId,
   scope,
-  refreshTick,
+  revisions,
   onClose,
   onSelectTask,
 }: AgentObservabilityStackProps) {
@@ -57,6 +58,7 @@ export function AgentObservabilityStack({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [expanded, setExpanded] = useState<CardId | 'none' | null>(null);
 
+  const refreshTick = useSyncExternalStore(revisions.subscribe, () => open ? revisions.read() : 0);
   const loadTarget = useMemo(() => {
     const ordered = [...tasks].sort((a, b) => b.updated - a.updated);
     const selected = selectedTaskId

@@ -21,6 +21,7 @@ import { HomeView } from './components/HomeView';
 import { ReviewView } from './components/ReviewView';
 import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
+import { BotSettingsDialog } from './components/BotSettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { AgentObservabilityStack } from './components/AgentObservabilityStack';
 import { TaskInbox } from './components/TaskInbox';
@@ -46,12 +47,12 @@ export default function App() {
   const [observabilityOpen, setObservabilityOpen] = useState(false);
 
   const {
-    env, repos, tasks, engines, mcps, templates, selectedTaskId, selectedTask,
+    env, repos, tasks, engines, mcps, templates, bots, botTasks, selectedTaskId, selectedTask,
     selectedRepoId, selectedEngineId, setSelectedRepoId, setSelectedEngineId,
-    draftScope, refreshAll, inboxStatus, snapshotStatus, refreshTick, error, setError, syncError, setSyncError,
+    draftScope, refreshAll, inboxStatus, snapshotStatus, revisions, error, setError, syncError, setSyncError,
   } = workspace;
   const { busy, lifecycleBusy, retrySyncRefresh, inlineReviewScope } = channel;
-  const { transcript } = projection;
+  const { stream, approvals } = projection;
   const { initialPromptFailure, retryInitialPrompt, reviewOpen } = navigation;
 
   // Keep appearance & window focus state synced (Mica inactive fallback + reduced transparency).
@@ -103,6 +104,12 @@ export default function App() {
           env={env}
           repos={repos}
           tasks={tasks}
+          bots={bots}
+          botTasks={botTasks}
+          currentRepo={selectedTask?.repo ?? selectedRepoId ?? ''}
+          onOpenBotChat={navigation.bots.openBotChat}
+          onCreateBot={navigation.bots.openCreate}
+          onEditBot={navigation.bots.openEdit}
           selectedTaskId={selectedTaskId}
         />
 
@@ -116,8 +123,9 @@ export default function App() {
               conversation={(
                 <div
                   className="flex min-h-0 min-w-0 flex-1 flex-col"
-                  data-quick-switch-approval={transcript.approvals.length > 0 ? true : undefined}
+                  data-quick-switch-approval={approvals?.length ? true : undefined}
                 >
+                  {projection.error && <div role="alert" className="px-4 py-1 text-sm text-danger">{projection.error}</div>}
                   {initialPromptFailure && (
                     <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger-border bg-danger-soft px-4 py-2 text-xs text-danger">
                       <span className="min-w-0 flex-1 break-words">会话已创建，首轮未启动：{initialPromptFailure.error}</span>
@@ -127,12 +135,15 @@ export default function App() {
                   <ChatView
                     key={actions.composeKey ?? selectedTask.id}
                     task={selectedTask}
-                    transcript={transcript}
+                    stream={stream}
+                    approvals={approvals}
                     busy={busy || lifecycleBusy}
                     draft={actions.draft}
                     approval={actions.approval}
                     lifecycle={channel.lifecycle}
                     rows={projection.rows}
+                    bots={bots}
+                    onDelegate={navigation.bots.delegate}
                     onStop={actions.onStop}
                     onArchive={actions.onArchive}
                     reviewOpen={reviewOpen}
@@ -145,7 +156,7 @@ export default function App() {
                   navigation={navigation.reviewNavigation}
                   key={inlineReviewScope ?? actions.composeKey ?? selectedTask.id}
                   task={selectedTask}
-                  transcript={transcript}
+                  stream={stream}
                   inlineScope={inlineReviewScope}
                   reviewPlacement={actions.reviewPlacement}
                   portSource={inboxStatus === 'ready' && env ? (env.environment ? 'remote' : 'local') : 'unavailable'}
@@ -180,12 +191,23 @@ export default function App() {
               {...navigation.home}
               busy={busy}
               error={error}
+              onError={setError}
               onSelectRepo={setSelectedRepoId}
               onSelectEngine={setSelectedEngineId}
             />
           )}
         </main>
       </div>
+
+      <BotSettingsDialog
+        {...navigation.botDialog}
+        bots={bots}
+        repos={repos}
+        selectedRepoId={selectedRepoId}
+        onChanged={() => {
+          void refreshAll();
+        }}
+      />
 
       <SettingsDialog
         {...navigation.settings}
@@ -208,7 +230,7 @@ export default function App() {
         tasks={tasks}
         selectedTaskId={selectedTaskId}
         scope={draftScope}
-        refreshTick={refreshTick}
+        revisions={revisions}
         onClose={() => setObservabilityOpen(false)}
         onSelectTask={(id) => {
           navigation.sidebar.onSelectTask(id);
@@ -229,7 +251,7 @@ export default function App() {
         repos={repos}
         status={inboxStatus}
         scope={JSON.stringify([env?.home, env?.environment])}
-        revision={refreshTick}
+        revisions={revisions}
       />
 
       <Dialog open={navigation.today.open} onOpenChange={navigation.today.onOpenChange}>
