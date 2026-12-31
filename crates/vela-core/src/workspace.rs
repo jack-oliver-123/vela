@@ -2126,6 +2126,9 @@ const PROTECTED_SOURCE_PATHSPEC_BASES: &[&str] = &[
     ":(glob,icase)**/.#*",
     ":(glob,icase)**/copy of *",
     ":(glob,icase)**/* copy*",
+    // Chinese Windows Explorer copy names (issue #445), same
+    // over-approximation as `* copy*` above.
+    ":(glob,icase)**/* 副本*",
     ":(glob,icase)**/* (*)*",
     // Vim swap numbering (`.swp`/`.swo`/`.swn`/...): `?` is the
     // wildmatch single-character wildcard in git glob pathspecs;
@@ -5776,6 +5779,10 @@ mod review_diff_tests {
             "server.pem.rej",
             "server.pem-2024",
             "auth - copy.json",
+            // Issue #445: Chinese Windows copy names enumerate too.
+            "auth - 副本.json",
+            "auth - 副本 (2).json",
+            "secrets - 副本.yaml",
             "application_default_credentials.json",
             "service-account.json",
             "service_account_key.json",

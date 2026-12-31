@@ -667,6 +667,23 @@ mod tests {
             "server.pem.rej",
             "auth - copy.json",
             "auth copy 2.json",
+            // issue #445：中文 Windows 副本命名，kernel 与
+            // Serena 同步命中（无扩展名的靠词干/精确名+空格
+            // 边界，带扩展名的靠词干副本形态）
+            "auth - 副本.json",
+            "auth - 副本 (2).json",
+            "auth 副本.json",
+            "auth 副本 2.json",
+            "auth.json - 副本",
+            "secrets - 副本.yaml",
+            "credentials - 副本.json",
+            "id_rsa - 副本",
+            "kubeconfig - 副本",
+            ".npmrc - 副本",
+            ".vela - 副本.yaml",
+            "auth (1) 副本.json",
+            "auth (1) - 副本.json",
+            "secrets (1) 副本.yaml",
             ".vela (1)/hooks/run.sh",
             // PR #432 审核：Emacs 组合形态（`\#` 转义后仍命中）、
             // `copy of`+空格副本、旧 Windows 编号副本与 GNOME
@@ -777,6 +794,9 @@ mod tests {
             "my.environment",
             "secrets-guide.md",
             "auth copycat.json",
+            "auth 副本cat.json",
+            "notes - 副本.md",
+            "notes 副本.md",
             // PR #432 审核第三轮：精确名/词干模式只认标记边界
             // 前缀，受保护名之前不是空格/`#`/`.` 的普通文件不
             // 误拦，kernel 同步不拦截
