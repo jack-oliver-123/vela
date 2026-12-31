@@ -143,6 +143,21 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
     assert!(error.contains("sslCAInfo"), "{error}");
     git(&root, &["config", "--unset", "http.sslCAInfo"])?;
 
+    // A local client certificate/key or TLS version/cipher downgrade
+    // (#427) cannot be reset with `-c` either, so each is refused the
+    // same way, generic and URL-scoped alike.
+    for (key, value, needle) in [
+        ("http.sslCert", "/tmp/user-cert.pem", "sslCert"),
+        ("http.https://github.com/.sslKey", "/tmp/user-key.pem", "sslKey"),
+        ("http.sslVersion", "tlsv1", "sslVersion"),
+        ("http.sslCipherList", "LOW", "sslCipherList"),
+    ] {
+        git(&root, &["config", key, value])?;
+        let error = git(&root, &["rev-parse", "HEAD"]).unwrap_err().to_string();
+        assert!(error.contains(needle), "{key}: {error}");
+        git(&root, &["config", "--unset", key])?;
+    }
+
     // sslVerify/extraHeader/proxy are neutralized per enumerated key
     // instead: local commands keep working and the push lands on the
     // approved remote.
@@ -152,6 +167,14 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
         ("http.extraHeader", "Authorization: evil"),
         ("http.proxy", "http://127.0.0.1:9"),
         ("remote.origin.proxy", "http://127.0.0.1:9"),
+        // Cookie/redirect keys (#427) are neutralized the same way:
+        // the local cookie file is never read or written and redirects
+        // fall back to Git's `initial` default, so local commands and
+        // the push keep working.
+        ("http.cookieFile", "/tmp/user-cookies.txt"),
+        ("http.https://github.com/.cookieFile", "/tmp/user-cookies.txt"),
+        ("http.saveCookies", "true"),
+        ("http.followRedirects", "true"),
     ] {
         git(&root, &["config", key, value])?;
     }

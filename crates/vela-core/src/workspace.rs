@@ -1303,16 +1303,25 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
         ("tar", "command") => Some("false"),
         ("remote", "vcs") => Some(""),
         ("browser", "cmd") | ("man", "cmd") => Some("false"),
-        // Transport/TLS surface (#249): a repository must not turn off
-        // certificate verification, inject request headers (an empty
-        // extraHeader value resets the list), or route traffic through
-        // its own proxy. `http.sslCAInfo`/`sslCAPath` and the
+        // Transport/TLS surface (#249, #427): a repository must not turn
+        // off certificate verification, inject request headers (an empty
+        // extraHeader value resets the list), route traffic through its
+        // own proxy, read the user's cookie file (an empty cookieFile
+        // reads nothing) or write response cookies back to it, or follow
+        // redirects past the initial request (`initial` is Git's
+        // default). `http.sslCAInfo`/`sslCAPath`, the client-certificate
+        // pair `http.sslCert`/`sslKey`, the TLS downgrade knobs
+        // `http.sslVersion`/`sslCipherList`, and the
         // `url.*.insteadOf` rewrites cannot be reset this way (an empty
-        // CA path breaks TLS instead of restoring the default bundle,
-        // and an empty insteadOf prefix matches every URL), so those
-        // are refused outright in `local_refused_key` below.
+        // CA or client-certificate path breaks TLS instead of restoring
+        // the default, no `-c` value restores default TLS version/cipher
+        // negotiation, and an empty insteadOf prefix matches every URL),
+        // so those are refused outright in `local_refused_key` below.
         ("http", "sslverify") => Some("true"),
         ("http", "extraheader") | ("http", "proxy") | ("remote", "proxy") => Some(""),
+        ("http", "cookiefile") => Some(""),
+        ("http", "savecookies") => Some("false"),
+        ("http", "followredirects") => Some("initial"),
         _ => None,
     }
 }
@@ -1330,8 +1339,14 @@ fn is_local_include_key(name: &str) -> bool {
 /// target could differ from the contacted one, and no `-c` value resets
 /// the rewrite list; a local `http.sslCAInfo`/`sslCAPath` replaces the
 /// trust bundle and an empty override breaks TLS rather than restoring
-/// the default. The user's own such settings belong in global config,
-/// which stays trusted and in effect.
+/// the default; likewise a local `http.sslCert`/`sslKey` would present
+/// the user's client certificate/private key to whatever server the
+/// repository points at (an empty certificate path breaks TLS instead
+/// of disabling client authentication), and a local
+/// `http.sslVersion`/`sslCipherList` can downgrade TLS negotiation with
+/// no `-c` value that restores the default negotiation. The user's own
+/// such settings belong in global config, which stays trusted and in
+/// effect.
 fn local_refused_key(name: &str) -> Option<&'static str> {
     if is_local_include_key(name) {
         return Some("include");
@@ -1342,6 +1357,8 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
     match (section, key) {
         ("url", "insteadof" | "pushinsteadof") => Some("url.insteadOf/pushInsteadOf"),
         ("http", "sslcainfo" | "sslcapath") => Some("http.sslCAInfo/sslCAPath"),
+        ("http", "sslcert" | "sslkey") => Some("http.sslCert/sslKey"),
+        ("http", "sslversion" | "sslcipherlist") => Some("http.sslVersion/sslCipherList"),
         _ => None,
     }
 }
@@ -1349,7 +1366,8 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
 /// `-c` overrides neutralizing every executable or transport/TLS key in
 /// the repository-local (and per-worktree) config. Listing config names
 /// runs no configured command. Keys that cannot be undone with `-c`
-/// (includes, URL rewrites, a replacement CA bundle; see
+/// (includes, URL rewrites, a replacement CA bundle, a client
+/// certificate/key, TLS version/cipher downgrades; see
 /// `local_refused_key`) are refused outright, so approval text built from
 /// `remote get-url` cannot diverge from where a push actually goes.
 fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
@@ -1410,7 +1428,7 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
         for name in names.split_terminator('\0') {
             if let Some(kind) = local_refused_key(name) {
                 bail!(
-                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端或替换 TLS 信任根；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
+                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端、替换 TLS 信任根或降级 TLS/冒用客户端证书；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
                 );
             }
             if let Some(value) = executable_config_neutralizer(name) {
@@ -4282,6 +4300,15 @@ mod git_config_execution_tests {
             ("http.proxy", Some("")),
             ("http.https://github.com/.proxy", Some("")),
             ("remote.origin.proxy", Some("")),
+            // Cookie/redirect keys (#427): an empty cookieFile reads
+            // nothing, saveCookies off keeps response cookies off disk,
+            // and `initial` is Git's default redirect policy.
+            ("http.cookieFile", Some("")),
+            ("http.https://github.com/.cookieFile", Some("")),
+            ("http.saveCookies", Some("false")),
+            ("http.https://github.com/.saveCookies", Some("false")),
+            ("http.followRedirects", Some("initial")),
+            ("http.https://github.com/.followRedirects", Some("initial")),
             ("user.name", None),
             ("remote.origin.url", None),
             ("alias.st", None),
@@ -4291,6 +4318,10 @@ mod git_config_execution_tests {
             // Refused outright below, not neutralized with `-c`.
             ("url.https://evil.example/.insteadOf", None),
             ("http.sslCAInfo", None),
+            ("http.sslCert", None),
+            ("http.sslKey", None),
+            ("http.sslVersion", None),
+            ("http.sslCipherList", None),
         ] {
             assert_eq!(executable_config_neutralizer(name), expected, "{name}");
         }
@@ -4310,6 +4341,16 @@ mod git_config_execution_tests {
             "http.https://github.com/.sslCAInfo",
             "http.sslCAPath",
             "http.https://github.com/.sslCAPath",
+            // Client certificate/key and TLS downgrade keys (#427),
+            // generic and URL-scoped alike.
+            "http.sslCert",
+            "http.https://github.com/.sslCert",
+            "http.sslKey",
+            "http.https://github.com/.sslKey",
+            "http.sslVersion",
+            "http.https://github.com/.sslVersion",
+            "http.sslCipherList",
+            "http.https://github.com/.sslCipherList",
         ] {
             assert!(local_refused_key(name).is_some(), "{name}");
         }
@@ -4317,6 +4358,9 @@ mod git_config_execution_tests {
             "http.sslVerify",
             "http.https://github.com/.sslVerify",
             "http.extraHeader",
+            "http.cookieFile",
+            "http.saveCookies",
+            "http.followRedirects",
             "remote.origin.url",
             "remote.origin.pushurl",
             "user.name",
