@@ -845,14 +845,125 @@ impl Core {
         } else {
             slug
         };
-        let dir = workspace::safe_path(&self.home, &format!("sessions/{slug}-{}", &id()[..6]))?;
-        fs::create_dir_all(&dir)?;
-        for sub in ["outputs", "work", "tmp"] {
-            fs::create_dir_all(dir.join(sub))?;
+        let sessions = workspace::safe_path(&self.home, "sessions")?;
+        fs::create_dir_all(&sessions)?;
+        // 独占创建本次目录：撞上已有条目（含链接/文件）换后缀重试，
+        // 绝不把已有目录当作本次新建的来用或清理（issue #461）。
+        let mut dir = None;
+        for _ in 0..16 {
+            let candidate = sessions.join(format!("{slug}-{}", &id()[..6]));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        // 跳过 Git 探测，避免数据目录位于祖先 Git 仓库内时被劫持成无关仓库根。
-        let root = canonical_root(&dir)?;
-        self.insert_repository(&root, false)
+        let dir = dir.context("无法创建会话工作区目录：名称反复冲突")?;
+        let created = (|| -> Result<String> {
+            for sub in ["outputs", "work", "tmp"] {
+                fs::create_dir(dir.join(sub))?;
+            }
+            // 跳过 Git 探测，避免数据目录位于祖先 Git 仓库内时被劫持成无关仓库根。
+            let root = canonical_root(&dir)?;
+            self.insert_repository(&root, false)
+        })();
+        match created {
+            Ok(repo_id) => Ok(repo_id),
+            Err(error) => {
+                // 登记失败不得留下孤儿目录；清理也失败时两个错误都报。
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(anyhow::anyhow!(
+                        "{error:#}；清理刚建的会话目录 {} 失败：{cleanup}",
+                        dir.display()
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 回滚一个尚未建任务的会话工作区：删登记行与目录（issue #461）。
+    /// 只接受 home/sessions 直下的非链接普通文件夹，且没有任何任务、
+    /// Bot 任务或合并队列引用；其余一律拒绝，绝不删用户目录。
+    /// 登记行已不存在时视为已回滚（响应丢失后重试安全）。
+    pub fn discard_session_workspace(&self, repo: &str) -> Result<()> {
+        let _guard = self.workspace_lock()?;
+        self.discard_session_workspace_locked(repo)
+    }
+
+    pub(crate) fn discard_session_workspace_locked(&self, repo: &str) -> Result<()> {
+        let Some(entry) = self
+            .repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo)
+        else {
+            return Ok(());
+        };
+        ensure!(!entry.is_git, "只能回滚会话工作区，Git 仓库登记不能这样删除");
+        let sessions = match canonical_root(&self.home.join("sessions")) {
+            Ok(path) => path,
+            Err(_) => canonical_root(&self.home)?.join("sessions"),
+        };
+        ensure!(
+            entry.root.parent() == Some(sessions.as_path()),
+            "只能回滚会话工作区，该目录不在会话目录下：{}",
+            entry.root.display()
+        );
+        {
+            let db = self.db()?;
+            let references: i64 = db.query_row(
+                "SELECT (SELECT COUNT(*) FROM tasks WHERE repo_id=?1)
+                      + (SELECT COUNT(*) FROM bot_tasks WHERE repo_id=?1)
+                      + (SELECT COUNT(*) FROM merge_queue WHERE repo_id=?1)
+                      + (SELECT COUNT(*) FROM merge_queue_report WHERE repo_id=?1)",
+                [repo],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                references == 0,
+                "会话工作区已有任务或队列引用，不能回滚删除"
+            );
+            let same_root: i64 = db.query_row(
+                "SELECT COUNT(*) FROM repositories WHERE root_path=?1 AND id<>?2",
+                params![entry.root.to_string_lossy().into_owned(), repo],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                same_root == 0,
+                "同一目录还有其他登记行，不能回滚删除"
+            );
+        }
+        match fs::symlink_metadata(&entry.root) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "会话工作区不是普通目录，拒绝删除：{}",
+                    entry.root.display()
+                );
+                ensure!(
+                    canonical_root(&entry.root)? == entry.root,
+                    "会话工作区路径已被换成链接，拒绝删除：{}",
+                    entry.root.display()
+                );
+                // 先删目录再删行：任一步失败都保留登记行，重试可继续；
+                // 反过来会留下看不见的孤儿目录。
+                fs::remove_dir_all(&entry.root).with_context(|| {
+                    format!("删除会话工作区目录失败：{}", entry.root.display())
+                })?;
+            }
+            // 目录已被外部删除时只清登记行，仍算回滚完成。
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let removed = self
+            .db()?
+            .execute("DELETE FROM repositories WHERE id=?1", [repo])?;
+        ensure!(removed == 1, "会话工作区登记行已变化，请刷新后重试");
+        self.changed();
+        Ok(())
     }
 
     pub fn trust(&self, repo: &str, hash: &str) -> Result<()> {

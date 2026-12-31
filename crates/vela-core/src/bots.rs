@@ -201,13 +201,17 @@ impl Core {
         let guard = self.workspace_lock()?;
         // 已登记的独立会话目录（普通文件夹）直接用；否则以 repo 为工作目录，
         // managed = repo.is_git。repo 为空或未登记时懒建独立会话目录。
-        let (repo_id, managed) = match self
+        let (repo_id, managed, created_session) = match self
             .repositories()?
             .into_iter()
             .find(|entry| entry.id == repo)
         {
-            Some(entry) => (entry.id.clone(), entry.is_git),
-            None => (self.session_workspace(&format!("bot-{}", bot.name))?, false),
+            Some(entry) => (entry.id.clone(), entry.is_git, false),
+            None => (
+                self.session_workspace(&format!("bot-{}", bot.name))?,
+                false,
+                true,
+            ),
         };
         {
             let db = self.db()?;
@@ -226,13 +230,25 @@ impl Core {
                 return Ok(task_id);
             }
         }
-        let task_id = self.create_with_engine_locked(
+        let task_id = match self.create_with_engine_locked(
             &guard,
             &repo_id,
             &format!("@{} 私聊", bot.name),
             managed,
             None,
-        )?;
+        ) {
+            Ok(task_id) => task_id,
+            Err(error) => {
+                // 刚懒建的会话工作区建任务失败就回滚，不留孤儿目录与
+                // 登记行（issue #461）；回滚失败保留原错误并记日志。
+                if created_session {
+                    if let Err(cleanup) = self.discard_session_workspace_locked(&repo_id) {
+                        eprintln!("回滚 Bot 会话工作区 {repo_id} 失败：{cleanup:#}");
+                    }
+                }
+                return Err(error);
+            }
+        };
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute(

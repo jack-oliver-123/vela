@@ -4619,6 +4619,70 @@ fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
 }
 
 #[test]
+fn session_workspace_insert_failure_leaves_no_orphan_dir() -> Result<()> {
+    // Issue #461：mkdir 后登记失败必须清理刚建的目录。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    core.db()?.execute_batch(
+        "CREATE TRIGGER fail_repository_insert BEFORE INSERT ON repositories \
+         BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END;",
+    )?;
+    assert!(core.session_workspace("首轮").is_err());
+    let sessions = home.path().join("sessions");
+    let leftovers: Vec<_> = fs::read_dir(&sessions)?
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert!(leftovers.is_empty(), "登记失败留下孤儿目录：{leftovers:?}");
+    assert!(core.repositories()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_removes_dir_and_row_and_is_idempotent() -> Result<()> {
+    // Issue #461：建任务失败回滚会话工作区；重复回滚（响应丢失）也安全。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    assert!(root.is_dir());
+    core.discard_session_workspace(&repo_id)?;
+    assert!(!root.exists(), "回滚后目录应删除");
+    assert!(core.repositories()?.is_empty(), "回滚后登记行应删除");
+    core.discard_session_workspace(&repo_id)?;
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_refuses_referenced_or_non_session_dirs() -> Result<()> {
+    // Issue #461：已有任务的会话、会话目录外的普通文件夹都不能回滚删除。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    core.create_with_engine(&repo_id, "首轮", false, None)?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(root.is_dir(), "有任务时目录不得删除");
+    assert_eq!(core.repositories()?.len(), 1);
+
+    let plain = tempfile::tempdir()?;
+    let plain_id = core.register(plain.path())?;
+    assert!(core.discard_session_workspace(&plain_id).is_err());
+    assert!(plain.path().is_dir(), "会话目录外的文件夹不得删除");
+    assert_eq!(core.repositories()?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn plain_folder_git_init_reregister_refused_until_tasks_archived() -> Result<()> {
     // Issue #458：普通文件夹 git init 后重注册翻成 Git，会让存量普通
     // 任务 sleep/wake 被「仅支持受管工作树」挡住；有未归档任务时拒绝。

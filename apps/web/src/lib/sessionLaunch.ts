@@ -60,3 +60,34 @@ export async function launchSession(
     return { id, failure: { cause } };
   }
 }
+
+/** 建任务失败后没能回滚掉的会话工作区，绑环境以防跨环境串用（issue #461）。 */
+export interface PendingSessionWorkspace {
+  scope: string;
+  repoId: string;
+}
+
+/** 只有同一环境留下的待复用会话工作区才能复用，其余一律新建。 */
+export function reusablePendingSessionWorkspace(
+  pending: PendingSessionWorkspace | null,
+  scope: string | null,
+): string | null {
+  return pending && scope && pending.scope === scope ? pending.repoId : null;
+}
+
+/**
+ * 建任务失败后回滚本次会话工作区：回滚成功返回 null（下次新建）；
+ * 回滚失败保留待复用记录，下次重试复用同一工作区，不再堆孤儿。
+ */
+export async function rollbackSessionWorkspace(
+  repoId: string,
+  scope: string | null,
+  discard: (repoId: string) => Promise<void>,
+): Promise<PendingSessionWorkspace | null> {
+  try {
+    await discard(repoId);
+    return null;
+  } catch {
+    return scope ? { scope, repoId } : null;
+  }
+}

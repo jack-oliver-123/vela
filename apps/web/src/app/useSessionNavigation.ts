@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { launchSession } from '../lib/sessionLaunch';
+import {
+  launchSession,
+  reusablePendingSessionWorkspace,
+  rollbackSessionWorkspace,
+  type PendingSessionWorkspace,
+} from '../lib/sessionLaunch';
 import { configPreviewForRepository, readConfigPreview, trustConfigPreview, type ConfigPreviewState } from '../lib/configPreview';
 import { inboxTasks, type InboxDestination } from '../lib/taskInbox';
 import { canRememberSession, pruneSessions, recentSessionsFor, rememberSession, type SessionVisit } from '../lib/recentSessions';
@@ -40,6 +45,8 @@ export function useSessionNavigation(
   const sidebarNarrow = useRef({ autoHidden: false, wasCramped: false });
   const [reviewOpen, setReviewOpen] = useState(false);
   const [homeEpoch, setHomeEpoch] = useState(0);
+  // 建任务失败且回滚也失败时留下的会话工作区，下次重试复用（issue #461）。
+  const pendingSessionRef = useRef<PendingSessionWorkspace | null>(null);
   const previewRepoId = selectedTaskId ? null : selectedRepoId;
   useEffect(() => {
     const apply = () => {
@@ -170,23 +177,41 @@ export function useSessionNavigation(
       return false;
     }
     let created = false;
+    const sessionScope = env ? `${env.environment}\0${env.home}` : null;
     await run(async () => {
       await syncProvidersForWsl();
       // 对话优先：没有绑定目录时懒建会话工作区，不拿「先加 Git 仓库」挡住第一步。
       let repoId = selectedRepoId;
       const isSessionWorkspace = !repoId;
       if (!repoId) {
-        repoId = await api.sessionWorkspace(text.trim().slice(0, 36));
+        repoId =
+          reusablePendingSessionWorkspace(pendingSessionRef.current, sessionScope) ??
+          (await api.sessionWorkspace(text.trim().slice(0, 36)));
       }
       const selectedRepo = repos.find((repo) => repo.id === repoId) ?? null;
       // 隔离是安全边界：只有明确为普通文件夹（isGit === false）或新建会话工作区才关闭，
       // 仓库查不到或字段缺失一律按 Git 处理，不静默降级为本地执行。
       const effectiveManaged =
         isSessionWorkspace || selectedRepo?.isGit === false ? false : managed;
-      const outcome = await launchSession(
-        () => api.createTask(repoId!, text.slice(0, 36), effectiveManaged, selectedEngineId, effectiveManaged ? baseRef : undefined),
-        (id) => api.prompt(id, text),
-      );
+      let outcome: Awaited<ReturnType<typeof launchSession>>;
+      try {
+        outcome = await launchSession(
+          () => api.createTask(repoId!, text.slice(0, 36), effectiveManaged, selectedEngineId, effectiveManaged ? baseRef : undefined),
+          (id) => api.prompt(id, text),
+        );
+      } catch (cause) {
+        // launchSession 只在建任务失败时抛错：回滚本次会话工作区，
+        // 回滚也失败则留待重试复用，不堆孤儿目录与登记行（issue #461）。
+        if (isSessionWorkspace) {
+          pendingSessionRef.current = await rollbackSessionWorkspace(
+            repoId!,
+            sessionScope,
+            (id) => api.discardSessionWorkspace(id),
+          );
+        }
+        throw cause;
+      }
+      if (isSessionWorkspace) pendingSessionRef.current = null;
       created = true;
       const failure = outcome.failure;
       if (failure) {
