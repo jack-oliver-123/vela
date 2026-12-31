@@ -10,8 +10,10 @@ import {
   approvalTarget,
   approvalTextChoice,
   editApprovalDraftBinding,
+  textApprovalDecision,
   type ApprovalDraftBinding,
 } from './approval';
+import type { Approval } from './types';
 
 it('summarizes approval content detail without inventing a session grant', () => {
   const detail = { bytes: 12, sha256: 'abcdef0123456789', previewTruncated: true };
@@ -340,5 +342,46 @@ describe('approval shortcuts', () => {
     for (const flag of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey', 'repeat']) {
       expect(approvalShortcut({ ...enter, [flag]: true })).toBeNull();
     }
+  });
+});
+
+describe('cold-start projection gate for typed approvals (#314)', () => {
+  const card: Approval = {
+    task: 'task-1',
+    turnId: 'turn-1',
+    callId: 'call-1',
+    request: 'req-1',
+    target: 'shell.exec:echo ok',
+    rule: 'ask',
+    reason: '执行命令',
+    session: false,
+  };
+  const binding: ApprovalDraftBinding = {
+    task: 'task-1',
+    card: approvalCardKey(card),
+    revision: 3,
+    text: '允许这一次',
+  };
+  const base = {
+    taskId: 'task-1',
+    pendingApprovalCount: 1,
+    eligibleApprovals: [card],
+    approvalPreviewFetch: 'settled' as const,
+    text: '允许这一次',
+    approvalReply: true,
+    binding,
+    draftRevision: 3,
+  };
+
+  it('refuses a typed allow until the event history has caught up', () => {
+    const ready = textApprovalDecision({ ...base, projectionComplete: true });
+    expect(ready.card).toBe(card);
+    expect(ready.choice).toBe('allow_once');
+    expect(ready.approvalError).toBeNull();
+
+    const cold = textApprovalDecision({ ...base, projectionComplete: false });
+    expect(cold.card).toBeNull();
+    expect(cold.choice).toBeNull();
+    expect(cold.approvalError).toBe('审批已失效');
   });
 });

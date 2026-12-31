@@ -25,6 +25,9 @@ export function useTaskProjection({
   const [error, report] = useState('');
   const approvals = useSyncExternalStore(stream.subscribe, stream.approvals);
   const turns = useSyncExternalStore(stream.subscribe, stream.candidates);
+  // False while a cold history is still paging/retrying; gates actionable rows
+  // and text approvals until the backend has no further events (issue #314).
+  const complete = useSyncExternalStore(stream.subscribe, stream.complete);
 
   useLayoutEffect(() => {
     current.current = stream;
@@ -83,7 +86,7 @@ export function useTaskProjection({
   }, [taskId, stream, approvals, retry]);
 
   function currentState() {
-    return current.current === stream && stream.loaded() ? stream.snapshot() : null;
+    return current.current === stream && complete ? stream.snapshot() : null;
   }
 
   function hasApproval(turn: string, request: string) {
@@ -126,7 +129,7 @@ export function useTaskProjection({
   };
 
   return {
-    stream, approvals, error,
+    stream, approvals, error, complete,
     loadedKey: approvals && taskId ? JSON.stringify([draftScope, taskId]) : null,
     approvalPreview, approvalPreviewFetch,
     onRetryApprovalPreview: () => setRetry(count => count + 1),

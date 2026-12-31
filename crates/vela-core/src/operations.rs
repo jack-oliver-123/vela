@@ -34,6 +34,7 @@ macro_rules! operation_catalog {
                     [vela_tasks] tasks() -> Vec<$crate::Task>;
                     [] activities() -> Vec<$crate::TaskActivity>;
                     [vela_events] events_page(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
+                    [vela_events_tail] events_tail(task: &str => String; borrow, cursor: i64 => i64, limit: i64 => i64) -> Vec<$crate::Event>;
                     [] create(repo: &str => String; borrow, title: &str => String; borrow, managed: bool => bool) -> String;
                     [] create_with_engine(
                         repo: &str => String; borrow,
@@ -126,6 +127,10 @@ macro_rules! operation_catalog {
                     [vela_checkpoint] checkpoint(task: &str => String; borrow, restore: bool => bool) -> String;
                     [vela_integration_preflight] integration_preflight(task: &str => String; borrow) -> $crate::IntegrationPreflight;
                     [vela_review_action] review_action(task: &str => String; borrow, action: &str => String; borrow) -> ();
+                    [vela_merge_queue] merge_queue(repo: &str => String; borrow) -> $crate::merge_queue::MergeQueueSnapshot;
+                    [vela_merge_queue_enqueue] merge_queue_enqueue(task: &str => String; borrow) -> ();
+                    [vela_merge_queue_dequeue] merge_queue_dequeue(task: &str => String; borrow) -> ();
+                    [vela_merge_queue_run] merge_queue_run(repo: &str => String; borrow) -> ();
                 }
                 verification {
                     [vela_verify] verify(task: String => String, tier: String => String) -> (), mode verify;

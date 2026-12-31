@@ -188,6 +188,13 @@ fn events_page_is_bounded_and_pages_by_cursor() -> Result<()> {
     let rest = core.events_page(&task, first[1].seq, 2)?;
     assert_eq!(rest.len(), 1);
     assert!(rest[0].seq > first[1].seq);
+    let tail = core.events_tail(&task, 0, 2)?;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].seq, first[1].seq);
+    assert_eq!(tail[1].seq, rest[0].seq);
+    assert_eq!(core.events_tail(&task, tail[0].seq, 2)?.len(), 1);
+    assert!(core.events_tail(&task, tail[1].seq, 2)?.is_empty());
+    assert_eq!(core.events_tail(&task, 0, -1)?.len(), 1);
     // Non-positive and oversized limits clamp instead of unbounding.
     assert_eq!(core.events_page(&task, 0, 0)?.len(), 1);
     assert_eq!(core.events_page(&task, 0, i64::MAX)?.len(), 3);
@@ -1869,10 +1876,73 @@ fn adapter_version_drift_is_rejected_and_diagnosed() {
 #[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
 fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
     verify_live_mcp(
+        repo(),
         "serena",
         "search_for_pattern",
         json!({"relative_path":"README.md","substring_pattern":"base"}),
         &["README.md", "base"],
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
+fn live_serena_ignored_paths_hide_protected_backup_despite_gitignore_negation() {
+    // Issue #437：真实 Serena/pathspec 语义（无斜杠模式任意层级、
+    // 目录段命中排除子内容、.gitignore 否定优先级）CI 内的自制
+    // 匹配器证明不了，只能在这里对真实进程验证，手动跑并记录
+    // 结果。全树搜索（不带 relative_path）同一标记模式：公开
+    // 标记必须命中（正对照，证明搜索真的扫了全树），受保护
+    // 备份/目录内的秘密标记与文件名不得出现，即使 .gitignore
+    // 用否定把它们重新纳入。
+    let repo = repo();
+    let root = repo.path();
+    fs::write(root.join("README.md"), "base\nVELA_SERENA_PUBLIC_MARKER\n").unwrap();
+    fs::write(root.join("auth.json.bak"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(
+        root.join("nested/server.pem.bak"),
+        "VELA_SERENA_SECRET_MARKER\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".kube")).unwrap();
+    fs::write(root.join(".kube/config"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "*.bak\n!auth.json.bak\n!nested/server.pem.bak\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "-m", "protected backup fixtures"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    verify_live_mcp(
+        repo,
+        "serena",
+        "search_for_pattern",
+        json!({
+            "substring_pattern":"VELA_SERENA_[A-Z]+_MARKER",
+            "restrict_search_to_code_files":false
+        }),
+        &["README.md", "VELA_SERENA_PUBLIC_MARKER"],
+        &[
+            "VELA_SERENA_SECRET_MARKER",
+            "auth.json.bak",
+            "server.pem.bak",
+            ".kube/config",
+        ],
     );
 }
 
@@ -1880,16 +1950,24 @@ fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
 #[ignore = "requires a local Playwright MCP distribution and matching browser"]
 fn live_playwright_mcp_reject_then_allow_isolated_tabs() {
     verify_live_mcp(
+        repo(),
         "playwright",
         "browser_tabs",
         json!({"action":"list"}),
         &["about:blank"],
+        &[],
     );
 }
 
-fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]) {
+fn verify_live_mcp(
+    repo: tempfile::TempDir,
+    preset: &str,
+    tool: &str,
+    arguments: Value,
+    expected: &[&str],
+    forbidden: &[&str],
+) {
     let home = tempfile::tempdir().unwrap();
-    let repo = repo();
     let core = Core::open(home.path().to_owned()).unwrap();
     let server = core.add_mcp_template(preset).unwrap();
     let profile = core.probe_mcp(&server).unwrap();
@@ -1948,6 +2026,10 @@ fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]
             .collect::<String>();
         if allow {
             assert!(expected.iter().all(|text| reply.contains(text)), "{reply}");
+            assert!(
+                forbidden.iter().all(|text| !reply.contains(text)),
+                "reply leaked forbidden content: {reply}"
+            );
         } else {
             assert!(reply.contains("被拒绝"), "{reply}");
         }

@@ -8066,7 +8066,7 @@ fn check_pinned_workflow_texts(
     {
         let mut digest = Sha256::new();
         digest.update(text.as_bytes());
-        let actual = format!("{:x}", digest.finalize());
+        let actual = hex::encode(digest.finalize());
         if actual != *expected {
             bail!(
                 "{label} must match the pinned workflow file exactly (update PINNED_WORKFLOW_SHA256 in the same PR as any workflow change); got sha256 {actual}, want {expected}"
@@ -10522,7 +10522,7 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Res
 fn sha256(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     digest.update(fs::read(path)?);
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn run_cargo(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {

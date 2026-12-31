@@ -513,6 +513,10 @@ impl Core {
             )?;
         }
         entry.queued.settle(&tx, task, reason)?;
+        // Reconcile delivered-but-unconfirmed prompts right away, not only on
+        // restart: a running core must not leave them unresolved after settle
+        // (issue #207).
+        queue::reconcile_unconfirmed(&tx)?;
         if engine == kernel::ENGINE_ID {
             append(
                 &tx,

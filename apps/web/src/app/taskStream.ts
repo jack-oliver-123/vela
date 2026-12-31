@@ -1,7 +1,9 @@
+import { isRecoverableOversizeError, oversizeRecoveryMessage } from '../lib/bridgeRecovery';
 import { applyMemoryCandidate, applyTaskEvents, emptyTaskProjection } from '../lib/taskProjection';
 import type { Event, TranscriptRow } from '../lib/types';
 
 const PAGE_SIZE = 1000;
+const REDUCED_PAGE_SIZE = 100;
 
 export class TaskStream {
   private state = emptyTaskProjection();
@@ -15,6 +17,7 @@ export class TaskStream {
   private loadedOnce = false;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private delay = 300;
+  private pageSize = PAGE_SIZE;
 
   constructor(
     private readonly task: string | null,
@@ -28,6 +31,7 @@ export class TaskStream {
 
   snapshot = () => this.state;
   loaded = () => this.loadedOnce;
+  complete = () => this.loadedOnce;
   approvals = () => this.loadedOnce ? this.state.approvals : null;
   candidates = () => this.loadedOnce ? this.memoryTurns : null;
   reviewSnapshot = () => this.review;
@@ -68,7 +72,19 @@ export class TaskStream {
     try {
       for (;;) {
         this.dirty = false;
-        const events = await this.fetchPage(this.task, this.state.cursor, PAGE_SIZE);
+        let events: Event[];
+        try {
+          events = await this.fetchPage(this.task, this.state.cursor, this.pageSize);
+        } catch (cause) {
+          // Bridge oversize replies (#164): the request never executed, so
+          // shrink the page and resume the same cursor without a new revision.
+          if (this.pageSize <= REDUCED_PAGE_SIZE || !isRecoverableOversizeError(String(cause))) {
+            throw cause;
+          }
+          this.pageSize = REDUCED_PAGE_SIZE;
+          report(oversizeRecoveryMessage('事件历史'));
+          events = await this.fetchPage(this.task, this.state.cursor, this.pageSize);
+        }
         if (generation !== this.generation) return;
         const next = applyTaskEvents(this.state, this.task, events);
         if (events.length && next.cursor <= this.state.cursor) throw new Error('会话历史游标没有前进');
@@ -81,7 +97,7 @@ export class TaskStream {
         if (events.some(event => event.kind.startsWith('memory.'))) {
           this.memoryTurns = next.rows.flatMap(row => row.kind === 'memory' ? [row.turnId] : []);
         }
-        const more = events.length === PAGE_SIZE || this.dirty;
+        const more = events.length === this.pageSize || this.dirty;
         const changed = next !== this.state || !this.loadedOnce;
         this.state = next;
         if (!more) this.loadedOnce = true;

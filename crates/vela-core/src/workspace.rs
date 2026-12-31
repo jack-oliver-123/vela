@@ -809,11 +809,21 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
         if path.try_exists()? {
-            ensure!(
-                path.is_file() && path.metadata()?.len() <= 8192,
-                "钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"
-            );
-            let text = fs::read_to_string(path)?;
+            // 与 .vela.yaml 同口径的有界普通文件读取（issue #442）：
+            // safe_path 的链接检查与按路径 read_to_string 之间有
+            // TOCTOU 窗口，并发写者可把钩子换成 FIFO（永久阻塞）、
+            // 指向工作区外的链接（外部文件首行成为钩子命令）或
+            // 大文件（8192 上限查的是换之前的 inode，读取无界）。
+            // read_regular_bytes 逐级钉住句柄拒绝链接/非普通文件，
+            // 读取本身封顶 8192 字节。
+            let bytes = crate::kernel::read_regular_bytes(
+                root,
+                &path,
+                8192,
+                &format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"),
+            )?;
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"))?;
             let command = text.trim();
             ensure!(
                 !command.is_empty() && !command.contains(['\r', '\n', '\0']),
@@ -875,7 +885,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         });
         ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
-    Ok((config, format!("{:x}", hash.finalize())))
+    Ok((config, hex::encode(hash.finalize())))
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -1128,7 +1138,8 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     // because Windows PowerShell does not reconstruct one when the
     // variable is absent and core-module autoload (ConvertTo-Json,
     // Get-Location, …) then fails; Build/Trusted keep the inherited
-    // value via the build list below.
+    // value via the build list below and only fall back to the
+    // synthesized default when the parent has none (issue #436).
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
@@ -1194,7 +1205,9 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
 /// untrusted repositories) and legitimately use the user's PowerShell
 /// modules; changing it also invalidates PowerShell's module-analysis
 /// cache and stalls script startup. Restricted children instead get
-/// the synthesized system-default value (see
+/// the synthesized system-default value, and Build/Trusted children
+/// fall back to it only when the parent environment has no usable
+/// inherited value (issues #274/#436; see
 /// `sanitize_child_env_with_tier`).
 const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
     "PSModulePath",
@@ -1261,16 +1274,43 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
     // absent, so Restricted children get the synthesized system-default
     // module paths instead of the inherited value (which may name
     // user/custom directories — an auto-load execution surface).
-    // Build/Trusted children keep the inherited value above.
+    // Build/Trusted children keep the inherited value above when the
+    // parent has one; when it is missing or empty (desktop launched
+    // from a service/script without it) they get the same synthesized
+    // default, or core-module autoload fails in verify scripts and
+    // the terminal just as it did for Restricted children (#436).
     #[cfg(windows)]
-    if tier == ChildEnvTier::Restricted {
-        if let Some(path) = default_ps_module_path(
+    {
+        let inherited = std::env::var_os("PSModulePath");
+        if let Some(path) = ps_module_path_override(
+            tier,
+            inherited.as_deref(),
             std::env::var_os("ProgramFiles").as_deref(),
             std::env::var_os("SystemRoot").as_deref(),
         ) {
             command.env("PSModulePath", path);
         }
     }
+}
+
+/// The `PSModulePath` value to force on a child, if any: Restricted
+/// children always get the synthesized system default (never the
+/// inherited auto-load surface); Build/Trusted children keep a
+/// non-empty inherited value untouched (changing it invalidates
+/// PowerShell's module-analysis cache) and only fall back to the
+/// synthesized default when the parent has none. `None` means leave
+/// whatever the whitelist pass kept.
+#[cfg(any(windows, test))]
+fn ps_module_path_override(
+    tier: ChildEnvTier,
+    inherited: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    if tier != ChildEnvTier::Restricted && inherited.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    default_ps_module_path(program_files, system_root)
 }
 
 /// Whether `dir` may anchor a synthesized module path: it must be
@@ -1692,17 +1732,20 @@ fn git_impl_bytes(
     index: Option<&Path>,
     readonly: bool,
 ) -> Result<Vec<u8>> {
-    // `config` only reads/writes config values and `init` may run before a
-    // repository exists; neither executes configured commands. Every other
-    // command first neutralizes the repository-local execution surface so
-    // status/add/checkout/rebase/push cannot run repository commands
-    // before the user approves anything.
-    let neutralizers = if matches!(args.first(), Some(&"config" | &"init")) {
-        Vec::new()
+    git_raw_bytes(path, args, index, readonly, &git_neutralizers(path, args)?)
+}
+
+/// `config` only reads/writes config values and `init` may run before a
+/// repository exists; neither executes configured commands. Every other
+/// command first neutralizes the repository-local execution surface so
+/// status/add/checkout/rebase/push cannot run repository commands
+/// before the user approves anything.
+fn git_neutralizers(path: &Path, args: &[&str]) -> Result<Vec<String>> {
+    if matches!(args.first(), Some(&"config" | &"init")) {
+        Ok(Vec::new())
     } else {
-        local_config_neutralizers(path)?
-    };
-    git_raw_bytes(path, args, index, readonly, &neutralizers)
+        local_config_neutralizers(path)
+    }
 }
 
 fn git_raw(
@@ -1719,13 +1762,13 @@ fn git_raw(
     )
 }
 
-fn git_raw_bytes(
+fn git_command(
     path: &Path,
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
     neutralizers: &[String],
-) -> Result<Vec<u8>> {
+) -> Result<Command> {
     // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
     // credential helpers find their config; the execution-surface
     // variables below are still removed explicitly.
@@ -1814,10 +1857,14 @@ fn git_raw_bytes(
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
     }
-    // Bounded run: a hung git (network push, credential helper) or an
-    // unbounded diff must not hold `workspace_lock` — and thereby starve
-    // stop — forever, nor buffer output without limit. Network
-    // subcommands get a longer deadline than local ones.
+    Ok(child)
+}
+
+/// Bounded run: a hung git (network push, credential helper) or an
+/// unbounded diff must not hold `workspace_lock` — and thereby starve
+/// stop — forever, nor buffer output without limit. Network
+/// subcommands get a longer deadline than local ones.
+fn git_bounded(command: &mut Command, args: &[&str]) -> Result<BoundedOutput> {
     let timeout = if matches!(
         args.first(),
         Some(&"push" | &"fetch" | &"pull" | &"clone" | &"ls-remote")
@@ -1826,8 +1873,19 @@ fn git_raw_bytes(
     } else {
         Duration::from_secs(180)
     };
-    let output = run_bounded(&mut child, timeout, 64 * 1024 * 1024, 1024 * 1024)
-        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))?;
+    run_bounded(command, timeout, 64 * 1024 * 1024, 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))
+}
+
+fn git_raw_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+) -> Result<Vec<u8>> {
+    let mut child = git_command(path, args, index, readonly, neutralizers)?;
+    let output = git_bounded(&mut child, args)?;
     if !output.status.success() {
         bail!(
             "Git {}：{}",
@@ -1836,6 +1894,22 @@ fn git_raw_bytes(
         );
     }
     Ok(output.stdout)
+}
+
+/// Variant for Git commands whose non-zero exit carries meaningful stdout
+/// (e.g. `merge-tree --write-tree --name-only` exits 1 and prints conflicted
+/// paths). Uses the same command construction, config neutralizers and bounded
+/// run as `git`, but lets the caller inspect the exit status; timeouts and
+/// output overflow remain loud errors.
+pub(crate) fn git_raw_output(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let neutralizers = git_neutralizers(path, args)?;
+    let mut child = git_command(path, args, None, false, &neutralizers)?;
+    let output = git_bounded(&mut child, args)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -1930,14 +2004,15 @@ fn hidden_path(path: &str) -> bool {
     path.split('/').any(crate::kernel::hidden_from_model)
 }
 
-/// Pathspecs approximating the protected/hidden segment names so git
-/// itself filters the (potentially huge) ignored tree down to possible
-/// secret sources; every hit is re-checked with the exact predicate.
-/// The `.git` segment is deliberately absent: repository internals are
-/// not worktree content a copy could be compared against.
-const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
+/// Base pathspecs approximating the protected/hidden segment names so
+/// git itself filters the (potentially huge) ignored tree down to
+/// possible secret sources; every hit is re-checked with the exact
+/// predicate. The `.git` segment is deliberately absent: repository
+/// internals are not worktree content a copy could be compared against.
+/// Only the file form of each name is listed here; the directory-segment
+/// form is derived for every entry (see `protected_source_pathspecs`).
+const PROTECTED_SOURCE_PATHSPEC_BASES: &[&str] = &[
     ":(glob,icase)**/.env*",
-    ":(glob,icase)**/.env*/**",
     ":(glob,icase)**/*.key",
     ":(glob,icase)**/*.key.*",
     ":(glob,icase)**/*.key~",
@@ -1959,9 +2034,7 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/*.keystore~",
     ":(glob,icase)**/*.keystore:*",
     ":(glob,icase)**/credential*",
-    ":(glob,icase)**/credential*/**",
     ":(glob,icase)**/credentials*",
-    ":(glob,icase)**/credentials*/**",
     ":(glob,icase)**/id_rsa*",
     ":(glob,icase)**/id_ed25519*",
     ":(glob,icase)**/id_ecdsa*",
@@ -1973,27 +2046,17 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/.pypirc*",
     ":(glob,icase)**/.pgpass*",
     ":(glob,icase)**/.vela*",
-    ":(glob,icase)**/.vela*/**",
     // Directory names with backup suffixes (`.ssh.bak/config`) strip to
     // the protected directory in the exact predicate, so the glob must
-    // allow a suffix on the directory segment itself; `*` does not
-    // cross `/`, hence the separate `/**` forms.
+    // allow a suffix on the directory segment itself.
     ":(glob,icase)**/.ssh*",
-    ":(glob,icase)**/.ssh*/**",
     ":(glob,icase)**/.aws*",
-    ":(glob,icase)**/.aws*/**",
     ":(glob,icase)**/.codex*",
-    ":(glob,icase)**/.codex*/**",
     ":(glob,icase)**/.kube*",
-    ":(glob,icase)**/.kube*/**",
     ":(glob,icase)**/.gnupg*",
-    ":(glob,icase)**/.gnupg*/**",
     ":(glob,icase)**/.docker*",
-    ":(glob,icase)**/.docker*/**",
     ":(glob,icase)**/.azure*",
-    ":(glob,icase)**/.azure*/**",
     ":(glob,icase)**/.claude*",
-    ":(glob,icase)**/.claude*/**",
     // Standard credential names/extensions (issue #291); the exact
     // predicate re-checks every hit, so `*` suffix over-approximation
     // here only costs enumeration, never a false fingerprint.
@@ -2008,13 +2071,10 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/service-account*",
     ":(glob,icase)**/service_account*",
     ":(glob,icase)**/kubeconfig*",
-    ":(glob,icase)**/kubeconfig*/**",
     ":(glob,icase)**/.kubeconfig*",
-    ":(glob,icase)**/.kubeconfig*/**",
     ":(glob,icase)**/secrets.yaml*",
     ":(glob,icase)**/secrets.yml*",
     ":(glob,icase)**/.secrets*",
-    ":(glob,icase)**/.secrets*/**",
     // Editor/OS copy variants (issue #291): Emacs autosave/lock,
     // `copy of ` and space copies, Vim swap files, and the leading
     // dot swap form of stem/exact names (`.credentials.json.swp`).
@@ -2022,15 +2082,10 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // `-2024`, ` (1)`) are already covered by the `name*` forms
     // above; extension files need the date/space suffix forms.
     ":(glob,icase)**/#*#*",
-    ":(glob,icase)**/#*#*/**",
     ":(glob,icase)**/.#*",
-    ":(glob,icase)**/.#*/**",
     ":(glob,icase)**/copy of *",
-    ":(glob,icase)**/copy of */**",
     ":(glob,icase)**/* copy*",
-    ":(glob,icase)**/* copy*/**",
     ":(glob,icase)**/* (*)*",
-    ":(glob,icase)**/* (*)*/**",
     // Vim swap numbering (`.swp`/`.swo`/`.swn`/...): `?` is the
     // wildmatch single-character wildcard in git glob pathspecs;
     // the explicit `.swp`/`.swo` forms stay as belt and braces.
@@ -2044,37 +2099,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // leading dots unconditionally (`..npmrc`, `..vela.yaml`,
     // `..ssh/config`, `.service-account.json`), so the pre-filter
     // needs the one-extra-dot form of dot names and the dotted form
-    // of plain names; directory names get the `/**` form as above.
+    // of plain names.
     ":(glob,icase)**/..env*",
-    ":(glob,icase)**/..env*/**",
     ":(glob,icase)**/..npmrc*",
     ":(glob,icase)**/..netrc*",
     ":(glob,icase)**/..git-credentials*",
     ":(glob,icase)**/..pypirc*",
     ":(glob,icase)**/..pgpass*",
     ":(glob,icase)**/..vela*",
-    ":(glob,icase)**/..vela*/**",
     ":(glob,icase)**/..ssh*",
-    ":(glob,icase)**/..ssh*/**",
     ":(glob,icase)**/..aws*",
-    ":(glob,icase)**/..aws*/**",
     ":(glob,icase)**/..codex*",
-    ":(glob,icase)**/..codex*/**",
     ":(glob,icase)**/..kube*",
-    ":(glob,icase)**/..kube*/**",
     ":(glob,icase)**/..gnupg*",
-    ":(glob,icase)**/..gnupg*/**",
     ":(glob,icase)**/..docker*",
-    ":(glob,icase)**/..docker*/**",
     ":(glob,icase)**/..azure*",
-    ":(glob,icase)**/..azure*/**",
     ":(glob,icase)**/..claude*",
-    ":(glob,icase)**/..claude*/**",
     ":(glob,icase)**/..secrets*",
-    ":(glob,icase)**/..secrets*/**",
-    ":(glob,icase)**/.credential*/**",
     ":(glob,icase)**/..credential*",
-    ":(glob,icase)**/..credential*/**",
     ":(glob,icase)**/..id_*",
     ":(glob,icase)**/..auth.json*",
     ":(glob,icase)**/.application_default_credentials*",
@@ -2107,12 +2149,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // predicate re-checks every hit, so this only costs
     // enumeration of dot-prefixed names.
     ":(glob,icase)**/..*",
-    ":(glob,icase)**/..*/**",
     ":(glob,icase)**/.copy of *",
-    ":(glob,icase)**/.copy of */**",
     ":(glob,icase)**/.copy (*) of *",
-    ":(glob,icase)**/.copy (*) of */**",
 ];
+
+/// Every base pathspec plus its `/**` directory-segment form. The exact
+/// predicate matches any path segment, so a secret source can also sit
+/// under a directory named like a credential file (`prod.env/x.txt`,
+/// `service-account.json/x.txt`); git glob `*` does not cross `/`, so
+/// the file form alone never enumerates those (issue #441). Deriving
+/// both forms from the one base list keeps a future entry from being
+/// added in file form only. Over-approximation only costs enumeration:
+/// every hit is re-checked with the exact predicate.
+fn protected_source_pathspecs() -> Vec<String> {
+    PROTECTED_SOURCE_PATHSPEC_BASES
+        .iter()
+        .flat_map(|base| [(*base).to_owned(), format!("{base}/**")])
+        .collect()
+}
 
 /// Bounds for copy detection (issue #270): at most this many secret
 /// sources are fingerprinted and their significant lines are capped in
@@ -2342,11 +2396,10 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
 /// credential line — an identical over-long line in a protected
 /// source and a candidate is a copy, not a coincidence.
 fn long_line_token(digest: &[u8], trimmed_len: usize) -> String {
-    format!("\u{1}long-line-sha256:{}:{trimmed_len}", hex(digest))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    format!(
+        "\u{1}long-line-sha256:{}:{trimmed_len}",
+        hex::encode(digest)
+    )
 }
 
 /// Merge one physical line into a content map keyed by canonical
@@ -2706,7 +2759,7 @@ fn file_sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// One fingerprinted protected source: size for exact-copy hashing and
@@ -2737,6 +2790,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     is_protected: fn(&str) -> bool,
 ) -> Result<Vec<SourcePrint>> {
+    let pathspecs = protected_source_pathspecs();
     let mut sources: BTreeSet<String> = BTreeSet::new();
     for mode in [
         &["ls-files", "--cached", "-z", "--"][..],
@@ -2751,7 +2805,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         ][..],
     ] {
         let mut args: Vec<&str> = mode.to_vec();
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run(&args)?;
         sources.extend(
             listing
@@ -3061,7 +3115,7 @@ fn source_prints_from_entries<
             path: path.clone(),
             lines,
             oid: Some(oid.clone()),
-            sha256: Some(format!("{:x}", Sha256::digest(&content))),
+            sha256: Some(hex::encode(Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -3928,7 +3982,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
         base,
         "--",
     ])?;
-    let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    let sha256 = hex::encode(Sha256::digest(diff.as_bytes()));
     Ok(ReviewDiff {
         files,
         diff,
@@ -4355,6 +4409,64 @@ mod config_load_tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join(".vela.yaml"), config)?;
         load(dir.path())
+    }
+
+    #[test]
+    fn hooks_load_only_as_bounded_utf8_regular_files() -> Result<()> {
+        // Issue #442: 钩子读取接入 read_regular_bytes 后，正常钩子
+        // 照常加载；超限、非 UTF-8、目录形态一律拒绝，不再有
+        // 「检查时是小文件、读取时被换掉」的窗口。
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        fs::write(hooks.join("PreTaskExec"), "  echo before  \n")?;
+        let (config, _) = load(dir.path())?;
+        assert_eq!(
+            config.hooks.get("PreTaskExec").map(String::as_str),
+            Some("echo before")
+        );
+
+        fs::write(hooks.join("PreTaskExec"), "x".repeat(8193))?;
+        assert!(load(dir.path()).is_err(), "超过 8192 字节的钩子必须拒绝");
+
+        fs::write(hooks.join("PreTaskExec"), [0xff, 0xfe])?;
+        assert!(load(dir.path()).is_err(), "非 UTF-8 钩子必须拒绝");
+
+        fs::remove_file(hooks.join("PreTaskExec"))?;
+        fs::create_dir(hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err(), "目录形态的钩子必须拒绝");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_reject_symlink_to_outside_file() -> Result<()> {
+        // Issue #442: 钩子是链接时不得读出工作区外文件内容当命令。
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("evil"), "echo outside\n")?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        std::os::unix::fs::symlink(outside.path().join("evil"), hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_reject_fifo_without_blocking() -> Result<()> {
+        // Issue #442: 钩子被换成 FIFO 时必须立即拒绝，不能在
+        // 信任预览/任务启动路径上永久阻塞。
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        let fifo = hooks.join("PreTaskExec");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: name 是 NUL 结尾的路径字符串，mkfifo 只读它。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(load(dir.path()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -4807,7 +4919,7 @@ mod review_diff_tests {
         assert!(review.diff.contains("+changed"));
         assert_eq!(
             review.sha256,
-            format!("{:x}", Sha256::digest(review.diff.as_bytes()))
+            hex::encode(Sha256::digest(review.diff.as_bytes()))
         );
         Ok(())
     }
@@ -5397,6 +5509,45 @@ mod review_diff_tests {
             ".copy of auth.json",
             "..copy of auth.json",
             ".copy (2) of auth.json",
+            // Issue #441: directory-segment forms. The exact predicate
+            // matches any segment, so a source under a directory named
+            // like a credential file must enumerate too; git glob `*`
+            // does not cross `/`, so these need the derived `/**`
+            // forms. The `segment/` prefix keeps them from colliding
+            // with the file-form samples above.
+            "segment/prod.env/nested/x.txt",
+            "segment/service-account.json/x.txt",
+            "segment/service_account_key.json/x.txt",
+            "segment/application_default_credentials.json/x.txt",
+            "segment/secrets.yaml/x.txt",
+            "segment/secrets.yml/x.txt",
+            "segment/cert.ppk/x.txt",
+            "segment/keystore.jks/x.txt",
+            "segment/krb5.keytab/x.txt",
+            "segment/vault.kdbx/x.txt",
+            "segment/terraform.tfstate/x.txt",
+            "segment/prod.tfvars/x.txt",
+            "segment/auth.json/x.txt",
+            "segment/foo.key/x.txt",
+            "segment/server.pem/x.txt",
+            "segment/cert.pfx/x.txt",
+            "segment/cert.p12/x.txt",
+            "segment/app.keystore/x.txt",
+            "segment/id_rsa/x.txt",
+            "segment/.npmrc/x.txt",
+            "segment/.netrc/x.txt",
+            "segment/.git-credentials/x.txt",
+            "segment/.pypirc/x.txt",
+            "segment/.pgpass/x.txt",
+            "segment/.credentials.json.swp/x.txt",
+            "segment/.auth.json/x.txt",
+            "segment/.id_rsa/x.txt",
+            "segment/.service-account.json/x.txt",
+            "segment/.application_default_credentials.json/x.txt",
+            "segment/server.pem-2024/x.txt",
+            "segment/secret.key.bak/x.txt",
+            "segment/auth.json (1)/x.txt",
+            "segment/kubeconfig/x.txt",
         ];
         #[cfg(not(windows))]
         samples.push("foo.key:stream");
@@ -5408,8 +5559,9 @@ mod review_diff_tests {
             fs::write(&path, "x")?;
             assert!(hidden_path(sample), "{sample} should be hidden");
         }
+        let pathspecs = protected_source_pathspecs();
         let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run_git(&args)?;
         let listed: BTreeSet<&str> = listing.split_terminator('\0').collect();
         for sample in &samples {
@@ -6013,6 +6165,59 @@ mod review_diff_tests {
         // Both entries unjoinable: nothing representable remains.
         assert_eq!(
             default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
+            None
+        );
+    }
+
+    #[test]
+    fn ps_module_path_override_falls_back_only_without_inherited_value() {
+        // Issue #436: Build/Trusted children kept only the inherited
+        // PSModulePath, so a parent without one (service/script launch)
+        // left verify scripts and the terminal with no core-module
+        // autoload. They now fall back to the synthesized system
+        // default when the inherited value is missing or empty, and
+        // keep a real inherited value untouched; Restricted children
+        // always get the synthesized default.
+        let os = std::ffi::OsStr::new;
+        let program_files = Some(os("C:\\Program Files"));
+        let system_root = Some(os("C:\\Windows"));
+        let synthesized =
+            default_ps_module_path(program_files, system_root).expect("system locations present");
+        for tier in [ChildEnvTier::Build, ChildEnvTier::Trusted] {
+            assert_eq!(
+                ps_module_path_override(tier, None, program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} without inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(tier, Some(os("")), program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} with empty inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(
+                    tier,
+                    Some(os("C:\\Users\\me\\Modules")),
+                    program_files,
+                    system_root,
+                ),
+                None,
+                "{tier:?} must keep a non-empty inherited value"
+            );
+        }
+        assert_eq!(
+            ps_module_path_override(
+                ChildEnvTier::Restricted,
+                Some(os("C:\\Users\\me\\Modules")),
+                program_files,
+                system_root,
+            ),
+            Some(synthesized),
+            "Restricted must never keep the inherited value"
+        );
+        // No usable OS roots: nothing to fall back to, leave as-is.
+        assert_eq!(
+            ps_module_path_override(ChildEnvTier::Build, None, None, None),
             None
         );
     }

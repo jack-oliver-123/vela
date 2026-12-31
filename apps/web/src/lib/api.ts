@@ -8,6 +8,7 @@ import type {
   EnvironmentInfo,
   Event,
   EvidenceEntry,
+  MergeQueueSnapshot,
   McpServer,
   McpTemplate,
   MemorySave,
@@ -91,6 +92,8 @@ export const api = {
     invoke<void>('vela_decide_builtin_chat', { task, turn, request, text }),
   events: (task: string, cursor: number, limit: number) =>
     invoke<Event[]>('vela_events', { task, cursor, limit }),
+  eventsTail: (task: string, cursor: number, limit: number) =>
+    invoke<Event[]>('vela_events_tail', { task, cursor, limit }),
   diff: (task: string) => invoke<string>('vela_diff', { task }),
   previewCommit: (task: string) => invoke<CommitPreview>('vela_preview_commit', { task }),
   commit: (preview: CommitPreview, message: string) =>
@@ -183,4 +186,8 @@ export const api = {
     invoke<string>('vela_terminal_snapshot', { task }),
   terminalClose: (task: string, reason: string) =>
     invoke<boolean>('vela_terminal_close', { task, reason }),
+  mergeQueue: (repo: string) => invoke<MergeQueueSnapshot>('vela_merge_queue', { repo }),
+  mergeQueueEnqueue: (task: string) => invoke<void>('vela_merge_queue_enqueue', { task }),
+  mergeQueueDequeue: (key: string) => invoke<void>('vela_merge_queue_dequeue', { task: key }),
+  mergeQueueRun: (repo: string) => invoke<void>('vela_merge_queue_run', { repo }),
 };

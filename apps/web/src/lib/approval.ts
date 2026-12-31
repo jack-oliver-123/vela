@@ -87,6 +87,73 @@ export function approvalAllowBlocked(state: ApprovalPreviewState): boolean {
   return state === 'loading' || state === 'unavailable';
 }
 
+/**
+ * 文字审批的唯一门控入口（issue #314/#361/#395）：历史未追平前
+ * `projectionComplete=false`，隐藏所有合格卡，冷启动草稿里残留的「允许」
+ * 不得绑定到可能已裁决的卡并发出决定。
+ */
+export function textApprovalDecision({
+  projectionComplete,
+  taskId,
+  pendingApprovalCount,
+  eligibleApprovals,
+  approvalPreview,
+  approvalPreviewFetch,
+  text,
+  approvalReply,
+  binding,
+  draftRevision,
+}: {
+  projectionComplete: boolean;
+  taskId: string;
+  pendingApprovalCount: number;
+  eligibleApprovals: readonly Approval[];
+  approvalPreview?: ApprovalPreview | null;
+  approvalPreviewFetch: ApprovalPreviewFetch;
+  text: string;
+  approvalReply?: boolean;
+  binding: ApprovalDraftBinding | null;
+  draftRevision: number;
+}) {
+  const eligible = projectionComplete ? eligibleApprovals : [];
+  // 多卡守卫按可见待审批总数（issue #361）：1 张合格卡 + 1 张不合格卡
+  // 时用户看到两张，整句指令指代不明，不得只绑合格卡盲批。
+  const card = pendingApprovalCount === 1 && eligible.length === 1 ? eligible[0] : null;
+  // 锚点含卡片全部内容字段与单独取回的预览（issue #395）：同 reqId
+  // 原地更新 target/session/detail 或预览迟到，键即变化。
+  const cardKey = approvalCardKey(card ?? null, approvalPreview);
+  const choice = projectionComplete && (eligible.length > 0 || approvalReply)
+    ? approvalTextChoice(text)
+    : null;
+  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡或同卡
+  // 内容变更后，继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
+  const bound = approvalDraftBound(binding, {
+    task: taskId,
+    card: cardKey,
+    revision: draftRevision,
+    text,
+  });
+  // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
+  const cardPreviewState = card
+    ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
+    : null;
+  const approvalError =
+    pendingApprovalCount > 1
+      ? '多个待审批，请在卡片上逐条处理'
+      : !bound
+        ? approvalDraftCardChanged(binding, { task: taskId, card: cardKey })
+          ? '审批已变更，请清空后重新输入'
+          : '审批已失效'
+        : choice && choice !== 'deny' && cardPreviewState && approvalAllowBlocked(cardPreviewState)
+          ? cardPreviewState === 'loading'
+            ? '内容预览还在加载，加载好之前不能允许'
+            : '内容预览没取到，暂时不能允许；请在卡片上重试预览，或先拒绝'
+          : choice === 'allow_session' && !card?.session
+            ? '此操作不允许会话授权'
+            : null;
+  return { card, cardKey, choice, bound, approvalError };
+}
+
 export function approvalTextChoice(text: string): 'allow_once' | 'allow_session' | 'deny' | null {
   switch (text.trim()) {
     case '允许这一次': return 'allow_once';

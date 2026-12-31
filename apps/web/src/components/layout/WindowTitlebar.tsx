@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ListTodo, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
+import { Activity, GitMerge, ListTodo, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { IconTooltip } from '../ui/tooltip';
@@ -11,11 +11,15 @@ interface WindowTitlebarProps {
   selectedTask: Task | null;
   sidebarCollapsed: boolean;
   reviewOpen: boolean;
+  mergeQueueOpen: boolean;
+  observabilityOpen: boolean;
   isDark: boolean;
   onToggleSidebar: () => void;
   onOpenQuickSwitch: () => void;
   onNewSession: () => void;
   onToggleReview: () => void;
+  onToggleMergeQueue: () => void;
+  onToggleObservability: () => void;
   onToggleTheme: () => void;
   taskLogOpen: boolean;
   runningCount: number;
@@ -49,11 +53,15 @@ export function WindowTitlebar({
   selectedTask,
   sidebarCollapsed,
   reviewOpen,
+  mergeQueueOpen,
+  observabilityOpen,
   isDark,
   onToggleSidebar,
   onOpenQuickSwitch,
   onNewSession,
   onToggleReview,
+  onToggleMergeQueue,
+  onToggleObservability,
   onToggleTheme,
   taskLogOpen,
   runningCount,
@@ -213,6 +221,36 @@ export function WindowTitlebar({
                   {runningCount}
                 </span>
               )}
+            </button>
+          </IconTooltip>
+
+          <IconTooltip label="合并队列">
+            <button
+              type="button"
+              onClick={onToggleMergeQueue}
+              aria-label="合并队列"
+              aria-pressed={mergeQueueOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                mergeQueueOpen && 'bg-active text-foreground',
+              )}
+            >
+              <GitMerge size={15} />
+            </button>
+          </IconTooltip>
+
+          <IconTooltip label="运行概览">
+            <button
+              type="button"
+              onClick={onToggleObservability}
+              aria-label="运行概览"
+              aria-expanded={observabilityOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                observabilityOpen && 'bg-active text-foreground',
+              )}
+            >
+              <Activity size={15} />
             </button>
           </IconTooltip>
 
