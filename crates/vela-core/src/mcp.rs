@@ -81,6 +81,21 @@ fn serena_ignored_paths() -> Vec<String> {
     paths
 }
 
+/// Serena 全局配置的 YAML 文本（写入运行目录的
+/// `serena_config.yml`）。抽成独立函数供往返测试解析同一份生产
+/// 字节：模式含 `[aA]` 字符类、`*.pem…` 与尾随 `*` 等 YAML 敏感
+/// 形态，引用或转义一旦漂移，Serena 读到的名单就与生成名单不
+/// 一致（issue #437）。
+fn serena_config_yaml(dir: &Path) -> Result<String> {
+    let config = json!({
+        "projects":[],
+        "project_serena_folder_location":dir.join("project"),
+        "trusted_project_path_patterns":[],
+        "ignored_paths":serena_ignored_paths()
+    });
+    Ok(serde_yaml::to_string(&config)?)
+}
+
 pub struct Probe {
     pub protocol: String,
     pub tools: usize,
@@ -105,16 +120,7 @@ impl Process {
             let dir = runtime.path();
             command.env("TEMP", dir).env("TMP", dir);
             if server.preset == "serena" {
-                let config = json!({
-                    "projects":[],
-                    "project_serena_folder_location":dir.join("project"),
-                    "trusted_project_path_patterns":[],
-                    "ignored_paths":serena_ignored_paths()
-                });
-                std::fs::write(
-                    dir.join("serena_config.yml"),
-                    serde_yaml::to_string(&config)?,
-                )?;
+                std::fs::write(dir.join("serena_config.yml"), serena_config_yaml(dir)?)?;
                 command
                     .env("SERENA_HOME", dir)
                     .env("UV_TOOL_DIR", home.join("uv-tools"))
@@ -457,6 +463,13 @@ mod tests {
     /// 判定。行首未转义的 `#` 按 gitignore 语义是注释、永不匹配，
     /// `\#` 才是字面量 `#`（PR #432 审核 P1）。模式数量随名单
     /// 增长，用动态规划避免多 `*` 模式递归回溯爆炸。
+    ///
+    /// 证据边界（issue #437）：这个匹配器预设了「无斜杠模式匹配
+    /// 任意层级、目录段命中排除子内容」等语义，用它断言覆盖只
+    /// 证明模式生成与 kernel 名单一致，不证明真实 Serena/pathspec
+    /// 按同样语义解释。真实语义只能由 tests.rs 的 live Serena
+    /// 测试（#[ignore]，手动跑）验证；CI 内可守护的是配置 YAML
+    /// 往返（见 `serena_config_yaml_round_trips_ignored_paths`）。
     fn glob_segment_matches(pattern: &[char], text: &[char]) -> bool {
         if pattern.first() == Some(&'#') {
             return false;
@@ -518,6 +531,58 @@ mod tests {
             }
         }
         dp[0][0]
+    }
+
+    #[test]
+    fn serena_config_yaml_round_trips_ignored_paths() {
+        // Issue #437：覆盖断言的自制匹配器预设了 Serena/pathspec
+        // 语义，CI 里真正能守护的是写给 Serena 的配置字节本身——
+        // 生成 YAML 后解析回来，ignored_paths 必须逐条（顺序与
+        // 内容）与生成名单相等，含 [aA] 字符类、*.pem… 与尾随 *
+        // 等 YAML 敏感形态的引用/转义往返。真实 Serena 语义仍只
+        // 由 live 测试手动验证（tests.rs，#[ignore]）。
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = serena_config_yaml(dir.path()).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let round_tripped: Vec<String> = parsed["ignored_paths"]
+            .as_sequence()
+            .expect("ignored_paths 必须是序列")
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .as_str()
+                    .expect("ignored_paths 条目必须是字符串")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(round_tripped, serena_ignored_paths());
+        assert_eq!(
+            parsed["projects"].as_sequence().map(|seq| seq.len()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed["trusted_project_path_patterns"]
+                .as_sequence()
+                .map(|seq| seq.len()),
+            Some(0)
+        );
+        let location = dir.path().join("project").to_string_lossy().into_owned();
+        assert_eq!(
+            parsed["project_serena_folder_location"].as_str(),
+            Some(location.as_str())
+        );
+        // 模式形态守卫：覆盖断言的单段语义与 gitignore 解释都以
+        // 「非空、无 /、不以未转义 #（注释）或 !（否定）开头」为
+        // 前提；生成口径若漂移出这些形态，先在这里响亮失败，
+        // 而不是让 Serena 静默按注释/否定/路径模式解释。
+        for pattern in serena_ignored_paths() {
+            assert!(!pattern.is_empty(), "空 ignored_paths 模式");
+            assert!(!pattern.contains('/'), "{pattern}");
+            assert!(
+                !pattern.starts_with(['#', '!']),
+                "{pattern} 会被 gitignore 解释为注释/否定"
+            );
+        }
     }
 
     #[test]
