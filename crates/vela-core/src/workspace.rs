@@ -1128,7 +1128,8 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     // because Windows PowerShell does not reconstruct one when the
     // variable is absent and core-module autoload (ConvertTo-Json,
     // Get-Location, …) then fails; Build/Trusted keep the inherited
-    // value via the build list below.
+    // value via the build list below and only fall back to the
+    // synthesized default when the parent has none (issue #436).
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
@@ -1194,7 +1195,9 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
 /// untrusted repositories) and legitimately use the user's PowerShell
 /// modules; changing it also invalidates PowerShell's module-analysis
 /// cache and stalls script startup. Restricted children instead get
-/// the synthesized system-default value (see
+/// the synthesized system-default value, and Build/Trusted children
+/// fall back to it only when the parent environment has no usable
+/// inherited value (issues #274/#436; see
 /// `sanitize_child_env_with_tier`).
 const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
     "PSModulePath",
@@ -1261,16 +1264,43 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
     // absent, so Restricted children get the synthesized system-default
     // module paths instead of the inherited value (which may name
     // user/custom directories — an auto-load execution surface).
-    // Build/Trusted children keep the inherited value above.
+    // Build/Trusted children keep the inherited value above when the
+    // parent has one; when it is missing or empty (desktop launched
+    // from a service/script without it) they get the same synthesized
+    // default, or core-module autoload fails in verify scripts and
+    // the terminal just as it did for Restricted children (#436).
     #[cfg(windows)]
-    if tier == ChildEnvTier::Restricted {
-        if let Some(path) = default_ps_module_path(
+    {
+        let inherited = std::env::var_os("PSModulePath");
+        if let Some(path) = ps_module_path_override(
+            tier,
+            inherited.as_deref(),
             std::env::var_os("ProgramFiles").as_deref(),
             std::env::var_os("SystemRoot").as_deref(),
         ) {
             command.env("PSModulePath", path);
         }
     }
+}
+
+/// The `PSModulePath` value to force on a child, if any: Restricted
+/// children always get the synthesized system default (never the
+/// inherited auto-load surface); Build/Trusted children keep a
+/// non-empty inherited value untouched (changing it invalidates
+/// PowerShell's module-analysis cache) and only fall back to the
+/// synthesized default when the parent has none. `None` means leave
+/// whatever the whitelist pass kept.
+#[cfg(any(windows, test))]
+fn ps_module_path_override(
+    tier: ChildEnvTier,
+    inherited: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    if tier != ChildEnvTier::Restricted && inherited.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    default_ps_module_path(program_files, system_root)
 }
 
 /// Whether `dir` may anchor a synthesized module path: it must be
@@ -6013,6 +6043,59 @@ mod review_diff_tests {
         // Both entries unjoinable: nothing representable remains.
         assert_eq!(
             default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
+            None
+        );
+    }
+
+    #[test]
+    fn ps_module_path_override_falls_back_only_without_inherited_value() {
+        // Issue #436: Build/Trusted children kept only the inherited
+        // PSModulePath, so a parent without one (service/script launch)
+        // left verify scripts and the terminal with no core-module
+        // autoload. They now fall back to the synthesized system
+        // default when the inherited value is missing or empty, and
+        // keep a real inherited value untouched; Restricted children
+        // always get the synthesized default.
+        let os = std::ffi::OsStr::new;
+        let program_files = Some(os("C:\\Program Files"));
+        let system_root = Some(os("C:\\Windows"));
+        let synthesized =
+            default_ps_module_path(program_files, system_root).expect("system locations present");
+        for tier in [ChildEnvTier::Build, ChildEnvTier::Trusted] {
+            assert_eq!(
+                ps_module_path_override(tier, None, program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} without inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(tier, Some(os("")), program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} with empty inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(
+                    tier,
+                    Some(os("C:\\Users\\me\\Modules")),
+                    program_files,
+                    system_root,
+                ),
+                None,
+                "{tier:?} must keep a non-empty inherited value"
+            );
+        }
+        assert_eq!(
+            ps_module_path_override(
+                ChildEnvTier::Restricted,
+                Some(os("C:\\Users\\me\\Modules")),
+                program_files,
+                system_root,
+            ),
+            Some(synthesized),
+            "Restricted must never keep the inherited value"
+        );
+        // No usable OS roots: nothing to fall back to, leave as-is.
+        assert_eq!(
+            ps_module_path_override(ChildEnvTier::Build, None, None, None),
             None
         );
     }
