@@ -188,6 +188,13 @@ fn events_page_is_bounded_and_pages_by_cursor() -> Result<()> {
     let rest = core.events_page(&task, first[1].seq, 2)?;
     assert_eq!(rest.len(), 1);
     assert!(rest[0].seq > first[1].seq);
+    let tail = core.events_tail(&task, 0, 2)?;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].seq, first[1].seq);
+    assert_eq!(tail[1].seq, rest[0].seq);
+    assert_eq!(core.events_tail(&task, tail[0].seq, 2)?.len(), 1);
+    assert!(core.events_tail(&task, tail[1].seq, 2)?.is_empty());
+    assert_eq!(core.events_tail(&task, 0, -1)?.len(), 1);
     // Non-positive and oversized limits clamp instead of unbounding.
     assert_eq!(core.events_page(&task, 0, 0)?.len(), 1);
     assert_eq!(core.events_page(&task, 0, i64::MAX)?.len(), 3);

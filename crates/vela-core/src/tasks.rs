@@ -108,6 +108,10 @@ impl Core {
         self.event_page(task, cursor, limit.clamp(1, 5_000))
     }
 
+    pub fn events_tail(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
+        crate::event_log::read_tail(&*self.db()?, task, cursor, limit.clamp(1, 5_000))
+    }
+
     pub(crate) fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
         projection::events(&*self.db()?, task, cursor, limit)
     }
