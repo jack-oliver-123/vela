@@ -1,5 +1,5 @@
 import type { RefObject } from 'react';
-import { Check, Folder, GitBranch } from 'lucide-react';
+import { Check, Folder, FolderPlus, GitBranch } from 'lucide-react';
 import type { Repository } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { PopoverPanel } from '../ui/popover';
@@ -18,6 +18,7 @@ export function WorktreePopover({
   selectedBranch,
   onSelectBranch,
   branchStatus,
+  onOpenAddRepo,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -32,6 +33,7 @@ export function WorktreePopover({
   selectedBranch: string | undefined;
   onSelectBranch: (ref: string) => void;
   branchStatus: 'loading' | 'error' | 'ready' | 'unavailable';
+  onOpenAddRepo?: () => void;
 }) {
   const modeIndex = managed ? 0 : 1;
 
@@ -39,11 +41,13 @@ export function WorktreePopover({
     <PopoverPanel
       open={open}
       onOpenChange={onOpenChange}
-      origin="bottom-left"
+      origin="top-left"
       triggerRef={triggerRef}
       label="仓库与分支"
-      className="min-w-[248px] max-w-[300px]"
+      className="home-worktree-menu scrollbar-thin max-h-[42vh] w-[280px] min-w-0 overflow-y-auto"
     >
+      <div className="px-1 pb-1 text-[11px] leading-relaxed text-muted-foreground">工作位置</div>
+
       {/* Segmented work-location switch with explicit labels */}
       <div
         role="tablist"
@@ -92,9 +96,10 @@ export function WorktreePopover({
         </p>
       )}
 
-      <div className="scrollbar-thin max-h-64 overflow-y-auto">
-        {repos.length > 1 && (
+      <div className="min-w-0">
+        {(repos.length > 1 || (repos.length === 1 && !selectedRepoId)) && (
           <div className="mb-1">
+            <div className="px-2.5 py-1 text-[11px] text-muted-foreground">工作目录</div>
             {repos.map((repo) => {
               const active = repo.id === selectedRepoId;
               return (
@@ -127,6 +132,7 @@ export function WorktreePopover({
 
         {(branchStatus === 'ready' || branchStatus === 'error') && (
           <div>
+            <div className="px-2.5 py-1 text-[11px] text-muted-foreground">基准分支</div>
             <button
               type="button"
               onClick={() => {
@@ -159,7 +165,7 @@ export function WorktreePopover({
           </div>
         )}
 
-        {repos.length === 1 && branchStatus === 'unavailable' && (
+        {repos.length === 1 && selectedRepoId && branchStatus === 'unavailable' && (
           <div className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[13px] text-foreground">
             <span className="truncate">{repos[0].name}</span>
             <Check size={13} className="shrink-0 text-foreground" />
@@ -167,7 +173,23 @@ export function WorktreePopover({
         )}
       </div>
 
-      <div className="mt-1.5 border-t border-border px-2.5 pt-1.5 text-[11px] leading-relaxed text-faint">
+      {onOpenAddRepo && (
+        <div className="mt-1.5 border-t border-border pt-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenChange(false);
+              onOpenAddRepo();
+            }}
+            className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[12px] text-foreground"
+          >
+            <FolderPlus size={14} className="text-muted-foreground" />
+            <span>打开文件夹 / Git 仓库</span>
+          </button>
+        </div>
+      )}
+
+      <div className="mt-1 border-t border-border px-2.5 pt-1.5 text-[11px] leading-relaxed text-faint">
         {managed
           ? '隔离工作树：从基准分支新建，不改动当前检出。'
           : '项目目录：直接在当前检出修改。'}

@@ -1,0 +1,44 @@
+/* Sidebar-specific refinements; warm paper / dark tokens live in index.css */
+
+.vela-sidebar-row {
+  position: relative;
+}
+.vela-sidebar-row[data-active="true"] {
+  background: var(--color-active);
+}
+.vela-sidebar-row[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 2px;
+  height: 16px;
+  border-radius: 9999px;
+  transform: translateY(-50%);
+  background: var(--color-primary);
+  opacity: 0.6;
+}
+
+/* Row actions stay discoverable when hover is unavailable */
+@media (hover: none) {
+  .vela-sidebar .vela-sidebar-action {
+    opacity: 1;
+  }
+}
+.vela-sidebar .vela-sidebar-action:focus-visible {
+  opacity: 1;
+}
+
+/* Keep focus rings legible inside the narrow sidebar edge */
+.vela-sidebar-resize:focus-visible {
+  background: var(--color-focus);
+  outline: 2px solid color-mix(in srgb, var(--color-focus) 45%, transparent);
+  outline-offset: 0;
+}
+.vela-sidebar-panel:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-focus) 55%, transparent);
+  outline-offset: -2px;
+}
+.vela-sidebar-section-toggle:focus-visible {
+  outline-offset: -1px;
+}

@@ -891,13 +891,14 @@ async function main() {
     await page.keyboard.press('Control+k');
     await palette.waitFor();
     assert(await quick.evaluate((input) => document.activeElement === input));
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('当前')), true, 'current session is the default selection');
     await quick.fill('auth');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Beta')), true);
     await quick.press('ArrowDown');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Alpha')), true);
     await palette.getByRole('button',{name:'需要你',exact:true}).click();
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option').count(), 1);
-    await quick.focus();
+    assert(await quick.evaluate((input) => document.activeElement === input), 'state filters keep keyboard focus in the search box');
     await quick.dispatchEvent('keydown',{key:'Enter',bubbles:true,isComposing:true});
     assert(await palette.isVisible());
     await quick.press('Escape');

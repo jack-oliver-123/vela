@@ -225,6 +225,7 @@ export default function App() {
         {...navigation.quickSwitch}
         tasks={tasks}
         repos={repos}
+        currentTaskId={selectedTaskId}
       />
 
       <TaskInbox

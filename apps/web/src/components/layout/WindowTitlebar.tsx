@@ -135,12 +135,15 @@ export function WindowTitlebar({
         </IconTooltip>
       </div>
 
-      <div className="flex h-full min-w-0 items-center justify-center truncate px-3 text-[12px] font-medium tracking-[-0.005em] text-muted-foreground">
+      <div
+        className="flex h-full min-w-0 items-center justify-center truncate px-3 text-[12px] font-medium tracking-[-0.005em] text-muted-foreground"
+        title={selectedTask ? `${repo?.name ?? selectedTask.repo} / ${selectedTask.branch || 'local'}` : undefined}
+      >
         {selectedTask ? (
           <>
-            <span className="pointer-events-none truncate">{repo?.name ?? selectedTask.repo}</span>
+            <span className="pointer-events-none shrink-0">{repo?.name ?? selectedTask.repo}</span>
             <span className="pointer-events-none mx-1.5 text-faint">/</span>
-            <span className="pointer-events-none truncate text-foreground">
+            <span className="pointer-events-none truncate font-mono text-[11px] text-foreground">
               {selectedTask.branch || 'local'}
             </span>
           </>
