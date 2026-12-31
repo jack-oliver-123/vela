@@ -1993,14 +1993,15 @@ fn hidden_path(path: &str) -> bool {
     path.split('/').any(crate::kernel::hidden_from_model)
 }
 
-/// Pathspecs approximating the protected/hidden segment names so git
-/// itself filters the (potentially huge) ignored tree down to possible
-/// secret sources; every hit is re-checked with the exact predicate.
-/// The `.git` segment is deliberately absent: repository internals are
-/// not worktree content a copy could be compared against.
-const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
+/// Base pathspecs approximating the protected/hidden segment names so
+/// git itself filters the (potentially huge) ignored tree down to
+/// possible secret sources; every hit is re-checked with the exact
+/// predicate. The `.git` segment is deliberately absent: repository
+/// internals are not worktree content a copy could be compared against.
+/// Only the file form of each name is listed here; the directory-segment
+/// form is derived for every entry (see `protected_source_pathspecs`).
+const PROTECTED_SOURCE_PATHSPEC_BASES: &[&str] = &[
     ":(glob,icase)**/.env*",
-    ":(glob,icase)**/.env*/**",
     ":(glob,icase)**/*.key",
     ":(glob,icase)**/*.key.*",
     ":(glob,icase)**/*.key~",
@@ -2022,9 +2023,7 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/*.keystore~",
     ":(glob,icase)**/*.keystore:*",
     ":(glob,icase)**/credential*",
-    ":(glob,icase)**/credential*/**",
     ":(glob,icase)**/credentials*",
-    ":(glob,icase)**/credentials*/**",
     ":(glob,icase)**/id_rsa*",
     ":(glob,icase)**/id_ed25519*",
     ":(glob,icase)**/id_ecdsa*",
@@ -2036,27 +2035,17 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/.pypirc*",
     ":(glob,icase)**/.pgpass*",
     ":(glob,icase)**/.vela*",
-    ":(glob,icase)**/.vela*/**",
     // Directory names with backup suffixes (`.ssh.bak/config`) strip to
     // the protected directory in the exact predicate, so the glob must
-    // allow a suffix on the directory segment itself; `*` does not
-    // cross `/`, hence the separate `/**` forms.
+    // allow a suffix on the directory segment itself.
     ":(glob,icase)**/.ssh*",
-    ":(glob,icase)**/.ssh*/**",
     ":(glob,icase)**/.aws*",
-    ":(glob,icase)**/.aws*/**",
     ":(glob,icase)**/.codex*",
-    ":(glob,icase)**/.codex*/**",
     ":(glob,icase)**/.kube*",
-    ":(glob,icase)**/.kube*/**",
     ":(glob,icase)**/.gnupg*",
-    ":(glob,icase)**/.gnupg*/**",
     ":(glob,icase)**/.docker*",
-    ":(glob,icase)**/.docker*/**",
     ":(glob,icase)**/.azure*",
-    ":(glob,icase)**/.azure*/**",
     ":(glob,icase)**/.claude*",
-    ":(glob,icase)**/.claude*/**",
     // Standard credential names/extensions (issue #291); the exact
     // predicate re-checks every hit, so `*` suffix over-approximation
     // here only costs enumeration, never a false fingerprint.
@@ -2071,13 +2060,10 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/service-account*",
     ":(glob,icase)**/service_account*",
     ":(glob,icase)**/kubeconfig*",
-    ":(glob,icase)**/kubeconfig*/**",
     ":(glob,icase)**/.kubeconfig*",
-    ":(glob,icase)**/.kubeconfig*/**",
     ":(glob,icase)**/secrets.yaml*",
     ":(glob,icase)**/secrets.yml*",
     ":(glob,icase)**/.secrets*",
-    ":(glob,icase)**/.secrets*/**",
     // Editor/OS copy variants (issue #291): Emacs autosave/lock,
     // `copy of ` and space copies, Vim swap files, and the leading
     // dot swap form of stem/exact names (`.credentials.json.swp`).
@@ -2085,15 +2071,10 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // `-2024`, ` (1)`) are already covered by the `name*` forms
     // above; extension files need the date/space suffix forms.
     ":(glob,icase)**/#*#*",
-    ":(glob,icase)**/#*#*/**",
     ":(glob,icase)**/.#*",
-    ":(glob,icase)**/.#*/**",
     ":(glob,icase)**/copy of *",
-    ":(glob,icase)**/copy of */**",
     ":(glob,icase)**/* copy*",
-    ":(glob,icase)**/* copy*/**",
     ":(glob,icase)**/* (*)*",
-    ":(glob,icase)**/* (*)*/**",
     // Vim swap numbering (`.swp`/`.swo`/`.swn`/...): `?` is the
     // wildmatch single-character wildcard in git glob pathspecs;
     // the explicit `.swp`/`.swo` forms stay as belt and braces.
@@ -2107,37 +2088,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // leading dots unconditionally (`..npmrc`, `..vela.yaml`,
     // `..ssh/config`, `.service-account.json`), so the pre-filter
     // needs the one-extra-dot form of dot names and the dotted form
-    // of plain names; directory names get the `/**` form as above.
+    // of plain names.
     ":(glob,icase)**/..env*",
-    ":(glob,icase)**/..env*/**",
     ":(glob,icase)**/..npmrc*",
     ":(glob,icase)**/..netrc*",
     ":(glob,icase)**/..git-credentials*",
     ":(glob,icase)**/..pypirc*",
     ":(glob,icase)**/..pgpass*",
     ":(glob,icase)**/..vela*",
-    ":(glob,icase)**/..vela*/**",
     ":(glob,icase)**/..ssh*",
-    ":(glob,icase)**/..ssh*/**",
     ":(glob,icase)**/..aws*",
-    ":(glob,icase)**/..aws*/**",
     ":(glob,icase)**/..codex*",
-    ":(glob,icase)**/..codex*/**",
     ":(glob,icase)**/..kube*",
-    ":(glob,icase)**/..kube*/**",
     ":(glob,icase)**/..gnupg*",
-    ":(glob,icase)**/..gnupg*/**",
     ":(glob,icase)**/..docker*",
-    ":(glob,icase)**/..docker*/**",
     ":(glob,icase)**/..azure*",
-    ":(glob,icase)**/..azure*/**",
     ":(glob,icase)**/..claude*",
-    ":(glob,icase)**/..claude*/**",
     ":(glob,icase)**/..secrets*",
-    ":(glob,icase)**/..secrets*/**",
-    ":(glob,icase)**/.credential*/**",
     ":(glob,icase)**/..credential*",
-    ":(glob,icase)**/..credential*/**",
     ":(glob,icase)**/..id_*",
     ":(glob,icase)**/..auth.json*",
     ":(glob,icase)**/.application_default_credentials*",
@@ -2170,12 +2138,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // predicate re-checks every hit, so this only costs
     // enumeration of dot-prefixed names.
     ":(glob,icase)**/..*",
-    ":(glob,icase)**/..*/**",
     ":(glob,icase)**/.copy of *",
-    ":(glob,icase)**/.copy of */**",
     ":(glob,icase)**/.copy (*) of *",
-    ":(glob,icase)**/.copy (*) of */**",
 ];
+
+/// Every base pathspec plus its `/**` directory-segment form. The exact
+/// predicate matches any path segment, so a secret source can also sit
+/// under a directory named like a credential file (`prod.env/x.txt`,
+/// `service-account.json/x.txt`); git glob `*` does not cross `/`, so
+/// the file form alone never enumerates those (issue #441). Deriving
+/// both forms from the one base list keeps a future entry from being
+/// added in file form only. Over-approximation only costs enumeration:
+/// every hit is re-checked with the exact predicate.
+fn protected_source_pathspecs() -> Vec<String> {
+    PROTECTED_SOURCE_PATHSPEC_BASES
+        .iter()
+        .flat_map(|base| [(*base).to_owned(), format!("{base}/**")])
+        .collect()
+}
 
 /// Bounds for copy detection (issue #270): at most this many secret
 /// sources are fingerprinted and their significant lines are capped in
@@ -2800,6 +2780,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     is_protected: fn(&str) -> bool,
 ) -> Result<Vec<SourcePrint>> {
+    let pathspecs = protected_source_pathspecs();
     let mut sources: BTreeSet<String> = BTreeSet::new();
     for mode in [
         &["ls-files", "--cached", "-z", "--"][..],
@@ -2814,7 +2795,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         ][..],
     ] {
         let mut args: Vec<&str> = mode.to_vec();
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run(&args)?;
         sources.extend(
             listing
@@ -5725,6 +5706,45 @@ mod review_diff_tests {
             ".copy of auth.json",
             "..copy of auth.json",
             ".copy (2) of auth.json",
+            // Issue #441: directory-segment forms. The exact predicate
+            // matches any segment, so a source under a directory named
+            // like a credential file must enumerate too; git glob `*`
+            // does not cross `/`, so these need the derived `/**`
+            // forms. The `segment/` prefix keeps them from colliding
+            // with the file-form samples above.
+            "segment/prod.env/nested/x.txt",
+            "segment/service-account.json/x.txt",
+            "segment/service_account_key.json/x.txt",
+            "segment/application_default_credentials.json/x.txt",
+            "segment/secrets.yaml/x.txt",
+            "segment/secrets.yml/x.txt",
+            "segment/cert.ppk/x.txt",
+            "segment/keystore.jks/x.txt",
+            "segment/krb5.keytab/x.txt",
+            "segment/vault.kdbx/x.txt",
+            "segment/terraform.tfstate/x.txt",
+            "segment/prod.tfvars/x.txt",
+            "segment/auth.json/x.txt",
+            "segment/foo.key/x.txt",
+            "segment/server.pem/x.txt",
+            "segment/cert.pfx/x.txt",
+            "segment/cert.p12/x.txt",
+            "segment/app.keystore/x.txt",
+            "segment/id_rsa/x.txt",
+            "segment/.npmrc/x.txt",
+            "segment/.netrc/x.txt",
+            "segment/.git-credentials/x.txt",
+            "segment/.pypirc/x.txt",
+            "segment/.pgpass/x.txt",
+            "segment/.credentials.json.swp/x.txt",
+            "segment/.auth.json/x.txt",
+            "segment/.id_rsa/x.txt",
+            "segment/.service-account.json/x.txt",
+            "segment/.application_default_credentials.json/x.txt",
+            "segment/server.pem-2024/x.txt",
+            "segment/secret.key.bak/x.txt",
+            "segment/auth.json (1)/x.txt",
+            "segment/kubeconfig/x.txt",
         ];
         #[cfg(not(windows))]
         samples.push("foo.key:stream");
@@ -5736,8 +5756,9 @@ mod review_diff_tests {
             fs::write(&path, "x")?;
             assert!(hidden_path(sample), "{sample} should be hidden");
         }
+        let pathspecs = protected_source_pathspecs();
         let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run_git(&args)?;
         let listed: BTreeSet<&str> = listing.split_terminator('\0').collect();
         for sample in &samples {
