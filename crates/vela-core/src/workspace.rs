@@ -809,11 +809,21 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
         if path.try_exists()? {
-            ensure!(
-                path.is_file() && path.metadata()?.len() <= 8192,
-                "钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"
-            );
-            let text = fs::read_to_string(path)?;
+            // 与 .vela.yaml 同口径的有界普通文件读取（issue #442）：
+            // safe_path 的链接检查与按路径 read_to_string 之间有
+            // TOCTOU 窗口，并发写者可把钩子换成 FIFO（永久阻塞）、
+            // 指向工作区外的链接（外部文件首行成为钩子命令）或
+            // 大文件（8192 上限查的是换之前的 inode，读取无界）。
+            // read_regular_bytes 逐级钉住句柄拒绝链接/非普通文件，
+            // 读取本身封顶 8192 字节。
+            let bytes = crate::kernel::read_regular_bytes(
+                root,
+                &path,
+                8192,
+                &format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"),
+            )?;
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"))?;
             let command = text.trim();
             ensure!(
                 !command.is_empty() && !command.contains(['\r', '\n', '\0']),
@@ -4400,6 +4410,64 @@ mod config_load_tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join(".vela.yaml"), config)?;
         load(dir.path())
+    }
+
+    #[test]
+    fn hooks_load_only_as_bounded_utf8_regular_files() -> Result<()> {
+        // Issue #442: 钩子读取接入 read_regular_bytes 后，正常钩子
+        // 照常加载；超限、非 UTF-8、目录形态一律拒绝，不再有
+        // 「检查时是小文件、读取时被换掉」的窗口。
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        fs::write(hooks.join("PreTaskExec"), "  echo before  \n")?;
+        let (config, _) = load(dir.path())?;
+        assert_eq!(
+            config.hooks.get("PreTaskExec").map(String::as_str),
+            Some("echo before")
+        );
+
+        fs::write(hooks.join("PreTaskExec"), "x".repeat(8193))?;
+        assert!(load(dir.path()).is_err(), "超过 8192 字节的钩子必须拒绝");
+
+        fs::write(hooks.join("PreTaskExec"), [0xff, 0xfe])?;
+        assert!(load(dir.path()).is_err(), "非 UTF-8 钩子必须拒绝");
+
+        fs::remove_file(hooks.join("PreTaskExec"))?;
+        fs::create_dir(hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err(), "目录形态的钩子必须拒绝");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_reject_symlink_to_outside_file() -> Result<()> {
+        // Issue #442: 钩子是链接时不得读出工作区外文件内容当命令。
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("evil"), "echo outside\n")?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        std::os::unix::fs::symlink(outside.path().join("evil"), hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_reject_fifo_without_blocking() -> Result<()> {
+        // Issue #442: 钩子被换成 FIFO 时必须立即拒绝，不能在
+        // 信任预览/任务启动路径上永久阻塞。
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        let fifo = hooks.join("PreTaskExec");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: name 是 NUL 结尾的路径字符串，mkfifo 只读它。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(load(dir.path()).is_err());
+        Ok(())
     }
 
     #[test]
