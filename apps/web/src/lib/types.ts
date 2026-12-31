@@ -22,6 +22,7 @@ export interface Task {
   model_id?: string | null;
   updated: number;
   accepting_prompts: boolean;
+  accepting_steers?: boolean;
   terminal_open: boolean;
 }
 
@@ -168,6 +169,10 @@ export interface ApprovalDetail {
   kind?: string;
   preview?: string;
   previewTruncated?: boolean;
+  /** 敏感操作无可核对内容预览：allow 一律不可用（issue #410）。 */
+  previewUnavailable?: boolean;
+  /** 含无法核对的未知语义字段：allow 一律不可用（issue #411）。 */
+  unknownSemantics?: boolean;
   bytes?: number;
   sha256?: string;
   sensitive?: boolean;
@@ -223,6 +228,23 @@ export interface EnvironmentInfo {
   channel?: 'stable' | 'preview';
 }
 
+export interface Bot {
+  id: string;
+  name: string;
+  role: string;
+  model: string | null;
+  permission: string;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotTask {
+  bot_id: string;
+  task_id: string;
+  repo_id: string;
+}
+
 /** 单次刷新快照：环境与全部列表同属一个环境代次，不会跨环境拼接。 */
 export interface Snapshot {
   environment: EnvironmentInfo;
@@ -231,6 +253,8 @@ export interface Snapshot {
   engines: Engine[];
   mcpServers: McpServer[];
   mcpTemplates: McpTemplate[];
+  bots: Bot[];
+  botTasks: BotTask[];
 }
 
 export type TranscriptRow =

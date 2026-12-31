@@ -250,7 +250,13 @@ impl Core {
             ))?;
             return self.integration(task, &head, &target, cancel);
         }
-        let url = git(&root, &["remote", "get-url", "--push", "--all", "origin"])?;
+        // Issue #426: read the push destination in the task worktree,
+        // where `push` runs, not in the main repository. With
+        // extensions.worktreeConfig a per-worktree
+        // remote.origin.pushurl/url in config.worktree is invisible
+        // from the root, so a root read could put one remote on the
+        // approval card while the push goes to another.
+        let url = origin_push_url(task)?;
         let (host, repo) = provider(&url)?;
         approve(&format!(
             "delivery:Push {head} → {host}/{repo}:{}，创建指向 {base} 的草稿 PR/MR（已有则复用）",
@@ -261,7 +267,7 @@ impl Core {
             git(&task.path, &["rev-parse", "HEAD"])? == head
                 && git(&root, &["rev-parse", "HEAD"])? == target
                 && git(&root, &["branch", "--show-current"])? == base
-                && git(&root, &["remote", "get-url", "--push", "--all", "origin"])? == url,
+                && origin_push_url(task)? == url,
             "审批后分支或远端已变化，请重新确认"
         );
         push(task, &head)?;
@@ -370,6 +376,17 @@ impl Core {
     }
 }
 
+/// The `origin` push destination exactly as `git push origin` in the
+/// task worktree resolves it, per-worktree config included (issue
+/// #426). Approval text and the post-approval recheck both read it
+/// here so they cannot diverge from where the push actually goes.
+fn origin_push_url(task: &Task) -> Result<String> {
+    git(
+        &task.path,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )
+}
+
 fn push(task: &Task, head: &str) -> Result<()> {
     let reference = format!("{head}:refs/heads/{}", task.branch);
     git(
@@ -433,24 +450,44 @@ fn parse_gh_pr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
 
 /// Parse `glab mr list --output json` output. The default text table does
 /// not contain the MR link, so the lookup must use JSON and read `web_url`.
-/// A link outside the expected repository reference is untrustworthy, so it
-/// is an error and the caller falls back to creating.
+/// `--source-branch` only filters by branch name, so a same-named branch
+/// from a fork can match, and a fork MR's `web_url` still belongs to the
+/// target project, so the link prefix alone cannot tell it apart from the
+/// pushed branch. Mirror the gh path: walk every entry, skip fork entries
+/// (`source_project_id != target_project_id`), and only reuse a
+/// same-project entry. Project ids must be present positive integers —
+/// a missing, null, or non-integer id on either side makes the entry
+/// unverifiable, so it is an error (fail-closed, like a missing
+/// `isCrossRepository`) and the caller falls back to creating. A
+/// same-project link outside the expected repository reference is likewise
+/// untrustworthy and an error.
 fn parse_glab_mr_list(stdout: &str, reference: &str) -> Result<Option<String>> {
     let entries: Vec<serde_json::Value> =
         serde_json::from_str(stdout).context("查询已有 MR 的输出无法解析")?;
-    let Some(first) = entries.first() else {
-        return Ok(None);
-    };
-    let url = first
-        .get("web_url")
-        .and_then(serde_json::Value::as_str)
-        .context("查询已有 MR 的输出缺少 web_url")?;
-    ensure!(
-        url.strip_prefix(reference)
-            .is_some_and(|id| { !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) }),
-        "查询已有 MR 返回的链接不可信：{url}"
-    );
-    Ok(Some(url.to_owned()))
+    for entry in &entries {
+        let project_id = |field: &str| {
+            entry
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|id| *id > 0)
+                .with_context(|| format!("查询已有 MR 的输出缺少有效的 {field}"))
+        };
+        if project_id("source_project_id")? != project_id("target_project_id")? {
+            continue;
+        }
+        let url = entry
+            .get("web_url")
+            .and_then(serde_json::Value::as_str)
+            .context("查询已有 MR 的输出缺少 web_url")?;
+        ensure!(
+            url.strip_prefix(reference).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+            "查询已有 MR 返回的链接不可信：{url}"
+        );
+        return Ok(Some(url.to_owned()));
+    }
+    Ok(None)
 }
 
 /// Look up an already-open PR/MR for this head branch and base, returning
@@ -638,6 +675,84 @@ fn push_retries_to_local_bare_repo_without_changing_main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn origin_push_url_reads_per_worktree_config() -> Result<()> {
+    // Issue #426: with extensions.worktreeConfig, the task worktree's
+    // config.worktree can point origin at a different remote than the
+    // main repository sees. The approval URL must be the one the push
+    // in the task worktree will use, not the root's.
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["config", "user.name", "Vela Test"])?;
+    git(&repo, &["config", "user.email", "test@localhost"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"])?;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/team/project.git",
+        ],
+    )?;
+    let core = Core::open(temp.path().join("profile"))?;
+    let registered = core.register(&repo)?;
+    core.trust(&registered, &core.preview(&registered)?.0)?;
+    let key = core.create(&registered, "push-url", true)?;
+    let task = core.task(&key)?;
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/team/project.git"
+    );
+    git(&repo, &["config", "extensions.worktreeConfig", "true"])?;
+    git(
+        &task.path,
+        &[
+            "config",
+            "--worktree",
+            "remote.origin.pushurl",
+            "https://github.com/other/project.git",
+        ],
+    )?;
+    // The root still resolves the shared remote; only a read in the
+    // task worktree sees where its push will actually go.
+    assert_eq!(
+        git(&repo, &["remote", "get-url", "--push", "--all", "origin"])?,
+        "https://github.com/team/project.git"
+    );
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/other/project.git"
+    );
+    // A per-worktree url does not replace the shared one: Git
+    // accumulates both, so the task worktree resolves two push
+    // destinations and `provider` refuses the multi-line result
+    // before approval instead of approving one and pushing to both.
+    git(
+        &task.path,
+        &["config", "--worktree", "--unset", "remote.origin.pushurl"],
+    )?;
+    git(
+        &task.path,
+        &[
+            "config",
+            "--worktree",
+            "remote.origin.url",
+            "https://github.com/third/project.git",
+        ],
+    )?;
+    let both = origin_push_url(&task)?;
+    assert_eq!(
+        both,
+        "https://github.com/team/project.git\nhttps://github.com/third/project.git"
+    );
+    assert!(provider(&both).is_err());
+    Ok(())
+}
+
 fn provider(url: &str) -> Result<(&str, &str)> {
     let url = url.strip_suffix(".git").unwrap_or(url);
     for host in ["github.com", "gitlab.com"] {
@@ -733,7 +848,7 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
     assert_eq!(parse_glab_mr_list("[]", reference).unwrap(), None);
     assert_eq!(
         parse_glab_mr_list(
-            r#"[{"iid":7,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            r#"[{"iid":7,"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
             reference
         )
         .unwrap()
@@ -741,12 +856,51 @@ fn existing_reference_lookup_parses_gh_and_glab_output() {
         Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
     );
     assert!(parse_glab_mr_list(
-        r#"[{"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/other/project/-/merge_requests/7"}]"#,
         reference
     )
     .is_err());
     assert!(parse_glab_mr_list("not json", reference).is_err());
     assert!(parse_glab_mr_list("[{}]", reference).is_err());
+    // A same-named branch from a fork is not the pushed branch: its
+    // web_url still belongs to the target project, so only the project
+    // ids tell it apart. It must not be reused, and must not hide a
+    // later same-project entry.
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"source_project_id":99,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/6"}]"#,
+            reference
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_glab_mr_list(
+            r#"[{"source_project_id":99,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/6"},{"source_project_id":10,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+            reference
+        )
+        .unwrap()
+        .as_deref(),
+        Some("https://gitlab.com/team/sub/project/-/merge_requests/7")
+    );
+    // Project ids that are missing on either side, null, non-integer, or
+    // non-positive cannot prove the entry is same-project: fail closed
+    // instead of trusting the link, even if a valid entry follows.
+    for stdout in [
+        r#"[{"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":null,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":null,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":"10","target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10,"target_project_id":"10","web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":10.0,"target_project_id":10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":0,"target_project_id":0,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[{"source_project_id":-10,"target_project_id":-10,"web_url":"https://gitlab.com/team/sub/project/-/merge_requests/7"}]"#,
+        r#"[7]"#,
+        r#"[{"source_project_id":10,"target_project_id":10}]"#,
+    ] {
+        assert!(parse_glab_mr_list(stdout, reference).is_err(), "{stdout}");
+    }
     assert_eq!(
         extract_reference_link(
             "!7  Created with Vela\nhttps://gitlab.com/team/sub/project/-/merge_requests/7\n",

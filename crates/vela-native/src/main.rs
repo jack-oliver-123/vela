@@ -535,6 +535,15 @@ fn check_err(message: impl Into<String>) -> Box<dyn std::error::Error> {
 /// discarded; the login verdict only needs the head of the output.
 const AUTH_OUTPUT_CAP: usize = 1024 * 1024;
 
+/// Chunks the reader threads may queue ahead of the collector. The queue
+/// must be bounded, not just the retained output: with an unbounded
+/// channel a CLI writing faster than the collector consumes piles up
+/// queued chunks without limit, so the retention cap alone never bounded
+/// memory. At 8 KiB per chunk this caps queued output at 256 KiB (plus
+/// one in-hand chunk per reader thread blocked on a full queue), and the
+/// backpressure reaches the CLI through its pipe instead.
+const AUTH_QUEUE_CHUNKS: usize = 32;
+
 struct AuthOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
@@ -554,8 +563,11 @@ enum AuthCollectError {
 /// its write end and was misreported as a timeout, and a descendant
 /// inheriting the pipe write ends kept `wait_with_output` from ever seeing
 /// EOF after the CLI itself had exited. Here reader threads forward chunks
-/// as they arrive, the probe gets `timeout` to exit (then it is killed and
-/// reaped within a bounded wait), and after it exits collection continues
+/// as they arrive through a bounded queue (`AUTH_QUEUE_CHUNKS`), so a CLI
+/// out-writing the collector is throttled by backpressure instead of
+/// queueing output in memory without limit; the probe gets `timeout` to
+/// exit (then it is killed and reaped within a bounded wait), and after
+/// it exits collection continues
 /// only for `drain_grace` more — a descendant still holding a pipe cannot
 /// hang the check, and the verdict uses the output already received.
 /// Reader threads are never joined; one left blocked on a descendant-held
@@ -570,7 +582,7 @@ fn collect_auth_output(
     use std::sync::mpsc;
     use std::time::Instant;
 
-    let (sender, receiver) = mpsc::channel::<(bool, Vec<u8>)>();
+    let (sender, receiver) = mpsc::sync_channel::<(bool, Vec<u8>)>(AUTH_QUEUE_CHUNKS);
     let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
         (
             true,
@@ -859,6 +871,30 @@ mod tests {
         assert!(output.status.success());
         assert!(output.stdout.len() > 500_000, "{}", output.stdout.len());
         assert!(!output.truncated);
+    }
+
+    #[test]
+    fn auth_output_caps_both_streams_past_the_retention_limit() {
+        // ~1.26 MiB per stream (30000 lines of 40 chars + CRLF), past the
+        // 1 MiB retention cap on both pipes at once: collection must keep
+        // draining through the bounded queue (a writer blocked on a full
+        // pipe or a full queue would stall into the timeout), retain
+        // exactly the cap per stream, and report truncation.
+        let mut child = spawn_probe(
+            "for /L %i in (1,1,30000) do @(echo 0123456789012345678901234567890123456789 & echo 0123456789012345678901234567890123456789 1>&2)",
+        );
+        let output = collect_auth_output(
+            &mut child,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
+        );
+        let Ok(output) = output else {
+            panic!("over-cap output not collected");
+        };
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), AUTH_OUTPUT_CAP);
+        assert_eq!(output.stderr.len(), AUTH_OUTPUT_CAP);
+        assert!(output.truncated);
     }
 
     #[test]

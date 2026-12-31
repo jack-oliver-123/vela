@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { approvalTextChoice } from '../lib/approval';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh } from '../lib/operationSync';
@@ -129,16 +129,14 @@ export function useTaskOperations(
 ) {
   const { busy, lifecycleBusy, lockedApprovals, runApproval, composeKey, run } = channel;
   const [sessionDrafts] = useState(() => new SessionDraftStore());
-  useSyncExternalStore(sessionDrafts.subscribe, sessionDrafts.snapshot);
   if (!selectedTask) return null;
 
-  const composer = sessionDrafts.read(composeKey);
   const draftAvailable = composeKey !== null;
   const handoffAvailable = draftAvailable && inboxStatus === 'ready';
   const reviewPlacement = composeKey && handoffAvailable && !busy
     ? {
-      revision: composer.revision,
-      hasText: composer.text !== '',
+      subscribe: sessionDrafts.subscribe,
+      read: () => sessionDrafts.read(composeKey),
       apply: (revision: number, text: string, append: boolean) => sessionDrafts.placeReview(composeKey, revision, text, append),
     }
     : undefined;
@@ -158,11 +156,11 @@ export function useTaskOperations(
     return true;
   };
 
-  function onApprovalText(turn: string, request: string, text: string) {
+  function onApprovalText(turn: string, request: string, text: string, revision: number) {
     if (!composeKey || busy || lifecycleBusy || !selectedTask) return;
     const current = sessionDrafts.read(composeKey);
     if (selectedTask.engine !== 'vela-builtin' || !hasApproval(turn, request) ||
-        !current.approvalReply || current.text !== text || current.revision !== composer.revision) {
+        !current.approvalReply || current.text !== text || current.revision !== revision) {
       setError('审批已失效');
       return;
     }
@@ -202,10 +200,9 @@ export function useTaskOperations(
   return {
     composeKey, reviewPlacement,
     draft: {
-      text: composer.text, draftAvailable, draftRevision: composer.revision,
-      undoHandoffAvailable: composer.beforeHandoff !== undefined,
-      undoReviewAvailable: composer.beforeReview !== undefined,
-      approvalReply: !!composer.approvalReply,
+      subscribe: sessionDrafts.subscribe,
+      read: () => sessionDrafts.read(composeKey),
+      draftAvailable,
       onChangeText: (text: string, reply: boolean) => composeKey ? sessionDrafts.set(composeKey, text, reply) : 0,
       onUndoHandoff: () => { if (composeKey) sessionDrafts.undoHandoff(composeKey); },
       onUndoReview: () => { if (composeKey) sessionDrafts.undoReview(composeKey); },

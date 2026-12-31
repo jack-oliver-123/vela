@@ -808,7 +808,7 @@ fn approval_new_deny_overrides_pending_allow_before_commit() -> Result<()> {
 }
 
 #[test]
-fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result<()> {
+fn approval_policy_denial_returns_to_model_without_blocking_gui_creation() -> Result<()> {
     let _model = fixture_model_env();
     let repo = crate::tests::repo();
     let home = tempfile::tempdir()?;
@@ -824,10 +824,15 @@ fn approval_policy_denial_interrupts_model_turn_but_not_gui_creation() -> Result
     assert_pairs(&events, call["turnId"].as_str().unwrap(), &["failed"]);
     let message = format!("审批拒绝：{deny} · 禁止建任务");
     assert_eq!(one(&events, "tool.result")["outputPreview"], message);
-    assert!(one(&events, "kernel.interrupt")["reason"]
-        .as_str()
-        .unwrap()
-        .contains(&message));
+    assert_eq!(
+        one(&events, "tool.result")["denial"],
+        json!({"rule":deny,"reason":"禁止建任务"})
+    );
+    assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
+    assert!(events
+        .iter()
+        .any(|event| event.data["role"] == "agent"
+            && event.data["chunk"] == "改用其他方式：禁止建任务"));
     assert_eq!(
         one(&events, "permission.decision")["decidedBy"],
         "operator_policy"
@@ -1641,6 +1646,177 @@ fn v1011_capture(env: &mut EnvGuard, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn model_loop_returns_tool_failures_as_observations() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    for (prompt, kind) in [
+        ("读错文件", "tool_failed"),
+        ("未知工具", "unknown_tool"),
+        ("无效工具参数", "invalid_arguments"),
+        ("审批写入拒绝", "approval_denied"),
+        ("重复被拒写入", "approval_denied"),
+    ] {
+        let task = fixture_task(&core, &repo_id, prompt)?;
+        core.prompt(&task, prompt)?;
+        if kind == "approval_denied" {
+            let card = v1011_permission(&core, &task, 0)?;
+            core.decide(card["reqId"].as_str().unwrap(), "deny")?;
+        }
+        wait_task(&core, &task);
+        let events = core.events(&task, 0)?;
+        assert!(
+            !events.iter().any(|event| event.kind == "kernel.interrupt"),
+            "{prompt}"
+        );
+        assert!(events.iter().any(|event| event.data["role"] == "agent"));
+        let requests = v1011_requests(&capture)?;
+        let last = requests.last().unwrap();
+        let observation = last.last().unwrap();
+        assert_eq!(observation.role, "tool");
+        assert_eq!(last[last.len() - 2].role, "assistant");
+        let result: Value = serde_json::from_str(&observation.content)?;
+        assert_eq!(result["error"]["kind"], kind);
+        if kind == "approval_denied" {
+            assert_eq!(result["error"]["rule"], "NATIVE_APPROVAL");
+            assert_eq!(result["error"]["reason"], "用户拒绝");
+            assert_eq!(one(&events, "tool.result")["status"], "failed");
+            assert_eq!(
+                one(&events, "permission.request")["ruleName"],
+                "NATIVE_APPROVAL"
+            );
+            if prompt == "重复被拒写入" {
+                assert_eq!(
+                    one(&events, "kernel.tool_skipped")["error"]["kind"],
+                    "approval_denied"
+                );
+            }
+        }
+    }
+    assert!(!repo.path().join("approval-denied.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn model_loop_steers_final_text_and_rejects_unconsumed_input_on_stop() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let task = fixture_task(&core, &core.register(repo.path())?, "流式插话")?;
+    core.prompt(&task, "流中插话")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !core
+        .events(&task, 0)?
+        .iter()
+        .any(|event| event.data["chunk"] == "第一段")
+    {
+        ensure!(Instant::now() < deadline, "模型等待期间没有刷出第一段");
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.steer(&task, "继续检查")?;
+    fs::write(repo.path().join("continue.fixture"), "")?;
+    wait_task(&core, &task);
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(requests.len(), 2);
+    let tail = &requests[1][requests[0].len()..];
+    assert_eq!(tail[0].content, "第一段");
+    assert_eq!(without_dynamic(&tail[1].content), "继续检查");
+    let cursor = core.events(&task, 0)?.last().unwrap().seq;
+    core.prompt(&task, "写入")?;
+    v1011_permission(&core, &task, cursor)?;
+    core.steer(&task, "不要带入下一轮")?;
+    core.stop(&task)?;
+    let events = core.events(&task, cursor)?;
+    assert_eq!(
+        one(&events, "prompt.steer_rejected")["steerId"],
+        one(&events, "prompt.steer_requested")["steerId"]
+    );
+    core.prompt(&task, "新消息")?;
+    wait_task(&core, &task);
+    assert!(v1011_requests(&capture)?
+        .last()
+        .unwrap()
+        .iter()
+        .all(|message| !message.content.contains("不要带入下一轮")));
+    Ok(())
+}
+
+#[test]
+fn model_loop_folds_steers_in_order_before_queued_follow_up() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let task = fixture_task(&core, &core.register(repo.path())?, "插话")?;
+    core.prompt(&task, "写入")?;
+    let card = v1011_permission(&core, &task, 0)?;
+    assert!(core.task(&task)?.accepting_steers);
+    assert!(core.events(&task, 0)?.iter().any(|event| {
+        event.kind == "task.state_changed" && event.data["reasonCode"] == "awaiting-approval"
+    }));
+    core.queue(&task, "另起一轮")?;
+    core.steer(&task, "先检查")?;
+    core.steer(&task, "保留原文")?;
+    assert!(core.steer(&task, "/skill:review 不可插话").is_err());
+    core.decide(card["reqId"].as_str().unwrap(), "allow_once")?;
+    wait_task(&core, &task);
+    let events = core.events(&task, 0)?;
+    let steers: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "prompt.steered")
+        .collect();
+    assert_eq!(steers.len(), 2);
+    assert_eq!(steers[0].data["turnId"], card["turnId"]);
+    assert_eq!(steers[1].data["turnId"], card["turnId"]);
+    assert!(
+        steers[1].seq
+            < events
+                .iter()
+                .find(|event| event.data["queued"] == true)
+                .unwrap()
+                .seq
+    );
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(requests.len(), 3);
+    assert!(!core.task(&task)?.accepting_steers);
+    assert_eq!(
+        serde_json::to_vec(&requests[0][..3])?,
+        serde_json::to_vec(&requests[1][..3])?
+    );
+    let tail = &requests[1][requests[0].len()..];
+    assert_eq!(tail[0].role, "assistant");
+    assert_eq!(tail[1].role, "tool");
+    assert_eq!(tail[2].role, "user");
+    assert_eq!(without_dynamic(&tail[2].content), "先检查");
+    assert_eq!(without_dynamic(&tail[3].content), "保留原文");
+    for text in ["先检查", "保留原文"] {
+        assert_eq!(
+            requests[2]
+                .iter()
+                .filter(|item| item.role == "user" && without_dynamic(&item.content) == text)
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+fn without_dynamic(content: &str) -> &str {
+    content
+        .rsplit_once("\n\n[Dynamic context]\nTimestamp:")
+        .map_or(content, |(before, _)| before)
+}
+
 fn v1011_memory_fixture(core: &Core, task: &str) -> Result<()> {
     core.set_memory(task, true)?;
     core.save_memory(task, false, "", "编译调优\n邮件偏好\n")?;
@@ -1902,7 +2078,7 @@ fn v1011_disable_model_invocation_blocks_implicit_but_not_explicit() -> Result<(
 }
 
 #[test]
-fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
+fn v1011_skill_denial_and_thirty_two_call_limit_are_enforced() -> Result<()> {
     let home = tempfile::tempdir()?;
     let capture = home.path().join("requests.jsonl");
     let mut env = fixture_model_env();
@@ -1936,14 +2112,31 @@ fn v1011_skill_denial_and_eight_call_limit_are_enforced() -> Result<()> {
             .iter()
             .filter(|event| event.kind == "tool.call" && event.data["name"] == "skill_read")
             .count(),
-        8
+        32
     );
+    assert_eq!(
+        one(&events, "kernel.tool_skipped")["error"]["kind"],
+        "tool_limit"
+    );
+    assert!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
     assert!(events.iter().any(|event| {
-        event.kind == "message.delta"
+        event.data["role"] == "agent"
             && event.data["chunk"]
                 .as_str()
                 .is_some_and(|text| text.contains("达到单轮工具调用上限"))
     }));
+    let cursor = events.last().unwrap().seq;
+    core.prompt(&task, "重复读技能")?;
+    wait_task(&core, &task);
+    let repeated = core.events(&task, cursor)?;
+    assert_eq!(one(&repeated, "kernel.interrupt")["kind"], "loop_guard");
+    assert_eq!(
+        repeated
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        3
+    );
     Ok(())
 }
 
@@ -2617,7 +2810,7 @@ fn summary_disables_tools_and_provider_timeout_is_enforced() -> Result<()> {
 
 #[test]
 fn tool_batch_prechecks_call_limit_before_dispatch() -> Result<()> {
-    let mut lines: Vec<String> = (0..9)
+    let mut lines: Vec<String> = (0..33)
         .map(|index| tool_call_line(index, "read_file", r#"{"path":"README.md"}"#))
         .collect();
     lines.push(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into());
@@ -2646,7 +2839,7 @@ fn tool_batch_prechecks_call_limit_before_dispatch() -> Result<()> {
 
 #[test]
 fn tool_batch_mid_failure_persists_executed_items() -> Result<()> {
-    let lines = vec![
+    let failed_lines = vec![
         tool_call_line(0, "read_file", r#"{"path":"README.md"}"#),
         tool_call_line(
             1,
@@ -2656,20 +2849,35 @@ fn tool_batch_mid_failure_persists_executed_items() -> Result<()> {
         r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
         r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.into(),
     ];
+    let final_lines = vec![
+        r#"{"choices":[{"delta":{"content":"完成"}}]}"#.into(),
+        r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}"#.into(),
+    ];
     let (base, _) = serve_sse({
-        let lines = lines.clone();
-        move |_| sse(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        let failed_lines = failed_lines.clone();
+        let final_lines = final_lines.clone();
+        move |request| {
+            let has_tool_result = request.body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+            let lines = if has_tool_result {
+                &final_lines
+            } else {
+                &failed_lines
+            };
+            sse(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        }
     });
     let backend = provider_backend(base);
     with_turn(|turn| {
-        assert!(turn.run("批次中途失败", Some(&backend)).is_err());
+        turn.run("批次中途失败", Some(&backend))?;
         assert_pairs(
             &turn.core.events(turn.task, 0)?,
             turn.turn,
             &["completed", "failed"],
         );
         let items = history::load_items(turn.core, turn.task)?;
-        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items.len(), 5, "{items:?}");
         assert!(matches!(&items[0], history::KernelItem::User { text } if text == "批次中途失败"));
         match &items[1] {
             history::KernelItem::Assistant { tool_calls, .. } => {
@@ -2689,6 +2897,7 @@ fn tool_batch_mid_failure_persists_executed_items() -> Result<()> {
             "失败工具未落库：{:?}",
             items[3]
         );
+        assert!(matches!(&items[4], history::KernelItem::Assistant { text, .. } if text == "完成"));
         Ok(())
     })
 }

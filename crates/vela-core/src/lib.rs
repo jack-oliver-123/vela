@@ -4,6 +4,7 @@ pub use approvals::Approval;
 pub(crate) use approvals::{content_approval_detail, DecisionSource};
 mod agent;
 mod archive;
+mod bots;
 pub mod bridge;
 mod catalog;
 mod core_context;
@@ -236,6 +237,25 @@ fn json_column<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub permission: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BotTask {
+    pub bot_id: String,
+    pub task_id: String,
+    pub repo_id: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Repository {
     pub id: String,
     pub name: String,
@@ -262,6 +282,8 @@ pub struct Task {
     pub model_id: Option<String>,
     pub updated: i64,
     pub accepting_prompts: bool,
+    #[serde(default)]
+    pub accepting_steers: bool,
     pub terminal_open: bool,
 }
 
@@ -360,6 +382,16 @@ pub struct Core {
 pub(crate) use event_log::append;
 
 fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<()> {
+    transition_with_code(db, task, state, reason, "other")
+}
+
+fn transition_with_code(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    reason: &str,
+    code: &str,
+) -> Result<()> {
     let prev: String = db.query_row("SELECT state FROM tasks WHERE id=?", [task], |row| {
         row.get(0)
     })?;
@@ -371,7 +403,7 @@ fn transition(db: &Connection, task: &str, state: &str, reason: &str) -> Result<
         db,
         task,
         "task.state_changed",
-        json!({"prevState":prev,"nextState":state,"reason":reason,"unreadAttention":i32::from(state=="NEEDS_YOU")}),
+        json!({"prevState":prev,"nextState":state,"reason":reason,"reasonCode":code,"unreadAttention":i32::from(state=="NEEDS_YOU")}),
     )
 }
 
@@ -539,9 +571,13 @@ impl Core {
     }
 
     fn state(&self, task: &str, state: &str, reason: &str) -> Result<()> {
+        self.state_with_code(task, state, reason, "other")
+    }
+
+    fn state_with_code(&self, task: &str, state: &str, reason: &str, code: &str) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        transition(&tx, task, state, reason)?;
+        transition_with_code(&tx, task, state, reason, code)?;
         tx.commit()?;
         self.changed();
         Ok(())

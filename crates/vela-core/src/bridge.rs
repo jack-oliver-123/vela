@@ -59,6 +59,31 @@ const DISPATCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// mid-write by one call's timeout disconnecting the socket; a hung
 /// dispatch still cannot hold the process forever.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(270);
+/// Session write stall bound (issue #394). The 8-second handshake write
+/// timeout killed large replies mid-frame (issue #182), so it must not
+/// leak into the session; but clearing it entirely left the send phase
+/// with no deadline at all. This bound is per blocking send, not per
+/// frame: a large frame that keeps making progress is never cut off,
+/// only a peer that accepts no bytes for this long — far beyond any
+/// legitimate loopback/WSL write stall — fails the write, and the
+/// failure is then treated as desync (broken writer, socket shutdown).
+/// The primary bound remains the client's per-call deadline, which
+/// covers queueing, sending and waiting for the reply and disconnects
+/// the endpoint on expiry; this stall bound additionally lets the
+/// server recover from a peer that stops reading and never disconnects.
+const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Queued request frames waiting for the client's writer thread. A full
+/// queue means the writer is stalled on a peer that stopped reading, so
+/// the call fails and the endpoint disconnects instead of queueing
+/// unbounded frames behind a dead send (issue #394).
+const REQUEST_QUEUE: usize = 256;
+/// Queued replies waiting for the server's writer thread. Overflow
+/// shuts the connection down: dropping replies silently would leave
+/// callers hanging until their budgets expire (issue #394).
+const REPLY_QUEUE: usize = 256;
+/// How long serve waits for queued replies to flush after accepted
+/// dispatch has drained, before shutting the socket down anyway.
+const REPLY_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn signature(key: &[u8], counter: u64, data: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
@@ -202,18 +227,21 @@ impl Channel {
     }
 }
 
-/// Clear the handshake timeouts once the authenticated session starts.
-/// The read side was already cleared at every session entry point, but
-/// the 8-second write timeout leaked into the session (issue #182): a
-/// large events/diff reply whose write stalled past it failed mid-frame,
-/// desyncing the stream and killing the connection (and, through the
-/// reader loop, the WSL core). Session liveness is bounded elsewhere:
-/// the client enforces per-call budgets while waiting for replies and
-/// disconnects explicitly on expiry, and that shutdown unblocks any
-/// writer still parked in a stalled write.
+/// Replace the handshake timeouts once the authenticated session
+/// starts. The read side is cleared (replies may legitimately take the
+/// whole per-call budget), and the 8-second handshake write timeout —
+/// which killed large replies mid-frame when it leaked into the
+/// session (issue #182) — is replaced by the far larger session write
+/// stall bound instead of being cleared outright (issue #394): a
+/// progressing large write is never cut off, a peer that stops
+/// reading eventually fails the write and the stream is treated as
+/// desynced. Session liveness is primarily bounded by the client's
+/// per-call deadline covering queueing, sending and waiting for the
+/// reply; on expiry it disconnects explicitly, and that shutdown
+/// unblocks any writer still parked in a stalled write.
 fn enter_session(stream: &TcpStream) -> Result<()> {
     stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
+    stream.set_write_timeout(Some(SESSION_WRITE_TIMEOUT))?;
     Ok(())
 }
 
@@ -221,11 +249,10 @@ struct ChannelWriter {
     stream: TcpStream,
     key: [u8; 32],
     counter: u64,
-    /// Set once a write may have left a partial frame on the wire (or
-    /// the writer lock was poisoned mid-send): the stream and its HMAC
-    /// counter can no longer be trusted, so no further frame may ever
-    /// be spliced onto it, even if shutting the socket down failed
-    /// (issue #313).
+    /// Set once a write may have left a partial frame on the wire:
+    /// the stream and its HMAC counter can no longer be trusted, so
+    /// no further frame may ever be spliced onto it, even if shutting
+    /// the socket down failed (issue #313).
     broken: bool,
 }
 
@@ -255,13 +282,116 @@ pub enum Endpoint {
 
 type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
 
+/// One request frame waiting for the client's writer thread, with the
+/// call's total deadline. A frame picked up after its deadline is
+/// never sent: the call has already timed out and is disconnecting
+/// the endpoint, so executing it late would be a resend in disguise.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct QueuedRequest {
+    frame: Value,
+    deadline: std::time::Instant,
+}
+
+enum EnqueueRequestError {
+    /// Writer stalled behind a peer that stopped reading.
+    Full,
+    /// Endpoint already disconnected.
+    Closed,
+}
+
+/// Bounded FIFO feeding the client's single writer thread. Calls only
+/// enqueue here and then wait for their reply with the remaining
+/// budget, so no call ever blocks on the writer lock or inside a
+/// stalled send: the per-call deadline covers queueing for the
+/// writer, the send itself and waiting for the reply (issue #394).
+/// Previously the budget only started after the send completed, so a
+/// writer parked in send — and every call queued behind its lock —
+/// hung forever and disconnect never triggered.
+struct RequestQueue {
+    state: Mutex<RequestQueueState>,
+    changed: Condvar,
+}
+
+struct RequestQueueState {
+    pending: VecDeque<QueuedRequest>,
+    /// A frame is being written by the writer thread.
+    writing: bool,
+    closed: bool,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl RequestQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RequestQueueState {
+                pending: VecDeque::new(),
+                writing: false,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RequestQueueState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn enqueue(&self, entry: QueuedRequest) -> std::result::Result<(), EnqueueRequestError> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(EnqueueRequestError::Closed);
+        }
+        if state.pending.len() >= REQUEST_QUEUE {
+            return Err(EnqueueRequestError::Full);
+        }
+        state.pending.push_back(entry);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.pending.clear();
+        self.changed.notify_all();
+    }
+
+    /// Next frame for the writer thread; `None` once closed. Expired
+    /// frames are dropped unsent (see `QueuedRequest`). Only the
+    /// writer thread spawned for a live Remote calls this, which is
+    /// Windows/test-only; other builds still compile the queue.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn next(&self) -> Option<QueuedRequest> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(entry) = state.pending.pop_front() {
+                if entry.deadline > std::time::Instant::now() {
+                    state.writing = true;
+                    return Some(entry);
+                }
+                continue;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn write_finished(&self) {
+        self.lock().writing = false;
+    }
+}
+
 struct RemoteInner {
-    writer: Mutex<Option<ChannelWriter>>,
-    /// Lock-free clone of the session socket. A writer parked in a
-    /// stalled send holds the writer lock indefinitely now that the
-    /// session has no write timeout (issue #182), so disconnect must be
-    /// able to shut the socket down — unblocking that send — without
-    /// first acquiring the lock it is stuck behind.
+    requests: Arc<RequestQueue>,
+    /// Lock-free clone of the session socket. The writer thread may be
+    /// parked in a stalled send, so disconnect must be able to shut
+    /// the socket down — unblocking that send — without depending on
+    /// the writer making progress first.
     socket: TcpStream,
     pending: Mutex<HashMap<u64, PendingReply>>,
     next_id: AtomicU64,
@@ -276,21 +406,17 @@ impl RemoteInner {
         if self.disconnected.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Shut the socket down before touching the writer lock: this is
-        // what unblocks a send stalled on a peer that stopped reading,
-        // and that send is exactly what may be holding the lock.
+        // Shut the socket down first: this is what unblocks a send
+        // stalled on a peer that stopped reading. Even if the shutdown
+        // does not unblock it (unverified on Windows), no caller is
+        // parked in that send any more — calls wait on their reply
+        // channel with the remaining budget and return by deadline.
         let _ = self.socket.shutdown(Shutdown::Both);
+        self.requests.close();
         if let Ok(mut pending) = self.pending.lock() {
             for (_, sender) in pending.drain() {
                 let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
             }
-        }
-        // Best-effort cleanup only. If a stalled writer still holds the
-        // lock, the shutdown above makes its send fail and release it;
-        // the disconnected flag keeps later calls from reusing the
-        // writer that could not be taken here.
-        if let Ok(mut writer) = self.writer.try_lock() {
-            writer.take();
         }
     }
 }
@@ -341,6 +467,11 @@ impl Remote {
         // a worker before their execution budget starts (issue #312);
         // bypass calls never queue, so they get no allowance.
         let timeout = client_budget(method, execution_timeout, queue_timeout);
+        // The deadline covers the whole call — queueing for the writer,
+        // the send itself and waiting for the reply (issue #394). It
+        // used to start only once the frame was written, so a stalled
+        // send never triggered it.
+        let deadline = std::time::Instant::now() + timeout;
         let inner = &self.inner;
         ensure!(
             !inner.disconnected.load(Ordering::SeqCst),
@@ -359,34 +490,28 @@ impl Remote {
             }
             bail!("WSL 已断开，请重新连接");
         }
-        // The writer lock is held only while the frame is written, never
-        // while waiting for the reply, so a long operation cannot block
-        // stop/decide/revision behind it.
-        let sent = {
-            let mut writer = inner
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?;
-            // A disconnect may have shut the socket down while this call
-            // waited for the lock behind a stalled writer, without being
-            // able to take the writer; never send on that socket.
-            if inner.disconnected.load(Ordering::SeqCst) {
-                Err(anyhow::anyhow!("WSL 已断开，请重新连接"))
-            } else {
-                match writer.as_mut() {
-                    Some(writer) => writer.send(&json!([id, method, args])),
-                    None => Err(anyhow::anyhow!("WSL 已断开，请重新连接")),
-                }
-            }
-        };
-        if let Err(error) = sent {
+        // Hand the frame to the writer thread instead of sending under
+        // a lock here: this call then waits only on its reply channel,
+        // bounded by the deadline above, even if the writer is parked
+        // in a stalled send or this frame queues behind one.
+        if let Err(error) = inner.requests.enqueue(QueuedRequest {
+            frame: json!([id, method, args]),
+            deadline,
+        }) {
             if let Ok(mut pending) = inner.pending.lock() {
                 pending.remove(&id);
             }
             inner.disconnect();
-            return Err(error.context("WSL 连接中断，操作结果未知，请重新连接"));
+            match error {
+                EnqueueRequestError::Full => bail!(
+                    "WSL 发送队列已满，对端可能已停止读取，连接已断开、操作未发送，请重新连接后确认状态"
+                ),
+                EnqueueRequestError::Closed => bail!("WSL 已断开，请重新连接"),
+            }
         }
-        let reply = match receiver.recv_timeout(timeout) {
+        let reply = match receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
             Ok(Ok(reply)) => reply,
             Ok(Err(message)) => bail!("{message}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -402,7 +527,7 @@ impl Remote {
                 // deadline instead (issue #312).
                 inner.disconnect();
                 bail!(
-                    "WSL 操作 {method} 超过 {} 秒未返回，连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
+                    "WSL 操作 {method} 超过 {} 秒未完成（排队、发送或等待回复），连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
                     timeout.as_secs()
                 );
             }
@@ -434,17 +559,48 @@ impl Drop for Remote {
 #[cfg(any(windows, test))]
 fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
     let (writer, mut reader) = channel.split()?;
-    // The cloned halves share one socket, so this clears the handshake
-    // timeouts for both directions (issue #182).
+    // The cloned halves share one socket, so this replaces the
+    // handshake timeouts for both directions (issues #182, #394).
     enter_session(&writer.stream)?;
     let socket = writer.stream.try_clone()?;
     let inner = Arc::new(RemoteInner {
-        writer: Mutex::new(Some(writer)),
+        requests: RequestQueue::new(),
         socket,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(0),
         disconnected: AtomicBool::new(false),
     });
+    // Own the write half: the only thread that sends request frames,
+    // so the HMAC counter needs no lock and a stalled send parks only
+    // this thread, never a caller (issue #394). A send failure may
+    // have left a partial frame on the wire, so it disconnects the
+    // endpoint instead of splicing further frames onto the stream.
+    {
+        let worker = inner.clone();
+        std::thread::spawn(move || {
+            struct DisconnectOnPanic(Arc<RemoteInner>);
+            impl Drop for DisconnectOnPanic {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        self.0.disconnect();
+                    }
+                }
+            }
+            let _guard = DisconnectOnPanic(worker.clone());
+            let mut writer = writer;
+            while let Some(entry) = worker.requests.next() {
+                if worker.disconnected.load(Ordering::SeqCst) {
+                    break;
+                }
+                let sent = writer.send(&entry.frame);
+                worker.requests.write_finished();
+                if sent.is_err() {
+                    worker.disconnect();
+                    break;
+                }
+            }
+        });
+    }
     let worker = inner.clone();
     std::thread::spawn(move || loop {
         match reader.read() {
@@ -489,7 +645,7 @@ pub enum BatchAction {
 }
 
 impl Core {
-    fn batch_action(
+    pub(crate) fn batch_action(
         self: &Arc<Self>,
         action: BatchAction,
     ) -> Result<Option<crate::verification_batch::VerificationBatch>> {
@@ -708,31 +864,14 @@ pub fn serve() -> Result<()> {
     serve_requests(channel, move |request| dispatch(&core, request))
 }
 
-fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
+/// Write one reply frame. Only the reply writer thread calls this, so
+/// the writer and its HMAC counter need no lock — the lock poisoning
+/// of issue #313 cannot occur — and a stalled write parks only that
+/// thread, never the read loop or a dispatch worker (issue #394).
+fn write_reply(writer: &mut ChannelWriter, id: u64, result: Result<Value>) {
     let response = match result {
         Ok(result) => json!({"id": id, "result": result}),
         Err(error) => json!({"id": id, "error": format!("{error:#}")}),
-    };
-    let mut writer = match writer.lock() {
-        Ok(writer) => writer,
-        Err(poisoned) => {
-            // A panic while a frame was being written poisoned the lock:
-            // the stream may hold a partial frame and the counter state
-            // is unknown. Recover the writer only to mark it broken and
-            // shut the socket down — silently dropping this and every
-            // later reply would leave the connection open but desynced,
-            // with pending calls hanging until their budgets expire
-            // (issue #313). The lock stays poisoned, so log only once.
-            let mut writer = poisoned.into_inner();
-            if !writer.broken {
-                eprintln!(
-                    "WSL 回复写入锁异常（id {id}），连接已断开、未完成操作结果未知，请重新连接后确认状态"
-                );
-            }
-            writer.broken = true;
-            let _ = writer.stream.shutdown(Shutdown::Both);
-            return;
-        }
     };
     if writer.broken {
         // Already logged and shut down when the stream broke; never
@@ -767,6 +906,183 @@ fn send_reply(writer: &Mutex<ChannelWriter>, id: u64, result: Result<Value>) {
             let _ = writer.stream.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Bounded FIFO feeding the server's single reply writer thread.
+/// Enqueueing never blocks on the socket, so the read loop can always
+/// keep reading stop/decide even while a reply write is stalled on a
+/// client that stopped reading, and dispatch workers are freed as
+/// soon as their reply is queued (issue #394). Previously every
+/// `send_reply` waited on the writer lock inline — the read loop
+/// included, when answering a queue-full busy error — so one stalled
+/// write stopped the server reading requests at all.
+struct ReplySender {
+    state: Mutex<ReplyQueueState>,
+    changed: Condvar,
+    /// Lock-free clone of the session socket, for shutting the
+    /// connection down on queue overflow or a stuck flush without
+    /// waiting for the writer thread.
+    socket: TcpStream,
+}
+
+struct ReplyQueueState {
+    pending: VecDeque<(u64, Result<Value>)>,
+    /// A write is in progress on the writer thread.
+    writing: bool,
+    /// Serve is ending: no new replies, writer exits once drained.
+    closed: bool,
+    /// Stream desynced or queue overflowed: drop everything queued
+    /// and shut the socket down so the client reconnects instead of
+    /// hanging on replies that will never arrive.
+    broken: bool,
+}
+
+impl ReplySender {
+    fn new(socket: TcpStream) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReplyQueueState {
+                pending: VecDeque::new(),
+                writing: false,
+                closed: false,
+                broken: false,
+            }),
+            changed: Condvar::new(),
+            socket,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReplyQueueState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Queue one reply for the writer thread. Never blocks on the
+    /// socket; on overflow the connection is shut down explicitly
+    /// rather than dropping the reply silently.
+    fn send_reply(&self, id: u64, result: Result<Value>) {
+        let overflow = {
+            let mut state = self.lock();
+            if state.closed || state.broken {
+                return;
+            }
+            if state.pending.len() >= REPLY_QUEUE {
+                state.broken = true;
+                state.pending.clear();
+                true
+            } else {
+                state.pending.push_back((id, result));
+                false
+            }
+        };
+        self.changed.notify_all();
+        if overflow {
+            eprintln!(
+                "WSL 回复队列已满（id {id}），对端可能已停止读取，连接已断开、未完成操作结果未知，请重新连接后确认状态"
+            );
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Mark the stream broken from the writer thread (write failure
+    /// already shut the socket down in `write_reply`, or the writer
+    /// thread panicked): queued replies are dropped, never spliced
+    /// onto a possibly partial frame.
+    fn mark_broken(&self) {
+        let mut state = self.lock();
+        state.broken = true;
+        state.pending.clear();
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Next reply for the writer thread; `None` once closed and
+    /// drained, or broken.
+    fn next(&self) -> Option<(u64, Result<Value>)> {
+        let mut state = self.lock();
+        loop {
+            if state.broken {
+                state.pending.clear();
+                return None;
+            }
+            if let Some(entry) = state.pending.pop_front() {
+                state.writing = true;
+                return Some(entry);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn write_finished(&self) {
+        self.lock().writing = false;
+        self.changed.notify_all();
+    }
+
+    /// Stop accepting replies and wait, bounded, for the queue to
+    /// flush. Accepted dispatch has already drained by the time serve
+    /// calls this, but its replies may still be queued here; exiting
+    /// without flushing would lose them. A writer still stalled at
+    /// the bound is shut down instead of holding the process.
+    fn close_and_flush(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.lock();
+        state.closed = true;
+        self.changed.notify_all();
+        while !state.broken && (!state.pending.is_empty() || state.writing) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                drop(state);
+                eprintln!("WSL 回复在 {timeout:?} 内未写完，连接已断开，未完成操作结果未知");
+                let _ = self.socket.shutdown(Shutdown::Both);
+                self.mark_broken();
+                return;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Spawn the reply writer thread owning the write half. If it ever
+/// panics mid-write, the guard marks the stream broken and shuts the
+/// socket down — the same fail-closed outcome the poisoned-lock path
+/// had (issue #313), now without a lock to poison.
+fn spawn_reply_writer(writer: ChannelWriter) -> Result<Arc<ReplySender>> {
+    let sender = ReplySender::new(writer.stream.try_clone()?);
+    let queue = sender.clone();
+    std::thread::spawn(move || {
+        struct BrokenOnPanic(Arc<ReplySender>);
+        impl Drop for BrokenOnPanic {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!(
+                        "WSL 回复写入线程异常，连接已断开、未完成操作结果未知，请重新连接后确认状态"
+                    );
+                    let _ = self.0.socket.shutdown(Shutdown::Both);
+                    self.0.mark_broken();
+                }
+            }
+        }
+        let _guard = BrokenOnPanic(queue.clone());
+        let mut writer = writer;
+        while let Some((id, result)) = queue.next() {
+            write_reply(&mut writer, id, result);
+            let broken = writer.broken;
+            queue.write_finished();
+            if broken {
+                queue.mark_broken();
+                break;
+            }
+        }
+    });
+    Ok(sender)
 }
 
 /// Operations dispatched immediately instead of through the bounded pool:
@@ -963,7 +1279,7 @@ impl DispatchQueue {
     /// disconnect, accepted queued work must drain to completion
     /// (issue #311), not be rejected for crossing a deadline the
     /// client can no longer hear about anyway.
-    fn run_reaper(&self, writer: &Mutex<ChannelWriter>) {
+    fn run_reaper(&self, writer: &ReplySender) {
         loop {
             let expired = {
                 let mut state = self.lock();
@@ -1004,8 +1320,7 @@ impl DispatchQueue {
                 }
             };
             for entry in expired {
-                send_reply(
-                    writer,
+                writer.send_reply(
                     entry.id,
                     Err(anyhow::anyhow!(
                         "WSL 核心繁忙，操作排队超时未执行，请稍后重试"
@@ -1020,7 +1335,7 @@ impl DispatchQueue {
     /// panicking). When the last one goes, queued entries can never
     /// run: answer them unexecuted and release their in-flight counts
     /// instead of wedging the disconnect drain on work nobody will do.
-    fn worker_exited(&self, writer: &Mutex<ChannelWriter>) {
+    fn worker_exited(&self, writer: &ReplySender) {
         let orphaned = {
             let mut state = self.lock();
             state.workers_alive = state.workers_alive.saturating_sub(1);
@@ -1033,8 +1348,7 @@ impl DispatchQueue {
             orphaned
         };
         for entry in orphaned {
-            send_reply(
-                writer,
+            writer.send_reply(
                 entry.id,
                 Err(anyhow::anyhow!("WSL 核心调度已停止，操作未执行")),
             );
@@ -1047,7 +1361,7 @@ impl DispatchQueue {
 /// ends, including a dispatch panic unwinding through it.
 struct WorkerAlive {
     queue: Arc<DispatchQueue>,
-    writer: Arc<Mutex<ChannelWriter>>,
+    writer: Arc<ReplySender>,
 }
 
 impl Drop for WorkerAlive {
@@ -1086,10 +1400,13 @@ where
     F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
 {
     let (writer, mut reader) = channel.split()?;
-    // The cloned halves share one socket, so this clears the handshake
-    // timeouts for both directions (issue #182).
+    // The cloned halves share one socket, so this replaces the
+    // handshake timeouts for both directions (issues #182, #394).
     enter_session(&writer.stream)?;
-    let writer = Arc::new(Mutex::new(writer));
+    // Replies go through a dedicated writer thread: enqueueing never
+    // blocks on a stalled write, so the read loop below always keeps
+    // reading stop/decide (issue #394).
+    let writer = spawn_reply_writer(writer)?;
     let dispatch = Arc::new(dispatch);
     let in_flight = InFlight::new();
     let queue = DispatchQueue::new(DISPATCH_WORKERS);
@@ -1104,8 +1421,7 @@ where
             };
             while let Some((entry, expired)) = queue.next() {
                 if expired {
-                    send_reply(
-                        &writer,
+                    writer.send_reply(
                         entry.id,
                         Err(anyhow::anyhow!(
                             "WSL 核心繁忙，操作排队超时未执行，请稍后重试"
@@ -1113,7 +1429,7 @@ where
                     );
                 } else {
                     let result = dispatch(entry.request);
-                    send_reply(&writer, entry.id, result);
+                    writer.send_reply(entry.id, result);
                 }
                 drop(entry.guard);
             }
@@ -1144,7 +1460,7 @@ where
             let dispatch = dispatch.clone();
             std::thread::spawn(move || {
                 let result = dispatch(request);
-                send_reply(&writer, id, result);
+                writer.send_reply(id, result);
                 drop(guard);
             });
         } else {
@@ -1158,11 +1474,7 @@ where
                 Ok(()) => {}
                 Err(EnqueueError::Full(entry)) => {
                     drop(entry.guard);
-                    send_reply(
-                        &writer,
-                        entry.id,
-                        Err(anyhow::anyhow!("WSL 核心繁忙，请稍后重试")),
-                    );
+                    writer.send_reply(entry.id, Err(anyhow::anyhow!("WSL 核心繁忙，请稍后重试")));
                 }
                 Err(EnqueueError::Stopped(entry)) => {
                     drop(entry.guard);
@@ -1177,6 +1489,9 @@ where
     // it is empty instead of parking.
     queue.close();
     let remaining = in_flight.wait_empty(drain_timeout);
+    // Replies from drained dispatch may still be queued on the writer
+    // thread; flush them (bounded) before returning and exiting.
+    writer.close_and_flush(REPLY_FLUSH_TIMEOUT);
     if remaining > 0 {
         eprintln!(
             "WSL 连接断开后等待 {drain_timeout:?} 仍有 {remaining} 个已接受操作未完成，进程退出，未完成操作结果未知"
@@ -1315,6 +1630,7 @@ mod tests {
                 Some(call),
                 None,
                 true,
+                false,
             )?;
             if call == "local" {
                 local.decide_builtin_chat(&task, &turn, &request, text)?;
@@ -1545,12 +1861,14 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn disconnect_unblocks_a_writer_stalled_on_a_peer_that_stopped_reading() -> Result<()> {
+    fn disconnect_is_prompt_while_the_writer_is_stalled_on_a_peer_that_stopped_reading(
+    ) -> Result<()> {
         // The peer accepts but never reads, so a near-limit frame fills
-        // the socket buffers and parks the writer inside send, holding
-        // the writer lock with no session write timeout to rescue it
-        // (issue #182). disconnect must still return promptly and the
-        // stalled send must fail instead of hanging the endpoint.
+        // the socket buffers and parks the writer thread inside send
+        // (issue #182). disconnect must still return promptly, the
+        // stalled call must fail instead of hanging the endpoint, and
+        // later calls must fail fast instead of queueing behind the
+        // stalled send.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let _peer = listener.accept()?.0;
@@ -1563,18 +1881,16 @@ mod tests {
                 Duration::from_secs(60),
             )
         });
-        // Wait until the writer lock is actually held by the stalled
-        // send; if the frame fit in the buffers this never happens and
-        // the test fails loudly instead of passing vacuously.
+        // Wait until the writer thread is actually writing the frame;
+        // if it never is, fail loudly instead of passing vacuously.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let held_by_writer = remote.inner.writer.try_lock().is_err();
-            if held_by_writer {
+            if remote.inner.requests.lock().writing {
                 break;
             }
             ensure!(
                 std::time::Instant::now() < deadline,
-                "writer never stalled; frame fit in socket buffers"
+                "writer never picked up the stalled frame"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1590,13 +1906,140 @@ mod tests {
         assert!(remote.inner.disconnected.load(Ordering::SeqCst));
         let error = stalled.join().unwrap().unwrap_err();
         assert!(format!("{error:#}").contains("连接中断"), "{error:#}");
-        // Later calls fail fast on the disconnected flag instead of
-        // queueing behind the writer lock or sending on the shut socket.
         let error = remote
             .call_with_timeout::<String>("revision", Value::Null, Duration::from_secs(5))
             .unwrap_err();
         assert!(format!("{error:#}").contains("已断开"), "{error:#}");
         Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stalled_send_hits_the_call_deadline_and_disconnects() -> Result<()> {
+        // Issue #394: the per-call budget used to start only after the
+        // frame was written, so a send stalled on a peer that stopped
+        // reading never triggered it and the call hung forever. The
+        // deadline now covers queueing, sending and waiting for the
+        // reply, so the call fails explicitly and disconnects.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _peer = listener.accept()?.0;
+        let remote = Remote::new(client)?;
+        let started = std::time::Instant::now();
+        let error = remote
+            .call_with_budgets::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_millis(300),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stalled send returned after {:?}",
+            started.elapsed()
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("连接已断开"), "{message}");
+        assert!(message.contains("不要直接重发"), "{message}");
+        assert!(Endpoint::Wsl(remote).disconnected());
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn call_queued_behind_a_stalled_send_is_bounded_by_its_own_deadline() -> Result<()> {
+        // Issue #394: calls queued behind a stalled writer used to
+        // wait on the writer lock with no deadline at all, taking
+        // stop/decide down with the stalled send. A queued call now
+        // returns by its own deadline and disconnects the endpoint,
+        // which also fails the stalled call.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _peer = listener.accept()?.0;
+        let remote = Arc::new(Remote::new(client)?);
+        let stalled_remote = remote.clone();
+        let stalled = std::thread::spawn(move || {
+            stalled_remote.call_with_budgets::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(30),
+                Duration::ZERO,
+            )
+        });
+        // Let the writer thread pick the large frame up and stall in
+        // send before queueing the second call behind it.
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let error = remote
+            .call_with_budgets::<String>(
+                "stop",
+                Value::Null,
+                Duration::from_millis(300),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "queued call returned after {:?}",
+            started.elapsed()
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("连接已断开"), "{message}");
+        assert!(remote.inner.disconnected.load(Ordering::SeqCst));
+        // The stalled call is failed by the disconnect, not left
+        // waiting out its own 30-second budget.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(stalled.join().map(|result| result.is_err()));
+        });
+        assert!(
+            matches!(done_rx.recv_timeout(Duration::from_secs(5))?, Ok(true)),
+            "stalled call did not fail after the queued call disconnected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_queue_is_bounded_and_expired_frames_are_never_sent() {
+        // Issue #394: the writer queue must not grow without bound
+        // behind a stalled send, and a frame whose deadline passed
+        // while queued must be dropped unsent.
+        let queue = RequestQueue::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for _ in 0..REQUEST_QUEUE {
+            assert!(queue
+                .enqueue(QueuedRequest {
+                    frame: Value::Null,
+                    deadline,
+                })
+                .is_ok());
+        }
+        assert!(matches!(
+            queue.enqueue(QueuedRequest {
+                frame: Value::Null,
+                deadline,
+            }),
+            Err(EnqueueRequestError::Full)
+        ));
+        // The expired frame must be skipped by next() itself, not
+        // merely cleared by close(): queue an expired frame ahead of
+        // a live one and require next() to hand back the live frame.
+        let expired = RequestQueue::new();
+        assert!(expired
+            .enqueue(QueuedRequest {
+                frame: Value::String("expired".into()),
+                deadline: std::time::Instant::now() - Duration::from_secs(1),
+            })
+            .is_ok());
+        assert!(expired
+            .enqueue(QueuedRequest {
+                frame: Value::String("live".into()),
+                deadline,
+            })
+            .is_ok());
+        let handed_back = expired.next().expect("live frame must be handed back");
+        assert_eq!(handed_back.frame, Value::String("live".into()));
     }
 
     #[cfg(not(windows))]
@@ -2015,12 +2458,77 @@ mod tests {
     }
 
     #[test]
+    fn stalled_reply_write_does_not_block_the_read_loop_from_stop() -> Result<()> {
+        // Issue #394: with the dispatch queue full, the read loop
+        // answered the overflow busy error inline in send_reply,
+        // waiting on the writer lock. If a large reply write was
+        // stalled on a client that stopped reading, the read loop
+        // stopped reading requests entirely — stop/decide included.
+        // Replies now go through the writer thread's queue, so
+        // enqueueing the busy error never blocks and stop is still
+        // read and dispatched while the write is stalled.
+        let (huge_tx, huge_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let huge_returned = Arc::new(AtomicBool::new(false));
+        let dispatch_huge = huge_returned.clone();
+        let (mut client, done_rx) = serve_in_background(Duration::from_secs(10), move |request| {
+            match request[0].as_str() {
+                Some("stop") => {
+                    let _ = stop_tx.send(());
+                    Ok(json!("stopped"))
+                }
+                _ if !dispatch_huge.swap(true, Ordering::SeqCst) => {
+                    let _ = huge_tx.send(());
+                    Ok(json!("x".repeat(30 * 1024 * 1024)))
+                }
+                _ => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    Ok(json!("slow"))
+                }
+            }
+        })?;
+        // One huge reply the client never reads: the writer thread
+        // stalls inside its write.
+        client.send(&json!([0, "archive", null]))?;
+        huge_rx.recv_timeout(Duration::from_secs(5))?;
+        std::thread::sleep(Duration::from_millis(300));
+        // Fill every worker with blocked operations, then the queue.
+        for id in 1..=DISPATCH_WORKERS as u64 {
+            client.send(&json!([id, "archive", null]))?;
+        }
+        for _ in 0..DISPATCH_WORKERS {
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+        }
+        for id in 100..100 + DISPATCH_QUEUE as u64 {
+            client.send(&json!([id, "archive", null]))?;
+        }
+        // Overflow: busy error is queued for the writer thread, and
+        // the read loop must still read and dispatch stop behind it.
+        client.send(&json!([1000, "archive", null]))?;
+        client.send(&json!([1001, "stop", null]))?;
+        stop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("stop was not dispatched behind the stalled write"))?;
+        drop(client);
+        for _ in 0..DISPATCH_WORKERS + DISPATCH_QUEUE + 8 {
+            let _ = release_tx.send(());
+        }
+        let outcome = done_rx.recv_timeout(Duration::from_secs(10))?;
+        assert!(outcome.is_err());
+        Ok(())
+    }
+
+    #[test]
     fn oversize_reply_gets_an_error_frame_instead_of_silence() -> Result<()> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let mut client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let server = Channel::new(listener.accept()?.0, [7; 32])?;
-        let (writer, _reader) = server.split()?;
-        send_reply(&Mutex::new(writer), 9, Ok(json!("x".repeat(LIMIT + 1))));
+        let (mut writer, _reader) = server.split()?;
+        write_reply(&mut writer, 9, Ok(json!("x".repeat(LIMIT + 1))));
         let reply = client.read()?;
         assert_eq!(reply["id"], 9);
         assert!(reply["error"].as_str().unwrap().contains("过大"), "{reply}");
@@ -2028,11 +2536,12 @@ mod tests {
     }
 
     #[test]
-    fn accepted_session_clears_the_handshake_timeouts() -> Result<()> {
-        // Issue #182: only the read timeout was cleared after the
-        // handshake, so a large reply whose write stalled past the
-        // 8-second handshake budget failed mid-frame and took the
-        // connection (and the WSL core) down with it.
+    fn accepted_session_replaces_the_handshake_timeouts() -> Result<()> {
+        // Issues #182/#394: the 8-second handshake write timeout must
+        // not leak into the session (a large reply whose write stalled
+        // past it died mid-frame), but clearing it entirely left the
+        // send phase with no deadline. The session keeps a far larger
+        // write stall bound instead.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -2042,38 +2551,40 @@ mod tests {
         client.send(&json!(["connect", VERSION, PROTOCOL]))?;
         let server = worker.join().unwrap()?;
         assert_eq!(server.stream.read_timeout()?, None);
-        assert_eq!(server.stream.write_timeout()?, None);
+        assert_eq!(server.stream.write_timeout()?, Some(SESSION_WRITE_TIMEOUT));
         Ok(())
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn remote_session_clears_the_handshake_timeouts() -> Result<()> {
-        // Client side of issue #182: entering the session through Remote
-        // must clear the write timeout as well as the read timeout.
+    fn remote_session_replaces_the_handshake_timeouts() -> Result<()> {
+        // Client side of issues #182/#394: entering the session
+        // through Remote replaces the handshake write timeout with
+        // the session write stall bound instead of clearing it.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let _server = Channel::new(listener.accept()?.0, [7; 32])?;
         let remote = Remote::new(client)?;
-        let writer = remote.inner.writer.lock().unwrap();
-        let writer = writer.as_ref().unwrap();
-        assert_eq!(writer.stream.read_timeout()?, None);
-        assert_eq!(writer.stream.write_timeout()?, None);
+        assert_eq!(remote.inner.socket.read_timeout()?, None);
+        assert_eq!(
+            remote.inner.socket.write_timeout()?,
+            Some(SESSION_WRITE_TIMEOUT)
+        );
         Ok(())
     }
 
     #[test]
     fn failed_reply_write_shuts_the_connection_down() -> Result<()> {
         // A reply write that fails mid-frame desyncs the stream and its
-        // HMAC counters; send_reply must close the socket so the reader
+        // HMAC counters; write_reply must close the socket so the reader
         // loop ends and the client reconnects, instead of queueing more
         // replies onto the corrupt stream (issue #182).
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let server = Channel::new(listener.accept()?.0, [7; 32])?;
-        let (writer, mut reader) = server.split()?;
+        let (mut writer, mut reader) = server.split()?;
         writer.stream.shutdown(Shutdown::Write)?;
-        send_reply(&Mutex::new(writer), 9, Ok(json!("ok")));
+        write_reply(&mut writer, 9, Ok(json!("ok")));
         let started = std::time::Instant::now();
         assert!(reader.read().is_err());
         assert!(
@@ -2085,36 +2596,34 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_writer_lock_shuts_the_connection_down() -> Result<()> {
-        // Issue #313: send_reply used `if let Ok(writer) = lock()`, so a
-        // lock poisoned by a panic mid-send silently dropped this and
-        // every later reply while the connection stayed open, leaving
-        // pending calls to hang until their budgets expired. It must
-        // instead mark the writer broken and shut the socket down so
-        // the reader loop ends and the client reconnects.
+    fn reply_queue_overflow_shuts_the_connection_down() -> Result<()> {
+        // Issues #313/#394: replies are written by a dedicated thread
+        // fed by a bounded queue, so there is no writer lock to poison
+        // any more. What must stay fail-closed is a client that stops
+        // reading: once the queue fills, the connection is shut down
+        // explicitly instead of dropping replies silently and leaving
+        // pending calls to hang until their budgets expire. Enqueueing
+        // itself never blocks, which is what keeps the read loop
+        // reading stop/decide while a write is stalled.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let server = Channel::new(listener.accept()?.0, [7; 32])?;
         let (writer, mut reader) = server.split()?;
-        let writer = Arc::new(Mutex::new(writer));
-        let poisoner = writer.clone();
-        let panicked = std::thread::spawn(move || {
-            let _guard = poisoner.lock().unwrap();
-            panic!("panic while holding the writer lock");
-        })
-        .join();
-        assert!(panicked.is_err());
-        send_reply(&writer, 9, Ok(json!("ok")));
+        // No writer thread draining: the queue fills deterministically.
+        let sender = ReplySender::new(writer.stream.try_clone()?);
         let started = std::time::Instant::now();
-        assert!(reader.read().is_err());
+        for id in 0..=REPLY_QUEUE as u64 {
+            sender.send_reply(id, Ok(json!("ok")));
+        }
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "reader waited {:?} on a desynced stream",
+            "enqueueing replies blocked for {:?}",
             started.elapsed()
         );
-        // A later reply on the still-poisoned lock must stay a no-op
-        // (no panic, no frame spliced onto the broken stream).
-        send_reply(&writer, 10, Ok(json!("ok")));
+        assert!(sender.lock().broken);
+        assert!(reader.read().is_err());
+        // Later replies stay a no-op on the broken queue.
+        sender.send_reply(9999, Ok(json!("ok")));
         Ok(())
     }
 
@@ -2127,19 +2636,14 @@ mod tests {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let server = Channel::new(listener.accept()?.0, [7; 32])?;
-        let (writer, _reader) = server.split()?;
+        let (mut writer, _reader) = server.split()?;
         writer.stream.shutdown(Shutdown::Write)?;
-        let writer = Mutex::new(writer);
-        send_reply(&writer, 9, Ok(json!("ok")));
-        {
-            let guard = writer.lock().unwrap();
-            assert!(guard.broken);
-            assert_eq!(guard.counter, 0);
-        }
-        send_reply(&writer, 10, Ok(json!("ok")));
-        let guard = writer.lock().unwrap();
-        assert!(guard.broken);
-        assert_eq!(guard.counter, 0);
+        write_reply(&mut writer, 9, Ok(json!("ok")));
+        assert!(writer.broken);
+        assert_eq!(writer.counter, 0);
+        write_reply(&mut writer, 10, Ok(json!("ok")));
+        assert!(writer.broken);
+        assert_eq!(writer.counter, 0);
         Ok(())
     }
 
@@ -2151,11 +2655,10 @@ mod tests {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let _client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let server = Channel::new(listener.accept()?.0, [7; 32])?;
-        let (writer, mut reader) = server.split()?;
+        let (mut writer, mut reader) = server.split()?;
         writer.stream.shutdown(Shutdown::Write)?;
-        let writer = Mutex::new(writer);
-        send_reply(&writer, 9, Ok(json!("x".repeat(LIMIT + 1))));
-        assert!(writer.lock().unwrap().broken);
+        write_reply(&mut writer, 9, Ok(json!("x".repeat(LIMIT + 1))));
+        assert!(writer.broken);
         let started = std::time::Instant::now();
         assert!(reader.read().is_err());
         assert!(
