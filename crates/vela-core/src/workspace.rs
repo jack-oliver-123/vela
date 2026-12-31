@@ -225,7 +225,8 @@ pub(crate) fn run_bounded(
                             if let Ok(mut kept) = tail_sink.lock() {
                                 kept.extend_from_slice(&chunk[..read]);
                                 if kept.len() > tail_cap {
-                                    kept.drain(..kept.len() - tail_cap);
+                                    let excess = kept.len() - tail_cap;
+                                    kept.drain(..excess);
                                 }
                             }
                         }
@@ -295,7 +296,9 @@ pub(crate) fn run_bounded(
                     cleanup_notes = termination_notes(
                         child.id(),
                         terminate_result.as_ref().err(),
-                        kill_result.as_ref().and_then(|result| result.as_ref().err()),
+                        kill_result
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err()),
                         status.is_some(),
                     );
                     break 'wait status;
@@ -4134,8 +4137,16 @@ mod bounded_run_tests {
         assert!(termination_notes(42, None, None, true).is_empty());
         let notes = termination_notes(42, Some(&terminate_error), Some(&kill_error), false);
         assert_eq!(notes.len(), 3);
-        assert!(notes[0].contains("终止子进程（pid 42）失败"), "{}", notes[0]);
-        assert!(notes[1].contains("强杀子进程（pid 42）失败"), "{}", notes[1]);
+        assert!(
+            notes[0].contains("终止子进程（pid 42）失败"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("强杀子进程（pid 42）失败"),
+            "{}",
+            notes[1]
+        );
         assert!(notes[2].contains("仍未回收"), "{}", notes[2]);
         // Unreaped alone is still noted even when both signals succeeded.
         let notes = termination_notes(7, None, None, false);
