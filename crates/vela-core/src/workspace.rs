@@ -1295,11 +1295,7 @@ fn is_absolute_install_root(dir: &std::ffi::OsStr) -> bool {
     let bytes = dir.as_bytes();
     let is_sep = |byte: u8| byte == b'\\' || byte == b'/';
     // Drive-absolute: `C:\…` or `C:/…` (but not `C:` / `C:foo`).
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && is_sep(bytes[2])
-    {
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && is_sep(bytes[2]) {
         return true;
     }
     // UNC: `\\server\share…` with either separator; both the server and
@@ -1320,9 +1316,13 @@ fn is_absolute_install_root(dir: &std::ffi::OsStr) -> bool {
 /// never the per-user `Documents\WindowsPowerShell\Modules` directory.
 /// A root that is missing, empty or not absolute contributes nothing
 /// (issue #435), and an entry that cannot be represented in the joined
-/// value (it contains a quote or the `;` separator, or `join_paths`
-/// rejects it) is dropped on its own instead of silently discarding
-/// the whole synthesized value; the remaining valid entries survive.
+/// value (it contains a quote or the `;` separator) is dropped on its
+/// own instead of silently discarding the whole synthesized value; the
+/// remaining valid entries survive. Entries are joined with `;`
+/// explicitly rather than `std::env::join_paths`: the value's format
+/// is defined by Windows PowerShell, and the platform separator would
+/// reject drive-letter entries (`C:\…` contains the Unix `:`) when
+/// tests exercise Windows roots on Linux CI.
 #[cfg(any(windows, test))]
 fn default_ps_module_path(
     program_files: Option<&std::ffi::OsStr>,
@@ -1341,30 +1341,29 @@ fn default_ps_module_path(
                 .join("Modules"),
         );
     }
-    let mut parts: Vec<PathBuf> = Vec::new();
-    for part in candidates {
-        // A quote or `;` can never appear in a representable
-        // PSModulePath entry (`;` is its separator on Windows), and
-        // anything else `join_paths` refuses drops only this entry.
-        if part
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|byte| *byte == b'"' || *byte == b';')
-        {
-            continue;
-        }
-        let mut trial = parts.clone();
-        trial.push(part);
-        if std::env::join_paths(&trial).is_ok() {
-            parts = trial;
-        }
-    }
+    // A quote or `;` can never appear in a representable PSModulePath
+    // entry (`;` is its separator); such an entry drops alone.
+    let parts: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|part| {
+            !part
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| *byte == b'"' || *byte == b';')
+        })
+        .collect();
     if parts.is_empty() {
-        None
-    } else {
-        std::env::join_paths(parts).ok()
+        return None;
     }
+    let mut joined = std::ffi::OsString::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            joined.push(";");
+        }
+        joined.push(part);
+    }
+    Some(joined)
 }
 
 /// A job child with the default `Restricted` environment tier: safe for
@@ -5902,7 +5901,7 @@ mod review_diff_tests {
             Some(std::ffi::OsStr::new("C:\\Windows")),
         )
         .expect("both OS locations present");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
         assert_eq!(parts.len(), 2);
         assert!(
             parts[0].ends_with("WindowsPowerShell/Modules")
@@ -5938,12 +5937,12 @@ mod review_diff_tests {
         // One bad root drops only its own entry; the valid one remains.
         let path = default_ps_module_path(Some(os("relative")), Some(os("C:\\Windows")))
             .expect("valid SystemRoot remains");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0].to_string_lossy().contains("System32"));
+        assert!(parts[0].contains("System32"));
         let path = default_ps_module_path(Some(os("")), Some(os("C:/Windows")))
             .expect("forward-slash drive root is absolute");
-        assert_eq!(std::env::split_paths(&path).count(), 1);
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
     }
 
     #[test]
@@ -5956,17 +5955,21 @@ mod review_diff_tests {
             Some(os("C:\\Windows")),
         )
         .expect("UNC and drive roots are absolute");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
         assert_eq!(parts.len(), 2);
-        let first = parts[0].to_string_lossy().replace('\\', "/");
+        let first = parts[0].replace('\\', "/");
         assert!(
             first.contains("fileserver/share/Program Files/WindowsPowerShell/Modules"),
             "UNC entry kept verbatim: {first}"
         );
-        let native_root = if cfg!(windows) { "D:\\NativeRoot" } else { "/native-root" };
+        let native_root = if cfg!(windows) {
+            "D:\\NativeRoot"
+        } else {
+            "/native-root"
+        };
         let path = default_ps_module_path(Some(os(native_root)), None)
             .expect("native absolute root is accepted");
-        assert_eq!(std::env::split_paths(&path).count(), 1);
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
     }
 
     #[test]
@@ -5976,22 +5979,17 @@ mod review_diff_tests {
         // dropped alone instead of silently losing the whole
         // synthesized PSModulePath.
         let os = std::ffi::OsStr::new;
-        let path = default_ps_module_path(
-            Some(os("C:\\Bad\"Quote")),
-            Some(os("C:\\Windows")),
-        )
-        .expect("valid SystemRoot entry survives");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        let path = default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Windows")))
+            .expect("valid SystemRoot entry survives");
+        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0].to_string_lossy().contains("System32"));
-        let path = default_ps_module_path(
-            Some(os("C:\\Program Files")),
-            Some(os("C:\\Bad;Semicolon")),
-        )
-        .expect("valid ProgramFiles entry survives");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        assert!(parts[0].contains("System32"));
+        let path =
+            default_ps_module_path(Some(os("C:\\Program Files")), Some(os("C:\\Bad;Semicolon")))
+                .expect("valid ProgramFiles entry survives");
+        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0].to_string_lossy().contains("Program Files"));
+        assert!(parts[0].contains("Program Files"));
         // Both entries unjoinable: nothing representable remains.
         assert_eq!(
             default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
