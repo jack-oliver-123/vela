@@ -745,14 +745,16 @@ impl Core {
         // 建任务插入，计数与 UPDATE 之间不会插入新任务。
         let canonical = canonical_root(root).ok();
         loop {
-            let snapshot = repository_rows(&self.db()?)?;
+            let snapshot = {
+                let db = self.db()?;
+                repository_rows(&db)?
+            };
             let mut existing: Vec<(String, bool)> = Vec::new();
             let mut exact: Option<String> = None;
             for (row_id, row_root, row_is_git) in &snapshot {
                 let same = *row_root == root_text
                     || canonical.as_ref().is_some_and(|canonical| {
-                        canonical_root(Path::new(row_root))
-                            .is_ok_and(|other| &other == canonical)
+                        canonical_root(Path::new(row_root)).is_ok_and(|other| &other == canonical)
                     });
                 if same {
                     if *row_root == root_text {

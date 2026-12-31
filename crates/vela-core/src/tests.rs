@@ -4640,7 +4640,11 @@ fn reregister_flip_matches_canonical_form_not_root_path_string() -> Result<()> {
     )?;
     let error = core.register(dir.path()).unwrap_err().to_string();
     assert!(error.contains("未归档任务"), "unexpected error: {error}");
-    assert_eq!(core.repositories()?.len(), 1, "canonical 形态匹配不得建重复行");
+    assert_eq!(
+        core.repositories()?.len(),
+        1,
+        "canonical 形态匹配不得建重复行"
+    );
     // 归档后同一形态仍认同一登记行并完成翻转（归档前先恢复 root_path
     // 形态，存量任务 path 与 entry.root 做字符串相等校验）。
     core.db()?.execute(
