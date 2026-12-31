@@ -679,14 +679,24 @@ fn read_regular_bytes_rejects_hard_links() -> Result<()> {
         outside.path().join("secret.txt"),
         root.path().join("innocent.txt"),
     )?;
-    let error = read_regular_bytes(root.path(), &root.path().join("innocent.txt"), 1024, "文件过大")
-        .unwrap_err();
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("innocent.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("硬链接"), "{error}");
     // 工作区内受保护文件硬链接成无害名字。
     fs::write(root.path().join(".env"), "secret")?;
     fs::hard_link(root.path().join(".env"), root.path().join("notes.txt"))?;
-    let error = read_regular_bytes(root.path(), &root.path().join("notes.txt"), 1024, "文件过大")
-        .unwrap_err();
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("notes.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("硬链接"), "{error}");
     // AGENTS.md 是硬链接时同样拒绝，不把外部内容塞进上下文前缀。
     fs::hard_link(
