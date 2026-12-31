@@ -1273,20 +1273,67 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
     }
 }
 
+/// Whether `dir` may anchor a synthesized module path: it must be
+/// non-empty and absolute, so the result can never resolve against the
+/// child's working directory (a model-writable worktree — issue #435).
+/// Native absolute paths pass via [`Path::is_absolute`]; Windows forms
+/// (drive-absolute `C:\…` / `C:/…` and UNC `\\server\share`) are also
+/// recognized textually so tests can assert them on non-Windows CI,
+/// where production never calls this. Empty, relative, root-relative
+/// (`\Windows`) and drive-relative (`C:foo`, `C:`) values are rejected.
+#[cfg(any(windows, test))]
+fn is_absolute_install_root(dir: &std::ffi::OsStr) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    if Path::new(dir).is_absolute() {
+        return true;
+    }
+    let Some(dir) = dir.to_str() else {
+        return false;
+    };
+    let bytes = dir.as_bytes();
+    let is_sep = |byte: u8| byte == b'\\' || byte == b'/';
+    // Drive-absolute: `C:\…` or `C:/…` (but not `C:` / `C:foo`).
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && is_sep(bytes[2]) {
+        return true;
+    }
+    // UNC: `\\server\share…` with either separator; both the server and
+    // the share component must be present and non-empty.
+    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        let rest = &dir[2..];
+        if let Some(sep) = rest.find(['\\', '/']) {
+            let (server, share) = rest.split_at(sep);
+            let share = &share[1..];
+            return !server.is_empty() && !share.is_empty() && !is_sep(share.as_bytes()[0]);
+        }
+    }
+    false
+}
+
 /// The system-default Windows PowerShell module paths, built only from
 /// the OS install locations — never the inherited `PSModulePath` and
 /// never the per-user `Documents\WindowsPowerShell\Modules` directory.
+/// A root that is missing, empty or not absolute contributes nothing
+/// (issue #435), and an entry that cannot be represented in the joined
+/// value (it contains a quote or the `;` separator) is dropped on its
+/// own instead of silently discarding the whole synthesized value; the
+/// remaining valid entries survive. Entries are joined with `;`
+/// explicitly rather than `std::env::join_paths`: the value's format
+/// is defined by Windows PowerShell, and the platform separator would
+/// reject drive-letter entries (`C:\…` contains the Unix `:`) when
+/// tests exercise Windows roots on Linux CI.
 #[cfg(any(windows, test))]
 fn default_ps_module_path(
     program_files: Option<&std::ffi::OsStr>,
     system_root: Option<&std::ffi::OsStr>,
 ) -> Option<std::ffi::OsString> {
-    let mut parts: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = program_files {
-        parts.push(Path::new(dir).join("WindowsPowerShell").join("Modules"));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = program_files.filter(|dir| is_absolute_install_root(dir)) {
+        candidates.push(Path::new(dir).join("WindowsPowerShell").join("Modules"));
     }
-    if let Some(dir) = system_root {
-        parts.push(
+    if let Some(dir) = system_root.filter(|dir| is_absolute_install_root(dir)) {
+        candidates.push(
             Path::new(dir)
                 .join("System32")
                 .join("WindowsPowerShell")
@@ -1294,11 +1341,29 @@ fn default_ps_module_path(
                 .join("Modules"),
         );
     }
+    // A quote or `;` can never appear in a representable PSModulePath
+    // entry (`;` is its separator); such an entry drops alone.
+    let parts: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|part| {
+            !part
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| *byte == b'"' || *byte == b';')
+        })
+        .collect();
     if parts.is_empty() {
-        None
-    } else {
-        Some(std::env::join_paths(parts).ok()?)
+        return None;
     }
+    let mut joined = std::ffi::OsString::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            joined.push(";");
+        }
+        joined.push(part);
+    }
+    Some(joined)
 }
 
 /// A job child with the default `Restricted` environment tier: safe for
@@ -5826,15 +5891,21 @@ mod review_diff_tests {
 
     #[test]
     fn default_ps_module_path_uses_only_system_locations() {
-        // Issue #274: restricted/build children get system-default
-        // module paths, not the inherited (possibly user/custom)
-        // PSModulePath and not the per-user Documents module dir.
+        // Issue #274: restricted children get system-default module
+        // paths, not the inherited (possibly user/custom) PSModulePath
+        // and not the per-user Documents module dir. Roots are absolute
+        // (issue #435); Windows forms must be recognized even when the
+        // test runs on Linux CI.
         let path = default_ps_module_path(
-            Some(std::ffi::OsStr::new("ProgramFilesRoot")),
-            Some(std::ffi::OsStr::new("WindowsRoot")),
+            Some(std::ffi::OsStr::new("C:\\Program Files")),
+            Some(std::ffi::OsStr::new("C:\\Windows")),
         )
         .expect("both OS locations present");
-        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 2);
         assert!(
             parts[0].ends_with("WindowsPowerShell/Modules")
@@ -5843,6 +5914,107 @@ mod review_diff_tests {
         assert!(parts[1].ends_with("v1.0/Modules") || parts[1].ends_with("v1.0\\Modules"));
         assert!(!path.to_string_lossy().contains("Documents"));
         assert_eq!(default_ps_module_path(None, None), None);
+    }
+
+    #[test]
+    fn default_ps_module_path_rejects_empty_relative_and_drive_relative_roots() {
+        // Issue #435: a relative synthesized entry would resolve
+        // against the child's (model-writable) working directory, so
+        // empty / relative / drive-relative / root-relative roots
+        // contribute nothing instead of a relative module path.
+        let os = std::ffi::OsStr::new;
+        for (program_files, system_root) in [
+            ("", ""),
+            ("ProgramFiles", "Windows"),
+            ("C:Program Files", "C:"),
+            ("C:foo", "C:bar"),
+            ("\\Program Files", "\\Windows"),
+            ("..\\Program Files", ".\\Windows"),
+            ("\\\\serveronly", "\\\\server\\"),
+        ] {
+            assert_eq!(
+                default_ps_module_path(Some(os(program_files)), Some(os(system_root))),
+                None,
+                "roots {program_files:?} / {system_root:?} must be rejected"
+            );
+        }
+        // One bad root drops only its own entry; the valid one remains.
+        let path = default_ps_module_path(Some(os("relative")), Some(os("C:\\Windows")))
+            .expect("valid SystemRoot remains");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("System32"));
+        let path = default_ps_module_path(Some(os("")), Some(os("C:/Windows")))
+            .expect("forward-slash drive root is absolute");
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
+    }
+
+    #[test]
+    fn default_ps_module_path_accepts_unc_and_native_absolute_roots() {
+        // Issue #435: UNC roots are absolute, and so is a native
+        // absolute root on the platform running the test.
+        let os = std::ffi::OsStr::new;
+        let path = default_ps_module_path(
+            Some(os("\\\\fileserver\\share\\Program Files")),
+            Some(os("C:\\Windows")),
+        )
+        .expect("UNC and drive roots are absolute");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 2);
+        let first = parts[0].replace('\\', "/");
+        assert!(
+            first.contains("fileserver/share/Program Files/WindowsPowerShell/Modules"),
+            "UNC entry kept verbatim: {first}"
+        );
+        let native_root = if cfg!(windows) {
+            "D:\\NativeRoot"
+        } else {
+            "/native-root"
+        };
+        let path = default_ps_module_path(Some(os(native_root)), None)
+            .expect("native absolute root is accepted");
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
+    }
+
+    #[test]
+    fn default_ps_module_path_drops_unjoinable_entry_keeps_the_rest() {
+        // Issue #435: an entry containing a quote (or the `;`
+        // separator) cannot be represented in the joined value; it is
+        // dropped alone instead of silently losing the whole
+        // synthesized PSModulePath.
+        let os = std::ffi::OsStr::new;
+        let path = default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Windows")))
+            .expect("valid SystemRoot entry survives");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("System32"));
+        let path =
+            default_ps_module_path(Some(os("C:\\Program Files")), Some(os("C:\\Bad;Semicolon")))
+                .expect("valid ProgramFiles entry survives");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("Program Files"));
+        // Both entries unjoinable: nothing representable remains.
+        assert_eq!(
+            default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
+            None
+        );
     }
 
     #[test]
