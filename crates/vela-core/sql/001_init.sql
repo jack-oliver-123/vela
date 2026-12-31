@@ -181,3 +181,11 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   PRIMARY KEY (bot_id, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_tasks_bot_repo ON bot_tasks(bot_id, repo_id);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  repo_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  enqueued_at INTEGER NOT NULL,
+  PRIMARY KEY (repo_id, branch)
+);

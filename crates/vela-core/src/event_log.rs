@@ -116,6 +116,17 @@ pub(crate) fn latest_any(db: &Connection, task: &str) -> Result<Option<Event>> {
         .optional()?)
 }
 
+/// 某仓库最近一次合并队列运行报告（包括空队列与无可归属任务的失败）。
+pub(crate) fn latest_merge_queue_report(db: &Connection, repo: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT report FROM merge_queue_report WHERE repo_id=?1",
+            [repo],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// 某任务是否存在某类事件。
 pub(crate) fn exists(db: &Connection, task: &str, kind: &str) -> Result<bool> {
     Ok(db.query_row(

@@ -18,6 +18,7 @@ import { useOperationChannel, useTaskOperations } from './app/useOperationChanne
 import { WindowTitlebar } from './components/layout/WindowTitlebar';
 import { ChatView } from './components/ChatView';
 import { HomeView } from './components/HomeView';
+import { MergeQueueView } from './components/MergeQueueView';
 import { ReviewView } from './components/ReviewView';
 import { ReviewSplit } from './components/ReviewSplit';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -44,6 +45,7 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode());
   const [material, setMaterial] = useState<MaterialMode>(() => readMaterialMode());
   const [isDark, setIsDark] = useState(false);
+  const [mergeQueueOpen, setMergeQueueOpen] = useState(false);
   const [observabilityOpen, setObservabilityOpen] = useState(false);
 
   const {
@@ -88,12 +90,14 @@ export default function App() {
         selectedTask={selectedTask}
         sidebarCollapsed={navigation.sidebar.collapsed}
         reviewOpen={reviewOpen}
+        mergeQueueOpen={mergeQueueOpen}
         observabilityOpen={observabilityOpen}
         isDark={isDark}
         onToggleSidebar={navigation.sidebar.onToggle}
         onOpenQuickSwitch={navigation.sidebar.onOpenQuickSwitch}
         onNewSession={navigation.newSession}
         onToggleReview={navigation.toggleReview}
+        onToggleMergeQueue={() => setMergeQueueOpen((v) => !v)}
         onToggleObservability={() => setObservabilityOpen((open) => !open)}
         onToggleTheme={handleToggleTheme}
       />
@@ -118,7 +122,19 @@ export default function App() {
           data-home={!selectedTask && !selectedTaskId ? 'true' : undefined}
           data-sidebar-collapsed={navigation.sidebar.collapsed ? 'true' : undefined}
         >
-          {selectedTask && actions ? (
+          {mergeQueueOpen ? (
+            <MergeQueueView
+              repo={selectedTask?.repo ?? selectedRepoId ?? repos[0]?.id ?? ''}
+              revisions={revisions}
+              busy={busy}
+              run={channel.run}
+              onOpenTask={(id) => {
+                setMergeQueueOpen(false);
+                navigation.navigateSession(id);
+              }}
+              onClose={() => setMergeQueueOpen(false)}
+            />
+          ) : selectedTask && actions ? (
             <ReviewSplit
               conversation={(
                 <div

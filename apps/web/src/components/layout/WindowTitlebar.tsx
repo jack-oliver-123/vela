@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
+import { Activity, GitMerge, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { IconTooltip } from '../ui/tooltip';
@@ -11,12 +11,14 @@ interface WindowTitlebarProps {
   selectedTask: Task | null;
   sidebarCollapsed: boolean;
   reviewOpen: boolean;
+  mergeQueueOpen: boolean;
   observabilityOpen: boolean;
   isDark: boolean;
   onToggleSidebar: () => void;
   onOpenQuickSwitch: () => void;
   onNewSession: () => void;
   onToggleReview: () => void;
+  onToggleMergeQueue: () => void;
   onToggleObservability: () => void;
   onToggleTheme: () => void;
 }
@@ -48,12 +50,14 @@ export function WindowTitlebar({
   selectedTask,
   sidebarCollapsed,
   reviewOpen,
+  mergeQueueOpen,
   observabilityOpen,
   isDark,
   onToggleSidebar,
   onOpenQuickSwitch,
   onNewSession,
   onToggleReview,
+  onToggleMergeQueue,
   onToggleObservability,
   onToggleTheme,
 }: WindowTitlebarProps) {
@@ -192,6 +196,21 @@ export function WindowTitlebar({
               </button>
             </IconTooltip>
           )}
+
+          <IconTooltip label="合并队列">
+            <button
+              type="button"
+              onClick={onToggleMergeQueue}
+              aria-label="合并队列"
+              aria-pressed={mergeQueueOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                mergeQueueOpen && 'bg-active text-foreground',
+              )}
+            >
+              <GitMerge size={15} />
+            </button>
+          </IconTooltip>
 
           <IconTooltip label="运行概览">
             <button

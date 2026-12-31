@@ -305,3 +305,36 @@ export interface TranscriptState {
   pendingManualCompactTurn: string | null;
   memoryWarnings: string[];
 }
+
+export interface MergeQueueCommit {
+  sha: string;
+  subject: string;
+}
+
+export interface MergeQueueEntry {
+  task: string | null;
+  title: string | null;
+  active: boolean;
+  branch: string;
+  head: string;
+  base: string;
+  baseIndex: number;
+  commits: MergeQueueCommit[];
+  commitCount: number;
+  additions: number;
+  deletions: number;
+  status: 'merged' | 'conflicts' | 'missing' | 'merging' | 'queued' | 'ready';
+  conflictFiles: string[];
+  position: number | null;
+  lane: number;
+}
+
+export interface MergeQueueSnapshot {
+  repo: string;
+  target: string;
+  targetHead: string;
+  merging: string | null;
+  targetCommits: MergeQueueCommit[];
+  entries: MergeQueueEntry[];
+  message: string | null;
+}
