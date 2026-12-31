@@ -45,6 +45,7 @@ impl TerminalFrame {
         // Refuse oversized frames; the original plain snapshot remains available.
         const MAX_CELLS: usize = 20_000;
         let (height, width) = screen.size();
+        let (height, width) = (height.get(), width.get());
         if usize::from(height) * usize::from(width) > MAX_CELLS {
             return None;
         }
@@ -112,10 +113,12 @@ fn color(value: vt100::Color) -> Option<Color> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::num::NonZeroU16;
 
     #[test]
     fn snapshots_real_vt_cells_and_never_replays_escape_sequences() {
-        let mut parser = vt100::Parser::new(3, 24, 0);
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(24).unwrap(), 0);
         parser.process(b"\x1b]8;;https://example.invalid\x07\x1b[31;1mred\x1b[0m");
         parser.process("\x1b[48;2;1;2;3;4;7m中  \x1b[0m\r\nplain".as_bytes());
         let frame = TerminalFrame::from_screen(parser.screen()).unwrap();
@@ -131,7 +134,11 @@ mod tests {
 
     #[test]
     fn oversized_screen_refuses_styled_frame_without_losing_plain_snapshot() {
-        let mut parser = vt100::Parser::new(201, 100, 0);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(201).unwrap(),
+            NonZeroU16::new(100).unwrap(),
+            0,
+        );
         parser.process(b"fallback");
         assert!(TerminalFrame::from_screen(parser.screen()).is_none());
         assert_eq!(parser.screen().contents(), "fallback");
