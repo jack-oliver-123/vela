@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { Archive, ChevronDown, Inbox, Plus, Settings, Star } from 'lucide-react';
 import { botRepoTasks, botSidebarStatus } from '../lib/bots';
 import type { Bot, BotTask, EnvironmentInfo, Repository, Task } from '../lib/types';
@@ -350,23 +350,46 @@ function ScopedSidebar({
       sections: toggleSidebarSection(layoutRef.current.sections, sectionKey(sectionId)),
     });
   };
+  // 拖拽监听的清理函数存 ref：组件卸载时也要摘掉，不能只等 pointerup（#462）。
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
   const startResize = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
+    resizeCleanupRef.current?.();
+    const handle = event.currentTarget;
+    const pointerId = event.pointerId;
+    try {
+      handle.setPointerCapture(pointerId);
+    } catch {
+      // 个别 WebView 不支持捕获时仍靠 window 监听完成拖拽。
+    }
     const startX = event.clientX;
     const startWidth = layoutRef.current.width;
     setResizing(true);
     const onMove = (move: globalThis.PointerEvent) => {
+      if (move.pointerId !== pointerId) return;
       const next = clampSidebarWidth(startWidth + move.clientX - startX);
       layoutRef.current = { ...layoutRef.current, width: next };
       setLayoutState((current) => ({ ...current, layout: layoutRef.current }));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      try {
+        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // 捕获已随指针释放或元素卸载失效，无需处理。
+      }
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
+    };
+    const onUp = (up: globalThis.PointerEvent) => {
+      if (up.pointerId !== pointerId) return;
+      cleanup();
       setResizing(false);
       saveLayout(layoutRef.current);
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
