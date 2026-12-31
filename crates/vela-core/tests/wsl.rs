@@ -394,3 +394,83 @@ fn mcp_prompt_denial_and_repeat_approval_use_normalized_events() -> Result<()> {
     assert_eq!(core.policies()?, policies);
     Ok(())
 }
+
+#[test]
+fn register_separate_git_dir_on_native_fs_and_plain_folder() -> Result<()> {
+    // issue #459：common dir 与 root 分离但都在原生 fs 时照常注册；
+    // 普通文件夹没有 common dir，不受这道校验影响。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    let git_dir = temp.path().join("separate.git");
+    let separate = format!("--separate-git-dir={}", git_dir.display());
+    git(&root, &["init", &separate, "-b", "main"])?;
+    let common = git(
+        &root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    assert_eq!(
+        Path::new(&common).canonicalize()?,
+        git_dir.canonicalize()?,
+        "common dir 应为 separate git dir 而非 root/.git"
+    );
+    let core = Core::open(temp.path().join("profile"))?;
+    let repo = core.register(&root)?;
+    let entry = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo)
+        .context("注册后应能查到仓库")?;
+    assert!(entry.is_git);
+
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain)?;
+    let plain_id = core.register(&plain)?;
+    let plain_entry = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == plain_id)
+        .context("注册后应能查到普通文件夹")?;
+    assert!(!plain_entry.is_git);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a writable directory under /mnt in WSL; set VELA_TEST_MNT_DIR"]
+fn register_rejects_git_common_dir_on_mnt() -> Result<()> {
+    // issue #459 的 WSL 实机形态：root 在 Linux 原生 fs、common dir 在
+    // /mnt（separate git dir），注册必须拒绝且不落登记行。CI 无可写的
+    // /mnt 目录，故 ignore 并由环境变量指定实机可写目录后手动跑。
+    let mnt = std::env::var("VELA_TEST_MNT_DIR")
+        .context("请设置 VELA_TEST_MNT_DIR 为 /mnt 下可写目录")?;
+    let mnt = Path::new(&mnt);
+    ensure!(
+        mnt.starts_with("/mnt") && mnt.is_dir(),
+        "VELA_TEST_MNT_DIR 必须是 /mnt 下已存在的目录：{}",
+        mnt.display()
+    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let git_dir = mnt.join(format!(
+        "vela-test-common-dir-{}-{stamp}.git",
+        std::process::id()
+    ));
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    let separate = format!("--separate-git-dir={}", git_dir.display());
+    git(&root, &["init", &separate, "-b", "main"])?;
+    let core = Core::open(temp.path().join("profile"))?;
+    let result = core.register(&root);
+    let repositories = core.repositories()?;
+    // 先清理 /mnt 下的测试 git dir，再断言，避免断言失败留垃圾。
+    let _ = fs::remove_dir_all(&git_dir);
+    let error = result.expect_err("common dir 在 /mnt 时注册必须拒绝");
+    assert!(
+        format!("{error:#}").contains("Git 公共目录不在 Linux 原生文件系统"),
+        "{error:#}"
+    );
+    assert!(repositories.is_empty(), "拒绝注册不得落登记行");
+    Ok(())
+}
