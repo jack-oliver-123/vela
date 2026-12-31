@@ -509,7 +509,12 @@ mod recovery_tests {
                 "INSERT INTO sessions(id,task_id,engine_id,created_at) VALUES('session-task','task','fixture',0)",
                 [],
             )?;
-            append(&db, "task", "prompt.queued", json!({"queueId":"q1","text":"已送达"}))?;
+            append(
+                &db,
+                "task",
+                "prompt.queued",
+                json!({"queueId":"q1","text":"已送达"}),
+            )?;
             append(
                 &db,
                 "task",
@@ -540,7 +545,10 @@ mod recovery_tests {
         core.stop("task")?;
         let db = core.db()?;
         let events = crate::projection::events(&db, "task", 0, -1)?;
-        let kinds = events.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>();
+        let kinds = events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>();
         assert!(kinds.contains(&"prompt.delivery_unconfirmed"));
         let reconciled = events
             .iter()
