@@ -1207,6 +1207,34 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             error.contains("验证详情后拒绝验收"),
             "验收审批未生效：{error}"
         );
+
+        // 落库的 permission.request 不得含 verify/hook 命令原文（#466 审核 P2）：
+        // 命令只在不落库的 preview 里，detail 不得带 steps。
+        let events = turn.core.events(turn.task, 0)?;
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.request")
+            .collect();
+        ensure!(!requests.is_empty(), "缺少 permission.request 事件");
+        for request in requests {
+            ensure!(
+                request.data["detail"].get("steps").is_none(),
+                "落库 detail 不得含 steps：{}",
+                request.data
+            );
+            let persisted = serde_json::to_string(&request.data)?;
+            for sentinel in [
+                "SENTINEL_VERIFY_STEP",
+                "SENTINEL_PRE_HOOK",
+                "SENTINEL_POST_HOOK",
+                "SENTINEL_ENV_VALUE",
+            ] {
+                ensure!(
+                    !persisted.contains(sentinel),
+                    "命令原文不得进入事件库：{sentinel}"
+                );
+            }
+        }
         Ok(())
     })
 }

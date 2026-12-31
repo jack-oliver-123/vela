@@ -838,7 +838,8 @@ fn workspace_ops(
             );
             detail["task"] = json!(input.task);
             detail["tier"] = json!(input.tier);
-            detail["steps"] = json!(commands);
+            // 命令原文（含 hooks）只进不落库的 preview；detail 其余字段会
+            // 原样写入 permission.request 事件，不得再放 steps（#466 审核 P2）。
             turn.approve_force(call, &target, timeout, detail)?;
             let core = turn.core.clone();
             let task = input.task.clone();

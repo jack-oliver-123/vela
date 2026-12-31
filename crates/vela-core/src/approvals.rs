@@ -90,10 +90,12 @@ impl Approval {
         };
         let mut data = json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options});
         if let Some(detail) = &self.detail {
-            // 事件只记元数据（哈希/大小/敏感标记），预览不落库。
+            // 事件只记元数据（哈希/大小/敏感标记），预览不落库；steps 含
+            // verify/hook 命令原文，同样不得落库（#251/#466）。
             let mut meta = detail.clone();
             if let Some(object) = meta.as_object_mut() {
                 object.remove("preview");
+                object.remove("steps");
             }
             data["detail"] = meta;
         }
