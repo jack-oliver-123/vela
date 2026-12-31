@@ -148,7 +148,11 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
     // same way, generic and URL-scoped alike.
     for (key, value, needle) in [
         ("http.sslCert", "/tmp/user-cert.pem", "sslCert"),
-        ("http.https://github.com/.sslKey", "/tmp/user-key.pem", "sslKey"),
+        (
+            "http.https://github.com/.sslKey",
+            "/tmp/user-key.pem",
+            "sslKey",
+        ),
         ("http.sslVersion", "tlsv1", "sslVersion"),
         ("http.sslCipherList", "LOW", "sslCipherList"),
     ] {
@@ -172,7 +176,10 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
         // fall back to Git's `initial` default, so local commands and
         // the push keep working.
         ("http.cookieFile", "/tmp/user-cookies.txt"),
-        ("http.https://github.com/.cookieFile", "/tmp/user-cookies.txt"),
+        (
+            "http.https://github.com/.cookieFile",
+            "/tmp/user-cookies.txt",
+        ),
         ("http.saveCookies", "true"),
         ("http.followRedirects", "true"),
     ] {
