@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, GitMerge, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
+import { Activity, GitMerge, ListTodo, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { IconTooltip } from '../ui/tooltip';
@@ -21,6 +21,9 @@ interface WindowTitlebarProps {
   onToggleMergeQueue: () => void;
   onToggleObservability: () => void;
   onToggleTheme: () => void;
+  taskLogOpen: boolean;
+  runningCount: number;
+  onToggleTaskLog: () => void;
 }
 
 function getSafeTauriWindow() {
@@ -60,6 +63,9 @@ export function WindowTitlebar({
   onToggleMergeQueue,
   onToggleObservability,
   onToggleTheme,
+  taskLogOpen,
+  runningCount,
+  onToggleTaskLog,
 }: WindowTitlebarProps) {
   const repo = selectedTask ? repos.find((item) => item.id === selectedTask.repo) : null;
   const showEnvBadge = Boolean(env?.environment || env?.disconnected);
@@ -196,6 +202,27 @@ export function WindowTitlebar({
               </button>
             </IconTooltip>
           )}
+
+          <IconTooltip label="任务日志">
+            <button
+              type="button"
+              onClick={onToggleTaskLog}
+              aria-label="任务日志"
+              aria-expanded={taskLogOpen}
+              aria-controls={taskLogOpen ? 'agent-task-log' : undefined}
+              className={cn(
+                'hover-surface-strong relative inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                taskLogOpen && 'bg-active text-foreground',
+              )}
+            >
+              <ListTodo size={15} />
+              {runningCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-info px-0.5 text-[9px] leading-none font-semibold text-white tabular-nums">
+                  {runningCount}
+                </span>
+              )}
+            </button>
+          </IconTooltip>
 
           <IconTooltip label="合并队列">
             <button

@@ -26,6 +26,14 @@ export interface Task {
   terminal_open: boolean;
 }
 
+export interface TaskActivity {
+  task: string;
+  seq: number;
+  kind: string;
+  label: string;
+  elapsed_ms: number;
+}
+
 export interface Engine {
   id: string;
   name: string;
@@ -250,6 +258,7 @@ export interface Snapshot {
   environment: EnvironmentInfo;
   repositories: Repository[];
   tasks: Task[];
+  activities?: TaskActivity[];
   engines: Engine[];
   mcpServers: McpServer[];
   mcpTemplates: McpTemplate[];

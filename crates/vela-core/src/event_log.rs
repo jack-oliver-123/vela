@@ -63,6 +63,39 @@ fn read_events(task: &str, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Event>> {
     Ok(result)
 }
 
+// 每个活跃任务只在部分索引中取最后一项，再按主键取一次 payload。
+// 与 001_init.sql 的 idx_events_activity 使用相同的事件类型。
+const ACTIVITY_SQL: &str = "SELECT t.id, t.updated_at, e.seq, e.kind, e.payload_json
+    FROM tasks t JOIN events e ON e.seq = (
+        SELECT seq FROM events INDEXED BY idx_events_activity
+        WHERE task_id = t.id AND kind IN ('tool.call','message.delta','permission.request','prompt.queued','prompt.dispatching')
+        ORDER BY seq DESC LIMIT 1
+    )
+    WHERE t.worktree_path IS NOT NULL AND t.state IN ('WORKING','VERIFYING','NEEDS_YOU')";
+
+pub(crate) struct ActivityRow {
+    pub task: String,
+    /// 无活动回合时以最近一次任务状态更新时间兜底。
+    pub started: i64,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: String,
+}
+
+pub(crate) fn activity_rows(db: &Connection) -> Result<Vec<ActivityRow>> {
+    let mut stmt = db.prepare_cached(ACTIVITY_SQL)?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ActivityRow {
+            task: row.get(0)?,
+            started: row.get(1)?,
+            seq: row.get(2)?,
+            kind: row.get(3)?,
+            payload: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// 某任务某类事件的全部 payload，按 seq 升序。
 pub(crate) fn payloads(db: &Connection, task: &str, kind: &str) -> Result<Vec<Value>> {
     let mut stmt =

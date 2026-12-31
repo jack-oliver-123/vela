@@ -123,7 +123,7 @@ export function useSnapshot() {
   }, [refreshAll]);
 
   return {
-    env, tasks, repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
+    env, tasks, activities: snapshot?.activities ?? [], repos: snapshot?.repositories ?? [], engines: snapshot?.engines ?? [],
     mcps: snapshot?.mcpServers ?? [], templates: snapshot?.mcpTemplates ?? [],
     bots: snapshot?.bots ?? [], botTasks: snapshot?.botTasks ?? [],
     selectedRepoId, setSelectedRepoId, selectedEngineId, setSelectedEngineId,

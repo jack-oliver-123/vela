@@ -288,6 +288,16 @@ pub struct Task {
     pub terminal_open: bool,
 }
 
+/// 任务日志用的一行最近活动，由归一化事件流派生（不暴露原始 ACP 报文）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TaskActivity {
+    pub task: String,
+    pub seq: i64,
+    pub kind: String,
+    pub label: String,
+    pub elapsed_ms: i64,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Engine {
     pub id: String,
