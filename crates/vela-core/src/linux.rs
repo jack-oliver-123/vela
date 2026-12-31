@@ -90,8 +90,9 @@ const TERMINATION_SIGNALS: [libc::c_int; 4] =
 /// How long descendant cleanup may take before it reports failure instead
 /// of blocking forever on a descendant stuck in uninterruptible sleep
 /// (D state), where even SIGKILL only takes effect once the kernel call
-/// returns.
-const CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
+/// returns. Aliases the shared constant so callers terminating this
+/// supervisor derive their grace from the same value (issue #433).
+const CLEANUP_DEADLINE: Duration = crate::workspace::SUPERVISOR_CLEANUP_DEADLINE;
 
 pub fn supervise() -> Result<i32> {
     let mut args = env::args().skip(2);

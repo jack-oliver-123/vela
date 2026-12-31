@@ -28,6 +28,20 @@ pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// How long the Linux `vela-wsl --job` supervisor may spend cleaning up
+/// descendants after a termination signal before it reports failure
+/// (linux.rs `CLEANUP_DEADLINE` aliases this). Single source of truth:
+/// every caller that terminates a possible supervisor child must wait
+/// longer than this before force-killing it, or the SIGKILL bypasses
+/// cleanup mid-way and orphans the remaining descendants (issue #433).
+pub(crate) const SUPERVISOR_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
+/// Grace to wait after terminating a possible supervisor child before
+/// force-killing it: the cleanup deadline above plus margin for the
+/// supervisor to notice the signal, finish cleanup and exit. On Windows
+/// terminate is already a kill, so the wait returns at once.
+pub(crate) const SUPERVISOR_TERMINATE_GRACE: Duration =
+    Duration::from_secs(SUPERVISOR_CLEANUP_DEADLINE.as_secs() + 5);
+
 pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -159,14 +173,15 @@ pub(crate) fn run_bounded(
                     // orphaning grandchildren (ssh, credential helpers)
                     // that keep running and hold our pipes. SIGTERM lets
                     // the supervisor run that cleanup, which may take up
-                    // to `CLEANUP_DEADLINE` (10s, linux.rs), so allow 15s
-                    // here before escalating. On Windows terminate is
+                    // to `SUPERVISOR_CLEANUP_DEADLINE`, so allow
+                    // `SUPERVISOR_TERMINATE_GRACE` before escalating.
+                    // On Windows terminate is
                     // already a kill and the wait returns at once. The
                     // force-kill reap stays bounded at 5s so even a child
                     // stuck in D state cannot hang us; the failure above
                     // is reported either way, so the status is unused.
                     let _ = terminate(&mut child);
-                    break 'wait match wait_bounded(&mut child, Duration::from_secs(15)) {
+                    break 'wait match wait_bounded(&mut child, SUPERVISOR_TERMINATE_GRACE) {
                         Some(status) => Some(status),
                         None => {
                             let _ = child.kill();
