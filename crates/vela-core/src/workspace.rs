@@ -5901,7 +5901,11 @@ mod review_diff_tests {
             Some(std::ffi::OsStr::new("C:\\Windows")),
         )
         .expect("both OS locations present");
-        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 2);
         assert!(
             parts[0].ends_with("WindowsPowerShell/Modules")
@@ -5937,7 +5941,11 @@ mod review_diff_tests {
         // One bad root drops only its own entry; the valid one remains.
         let path = default_ps_module_path(Some(os("relative")), Some(os("C:\\Windows")))
             .expect("valid SystemRoot remains");
-        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 1);
         assert!(parts[0].contains("System32"));
         let path = default_ps_module_path(Some(os("")), Some(os("C:/Windows")))
@@ -5955,7 +5963,11 @@ mod review_diff_tests {
             Some(os("C:\\Windows")),
         )
         .expect("UNC and drive roots are absolute");
-        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 2);
         let first = parts[0].replace('\\', "/");
         assert!(
@@ -5981,13 +5993,21 @@ mod review_diff_tests {
         let os = std::ffi::OsStr::new;
         let path = default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Windows")))
             .expect("valid SystemRoot entry survives");
-        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 1);
         assert!(parts[0].contains("System32"));
         let path =
             default_ps_module_path(Some(os("C:\\Program Files")), Some(os("C:\\Bad;Semicolon")))
                 .expect("valid ProgramFiles entry survives");
-        let parts: Vec<_> = path.to_string_lossy().split(';').map(str::to_owned).collect();
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
         assert_eq!(parts.len(), 1);
         assert!(parts[0].contains("Program Files"));
         // Both entries unjoinable: nothing representable remains.
