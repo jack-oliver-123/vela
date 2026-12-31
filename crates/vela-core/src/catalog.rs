@@ -704,15 +704,20 @@ impl Core {
     }
 
     /// 注册一个工作目录：Git 仓库走原有根目录识别，非仓库目录按普通文件夹接入（is_git=0）。
-    /// Git 探测失败但目录树上存在 .git 时必须响亮报错，绝不把真实仓库降级成普通文件夹。
+    /// Git 探测失败但目录树上存在仓库标记时必须响亮报错，绝不把真实仓库降级成普通文件夹。
     pub fn register(&self, path: &Path) -> Result<String> {
         ensure!(path.is_dir(), "目录不存在或不是文件夹：{}", path.display());
         let (root, is_git) = match git(path, &["rev-parse", "--show-toplevel"]) {
             Ok(top) => (PathBuf::from(top), true),
             Err(error) => {
-                ensure!(!has_git_dir_ancestor(path), "Git 仓库探测失败：{error:#}");
+                // 先 canonicalize 再查祖先：经符号链接/junction 指向真实仓库时，
+                // 词法祖先上看不到 .git，真实祖先才作数（issue #457）。
                 let root = canonical_root(path)
                     .with_context(|| format!("无法访问目录：{}", path.display()))?;
+                ensure!(
+                    !has_git_marker_ancestor(&root)?,
+                    "Git 仓库探测失败：{error:#}"
+                );
                 ensure_writable_dir(&root)?;
                 (root, false)
             }
@@ -796,10 +801,51 @@ impl Core {
     }
 }
 
-/// 目录树上是否存在 .git；存在但探测失败必须报错，防止降级成普通文件夹。
-fn has_git_dir_ancestor(path: &Path) -> bool {
-    path.ancestors()
-        .any(|dir| dir.join(".git").try_exists().unwrap_or(false))
+/// 目录树上是否存在 Git 仓库标记（`.git` 条目或 bare 布局）；存在但探测失败
+/// 必须报错，防止降级成普通文件夹。调用方须传 canonicalize 后的路径，
+/// 否则符号链接指向的真实仓库在词法祖先上看不见。
+pub(crate) fn has_git_marker_ancestor(path: &Path) -> Result<bool> {
+    for dir in path.ancestors() {
+        if marker_present(&dir.join(".git"))? || is_bare_repo_dir(dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 标记条目是否存在：不存在返回 false，悬空链接仍算存在（损坏仓库），
+/// 权限等其他错误响亮传播，绝不 fail-open 成「没有仓库」。
+fn marker_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法检查 Git 仓库标记：{}", path.display()))
+        }
+    }
+}
+
+/// bare 仓库没有 `.git` 子目录，靠 HEAD 文件 + objects/refs 目录识别；
+/// 三者齐全且类型对才算，缺一不误伤普通文件夹，悬空链接按损坏仓库算标记存在。
+fn is_bare_repo_dir(dir: &Path) -> Result<bool> {
+    Ok(git_marker_is(&dir.join("HEAD"), false)?
+        && git_marker_is(&dir.join("objects"), true)?
+        && git_marker_is(&dir.join("refs"), true)?)
+}
+
+fn git_marker_is(path: &Path, want_dir: bool) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(if want_dir {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        }),
+        // metadata 跟随链接：悬空链接报 NotFound，但条目本身存在即损坏标记。
+        Err(error) if error.kind() == ErrorKind::NotFound => marker_present(path),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法检查 Git 仓库标记：{}", path.display()))
+        }
+    }
 }
 
 /// 写探针：只创建并立即删除一个隐藏临时文件，读得见不代表能写。
