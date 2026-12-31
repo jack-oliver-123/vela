@@ -250,7 +250,13 @@ impl Core {
             ))?;
             return self.integration(task, &head, &target, cancel);
         }
-        let url = git(&root, &["remote", "get-url", "--push", "--all", "origin"])?;
+        // Issue #426: read the push destination in the task worktree,
+        // where `push` runs, not in the main repository. With
+        // extensions.worktreeConfig a per-worktree
+        // remote.origin.pushurl/url in config.worktree is invisible
+        // from the root, so a root read could put one remote on the
+        // approval card while the push goes to another.
+        let url = origin_push_url(task)?;
         let (host, repo) = provider(&url)?;
         approve(&format!(
             "delivery:Push {head} → {host}/{repo}:{}，创建指向 {base} 的草稿 PR/MR（已有则复用）",
@@ -261,7 +267,7 @@ impl Core {
             git(&task.path, &["rev-parse", "HEAD"])? == head
                 && git(&root, &["rev-parse", "HEAD"])? == target
                 && git(&root, &["branch", "--show-current"])? == base
-                && git(&root, &["remote", "get-url", "--push", "--all", "origin"])? == url,
+                && origin_push_url(task)? == url,
             "审批后分支或远端已变化，请重新确认"
         );
         push(task, &head)?;
@@ -368,6 +374,17 @@ impl Core {
             .with_context(|| format!("临时集成区清理失败：{directory}，结果：{result:?}"))?;
         result
     }
+}
+
+/// The `origin` push destination exactly as `git push origin` in the
+/// task worktree resolves it, per-worktree config included (issue
+/// #426). Approval text and the post-approval recheck both read it
+/// here so they cannot diverge from where the push actually goes.
+fn origin_push_url(task: &Task) -> Result<String> {
+    git(
+        &task.path,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )
 }
 
 fn push(task: &Task, head: &str) -> Result<()> {
@@ -655,6 +672,84 @@ fn push_retries_to_local_bare_repo_without_changing_main() -> Result<()> {
     push(&task, &head)?;
     assert_eq!(git(&origin, &["rev-parse", &task.branch])?, head);
     assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, task.base);
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn origin_push_url_reads_per_worktree_config() -> Result<()> {
+    // Issue #426: with extensions.worktreeConfig, the task worktree's
+    // config.worktree can point origin at a different remote than the
+    // main repository sees. The approval URL must be the one the push
+    // in the task worktree will use, not the root's.
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["config", "user.name", "Vela Test"])?;
+    git(&repo, &["config", "user.email", "test@localhost"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"])?;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/team/project.git",
+        ],
+    )?;
+    let core = Core::open(temp.path().join("profile"))?;
+    let registered = core.register(&repo)?;
+    core.trust(&registered, &core.preview(&registered)?.0)?;
+    let key = core.create(&registered, "push-url", true)?;
+    let task = core.task(&key)?;
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/team/project.git"
+    );
+    git(&repo, &["config", "extensions.worktreeConfig", "true"])?;
+    git(
+        &task.path,
+        &[
+            "config",
+            "--worktree",
+            "remote.origin.pushurl",
+            "https://github.com/other/project.git",
+        ],
+    )?;
+    // The root still resolves the shared remote; only a read in the
+    // task worktree sees where its push will actually go.
+    assert_eq!(
+        git(&repo, &["remote", "get-url", "--push", "--all", "origin"])?,
+        "https://github.com/team/project.git"
+    );
+    assert_eq!(
+        origin_push_url(&task)?,
+        "https://github.com/other/project.git"
+    );
+    // A per-worktree url does not replace the shared one: Git
+    // accumulates both, so the task worktree resolves two push
+    // destinations and `provider` refuses the multi-line result
+    // before approval instead of approving one and pushing to both.
+    git(
+        &task.path,
+        &["config", "--worktree", "--unset", "remote.origin.pushurl"],
+    )?;
+    git(
+        &task.path,
+        &[
+            "config",
+            "--worktree",
+            "remote.origin.url",
+            "https://github.com/third/project.git",
+        ],
+    )?;
+    let both = origin_push_url(&task)?;
+    assert_eq!(
+        both,
+        "https://github.com/team/project.git\nhttps://github.com/third/project.git"
+    );
+    assert!(provider(&both).is_err());
     Ok(())
 }
 

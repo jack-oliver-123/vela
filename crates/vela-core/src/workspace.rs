@@ -1390,7 +1390,7 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     for scope in scopes {
         let names = if scope == "--local" {
             local_names.clone()
-        } else {
+        } else if worktree_config_exists(path)? {
             git_raw(
                 path,
                 &["config", scope, "--null", "--name-only", "--list"],
@@ -1398,6 +1398,14 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
                 true,
                 &[],
             )?
+        } else {
+            // extensions.worktreeConfig is on but this worktree has
+            // no config.worktree yet (the usual case for the main
+            // worktree): `git config --worktree --list` is fatal
+            // ("unable to read config file") instead of empty, and
+            // there are no per-worktree keys to neutralize or
+            // refuse (issue #426).
+            String::new()
         };
         for name in names.split_terminator('\0') {
             if let Some(kind) = local_refused_key(name) {
@@ -1413,6 +1421,20 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     overrides.sort();
     overrides.dedup();
     Ok(overrides)
+}
+
+/// Whether this worktree has a `config.worktree` file at all. Only
+/// consulted when extensions.worktreeConfig is enabled; see
+/// `local_config_neutralizers`.
+fn worktree_config_exists(path: &Path) -> Result<bool> {
+    let file = git_raw(
+        path,
+        &["rev-parse", "--git-path", "config.worktree"],
+        None,
+        true,
+        &[],
+    )?;
+    Ok(path.join(file.trim()).try_exists()?)
 }
 
 fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
