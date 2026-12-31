@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { SnapshotRevision } from '../app/snapshotRefresh';
 import {
   Activity,
@@ -25,7 +25,8 @@ import {
   type ToolDurationStats,
   type UsageStats,
 } from '../lib/observability';
-import type { Event, Task } from '../lib/types';
+import { EVENT_WINDOW, ObservabilityLoader, overviewTaskIds, type OverviewSample } from '../lib/observabilityLoader';
+import type { Task } from '../lib/types';
 import { cn } from '../lib/utils';
 
 type CardId = 'attention' | 'progress' | 'tools' | 'usage' | 'health';
@@ -40,8 +41,7 @@ interface AgentObservabilityStackProps {
   onSelectTask: (id: string) => void;
 }
 
-const EVENT_PAGE_SIZE = 1000;
-const MAX_TASKS = 12;
+const EMPTY_SAMPLE: OverviewSample = { eventsByTask: {}, truncated: 0, failed: 0 };
 
 export function AgentObservabilityStack({
   open,
@@ -52,53 +52,31 @@ export function AgentObservabilityStack({
   onClose,
   onSelectTask,
 }: AgentObservabilityStackProps) {
-  const [eventsByTask, setEventsByTask] = useState<Record<string, Event[]>>({});
-  const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready'>('idle');
-  const [failedCount, setFailedCount] = useState(0);
-  const [reloadNonce, setReloadNonce] = useState(0);
+  const [sample, setSample] = useState(EMPTY_SAMPLE);
+  const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState<CardId | 'none' | null>(null);
-
-  const refreshTick = useSyncExternalStore(revisions.subscribe, () => open ? revisions.read() : 0);
-  const loadTarget = useMemo(() => {
-    const ordered = [...tasks].sort((a, b) => b.updated - a.updated);
-    const selected = selectedTaskId
-      ? tasks.find((task) => task.id === selectedTaskId && !ordered.slice(0, MAX_TASKS).includes(task))
-      : null;
-    const target = selected ? [selected, ...ordered.slice(0, MAX_TASKS - 1)] : ordered.slice(0, MAX_TASKS);
-    const ids = target.map((task) => task.id);
-    return { key: JSON.stringify([scope, refreshTick, ids]), ids };
-  }, [scope, refreshTick, tasks, selectedTaskId]);
+  const [loader] = useState(() => new ObservabilityLoader(api.eventsTail, next => {
+    setSample(next);
+    setRefreshing(false);
+  }));
+  const ids = useMemo(() => open ? overviewTaskIds(tasks, selectedTaskId) : [], [open, tasks, selectedTaskId]);
 
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    const targetIds = loadTarget.ids;
-    setLoadState('loading');
-    setFailedCount(0);
-    Promise.allSettled(
-      targetIds.map(async (taskId) => {
-        const events = await api.events(taskId, 0, EVENT_PAGE_SIZE);
-        return [taskId, events] as const;
-      }),
-    ).then((results) => {
-      if (cancelled) return;
-      const next: Record<string, Event[]> = {};
-      let failed = 0;
-      for (const result of results) {
-        if (result.status === 'fulfilled') {
-          next[result.value[0]] = result.value[1];
-        } else {
-          failed += 1;
-        }
-      }
-      setEventsByTask(next);
-      setFailedCount(failed);
-      setLoadState('ready');
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, loadTarget.key, reloadNonce]);
+    if (!open || !scope) return;
+    return () => loader.stop();
+  }, [loader, open, scope]);
+
+  useEffect(() => {
+    if (!open || !scope) return;
+    loader.refresh(ids);
+    return revisions.subscribe(() => loader.refresh(ids));
+  }, [loader, open, scope, ids, revisions]);
+
+  function refresh() {
+    if (!scope) return;
+    setRefreshing(true);
+    loader.refresh(ids);
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -113,8 +91,8 @@ export function AgentObservabilityStack({
   }, [open, onClose]);
 
   const report = useMemo(
-    () => buildObservability(tasks, selectedTaskId, eventsByTask),
-    [tasks, selectedTaskId, eventsByTask],
+    () => buildObservability(tasks, selectedTaskId, sample.eventsByTask),
+    [tasks, selectedTaskId, sample],
   );
 
   // 默认展开第一张有内容的卡：有待处理优先，否则看用量，再看当前会话。
@@ -133,16 +111,16 @@ export function AgentObservabilityStack({
         <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
           <Activity size={13} />
           <span>运行概览</span>
-          <span className="tabular-nums text-faint">{report.totals.tasks} 个会话</span>
+          <span className="tabular-nums text-faint">已统计 {report.totals.tasks} / {tasks.length} 个会话</span>
         </div>
         <div className="flex items-center gap-0.5">
           <button
             type="button"
             aria-label="刷新概览"
-            onClick={() => setReloadNonce((value) => value + 1)}
+            onClick={refresh}
             className="hover-surface-strong inline-flex size-6 items-center justify-center rounded-[var(--radius-xs)] text-faint hover:text-foreground"
           >
-            <RefreshCw size={12} className={cn(loadState === 'loading' && 'animate-spin')} />
+            <RefreshCw size={12} className={cn(refreshing && 'animate-spin')} />
           </button>
           <button
             type="button"
@@ -155,12 +133,18 @@ export function AgentObservabilityStack({
         </div>
       </div>
 
-      {failedCount > 0 && (
+      {sample.truncated > 0 && (
+        <p className="glass-popover px-2.5 py-1.5 text-[11px] text-muted-foreground">
+          {sample.truncated} 个会话仅统计最近 {EVENT_WINDOW} 条记录
+        </p>
+      )}
+
+      {sample.failed > 0 && (
         <div className="glass-popover flex items-center gap-2 px-2.5 py-1.5 text-[11px] text-danger">
-          <span className="min-w-0 flex-1">{failedCount} 个会话记录载入失败</span>
+          <span className="min-w-0 flex-1">{sample.failed} 个会话记录载入失败</span>
           <button
             type="button"
-            onClick={() => setReloadNonce((value) => value + 1)}
+            onClick={refresh}
             className="shrink-0 underline underline-offset-2"
           >
             重试
@@ -168,8 +152,8 @@ export function AgentObservabilityStack({
         </div>
       )}
 
-      {loadState === 'loading' && Object.keys(eventsByTask).length === 0 && (
-        <div className="glass-popover px-3 py-2 text-[11px] text-faint">载入中…</div>
+      {sample === EMPTY_SAMPLE && (
+        <div className="glass-popover px-3 py-2 text-[11px] text-faint">{scope ? '载入中…' : '暂时无法读取会话'}</div>
       )}
 
       {cards.map((id) => (
@@ -413,7 +397,7 @@ function ProgressBody({ progress, onSelectTask }: { progress: TaskProgress | nul
 
 function ToolsBody({ stats }: { stats: ToolDurationStats }) {
   if (stats.count === 0) {
-    return <p className="text-[11px] text-faint">暂无工具调用记录</p>;
+    return <p className="text-[11px] text-faint">暂无工具耗时记录</p>;
   }
   const max = Math.max(...stats.recent, 1);
   return (
@@ -433,7 +417,7 @@ function ToolsBody({ stats }: { stats: ToolDurationStats }) {
         ))}
       </div>
       <p className="text-[10px] tabular-nums text-faint">
-        {stats.count} 次调用 · 失败 {stats.failed} 次
+        {stats.count} 条耗时记录 · 其中失败 {stats.failed} 次
       </p>
     </div>
   );

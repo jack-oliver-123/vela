@@ -102,7 +102,8 @@ function percentile(sorted: number[], p: number): number {
 function latestReasonKind(events: Event[]): ReturnType<typeof normalizeReasonKind> | null {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     if (events[index].kind === 'task.state_changed') {
-      return normalizeReasonKind(str(events[index].data, 'reason'));
+      const { data } = events[index];
+      return normalizeReasonKind(str(data, 'reason'), data.reasonCode);
     }
   }
   return null;
@@ -114,7 +115,9 @@ export function buildObservability(
   eventsByTask: Record<string, Event[]>,
 ): ObservabilityReport {
   const attention: AttentionItem[] = [];
-  const durations: number[] = [];
+  const durations: { seq: number; ms: number }[] = [];
+  let timedFailures = 0;
+  let sampledTasks = 0;
   let toolCompleted = 0;
   let toolFailed = 0;
   let verifyPassed = 0;
@@ -126,6 +129,7 @@ export function buildObservability(
 
   for (const task of tasks) {
     const events = eventsByTask[task.id] ?? [];
+    if (eventsByTask[task.id]) sampledTasks += 1;
     eventsCount += events.length;
     if (task.state === 'NEEDS_YOU') {
       const kind = latestReasonKind(events);
@@ -142,6 +146,8 @@ export function buildObservability(
           const input = nonNegative(event.data, 'input');
           const cached = nonNegative(event.data, 'cached');
           const output = nonNegative(event.data, 'output');
+          const cost = event.data.estimatedCostUsd;
+          if (input === 0 && output === 0 && cost == null) break;
           usageSamples.push({
             seq: event.seq,
             input,
@@ -149,7 +155,6 @@ export function buildObservability(
             output,
           });
           turns += 1;
-          const cost = event.data.estimatedCostUsd;
           if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) {
             usageCosts.push(cost);
           }
@@ -160,7 +165,10 @@ export function buildObservability(
           if (status === 'completed') toolCompleted += 1;
           else if (status === 'failed') toolFailed += 1;
           const duration = nonNegative(event.data, 'durationMs');
-          if (duration > 0) durations.push(duration);
+          if (duration > 0) {
+            durations.push({ seq: event.seq, ms: duration });
+            if (status === 'failed') timedFailures += 1;
+          }
           break;
         }
         case 'verify.result': {
@@ -189,14 +197,15 @@ export function buildObservability(
     recent: recentUsage,
   };
 
-  const sortedDurations = [...durations].sort((a, b) => a - b);
+  durations.sort((a, b) => a.seq - b.seq);
+  const sortedDurations = durations.map(sample => sample.ms).sort((a, b) => a - b);
   const tools: ToolDurationStats = {
     count: durations.length,
-    failed: toolFailed,
+    failed: timedFailures,
     p50Ms: sortedDurations.length > 0 ? percentile(sortedDurations, 50) : null,
     p95Ms: sortedDurations.length > 0 ? percentile(sortedDurations, 95) : null,
     maxMs: sortedDurations.length > 0 ? (sortedDurations.at(-1) ?? null) : null,
-    recent: durations.slice(-RECENT_TOOL_SAMPLES),
+    recent: durations.slice(-RECENT_TOOL_SAMPLES).map(sample => sample.ms),
   };
 
   const toolTotal = toolCompleted + toolFailed;
@@ -240,7 +249,7 @@ export function buildObservability(
     tools,
     usage,
     health,
-    totals: { tasks: tasks.length, events: eventsCount, turns },
+    totals: { tasks: sampledTasks, events: eventsCount, turns },
   };
 }
 

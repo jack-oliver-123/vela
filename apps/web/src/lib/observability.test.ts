@@ -77,6 +77,24 @@ describe('buildObservability', () => {
     expect(buildObservability(tasks, 't1', withCost).usage.cost).toBeNull();
   });
 
+  it('没有用量和费用的空记录不影响已知费用', () => {
+    const empty = event(1, 't1', 'kernel.usage', { input: 0, output: 0, estimatedCostUsd: null });
+    const paid = event(2, 't1', 'kernel.usage', { input: 100, estimatedCostUsd: 0.01 });
+    expect(buildObservability([task()], null, { t1: [empty] }).usage.cost).toBeNull();
+    expect(buildObservability([task()], null, { t1: [empty, paid] }).usage.cost).toBe(0.01);
+  });
+
+  it('跨会话按发生顺序展示耗时，未记录耗时的失败只计入健康度', () => {
+    const report = buildObservability([task(), task({ id: 't2' }), task({ id: 't3' })], null, {
+      t1: [event(5, 't1', 'tool.result', { status: 'failed', durationMs: 20 })],
+      t2: [event(2, 't2', 'tool.result', { durationMs: 50 }), event(6, 't2', 'tool.result', { status: 'failed' })],
+    });
+    expect(report.totals.tasks).toBe(2);
+    expect(report.tools.recent).toEqual([50, 20]);
+    expect(report.tools.failed).toBe(1);
+    expect(report.health.failed).toBe(2);
+  });
+
   it('工具耗时用最近邻百分位并排除零与缺失', () => {
     const events = [
       event(1, 't1', 'tool.result', { status: 'completed' }),

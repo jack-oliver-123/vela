@@ -31,7 +31,26 @@ pub(crate) fn read_page(
     let mut stmt = db.prepare(
         "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
     )?;
-    let mut rows = stmt.query(params![task, cursor, limit])?;
+    let rows = stmt.query(params![task, cursor, limit])?;
+    read_events(task, rows)
+}
+
+/// 只取游标之后最新的一页，按时间正序交给运行概览。
+pub(crate) fn read_tail(
+    db: &Connection,
+    task: &str,
+    cursor: i64,
+    limit: i64,
+) -> Result<Vec<Event>> {
+    let mut stmt = db.prepare(
+        "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq DESC LIMIT ?",
+    )?;
+    let mut events = read_events(task, stmt.query(params![task, cursor, limit])?)?;
+    events.reverse();
+    Ok(events)
+}
+
+fn read_events(task: &str, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Event>> {
     let mut result = vec![];
     while let Some(row) = rows.next()? {
         result.push(Event {

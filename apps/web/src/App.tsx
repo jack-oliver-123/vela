@@ -226,6 +226,7 @@ export default function App() {
       />
 
       <AgentObservabilityStack
+        key={JSON.stringify([draftScope, env?.generation])}
         open={observabilityOpen}
         tasks={tasks}
         selectedTaskId={selectedTaskId}
