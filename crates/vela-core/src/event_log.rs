@@ -201,15 +201,32 @@ pub(crate) fn pending_queue(db: &Connection, task: &str) -> Result<Vec<QueuedPro
         "SELECT json_extract(payload_json,'$.queueId') AS queue_id,
                 COALESCE(MAX(json_extract(payload_json,'$.text')), ''), MAX(kind='prompt.dispatching')
          FROM events WHERE task_id=?1 AND kind IN
-            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown')
+            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed')
             AND json_extract(payload_json,'$.queueId') IS NOT NULL
          GROUP BY queue_id HAVING MAX(kind='prompt.queued')=1
-            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown'))=0
+            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed'))=0
          ORDER BY MIN(seq)"
     )?.query_map([task], |row| Ok(QueuedPrompt {
         id: row.get(0)?, text: row.get(1)?, dispatching: row.get(2)?,
     }))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+pub(crate) fn unconfirmed_deliveries(db: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut query = db.prepare(
+        "SELECT task_id,json_extract(payload_json,'$.queueId') AS queue_id,
+                COALESCE(MAX(json_extract(payload_json,'$.text')), '')
+         FROM events WHERE task_id IN (SELECT task_id FROM events WHERE kind='prompt.delivery_unconfirmed')
+            AND kind IN
+            ('prompt.queued','prompt.delivery_unconfirmed','prompt.delivery_unknown','prompt.cancelled','message.delta')
+            AND json_extract(payload_json,'$.queueId') IS NOT NULL
+         GROUP BY task_id,queue_id HAVING MAX(kind='prompt.queued')=1
+            AND MAX(kind='prompt.delivery_unconfirmed')=1
+            AND MAX(kind IN ('message.delta','prompt.delivery_unknown','prompt.cancelled'))=0
+         ORDER BY MIN(seq)",
+    )?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// 对话投影中无 `turnId` 的 `message.delta` 如何处理。两处调用方

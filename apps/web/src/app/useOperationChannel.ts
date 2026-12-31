@@ -123,7 +123,7 @@ export function useTaskOperations(
   channel: OperationChannel,
   {
     hasApproval, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
-    approvalAllowBlockedFor,
+    approvalAllowBlockedFor, complete,
   }: ReturnType<typeof useTaskProjection>,
   navigateSession: (id: string | null, knownRepo?: string) => void,
 ) {
@@ -157,7 +157,8 @@ export function useTaskOperations(
   };
 
   function onApprovalText(turn: string, request: string, text: string, revision: number) {
-    if (!composeKey || busy || lifecycleBusy || !selectedTask) return;
+    // 事件历史未追平前，打字「允许」不得操作可能已裁决的审批卡（issue #314）。
+    if (!complete || !composeKey || busy || lifecycleBusy || !selectedTask) return;
     const current = sessionDrafts.read(composeKey);
     if (selectedTask.engine !== 'vela-builtin' || !hasApproval(turn, request) ||
         !current.approvalReply || current.text !== text || current.revision !== revision) {
@@ -211,8 +212,10 @@ export function useTaskOperations(
     },
     approval: {
       lockedApprovals,
+      projectionComplete: complete,
       approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onApprovalText,
       onDecide: (request: string, choice: string) => {
+        if (!complete) return;
         // 预览未就绪时 allow 不发出（issue #227）；拒绝照常。
         if (choice !== 'deny' && approvalAllowBlockedFor(request)) {
           setError('内容预览还没加载好，暂时不能允许；可以等预览出来，或先拒绝');

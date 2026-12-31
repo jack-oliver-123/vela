@@ -485,6 +485,7 @@ impl Core {
             "UPDATE verification_batch SET phase='interrupted' WHERE phase='running'",
             [],
         )?;
+        queue::reconcile_unconfirmed(&tx)?;
         let interrupted = tx
             .prepare("SELECT id,engine_id,state FROM tasks WHERE worktree_path IS NOT NULL AND state IN ('WORKING','VERIFYING','NEEDS_YOU')")?
             .query_map([], |row| {

@@ -1,15 +1,13 @@
 import {
   approvalAllowBlocked,
-  approvalCardKey,
   approvalDetailMeta,
-  approvalDraftBound,
-  approvalDraftCardChanged,
   approvalPreviewMatches,
   approvalPreviewState,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
   editApprovalDraftBinding,
+  textApprovalDecision,
   type ApprovalDraftBinding,
   type ApprovalPreview,
   type ApprovalPreviewFetch,
@@ -74,6 +72,8 @@ interface ChatViewProps {
   approval: {
     /** 决定已发出的审批 request 集合，对应卡锁定防重复决定（issue #90/#156）。 */
     lockedApprovals: ReadonlySet<string>;
+    /** 事件历史尚未追平前禁止操作审批与待操作行，避免已裁决卡闪现可点（issue #314）。 */
+    projectionComplete: boolean;
     /** 待审内容预览（只驻内存，按任务+request+哈希绑定；issue #95/#412）。 */
     approvalPreview?: ApprovalPreview | null;
     /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
@@ -345,7 +345,7 @@ function useComposer({
   const { text, revision: draftRevision, approvalReply, beforeHandoff, beforeReview } =
     useSyncExternalStore(draft.subscribe, draft.read);
   const { draftAvailable, onChangeText, onSend } = draft;
-  const { approvalPreview, approvalPreviewFetch, onApprovalText } = approval;
+  const { projectionComplete, approvalPreview, approvalPreviewFetch, onApprovalText } = approval;
   const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
   const [mention, setMention] = useState<{ query: string; cursor?: number } | null>(null);
   const [pickerIndex, setPickerIndex] = useState(0);
@@ -401,51 +401,30 @@ function useComposer({
   };
 
   const view = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
-  const eligible = view.eligibleApprovals;
-  // 多卡守卫按可见待审批总数（issue #361）：1 张合格卡 + 1 张不合格卡
-  // 时用户看到两张，整句指令指代不明，不得只绑合格卡盲批。
-  const card = view.pendingApprovalCount === 1 && eligible.length === 1 ? eligible[0] : null;
-  // 锚点含卡片全部内容字段与单独取回的预览（issue #395）：同 reqId
-  // 原地更新 target/session/detail 或预览迟到，键即变化。
-  const cardKey = approvalCardKey(card, approvalPreview);
-  const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
-  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡或同卡
-  // 内容变更后，继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
-  const bound = approvalDraftBound(binding, {
-    task: task.id,
-    card: cardKey,
-    revision: draftRevision,
+  // 历史未追平前不得把可能已裁决的卡当成待审批来绑定或提交（issue #314）。
+  const { card, cardKey, choice, approvalError } = textApprovalDecision({
+    projectionComplete,
+    taskId: task.id,
+    pendingApprovalCount: view.pendingApprovalCount,
+    eligibleApprovals: view.eligibleApprovals,
+    approvalPreview,
+    approvalPreviewFetch,
     text,
+    approvalReply,
+    binding,
+    draftRevision,
   });
-  // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
-  const cardPreviewState = card
-    ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
-    : null;
-  const approvalError =
-    view.pendingApprovalCount > 1
-      ? '多个待审批，请在卡片上逐条处理'
-      : !bound
-        ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
-          ? '审批已变更，请清空后重新输入'
-          : '审批已失效'
-        : choice && choice !== 'deny' && cardPreviewState && approvalAllowBlocked(cardPreviewState)
-          ? cardPreviewState === 'loading'
-            ? '内容预览还在加载，加载好之前不能允许'
-            : '内容预览没取到，暂时不能允许；请在卡片上重试预览，或先拒绝'
-          : choice === 'allow_session' && !card?.session
-            ? '此操作不允许会话授权'
-            : null;
 
   const running = view.running;
   const skillCommand = view.builtin && text.trim().startsWith('/skill:');
   const steerAllowed = task.accepting_steers === true && !skillCommand;
-  const canSend = !!approvals && (!running || steerAllowed || task.accepting_prompts);
+  const canSend = projectionComplete && !!approvals && (!running || steerAllowed || task.accepting_prompts);
   const readOnly = busy || !draftAvailable || delegating;
-  const sendDisabled = !text.trim() || readOnly || !approvals ||
+  const sendDisabled = !text.trim() || readOnly || !projectionComplete || !approvals ||
     (delegations.length > 0 ? !onDelegate : choice ? Boolean(approvalError) : !canSend);
 
   const submit = (mode?: 'prompt' | 'steer' | 'queue') => {
-    if (sendDisabled) return;
+    if (sendDisabled || !projectionComplete) return;
     const value = text.trim();
     if (delegations.length > 0) {
       void sendDelegation(value);
@@ -563,7 +542,7 @@ export function ChatView(props: ChatViewProps) {
 type PanelProps = ChatViewProps & { stickRef: React.RefObject<boolean> };
 
 function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, rows }: PanelProps) {
-  const { lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onDecide } = approval;
+  const { projectionComplete, lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onDecide } = approval;
   const { onSkillFeedback, onReadMemory, onResolveMemory } = rows;
   const transcript = useSyncExternalStore(stream.subscribe, stream.snapshot);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -605,7 +584,7 @@ function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, row
                 <SkillRow
                   key={transcriptRowKey(row)}
                   row={row}
-                  onFeedback={onSkillFeedback}
+                  onFeedback={projectionComplete ? onSkillFeedback : async () => false}
                 />
               );
             }
@@ -614,8 +593,8 @@ function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, row
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
-                  onRead={onReadMemory}
-                  onResolve={onResolveMemory}
+                  onRead={projectionComplete ? onReadMemory : async () => ''}
+                  onResolve={projectionComplete ? onResolveMemory : async () => {}}
                 />
               ) : null;
             }
@@ -632,7 +611,7 @@ function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, row
                     }
                   : pending
               }
-              disabled={busy || lockedApprovals.has(pending.request)}
+              disabled={busy || !projectionComplete || lockedApprovals.has(pending.request)}
               previewState={approvalPreviewState(pending, approvalPreview, approvalPreviewFetch)}
               onRetryPreview={onRetryApprovalPreview}
               onDecide={onDecide}

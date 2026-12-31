@@ -111,4 +111,52 @@ describe('task stream', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps cold-start approvals hidden until a decided request is caught up (#314)', async () => {
+    const first = Array.from({ length: 1000 }, (_, index) =>
+      index === 0 ? event(1, 'permission.request', { reqId: 'req' }) : event(index + 1));
+    const second = Array.from({ length: 1000 }, (_, index) =>
+      index === 0 ? event(1001, 'permission.decision', { reqId: 'req' }) : event(1001 + index));
+    let releaseFirst!: (events: Event[]) => void;
+    let releaseSecond!: (events: Event[]) => void;
+    let releaseEmpty!: (events: Event[]) => void;
+    const read = vi.fn<(_task: string, cursor: number) => Promise<Event[]>>()
+      .mockImplementationOnce(() => new Promise(resolve => { releaseFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseSecond = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseEmpty = resolve; }));
+    const stream = new TaskStream('a', read);
+    const report = vi.fn();
+    const pending = stream.refresh(report);
+    releaseFirst(first);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stream.complete()).toBe(false);
+    expect(stream.approvals()).toBeNull();
+    releaseSecond(second);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stream.complete()).toBe(false);
+    expect(stream.approvals()).toBeNull();
+    releaseEmpty([]);
+    await pending;
+    expect(stream.complete()).toBe(true);
+    expect(stream.approvals()).toEqual([]);
+  });
+
+  it('shrinks the page on a recoverable oversize reply and resumes the same cursor (#164)', async () => {
+    const reduced = Array.from({ length: 100 }, (_, index) => event(index + 1));
+    const read = vi.fn<(_task: string, _cursor: number, limit: number) => Promise<Event[]>>()
+      .mockRejectedValueOnce(new Error('核心消息过大：请缩小读取范围后重试'))
+      .mockResolvedValueOnce(reduced)
+      .mockResolvedValueOnce([]);
+    const stream = new TaskStream('a', read);
+    const report = vi.fn();
+    await stream.refresh(report);
+    expect(read.mock.calls.map(([, cursor, limit]) => [cursor, limit])).toEqual([
+      [0, 1000], [0, 100], [100, 100],
+    ]);
+    expect(stream.complete()).toBe(true);
+    expect(report).toHaveBeenNthCalledWith(1, expect.stringContaining('缩小分页'));
+    expect(report).toHaveBeenLastCalledWith('');
+  });
 });
