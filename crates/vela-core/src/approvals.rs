@@ -42,7 +42,7 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
         "preview": preview,
         "previewTruncated": content.chars().count() > PREVIEW_CHARS,
         "bytes": content.len(),
-        "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+        "sha256": hex::encode(Sha256::digest(content.as_bytes())),
         "sensitive": sensitive,
     })
 }

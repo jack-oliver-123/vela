@@ -966,7 +966,7 @@ fn write_stream(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Res
         }
     }
     writer.flush()?;
-    Ok((total, format!("{:x}", hasher.finalize())))
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 fn installed_recorded(core: &Core, task: &str, preview: &SkillInstallPreview) -> Result<bool> {

@@ -1,6 +1,6 @@
 use crate::{Core, VERSION};
 use anyhow::{bail, ensure, Context, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
