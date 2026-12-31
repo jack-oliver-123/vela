@@ -115,7 +115,7 @@ describe('applyEvents', () => {
     expect(state.rows).toEqual([
       { kind: 'tool', call: 'ok', label: 'vela_task', status: 'completed · 0ms' },
       { kind: 'tool', call: 'no', label: 'vela_create', status: 'failed · 0ms' },
-      { kind: 'system', text: `模型中断：${reason}` },
+      { kind: 'system', text: `Vela：${reason}` },
     ]);
   });
 
@@ -498,6 +498,8 @@ it('keeps approval content metadata from the request event', () => {
   expect(state.approvals[0]?.session).toBe(false);
   expect(state.approvals[0]?.detail).toEqual({
     kind: 'write_file', bytes: 8, sha256: 'abc', sensitive: true, previewTruncated: false,
+    previewUnavailable: false,
+    unknownSemantics: false,
   });
 });
 

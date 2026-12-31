@@ -28,6 +28,20 @@ pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// How long the Linux `vela-wsl --job` supervisor may spend cleaning up
+/// descendants after a termination signal before it reports failure
+/// (linux.rs `CLEANUP_DEADLINE` aliases this). Single source of truth:
+/// every caller that terminates a possible supervisor child must wait
+/// longer than this before force-killing it, or the SIGKILL bypasses
+/// cleanup mid-way and orphans the remaining descendants (issue #433).
+pub(crate) const SUPERVISOR_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
+/// Grace to wait after terminating a possible supervisor child before
+/// force-killing it: the cleanup deadline above plus margin for the
+/// supervisor to notice the signal, finish cleanup and exit. On Windows
+/// terminate is already a kill, so the wait returns at once.
+pub(crate) const SUPERVISOR_TERMINATE_GRACE: Duration =
+    Duration::from_secs(SUPERVISOR_CLEANUP_DEADLINE.as_secs() + 5);
+
 pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -44,33 +58,112 @@ pub(crate) fn terminate(child: &mut std::process::Child) -> std::io::Result<()> 
     }
 }
 
+/// Wait up to `grace` for `child` to exit, returning its status if it was
+/// reaped in time. Never waits unboundedly: a process stuck in
+/// uninterruptible sleep (D state) must not hang the caller forever.
+fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Terminate `child`, wait up to `grace` for it to exit, then force-kill
 /// and wait up to `grace` again. Returns whether the child was reaped.
 /// Never waits unboundedly: a process ignoring SIGTERM must not be able to
 /// hang stop/cancel (and, through `workspace_lock`, every other workspace
 /// operation) forever.
 pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duration) -> bool {
-    fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> bool {
-        let deadline = Instant::now() + grace;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => return false,
-            }
-        }
-    }
     if matches!(child.try_wait(), Ok(Some(_))) {
         return true;
     }
     let _ = terminate(child);
-    if wait_bounded(child, grace) {
+    if wait_bounded(child, grace).is_some() {
         return true;
     }
     let _ = child.kill();
-    wait_bounded(child, grace)
+    wait_bounded(child, grace).is_some()
+}
+
+/// Bytes of stderr tail kept for failure reporting. The head buffer is
+/// capped for return to callers, so a cleanup error printed at the very
+/// end (the supervisor reporting descendants that would not die) would
+/// fall past the cap and be lost; the tail is tracked separately
+/// (issue #434).
+const STDERR_TAIL_BYTES: usize = 4096;
+/// Characters of stderr tail attached to a failure message.
+const STDERR_TAIL_CHARS: usize = 1000;
+
+/// Notes describing how termination of a failed child went: terminate /
+/// force-kill errors and whether the child was actually reaped. Empty
+/// when termination was clean, so the common timeout message stays
+/// short. Pure so every combination is testable without a stuck process.
+fn termination_notes(
+    pid: u32,
+    terminate_error: Option<&std::io::Error>,
+    kill_error: Option<&std::io::Error>,
+    reaped: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(error) = terminate_error {
+        notes.push(format!("终止子进程（pid {pid}）失败：{error}"));
+    }
+    if let Some(error) = kill_error {
+        notes.push(format!("强杀子进程（pid {pid}）失败：{error}"));
+    }
+    if !reaped {
+        notes.push(format!(
+            "子进程（pid {pid}）在终止宽限与强杀后仍未回收，可能仍有后代进程在运行，请手动检查"
+        ));
+    }
+    notes
+}
+
+/// Last `max_chars` characters of `bytes` as lossy text, prefixed with
+/// an ellipsis when truncated. Used for the stderr tail attached to
+/// failures; the supervisor's descendant-cleanup error (with residual
+/// pids) is printed there just before it exits.
+fn stderr_tail_text(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.into_owned();
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    format!("…{tail}")
+}
+
+/// Compose a `run_bounded` failure message: the base reason, any
+/// termination notes, and the stderr tail. When the child was not
+/// reaped the base wording must not claim it was terminated.
+fn bounded_failure_message(
+    failure: &str,
+    notes: &[String],
+    reaped: bool,
+    stderr_tail: &str,
+) -> String {
+    let mut message = if reaped {
+        failure.to_owned()
+    } else {
+        failure.replace("已终止", "已尝试终止")
+    };
+    for note in notes {
+        message.push('；');
+        message.push_str(note);
+    }
+    let tail = stderr_tail.replace('\r', "\n");
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        message.push_str("\n子进程 stderr 尾部：");
+        message.push_str(tail);
+    }
+    message
 }
 
 pub(crate) struct BoundedOutput {
@@ -81,26 +174,38 @@ pub(crate) struct BoundedOutput {
 
 /// Run `command` with a hard deadline and bounded captured output.
 ///
-/// stdout beyond `stdout_cap` kills the child and errors instead of
+/// stdout beyond `stdout_cap` terminates the child and errors instead of
 /// buffering without limit; stderr is truncated at `stderr_cap` and
 /// drained (progress output must not block or OOM the caller). On timeout
-/// the child is killed. Reader threads are only awaited for a short
-/// grace after exit, so a descendant holding a pipe cannot hang the
-/// caller; output collected by then is what is returned.
+/// or stdout overflow the child is first terminated (on Linux SIGTERM, so
+/// a supervisor child can clean up its descendants instead of orphaning
+/// them) and only force-killed if it still has not exited after a bounded
+/// grace. Reader threads are only awaited for a short grace after exit,
+/// so a descendant holding a pipe cannot hang the caller; output
+/// collected by then is what is returned. A failure message carries how
+/// termination went (terminate/kill errors, whether the child was
+/// actually reaped) and the stderr tail, so a supervisor descendant-
+/// cleanup failure is reported instead of a bare "已终止" (issue #434).
 pub(crate) fn run_bounded(
     command: &mut Command,
     timeout: Duration,
     stdout_cap: usize,
     stderr_cap: usize,
 ) -> Result<BoundedOutput> {
-    fn reader(
-        mut pipe: impl Read + Send + 'static,
-        cap: usize,
-    ) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    struct ReaderOutput {
+        buffer: Arc<Mutex<Vec<u8>>>,
+        overflow: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        tail: Arc<Mutex<Vec<u8>>>,
+    }
+
+    fn reader(mut pipe: impl Read + Send + 'static, cap: usize, tail_cap: usize) -> ReaderOutput {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let overflow = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let (sink, over, finished) = (buffer.clone(), overflow.clone(), done.clone());
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let (sink, over, finished, tail_sink) =
+            (buffer.clone(), overflow.clone(), done.clone(), tail.clone());
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
@@ -114,12 +219,26 @@ pub(crate) fn run_bounded(
                             }
                             kept.extend_from_slice(&chunk[..read.min(room)]);
                         }
+                        if tail_cap > 0 {
+                            if let Ok(mut kept) = tail_sink.lock() {
+                                kept.extend_from_slice(&chunk[..read]);
+                                if kept.len() > tail_cap {
+                                    let excess = kept.len() - tail_cap;
+                                    kept.drain(..excess);
+                                }
+                            }
+                        }
                     }
                 }
             }
             finished.store(true, Ordering::Release);
         });
-        (buffer, overflow, done)
+        ReaderOutput {
+            buffer,
+            overflow,
+            done,
+            tail,
+        }
     }
 
     command
@@ -127,12 +246,25 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let (stdout, stdout_overflow, stdout_done) =
-        reader(child.stdout.take().expect("stdout piped"), stdout_cap);
-    let (stderr, _stderr_overflow, stderr_done) =
-        reader(child.stderr.take().expect("stderr piped"), stderr_cap);
+    let ReaderOutput {
+        buffer: stdout,
+        overflow: stdout_overflow,
+        done: stdout_done,
+        tail: _stdout_tail,
+    } = reader(child.stdout.take().expect("stdout piped"), stdout_cap, 0);
+    let ReaderOutput {
+        buffer: stderr,
+        overflow: _stderr_overflow,
+        done: stderr_done,
+        tail: stderr_tail,
+    } = reader(
+        child.stderr.take().expect("stderr piped"),
+        stderr_cap,
+        STDERR_TAIL_BYTES,
+    );
     let deadline = Instant::now() + timeout;
     let mut failure: Option<String> = None;
+    let mut cleanup_notes: Vec<String> = Vec::new();
     let status = 'wait: loop {
         match child.try_wait()? {
             Some(status) => break Some(status),
@@ -146,18 +278,42 @@ pub(crate) fn run_bounded(
                     failure = Some(format!("执行超过 {} 秒未结束，已终止", timeout.as_secs()));
                 }
                 if failure.is_some() {
-                    let _ = child.kill();
-                    // Bounded reap: even SIGKILL delivery must not hang us.
-                    let reap_deadline = Instant::now() + Duration::from_secs(5);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(status)) => break 'wait Some(status),
-                            Ok(None) if Instant::now() < reap_deadline => {
-                                std::thread::sleep(Duration::from_millis(10));
+                    // Terminate before force-killing: on Linux the direct
+                    // child is usually the `vela-wsl --job` supervisor, and
+                    // SIGKILLing it would bypass its descendant cleanup,
+                    // orphaning grandchildren (ssh, credential helpers)
+                    // that keep running and hold our pipes. SIGTERM lets
+                    // the supervisor run that cleanup, which may take up
+                    // to `SUPERVISOR_CLEANUP_DEADLINE`, so allow
+                    // `SUPERVISOR_TERMINATE_GRACE` before escalating.
+                    // On Windows terminate is
+                    // already a kill and the wait returns at once. The
+                    // force-kill reap stays bounded at 5s so even a child
+                    // stuck in D state cannot hang us. Terminate/kill
+                    // errors and a still-unreaped child are recorded for
+                    // the failure message instead of being discarded
+                    // (issue #434).
+                    let terminate_result = terminate(&mut child);
+                    let (status, kill_result) =
+                        match wait_bounded(&mut child, SUPERVISOR_TERMINATE_GRACE) {
+                            Some(status) => (Some(status), None),
+                            None => {
+                                let kill_result = child.kill();
+                                (
+                                    wait_bounded(&mut child, Duration::from_secs(5)),
+                                    Some(kill_result),
+                                )
                             }
-                            _ => break 'wait None,
-                        }
-                    }
+                        };
+                    cleanup_notes = termination_notes(
+                        child.id(),
+                        terminate_result.as_ref().err(),
+                        kill_result
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err()),
+                        status.is_some(),
+                    );
+                    break 'wait status;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -171,12 +327,29 @@ pub(crate) fn run_bounded(
     {
         std::thread::sleep(Duration::from_millis(5));
     }
+    let stderr_tail = stderr_tail
+        .lock()
+        .map(|kept| stderr_tail_text(&kept, STDERR_TAIL_CHARS))
+        .unwrap_or_default();
     if let Some(failure) = failure {
-        bail!("{failure}");
+        bail!(
+            "{}",
+            bounded_failure_message(&failure, &cleanup_notes, status.is_some(), &stderr_tail)
+        );
     }
     let status = status.context("子进程状态未知")?;
     if stdout_overflow.load(Ordering::Acquire) {
-        bail!("输出超过上限（{} MiB），已终止", stdout_cap / (1024 * 1024));
+        // The child exited on its own past the cap; a supervisor
+        // cleanup failure it printed to stderr must not be lost either.
+        bail!(
+            "{}",
+            bounded_failure_message(
+                &format!("输出超过上限（{} MiB），已终止", stdout_cap / (1024 * 1024)),
+                &[],
+                true,
+                &stderr_tail,
+            )
+        );
     }
     Ok(BoundedOutput {
         status,
@@ -597,6 +770,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         // 有界读取：只读普通文件且不超过上限，读取本身封顶，
         // 大文件/FIFO/特殊文件在信任预览阶段即被拒绝（issue #141）。
         let bytes = crate::kernel::read_regular_bytes(
+            root,
             &path,
             MAX_CONFIG_BYTES,
             &format!("{name} 超过 256 KiB 大小上限"),
@@ -899,17 +1073,39 @@ pub fn helper() -> Result<PathBuf> {
     bail!("缺少同目录的 vela-native.exe，禁止在没有 Job Object 时运行")
 }
 
-/// Environment variables a child process may inherit from the desktop/core
-/// process. Everything else — API keys, tokens, `GIT_SSH_COMMAND`,
-/// `GIT_CONFIG_*` and other execution-surface variables that happen to sit
-/// in the parent environment — is dropped, so third-party adapters, MCP
-/// servers, verify scripts, git/gh and the terminal shell never receive
-/// desktop credentials by inheritance. Callers still pass the variables a
-/// child legitimately needs explicitly via `.env()`/`.envs()` (task
-/// environment, ACP/MCP profile values, `GIT_*` values Vela sets itself);
-/// those are applied after the clear and keep working. Auth that tools
-/// store on disk (git credential manager, gh/glab config under
-/// HOME/APPDATA) is unaffected; only env-carried tokens stop flowing.
+/// How much of the desktop/core environment a child process may inherit
+/// (issue #274). The whitelist is tiered by child type instead of being
+/// handed to every subprocess alike:
+///
+/// - `Restricted` (default): third-party ACP adapters, MCP servers, the
+///   kernel model command and other untrusted children. No credential or
+///   session handles and no toolchain homes.
+/// - `Build`: user-configured verify/integration scripts, which must find
+///   the same toolchains the user configured but still get no credential
+///   or session handles.
+/// - `Trusted`: Vela's own git/gh/glab invocations and the user's
+///   terminal shell — the only children that legitimately need the
+///   ssh-agent socket, the desktop display and the gh/glab/XDG config
+///   locations.
+///
+/// Everything outside the tier's lists — API keys, tokens,
+/// `GIT_SSH_COMMAND`, `GIT_CONFIG_*` and other execution-surface
+/// variables that happen to sit in the parent environment — is dropped,
+/// so no child receives desktop credentials by inheritance. Callers still
+/// pass the variables a child legitimately needs explicitly via
+/// `.env()`/`.envs()` (task environment, ACP/MCP profile values, `GIT_*`
+/// values Vela sets itself); those are applied after the clear and keep
+/// working. Auth that tools store on disk (git credential manager,
+/// gh/glab config under HOME/APPDATA) is unaffected; only env-carried
+/// tokens stop flowing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ChildEnvTier {
+    Restricted,
+    Build,
+    Trusted,
+}
+
+/// Base variables every child may inherit, whatever its tier.
 const CHILD_ENV_WHITELIST: &[&str] = &[
     // Executable lookup and OS basics.
     "PATH",
@@ -924,12 +1120,20 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "PROCESSOR_REVISION",
     "NUMBER_OF_PROCESSORS",
     // Windows shell basics: cmd/PowerShell and .NET tools fail to start
-    // or load modules without these path-like variables.
+    // without these path-like variables. The inherited `PSModulePath`
+    // is deliberately not here (see the trusted list): it is an
+    // execution surface — PowerShell auto-loads modules from it even
+    // under `-NoProfile`. Restricted children instead get a synthesized
+    // system-default value (see `sanitize_child_env_with_tier`),
+    // because Windows PowerShell does not reconstruct one when the
+    // variable is absent and core-module autoload (ConvertTo-Json,
+    // Get-Location, …) then fails; Build/Trusted keep the inherited
+    // value via the build list below and only fall back to the
+    // synthesized default when the parent has none (issue #436).
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
     "DriverData",
-    "PSModulePath",
     // Home/profile locations tools read their own config and stored
     // credentials from.
     "HOME",
@@ -945,11 +1149,11 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "CommonProgramFiles",
     "CommonProgramFiles(x86)",
     "CommonProgramW6432",
-    "XDG_CONFIG_HOME",
+    // Cache/data locations only; `XDG_CONFIG_HOME` and the gh/glab
+    // config dirs point at stored credentials and live in the trusted
+    // list below.
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
-    "GH_CONFIG_DIR",
-    "GLAB_CONFIG_DIR",
     // Boolean only: lets the user (and test fixtures) switch off the
     // system gitconfig. Unlike GIT_CONFIG_GLOBAL/SYSTEM it names no file
     // and cannot pick a command, so it is not an execution surface.
@@ -969,10 +1173,6 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "TZ",
     "TERM",
     "SHELL",
-    // Display/session basics for tools that open a browser or agent.
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "SSH_AUTH_SOCK",
     // Network egress configuration. Proxy variables may embed proxy
     // credentials, but they are the configuration subprocesses need to
     // reach the network at all; dropping them would break git/gh/adapter
@@ -984,8 +1184,23 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
-    // Toolchain homes (paths only) so verify/build steps find the same
-    // toolchains the user configured.
+];
+
+/// Toolchain homes for `Build` and `Trusted` children, so verify/build
+/// steps and the terminal find the same toolchains the user configured.
+/// Restricted children do not get them: e.g. `CARGO_HOME` holds registry
+/// credentials and installed binaries, and tools fall back to their
+/// HOME-relative defaults without it. `PSModulePath` is here too:
+/// verify scripts are the user's own configured commands (frozen for
+/// untrusted repositories) and legitimately use the user's PowerShell
+/// modules; changing it also invalidates PowerShell's module-analysis
+/// cache and stalls script startup. Restricted children instead get
+/// the synthesized system-default value, and Build/Trusted children
+/// fall back to it only when the parent environment has no usable
+/// inherited value (issues #274/#436; see
+/// `sanitize_child_env_with_tier`).
+const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
+    "PSModulePath",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "JAVA_HOME",
@@ -993,28 +1208,203 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     "GOPATH",
 ];
 
-fn child_env_allowed(name: &str) -> bool {
+/// Credential/session variables for `Trusted` children only (Vela's own
+/// git/gh/glab calls and the user's terminal shell). `SSH_AUTH_SOCK` is
+/// not an ordinary path: whoever holds it can ask ssh-agent to sign as
+/// the user (git push, SSH login). `DISPLAY`/`WAYLAND_DISPLAY` expose
+/// the desktop session (X11 screenshot/key injection); the one
+/// restricted child that needs a display — the Playwright MCP preset —
+/// is handed them explicitly in `mcp.rs`. `XDG_CONFIG_HOME`/
+/// `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR` locate stored gh/glab and other
+/// tool credentials.
+const CHILD_ENV_TRUSTED_WHITELIST: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "SSH_AUTH_SOCK",
+];
+
+fn child_env_allowed(name: &str, tier: ChildEnvTier) -> bool {
     // Windows environment names are case-insensitive, and proxy variables
     // are conventionally lowercase on Unix; compare case-insensitively.
-    name.to_ascii_uppercase().starts_with("LC_")
-        || CHILD_ENV_WHITELIST
-            .iter()
+    let in_list = |list: &[&str]| {
+        list.iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    };
+    name.to_ascii_uppercase().starts_with("LC_")
+        || in_list(CHILD_ENV_WHITELIST)
+        || (tier != ChildEnvTier::Restricted && in_list(CHILD_ENV_BUILD_WHITELIST))
+        || (tier == ChildEnvTier::Trusted && in_list(CHILD_ENV_TRUSTED_WHITELIST))
 }
 
 /// Clear the inherited environment of `command`, keeping only the
-/// whitelist above. Explicit `.env()` values set by the caller before or
-/// after this call are preserved by `Command` semantics only when set
-/// after the clear, so call this first and layer explicit values on top.
+/// `Restricted` whitelist. Explicit `.env()` values set by the caller
+/// before or after this call are preserved by `Command` semantics only
+/// when set after the clear, so call this first and layer explicit
+/// values on top.
 pub(crate) fn sanitize_child_env(command: &mut Command) {
+    sanitize_child_env_with_tier(command, ChildEnvTier::Restricted);
+}
+
+/// [`sanitize_child_env`] with an explicit [`ChildEnvTier`]; only call
+/// sites that run Vela's own git/gh/glab or the user's terminal shell
+/// may pass `Trusted`, and only verify/integration scripts `Build`.
+pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnvTier) {
     let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(child_env_allowed))
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| child_env_allowed(name, tier))
+        })
         .collect();
     command.env_clear();
     command.envs(kept);
+    // Windows PowerShell does not reconstruct PSModulePath when it is
+    // absent, so Restricted children get the synthesized system-default
+    // module paths instead of the inherited value (which may name
+    // user/custom directories — an auto-load execution surface).
+    // Build/Trusted children keep the inherited value above when the
+    // parent has one; when it is missing or empty (desktop launched
+    // from a service/script without it) they get the same synthesized
+    // default, or core-module autoload fails in verify scripts and
+    // the terminal just as it did for Restricted children (#436).
+    #[cfg(windows)]
+    {
+        let inherited = std::env::var_os("PSModulePath");
+        if let Some(path) = ps_module_path_override(
+            tier,
+            inherited.as_deref(),
+            std::env::var_os("ProgramFiles").as_deref(),
+            std::env::var_os("SystemRoot").as_deref(),
+        ) {
+            command.env("PSModulePath", path);
+        }
+    }
 }
 
+/// The `PSModulePath` value to force on a child, if any: Restricted
+/// children always get the synthesized system default (never the
+/// inherited auto-load surface); Build/Trusted children keep a
+/// non-empty inherited value untouched (changing it invalidates
+/// PowerShell's module-analysis cache) and only fall back to the
+/// synthesized default when the parent has none. `None` means leave
+/// whatever the whitelist pass kept.
+#[cfg(any(windows, test))]
+fn ps_module_path_override(
+    tier: ChildEnvTier,
+    inherited: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    if tier != ChildEnvTier::Restricted && inherited.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    default_ps_module_path(program_files, system_root)
+}
+
+/// Whether `dir` may anchor a synthesized module path: it must be
+/// non-empty and absolute, so the result can never resolve against the
+/// child's working directory (a model-writable worktree — issue #435).
+/// Native absolute paths pass via [`Path::is_absolute`]; Windows forms
+/// (drive-absolute `C:\…` / `C:/…` and UNC `\\server\share`) are also
+/// recognized textually so tests can assert them on non-Windows CI,
+/// where production never calls this. Empty, relative, root-relative
+/// (`\Windows`) and drive-relative (`C:foo`, `C:`) values are rejected.
+#[cfg(any(windows, test))]
+fn is_absolute_install_root(dir: &std::ffi::OsStr) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    if Path::new(dir).is_absolute() {
+        return true;
+    }
+    let Some(dir) = dir.to_str() else {
+        return false;
+    };
+    let bytes = dir.as_bytes();
+    let is_sep = |byte: u8| byte == b'\\' || byte == b'/';
+    // Drive-absolute: `C:\…` or `C:/…` (but not `C:` / `C:foo`).
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && is_sep(bytes[2]) {
+        return true;
+    }
+    // UNC: `\\server\share…` with either separator; both the server and
+    // the share component must be present and non-empty.
+    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        let rest = &dir[2..];
+        if let Some(sep) = rest.find(['\\', '/']) {
+            let (server, share) = rest.split_at(sep);
+            let share = &share[1..];
+            return !server.is_empty() && !share.is_empty() && !is_sep(share.as_bytes()[0]);
+        }
+    }
+    false
+}
+
+/// The system-default Windows PowerShell module paths, built only from
+/// the OS install locations — never the inherited `PSModulePath` and
+/// never the per-user `Documents\WindowsPowerShell\Modules` directory.
+/// A root that is missing, empty or not absolute contributes nothing
+/// (issue #435), and an entry that cannot be represented in the joined
+/// value (it contains a quote or the `;` separator) is dropped on its
+/// own instead of silently discarding the whole synthesized value; the
+/// remaining valid entries survive. Entries are joined with `;`
+/// explicitly rather than `std::env::join_paths`: the value's format
+/// is defined by Windows PowerShell, and the platform separator would
+/// reject drive-letter entries (`C:\…` contains the Unix `:`) when
+/// tests exercise Windows roots on Linux CI.
+#[cfg(any(windows, test))]
+fn default_ps_module_path(
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = program_files.filter(|dir| is_absolute_install_root(dir)) {
+        candidates.push(Path::new(dir).join("WindowsPowerShell").join("Modules"));
+    }
+    if let Some(dir) = system_root.filter(|dir| is_absolute_install_root(dir)) {
+        candidates.push(
+            Path::new(dir)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("Modules"),
+        );
+    }
+    // A quote or `;` can never appear in a representable PSModulePath
+    // entry (`;` is its separator); such an entry drops alone.
+    let parts: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|part| {
+            !part
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| *byte == b'"' || *byte == b';')
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut joined = std::ffi::OsString::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            joined.push(";");
+        }
+        joined.push(part);
+    }
+    Some(joined)
+}
+
+/// A job child with the default `Restricted` environment tier: safe for
+/// third-party adapters, MCP servers and other untrusted children.
 pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
+    job_with_tier(cwd, mode, ChildEnvTier::Restricted)
+}
+
+/// [`job`] with an explicit [`ChildEnvTier`] (see
+/// [`sanitize_child_env_with_tier`] for who may claim which tier).
+pub(crate) fn job_with_tier(cwd: &Path, mode: &str, tier: ChildEnvTier) -> Result<Command> {
     #[cfg(windows)]
     let mut child = Command::new(helper()?);
     #[cfg(windows)]
@@ -1026,7 +1416,7 @@ pub fn job(cwd: &Path, mode: &str) -> Result<Command> {
         command.arg("--job");
         command
     };
-    sanitize_child_env(&mut child);
+    sanitize_child_env_with_tier(&mut child, tier);
     if let Ok(vela_home) = crate::home() {
         child.env("VELA_HOME", vela_home);
     }
@@ -1183,16 +1573,25 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
         ("tar", "command") => Some("false"),
         ("remote", "vcs") => Some(""),
         ("browser", "cmd") | ("man", "cmd") => Some("false"),
-        // Transport/TLS surface (#249): a repository must not turn off
-        // certificate verification, inject request headers (an empty
-        // extraHeader value resets the list), or route traffic through
-        // its own proxy. `http.sslCAInfo`/`sslCAPath` and the
+        // Transport/TLS surface (#249, #427): a repository must not turn
+        // off certificate verification, inject request headers (an empty
+        // extraHeader value resets the list), route traffic through its
+        // own proxy, read the user's cookie file (an empty cookieFile
+        // reads nothing) or write response cookies back to it, or follow
+        // redirects past the initial request (`initial` is Git's
+        // default). `http.sslCAInfo`/`sslCAPath`, the client-certificate
+        // pair `http.sslCert`/`sslKey`, the TLS downgrade knobs
+        // `http.sslVersion`/`sslCipherList`, and the
         // `url.*.insteadOf` rewrites cannot be reset this way (an empty
-        // CA path breaks TLS instead of restoring the default bundle,
-        // and an empty insteadOf prefix matches every URL), so those
-        // are refused outright in `local_refused_key` below.
+        // CA or client-certificate path breaks TLS instead of restoring
+        // the default, no `-c` value restores default TLS version/cipher
+        // negotiation, and an empty insteadOf prefix matches every URL),
+        // so those are refused outright in `local_refused_key` below.
         ("http", "sslverify") => Some("true"),
         ("http", "extraheader") | ("http", "proxy") | ("remote", "proxy") => Some(""),
+        ("http", "cookiefile") => Some(""),
+        ("http", "savecookies") => Some("false"),
+        ("http", "followredirects") => Some("initial"),
         _ => None,
     }
 }
@@ -1210,8 +1609,14 @@ fn is_local_include_key(name: &str) -> bool {
 /// target could differ from the contacted one, and no `-c` value resets
 /// the rewrite list; a local `http.sslCAInfo`/`sslCAPath` replaces the
 /// trust bundle and an empty override breaks TLS rather than restoring
-/// the default. The user's own such settings belong in global config,
-/// which stays trusted and in effect.
+/// the default; likewise a local `http.sslCert`/`sslKey` would present
+/// the user's client certificate/private key to whatever server the
+/// repository points at (an empty certificate path breaks TLS instead
+/// of disabling client authentication), and a local
+/// `http.sslVersion`/`sslCipherList` can downgrade TLS negotiation with
+/// no `-c` value that restores the default negotiation. The user's own
+/// such settings belong in global config, which stays trusted and in
+/// effect.
 fn local_refused_key(name: &str) -> Option<&'static str> {
     if is_local_include_key(name) {
         return Some("include");
@@ -1222,6 +1627,8 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
     match (section, key) {
         ("url", "insteadof" | "pushinsteadof") => Some("url.insteadOf/pushInsteadOf"),
         ("http", "sslcainfo" | "sslcapath") => Some("http.sslCAInfo/sslCAPath"),
+        ("http", "sslcert" | "sslkey") => Some("http.sslCert/sslKey"),
+        ("http", "sslversion" | "sslcipherlist") => Some("http.sslVersion/sslCipherList"),
         _ => None,
     }
 }
@@ -1229,7 +1636,8 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
 /// `-c` overrides neutralizing every executable or transport/TLS key in
 /// the repository-local (and per-worktree) config. Listing config names
 /// runs no configured command. Keys that cannot be undone with `-c`
-/// (includes, URL rewrites, a replacement CA bundle; see
+/// (includes, URL rewrites, a replacement CA bundle, a client
+/// certificate/key, TLS version/cipher downgrades; see
 /// `local_refused_key`) are refused outright, so approval text built from
 /// `remote get-url` cannot diverge from where a push actually goes.
 fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
@@ -1270,7 +1678,7 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     for scope in scopes {
         let names = if scope == "--local" {
             local_names.clone()
-        } else {
+        } else if worktree_config_exists(path)? {
             git_raw(
                 path,
                 &["config", scope, "--null", "--name-only", "--list"],
@@ -1278,11 +1686,19 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
                 true,
                 &[],
             )?
+        } else {
+            // extensions.worktreeConfig is on but this worktree has
+            // no config.worktree yet (the usual case for the main
+            // worktree): `git config --worktree --list` is fatal
+            // ("unable to read config file") instead of empty, and
+            // there are no per-worktree keys to neutralize or
+            // refuse (issue #426).
+            String::new()
         };
         for name in names.split_terminator('\0') {
             if let Some(kind) = local_refused_key(name) {
                 bail!(
-                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端或替换 TLS 信任根；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
+                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端、替换 TLS 信任根或降级 TLS/冒用客户端证书；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
                 );
             }
             if let Some(value) = executable_config_neutralizer(name) {
@@ -1293,6 +1709,20 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     overrides.sort();
     overrides.dedup();
     Ok(overrides)
+}
+
+/// Whether this worktree has a `config.worktree` file at all. Only
+/// consulted when extensions.worktreeConfig is enabled; see
+/// `local_config_neutralizers`.
+fn worktree_config_exists(path: &Path) -> Result<bool> {
+    let file = git_raw(
+        path,
+        &["rev-parse", "--git-path", "config.worktree"],
+        None,
+        true,
+        &[],
+    )?;
+    Ok(path.join(file.trim()).try_exists()?)
 }
 
 fn git_impl(
@@ -1356,7 +1786,10 @@ fn git_raw_bytes(
     neutralizers: &[String],
     objects: ObjectDirs<'_>,
 ) -> Result<Vec<u8>> {
-    let mut child = job(path, "run")?;
+    // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
+    // credential helpers find their config; the execution-surface
+    // variables below are still removed explicitly.
+    let mut child = job_with_tier(path, "run", ChildEnvTier::Trusted)?;
     // job() already cleared the inherited environment; remove these again
     // explicitly so the git execution surface stays closed even if the
     // whitelist grows: no inherited GIT_SSH_COMMAND/GIT_ASKPASS/
@@ -1624,6 +2057,124 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/.azure*/**",
     ":(glob,icase)**/.claude*",
     ":(glob,icase)**/.claude*/**",
+    // Standard credential names/extensions (issue #291); the exact
+    // predicate re-checks every hit, so `*` suffix over-approximation
+    // here only costs enumeration, never a false fingerprint.
+    ":(glob,icase)**/*.env*",
+    ":(glob,icase)**/*.ppk*",
+    ":(glob,icase)**/*.jks*",
+    ":(glob,icase)**/*.keytab*",
+    ":(glob,icase)**/*.kdbx*",
+    ":(glob,icase)**/*.tfstate*",
+    ":(glob,icase)**/*.tfvars*",
+    ":(glob,icase)**/application_default_credentials*",
+    ":(glob,icase)**/service-account*",
+    ":(glob,icase)**/service_account*",
+    ":(glob,icase)**/kubeconfig*",
+    ":(glob,icase)**/kubeconfig*/**",
+    ":(glob,icase)**/.kubeconfig*",
+    ":(glob,icase)**/.kubeconfig*/**",
+    ":(glob,icase)**/secrets.yaml*",
+    ":(glob,icase)**/secrets.yml*",
+    ":(glob,icase)**/.secrets*",
+    ":(glob,icase)**/.secrets*/**",
+    // Editor/OS copy variants (issue #291): Emacs autosave/lock,
+    // `copy of ` and space copies, Vim swap files, and the leading
+    // dot swap form of stem/exact names (`.credentials.json.swp`).
+    // Suffix variants of exact names (`auth.json.bak1`, `.rej`,
+    // `-2024`, ` (1)`) are already covered by the `name*` forms
+    // above; extension files need the date/space suffix forms.
+    ":(glob,icase)**/#*#*",
+    ":(glob,icase)**/#*#*/**",
+    ":(glob,icase)**/.#*",
+    ":(glob,icase)**/.#*/**",
+    ":(glob,icase)**/copy of *",
+    ":(glob,icase)**/copy of */**",
+    ":(glob,icase)**/* copy*",
+    ":(glob,icase)**/* copy*/**",
+    ":(glob,icase)**/* (*)*",
+    ":(glob,icase)**/* (*)*/**",
+    // Vim swap numbering (`.swp`/`.swo`/`.swn`/...): `?` is the
+    // wildmatch single-character wildcard in git glob pathspecs;
+    // the explicit `.swp`/`.swo` forms stay as belt and braces.
+    ":(glob,icase)**/*.swp*",
+    ":(glob,icase)**/*.swo*",
+    ":(glob,icase)**/*.sw?*",
+    ":(glob,icase)**/.credential*",
+    ":(glob,icase)**/.id_*",
+    ":(glob,icase)**/.auth.json*",
+    // Leading-dot forms (PR #432 review): the exact predicate strips
+    // leading dots unconditionally (`..npmrc`, `..vela.yaml`,
+    // `..ssh/config`, `.service-account.json`), so the pre-filter
+    // needs the one-extra-dot form of dot names and the dotted form
+    // of plain names; directory names get the `/**` form as above.
+    ":(glob,icase)**/..env*",
+    ":(glob,icase)**/..env*/**",
+    ":(glob,icase)**/..npmrc*",
+    ":(glob,icase)**/..netrc*",
+    ":(glob,icase)**/..git-credentials*",
+    ":(glob,icase)**/..pypirc*",
+    ":(glob,icase)**/..pgpass*",
+    ":(glob,icase)**/..vela*",
+    ":(glob,icase)**/..vela*/**",
+    ":(glob,icase)**/..ssh*",
+    ":(glob,icase)**/..ssh*/**",
+    ":(glob,icase)**/..aws*",
+    ":(glob,icase)**/..aws*/**",
+    ":(glob,icase)**/..codex*",
+    ":(glob,icase)**/..codex*/**",
+    ":(glob,icase)**/..kube*",
+    ":(glob,icase)**/..kube*/**",
+    ":(glob,icase)**/..gnupg*",
+    ":(glob,icase)**/..gnupg*/**",
+    ":(glob,icase)**/..docker*",
+    ":(glob,icase)**/..docker*/**",
+    ":(glob,icase)**/..azure*",
+    ":(glob,icase)**/..azure*/**",
+    ":(glob,icase)**/..claude*",
+    ":(glob,icase)**/..claude*/**",
+    ":(glob,icase)**/..secrets*",
+    ":(glob,icase)**/..secrets*/**",
+    ":(glob,icase)**/.credential*/**",
+    ":(glob,icase)**/..credential*",
+    ":(glob,icase)**/..credential*/**",
+    ":(glob,icase)**/..id_*",
+    ":(glob,icase)**/..auth.json*",
+    ":(glob,icase)**/.application_default_credentials*",
+    ":(glob,icase)**/..application_default_credentials*",
+    ":(glob,icase)**/.service-account*",
+    ":(glob,icase)**/..service-account*",
+    ":(glob,icase)**/.service_account*",
+    ":(glob,icase)**/..service_account*",
+    ":(glob,icase)**/*.key-*",
+    ":(glob,icase)**/*.key_*",
+    ":(glob,icase)**/*.key *",
+    ":(glob,icase)**/*.pem-*",
+    ":(glob,icase)**/*.pem_*",
+    ":(glob,icase)**/*.pem *",
+    ":(glob,icase)**/*.pfx-*",
+    ":(glob,icase)**/*.pfx_*",
+    ":(glob,icase)**/*.pfx *",
+    ":(glob,icase)**/*.p12-*",
+    ":(glob,icase)**/*.p12_*",
+    ":(glob,icase)**/*.p12 *",
+    ":(glob,icase)**/*.keystore-*",
+    ":(glob,icase)**/*.keystore_*",
+    ":(glob,icase)**/*.keystore *",
+    // Any number of leading dots (PR #432 review, fifth round):
+    // the exact predicate strips them unconditionally, so
+    // `...npmrc`/`...ssh/config` must enumerate; `..*` covers
+    // every count >= 2 in one pattern instead of enumerating dot
+    // counts, and a single dot before a copy prefix
+    // (`.copy of auth.json`) needs its own forms. The exact
+    // predicate re-checks every hit, so this only costs
+    // enumeration of dot-prefixed names.
+    ":(glob,icase)**/..*",
+    ":(glob,icase)**/..*/**",
+    ":(glob,icase)**/.copy of *",
+    ":(glob,icase)**/.copy of */**",
+    ":(glob,icase)**/.copy (*) of *",
+    ":(glob,icase)**/.copy (*) of */**",
 ];
 
 /// Bounds for copy detection (issue #270): at most this many secret
@@ -1649,26 +2200,172 @@ const COPY_LINE_LIMIT: usize = 256 * 1024;
 /// deleted secret line from a huge committed copy.
 const COPY_BASE_BLOB_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Normalize one raw line for copy comparison, or `None` when it is not
-/// significant. Assignment lines canonicalize to `KEY=value` (key
-/// uppercased, `export ` prefix, BOM, spacing around the separator,
-/// and surrounding quotes removed) so trivial respellings of a copied
-/// credential line still match. Bare tokens (PEM/base64 lines) compare
-/// as-is. Short or prose lines shared by coincidence must not hide
-/// ordinary files, so a line needs length and an assignment shape or
-/// no whitespace at all.
-fn significant_line(raw: &str) -> Option<String> {
+/// Strip a trailing comment (` # …`, ` // …`, ` ; …`, ` -- …`,
+/// ` /* …`, ` */`) that starts outside quotes, returning the line
+/// without it. The marker needs whitespace before it, so a value
+/// containing `#`/`//` directly (`abc#def`, a URL) is not cut, and a
+/// quoted value containing ` # ` keeps its full form only.
+fn strip_trailing_comment(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == b'\\' && open == b'"' {
+                    index += 1;
+                } else if byte == open {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' => quote = Some(byte),
+                // An apostrophe inside a word (`don't`) does not open
+                // a quoted segment; one after a separator does.
+                b'\''
+                    if index == 0
+                        || matches!(bytes[index - 1], b'=' | b':' | b' ' | b'\t' | b'(' | b',') =>
+                {
+                    quote = Some(byte);
+                }
+                b' ' | b'\t' => {
+                    // Evaluate the marker once per whitespace run and
+                    // skip the whole run: re-scanning the remaining
+                    // blanks at every position is quadratic on a
+                    // long run (PR #509 review).
+                    let rest = line[index..].trim_start_matches([' ', '\t']);
+                    if rest.starts_with('#')
+                        || rest.starts_with("//")
+                        || rest.starts_with(';')
+                        || rest.starts_with("--")
+                        || rest.starts_with("/*")
+                        || rest.starts_with("*/")
+                    {
+                        return Some(line[..index].trim_end());
+                    }
+                    // Land on the first non-blank byte next (the
+                    // loop increment steps onto it), or finish.
+                    index = line.len() - rest.len();
+                    if index == line.len() {
+                        return None;
+                    }
+                    index -= 1;
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Strip leading comment markers (`#`, `//`, `;`, `--`, `/*`, `*`,
+/// `<!--`, repeated for `##`/`# //` forms), reporting whether any
+/// were present. A commented-out credential line is still a copy of
+/// the credential (issue #425), so it must normalize like the plain
+/// line; the flag lets the caller keep ordinary prose comments from
+/// registering (see `significant_line_forms`).
+fn strip_leading_comment(line: &str) -> (&str, bool) {
+    const PREFIXES: &[&str] = &["<!--", "/*", "//", "--", "#", ";", "*"];
+    let mut rest = line;
+    let mut commented = false;
+    loop {
+        rest = rest.trim_start();
+        // PEM armor behind a comment marker (`# -----BEGIN …`) must
+        // not lose its dashes to the `--` prefix.
+        if is_pem_armor(rest) {
+            return (rest.trim(), commented);
+        }
+        match PREFIXES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
+            Some(stripped) => {
+                rest = stripped;
+                commented = true;
+            }
+            None => return (rest.trim(), commented),
+        }
+    }
+}
+
+/// One significant physical line: every form it registers under,
+/// plus its canonical form — the trailing-comment-stripped form
+/// when one registers, otherwise the sole form. The plain and
+/// trailing-comment spellings of one assignment share a canonical
+/// form, so they are one content for overlap counting however many
+/// physical lines carry them (PR #509 review).
+struct SignificantLine {
+    canonical: String,
+    forms: BTreeSet<String>,
+}
+
+/// Normalize one raw line for copy comparison into every form it
+/// should be fingerprinted under (`None` when it is not significant).
+/// Assignment lines canonicalize to `KEY=value` (key uppercased,
+/// `export ` prefix, BOM, spacing around the separator, and
+/// surrounding quotes removed) so trivial respellings of a copied
+/// credential line still match. Leading comment markers are stripped
+/// first, so a commented-out copy (`# TOKEN=…`) matches its source.
+/// A trailing comment registers both the full line and the stripped
+/// form, so `TOKEN=… # note` matches a plain source while a value
+/// that itself contains ` # ` still matches only in full. Bare
+/// tokens (PEM/base64 lines) compare as-is. Short or prose lines
+/// shared by coincidence must not hide ordinary files, so a line
+/// needs length and an assignment shape or no whitespace at all;
+/// commented prose is held stricter still (a whitespace-bearing
+/// value must look like a credential, a bare word must not be plain
+/// alphabetic) so ordinary comments do not register.
+fn significant_line_forms(raw: &str) -> Option<SignificantLine> {
     let line = raw.trim().trim_start_matches('\u{feff}').trim();
-    let line = line
-        .strip_prefix("export ")
-        .or_else(|| line.strip_prefix("EXPORT "))
-        .unwrap_or(line)
-        .trim();
+    // A shebang is not a commented credential.
+    if line.starts_with("#!") {
+        return None;
+    }
+    let mut variants = vec![line];
+    if let Some(stripped) = strip_trailing_comment(line) {
+        if stripped != line && !stripped.is_empty() {
+            variants.push(stripped);
+        }
+    }
+    let mut forms: Vec<String> = Vec::new();
+    for variant in variants {
+        // PEM armor starts with `--`, which the comment stripper
+        // would otherwise eat; it is never a comment marker here.
+        let (variant, commented) = if is_pem_armor(variant) {
+            (variant, false)
+        } else {
+            strip_leading_comment(variant)
+        };
+        let variant = variant
+            .strip_prefix("export ")
+            .or_else(|| variant.strip_prefix("EXPORT "))
+            .unwrap_or(variant)
+            .trim();
+        if let Some(form) = normalize_significant_line(variant, commented) {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    // Variants run full-then-stripped, so the last registered form
+    // is the stripped one when it registers and the sole form
+    // otherwise: that is the canonical content identity.
+    let canonical = forms.last()?.clone();
+    Some(SignificantLine {
+        canonical,
+        forms: forms.into_iter().collect(),
+    })
+}
+
+fn is_pem_armor(line: &str) -> bool {
+    (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----")
+}
+
+fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
     // PEM armor lines contain spaces, so neither the assignment shape
     // nor the bare-token rule below would ever record them (PR #421
     // review); keep them verbatim so a copied private-key block
     // matches on its header alone.
-    if (line.starts_with("-----BEGIN") || line.starts_with("-----END")) && line.ends_with("-----") {
+    if is_pem_armor(line) {
         return Some(line.to_owned());
     }
     if let Some((key, value)) = line.split_once(['=', ':']) {
@@ -1681,10 +2378,24 @@ fn significant_line(raw: &str) -> Option<String> {
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
         if key_shaped && value.len() >= 4 {
             let normalized = format!("{}={value}", key.to_ascii_uppercase());
+            // Commented prose (`# note: rotate this soon`,
+            // `# note = do not share`) is not a credential copy;
+            // only a credential-shaped key/value registers with a
+            // whitespace-bearing value. The stripped trailing-comment
+            // form has no whitespace and still registers.
+            if commented && value.contains(char::is_whitespace) && !credential_line(&normalized) {
+                return None;
+            }
             return (normalized.len() >= 12).then_some(normalized);
         }
     }
-    (line.len() >= 12 && !line.contains(char::is_whitespace)).then(|| line.to_owned())
+    // A commented bare word registers only when it looks like key
+    // material (base64-length, or carrying digits/symbols), not
+    // prose (`# congratulations`).
+    let bare = line.len() >= 12
+        && !line.contains(char::is_whitespace)
+        && (!commented || base64_line(line) || line.chars().any(|ch| !ch.is_alphabetic()));
+    bare.then(|| line.to_owned())
 }
 
 /// Comparison token for a line past `COPY_LINE_LIMIT`: the SHA-256 of
@@ -1701,22 +2412,57 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Significant lines of an in-memory blob (base-side content, tests).
-/// Decoding is lossy, matching the worktree stream: a non-UTF-8 blob
-/// (GBK/Latin-1 text) still exposes its ASCII secret lines to the
-/// comparison instead of being skipped (PR #421 review). Over-long
-/// lines become the same hash token the stream produces.
-fn significant_lines(bytes: &[u8]) -> BTreeSet<String> {
-    let mut lines = BTreeSet::new();
-    for raw in bytes.split(|byte| *byte == b'\n') {
-        let trimmed = raw.trim_ascii();
-        if trimmed.len() > COPY_LINE_LIMIT {
-            lines.insert(long_line_token(&Sha256::digest(trimmed), trimmed.len()));
-        } else if let Some(line) = significant_line(&String::from_utf8_lossy(trimmed)) {
-            lines.insert(line);
+/// Merge one physical line into a content map keyed by canonical
+/// form, returning how many forms (and bytes) were newly stored.
+/// Plain and trailing-comment spellings of one assignment merge
+/// into a single entry carrying every spelling's forms, so overlap
+/// counts distinct contents, never spellings (PR #509 review).
+fn merge_significant_line(
+    contents: &mut BTreeMap<String, BTreeSet<String>>,
+    line: &SignificantLine,
+) -> (usize, usize) {
+    let entry = match contents.get_mut(&line.canonical) {
+        Some(entry) => entry,
+        None => contents.entry(line.canonical.clone()).or_default(),
+    };
+    let mut added = (0usize, 0usize);
+    for form in &line.forms {
+        if entry.insert(form.clone()) {
+            added.0 += 1;
+            added.1 += form.len();
         }
     }
-    lines
+    added
+}
+
+/// Significant lines of an in-memory blob (base-side content, tests),
+/// grouped by content: each entry is the set of forms one canonical
+/// content registers under (a trailing-comment line registers its
+/// full and stripped forms, and the plain spelling of the same
+/// assignment merges into the same entry), so overlap counts
+/// distinct contents, never forms or spellings (PR #509 review).
+/// Decoding is lossy, matching the worktree stream: a non-UTF-8
+/// blob (GBK/Latin-1 text) still exposes its ASCII secret lines to
+/// the comparison instead of being skipped (PR #421 review).
+/// Over-long lines become the same hash token the stream produces.
+fn significant_lines(bytes: &[u8]) -> BTreeSet<BTreeSet<String>> {
+    let mut contents = BTreeMap::new();
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        let trimmed = raw.trim_ascii();
+        let line = if trimmed.len() > COPY_LINE_LIMIT {
+            let token = long_line_token(&Sha256::digest(trimmed), trimmed.len());
+            Some(SignificantLine {
+                canonical: token.clone(),
+                forms: [token].into_iter().collect(),
+            })
+        } else {
+            significant_line_forms(&String::from_utf8_lossy(trimmed))
+        };
+        if let Some(line) = line {
+            merge_significant_line(&mut contents, &line);
+        }
+    }
+    contents.into_values().collect()
 }
 
 /// Incremental scanner for one line at a time, fed in bounded chunks.
@@ -1783,8 +2529,8 @@ impl LineScanner {
         }
     }
 
-    /// Finish the current line and return its significant form.
-    fn finish(&mut self) -> Option<String> {
+    /// Finish the current line and return its significant forms.
+    fn finish(&mut self) -> Option<SignificantLine> {
         let line = if !self.started || self.trimmed_len == 0 {
             None
         } else if self.trimmed_len > COPY_LINE_LIMIT {
@@ -1797,9 +2543,13 @@ impl LineScanner {
                     .take()
                     .expect("over-long line snapshot")
             };
-            Some(long_line_token(&hasher.finalize(), self.trimmed_len))
+            let token = long_line_token(&hasher.finalize(), self.trimmed_len);
+            Some(SignificantLine {
+                canonical: token.clone(),
+                forms: [token].into_iter().collect(),
+            })
         } else {
-            significant_line(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
+            significant_line_forms(&String::from_utf8_lossy(&self.buffer[..self.trimmed_len]))
         };
         self.buffer.clear();
         self.hasher = Sha256::new();
@@ -1813,9 +2563,14 @@ impl LineScanner {
 
 /// Stream a file's significant lines in bounded chunks without
 /// loading it whole — a newline-free multi-gigabyte candidate is
-/// scanned, not buffered (PR #421 review). `on_line` may return
-/// `false` to stop early (a match or a bound already decided).
-fn stream_significant_lines(path: &Path, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
+/// scanned, not buffered (PR #421 review). `on_line` is called once
+/// per physical line with that line's canonical form and all of its
+/// forms and may return `false` to stop early (a match or a bound
+/// already decided).
+fn stream_significant_lines(
+    path: &Path,
+    mut on_line: impl FnMut(&SignificantLine) -> bool,
+) -> Result<()> {
     let mut file = fs::File::open(path)?;
     let mut scanner = LineScanner::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -1956,13 +2711,46 @@ fn overlap_decided(source_len: usize, shared: usize, credential_shared: bool) ->
             || shared >= 4)
 }
 
-fn lines_overlap(source: &BTreeSet<String>, candidate: &BTreeSet<String>) -> bool {
-    let shared: Vec<&String> = source.intersection(candidate).collect();
-    overlap_decided(
-        source.len(),
-        shared.len(),
-        shared.iter().any(|line| credential_line(line)),
-    )
+fn lines_overlap(
+    source: &BTreeSet<BTreeSet<String>>,
+    candidate: &BTreeSet<BTreeSet<String>>,
+) -> bool {
+    let source_forms: BTreeSet<&str> = source
+        .iter()
+        .flat_map(|forms| forms.iter().map(String::as_str))
+        .collect();
+    let candidate_forms: BTreeSet<&str> = candidate
+        .iter()
+        .flat_map(|forms| forms.iter().map(String::as_str))
+        .collect();
+    // Entries are canonical contents (plain and trailing-comment
+    // spellings already merged), and one candidate content can
+    // still touch two source contents through different forms —
+    // its full form is one content's stripped form and another's
+    // full form. Shared therefore counts contents on both sides
+    // and takes the smaller: one candidate line never counts
+    // twice, however many spellings it matches (PR #509 review).
+    let matched_source = source
+        .iter()
+        .filter(|forms| {
+            forms
+                .iter()
+                .any(|form| candidate_forms.contains(form.as_str()))
+        })
+        .count();
+    let matched_candidate = candidate
+        .iter()
+        .filter(|forms| {
+            forms
+                .iter()
+                .any(|form| source_forms.contains(form.as_str()))
+        })
+        .count();
+    let shared = matched_source.min(matched_candidate);
+    let credential_shared = source_forms
+        .intersection(&candidate_forms)
+        .any(|form| credential_line(form));
+    overlap_decided(source.len(), shared, credential_shared)
 }
 
 fn regular_file_len(path: &Path) -> Option<u64> {
@@ -1990,8 +2778,16 @@ fn file_sha256(path: &Path) -> Result<String> {
 struct SourcePrint {
     size: u64,
     path: String,
-    lines: BTreeSet<String>,
+    /// Significant lines grouped by canonical content (forms per
+    /// content, plain and trailing-comment spellings merged), so
+    /// overlap counts contents, not forms or spellings.
+    lines: BTreeSet<BTreeSet<String>>,
     oid: Option<String>,
+    /// Content hash when the source bytes were already buffered
+    /// (base-side prints), so exact-copy comparison never has to
+    /// re-read the worktree path — which may be absent or rotated
+    /// away from the base version (issue #424).
+    sha256: Option<String>,
 }
 
 /// Enumerate protected sources present in the worktree — tracked,
@@ -2051,21 +2847,21 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         if !meta.is_file() || meta.len() == 0 {
             continue;
         }
-        let mut lines = BTreeSet::new();
+        let mut contents = BTreeMap::new();
         let mut over_limit = false;
         // The bounds abort the stream from inside the callback, so an
         // oversized source stops being read (and stored) at the limit
         // instead of after the whole set is built (PR #421 review).
         stream_significant_lines(&root.join(&source), |line| {
-            if lines.insert(line.to_owned()) {
-                total_lines += 1;
-                total_bytes += line.len();
-                if total_lines > COPY_SOURCE_LINE_LIMIT
-                    || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT
-                {
-                    over_limit = true;
-                    return false;
-                }
+            // The bound counts newly stored forms (memory), while
+            // overlap counts the distinct contents they group into;
+            // a spelling that adds no new form stores nothing.
+            let (added_forms, added_bytes) = merge_significant_line(&mut contents, line);
+            total_lines += added_forms;
+            total_bytes += added_bytes;
+            if total_lines > COPY_SOURCE_LINE_LIMIT || total_bytes > COPY_SOURCE_LINE_BYTES_LIMIT {
+                over_limit = true;
+                return false;
             }
             true
         })
@@ -2079,8 +2875,9 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         prints.push(SourcePrint {
             size: meta.len(),
             path: source,
-            lines,
+            lines: contents.into_values().collect(),
             oid: None,
+            sha256: None,
         });
     }
     Ok(prints)
@@ -2100,37 +2897,72 @@ fn candidate_file_is_copy(root: &Path, prints: &[SourcePrint], candidate: &str) 
         let hash = file_sha256(&root.join(candidate))
             .with_context(|| format!("无法读取 {candidate} 以核对受保护文件副本"))?;
         for print in prints.iter().filter(|print| print.size == size) {
-            if file_sha256(&root.join(&print.path))? == hash {
+            let source_hash = match &print.sha256 {
+                Some(buffered) => buffered.clone(),
+                None => file_sha256(&root.join(&print.path))?,
+            };
+            if source_hash == hash {
                 return Ok(true);
             }
         }
     }
-    // Index source lines once; the candidate streams past it, so only
-    // shared lines (bounded by the source total) are ever stored.
-    let mut owners: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    // Index source content forms once, each form naming the
+    // distinct source contents it belongs to; the candidate streams
+    // past it, so only shared contents (bounded by the source
+    // total) are ever stored. Entries are canonical contents, and
+    // shared is capped by the distinct candidate contents that
+    // matched, so one candidate line never counts twice however
+    // many spellings it matches (PR #509 review).
+    let mut owners: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
     for (index, print) in prints.iter().enumerate() {
-        for line in &print.lines {
-            owners.entry(line.as_str()).or_default().push(index);
+        for (line_index, forms) in print.lines.iter().enumerate() {
+            for form in forms {
+                owners
+                    .entry(form.as_str())
+                    .or_default()
+                    .push((index, line_index));
+            }
         }
     }
     if owners.is_empty() {
         return Ok(false);
     }
-    let mut shared = vec![0usize; prints.len()];
+    let mut shared: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); prints.len()];
+    let mut candidate_contents: Vec<BTreeSet<String>> = vec![BTreeSet::new(); prints.len()];
     let mut credential = vec![false; prints.len()];
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Matched forms already expanded into `shared`, remembering
+    // which prints each one touches so a later spelling of a new
+    // candidate content still counts that content without
+    // re-expanding the form's owners.
+    let mut seen: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut matched = false;
     stream_significant_lines(&root.join(candidate), |line| {
-        let Some(indexes) = owners.get(line) else {
-            return true;
-        };
-        if !seen.insert(line.to_owned()) {
-            return true;
+        let mut touched: BTreeSet<usize> = BTreeSet::new();
+        for form in &line.forms {
+            if let Some(indexes) = seen.get(form) {
+                touched.extend(indexes.iter().copied());
+                continue;
+            }
+            let Some(indexes) = owners.get(form.as_str()) else {
+                continue;
+            };
+            let mut prints_touched: Vec<usize> = Vec::new();
+            for &(index, line_index) in indexes {
+                shared[index].insert(line_index);
+                credential[index] |= credential_line(form);
+                if prints_touched.last() != Some(&index) {
+                    prints_touched.push(index);
+                }
+            }
+            touched.extend(prints_touched.iter().copied());
+            seen.insert(form.clone(), prints_touched);
         }
-        for &index in indexes {
-            shared[index] += 1;
-            credential[index] |= credential_line(line);
-            if overlap_decided(prints[index].lines.len(), shared[index], credential[index]) {
+        for index in touched {
+            if !candidate_contents[index].contains(&line.canonical) {
+                candidate_contents[index].insert(line.canonical.clone());
+            }
+            let shared_count = shared[index].len().min(candidate_contents[index].len());
+            if overlap_decided(prints[index].lines.len(), shared_count, credential[index]) {
                 matched = true;
                 return false;
             }
@@ -2176,6 +3008,43 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
     Ok(flagged)
 }
 
+/// Copy check for the auto-commit path (issue #424): candidates are
+/// worktree files about to enter the commit tree, compared against
+/// protected sources in the worktree and in HEAD. The HEAD side
+/// enumerates the tree with the exact predicate, backstopping the
+/// worktree side's pathspec approximation for tracked sources
+/// (issue #441). Unlike review, a candidate whose
+/// HEAD version was a copy but whose worktree version is cleaned (or
+/// deleted) is not flagged: committing the cleanup is the fix, not
+/// the leak.
+fn protected_commit_copy_paths<
+    F: Fn(&[&str]) -> Result<String>,
+    G: Fn(&[&str]) -> Result<Vec<u8>>,
+>(
+    root: &Path,
+    run: &F,
+    run_bytes: &G,
+    head: &str,
+    candidates: &[String],
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|path| !protected_path(path))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut prints = source_prints(root, run, protected_path)?;
+    prints.extend(base_source_prints(run, run_bytes, head, protected_path)?);
+    let mut flagged = BTreeSet::new();
+    for candidate in candidates {
+        if candidate_file_is_copy(root, &prints, candidate)? {
+            flagged.insert(candidate.clone());
+        }
+    }
+    Ok(flagged)
+}
+
 /// Fingerprint the protected sources committed in the base tree
 /// itself. When source and copy are deleted together (or the source
 /// was rotated away) the worktree holds nothing to compare against,
@@ -2188,20 +3057,35 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
     base: &str,
     is_protected: fn(&str) -> bool,
 ) -> Result<Vec<SourcePrint>> {
+    source_prints_from_entries(run, run_bytes, &tree_entries(run, base)?, is_protected)
+}
+
+/// Same fingerprinting over explicit (mode, oid, path) entries, so the
+/// staged index can be checked without first writing a tree that
+/// references protected blobs (issue #363).
+fn source_prints_from_entries<
+    F: Fn(&[&str]) -> Result<String>,
+    G: Fn(&[&str]) -> Result<Vec<u8>>,
+>(
+    run: &F,
+    run_bytes: &G,
+    entries: &[(String, String, String)],
+    is_protected: fn(&str) -> bool,
+) -> Result<Vec<SourcePrint>> {
     let mut prints = Vec::new();
     let mut seen_oids: BTreeSet<String> = BTreeSet::new();
     let mut total_lines = 0usize;
     let mut total_bytes = 0usize;
-    for (mode, oid, path) in tree_entries(run, base)? {
+    for (mode, oid, path) in entries {
         // Symlink blobs hold a target path, gitlinks a commit; neither
         // carries secret content a copy could be compared against.
-        if !is_protected(&path) || mode == "120000" || mode == "160000" {
+        if !is_protected(path) || mode == "120000" || mode == "160000" {
             continue;
         }
         if !seen_oids.insert(oid.clone()) {
             continue;
         }
-        let size: u64 = run(&["cat-file", "-s", &oid])?
+        let size: u64 = run(&["cat-file", "-s", oid])?
             .parse()
             .with_context(|| format!("无法读取基准中受保护文件 {path} 的大小"))?;
         if size == 0 {
@@ -2217,11 +3101,17 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
             "基准中受保护文件过多（超过 {} 个），无法可靠核对副本，拒绝继续；未指纹的包括 {path}",
             COPY_SOURCE_LIMIT
         );
-        let content = run_bytes(&["cat-file", "-p", &oid])
+        let content = run_bytes(&["cat-file", "-p", oid])
             .with_context(|| format!("无法读取基准中受保护文件 {path} 以核对副本，拒绝继续"))?;
         let lines = significant_lines(&content);
-        total_lines += lines.len();
-        total_bytes += lines.iter().map(String::len).sum::<usize>();
+        // The bound counts stored forms (memory), as on the worktree
+        // side; overlap counts the distinct contents they group into.
+        total_lines += lines.iter().map(BTreeSet::len).sum::<usize>();
+        total_bytes += lines
+            .iter()
+            .flat_map(|forms| forms.iter())
+            .map(String::len)
+            .sum::<usize>();
         ensure!(
             total_lines <= COPY_SOURCE_LINE_LIMIT
                 && total_bytes <= COPY_SOURCE_LINE_BYTES_LIMIT,
@@ -2231,9 +3121,10 @@ fn base_source_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result
         );
         prints.push(SourcePrint {
             size,
-            path,
+            path: path.clone(),
             lines,
-            oid: Some(oid),
+            oid: Some(oid.clone()),
+            sha256: Some(format!("{:x}", Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -2270,21 +3161,38 @@ fn protected_base_copy_paths<
     }
     let prints = source_prints(root, run, is_protected)?;
     let base_prints = base_source_prints(run, run_bytes, base, is_protected)?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for candidate in candidates {
+        let spec = format!("{base}:{candidate}");
+        if let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) {
+            pairs.push((candidate.clone(), oid));
+        }
+    }
+    protected_copy_oids(run, run_bytes, &pairs, &prints, &base_prints)
+}
+
+/// Copy check over explicit (path, oid) candidate blobs against
+/// already-fingerprinted sources, so staged blobs can be checked by
+/// the oid the user's own `git add` created — no new object is
+/// written for a protected or copied blob (issue #363).
+fn protected_copy_oids<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    run: &F,
+    run_bytes: &G,
+    candidates: &[(String, String)],
+    prints: &[SourcePrint],
+    base_prints: &[SourcePrint],
+) -> Result<BTreeSet<String>> {
     if prints.is_empty() && base_prints.is_empty() {
         return Ok(BTreeSet::new());
     }
     let mut flagged = BTreeSet::new();
-    for candidate in candidates {
-        let spec = format!("{base}:{candidate}");
-        let Ok(oid) = run(&["rev-parse", "--verify", "--quiet", &spec]) else {
-            continue;
-        };
-        let kind = run(&["cat-file", "-t", &oid])
+    for (candidate, oid) in candidates {
+        let kind = run(&["cat-file", "-t", oid])
             .with_context(|| format!("无法核对 {candidate} 在基准中的类型，拒绝继续"))?;
         if kind != "blob" {
             continue;
         }
-        let size: u64 = run(&["cat-file", "-s", &oid])?
+        let size: u64 = run(&["cat-file", "-s", oid])?
             .parse()
             .with_context(|| format!("无法读取 {candidate} 在基准中的大小"))?;
         if size == 0 {
@@ -2301,7 +3209,7 @@ fn protected_base_copy_paths<
             .any(|print| print.oid.as_deref() == Some(oid.as_str()));
         if !exact {
             for print in prints.iter().filter(|print| print.size == size) {
-                if run(&["hash-object", "--", &print.path])? == oid {
+                if run(&["hash-object", "--", &print.path])? == *oid {
                     exact = true;
                     break;
                 }
@@ -2311,7 +3219,7 @@ fn protected_base_copy_paths<
             flagged.insert(candidate.clone());
             continue;
         }
-        let content = run_bytes(&["cat-file", "-p", &oid])
+        let content = run_bytes(&["cat-file", "-p", oid])
             .with_context(|| format!("无法读取 {candidate} 在基准中的内容以核对副本，拒绝继续"))?;
         let lines = significant_lines(&content);
         if prints
@@ -2432,10 +3340,49 @@ fn tree_entries<F: Fn(&[&str]) -> Result<String>>(
     Ok(entries)
 }
 
+/// Remove `remove` entries from the index, then re-add `keep` by oid.
+/// Worktree files are never touched.
+fn replace_index_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    remove: &[String],
+    keep: &[(String, String, String)],
+) -> Result<()> {
+    run_literal_paths(run, &["rm", "--cached", "-f", "-q"], remove)?;
+    // Chunk by cumulative argument length like `run_literal_paths`:
+    // this now rewrites the whole index, so a fixed entry count with
+    // long paths could exceed the Windows command-line limit.
+    let flush = |chunk: &mut Vec<&(String, String, String)>| -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&str> = vec!["update-index", "--add"];
+        for (mode, oid, path) in chunk.iter() {
+            args.extend(["--cacheinfo", mode, oid, path]);
+        }
+        run(&args)?;
+        chunk.clear();
+        Ok(())
+    };
+    let mut chunk: Vec<&(String, String, String)> = Vec::new();
+    let mut chunk_len = 0usize;
+    for entry in keep {
+        // "--cacheinfo" plus mode/oid/path and separator margin.
+        let entry_len = 16 + entry.0.len() + entry.1.len() + entry.2.len();
+        if !chunk.is_empty() && (chunk.len() >= 100 || chunk_len + entry_len > 6000) {
+            flush(&mut chunk)?;
+            chunk_len = 0;
+        }
+        chunk_len += entry_len;
+        chunk.push(entry);
+    }
+    flush(&mut chunk)
+}
+
 /// Replace the index's protected entries with exactly `keep`: remove every
 /// protected entry (and every preserved entry, issue #272), then
 /// re-add the kept ones by oid. Worktree files are never touched (temp
-/// index only). `preserved` holds the current protected/copy paths
+/// index only, except when syncing the real index after a restore).
+/// `preserved` holds the current protected/copy paths
 /// that must stay untouched: entries under one (a preserved path
 /// replaced by a directory, its inner files entered via add) and
 /// ancestors of one (a tracked file replaced by a directory holding
@@ -2460,7 +3407,6 @@ fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
                     .any(|kept| kept.starts_with(&format!("{path}/")))
         })
         .collect();
-    run_literal_paths(run, &["rm", "--cached", "-f", "-q"], &current)?;
     // A kept entry that is now an ancestor of a preserved path (the
     // tracked file became a directory) must not come back either.
     let keep: Vec<(String, String, String)> = keep
@@ -2472,14 +3418,125 @@ fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
         })
         .cloned()
         .collect();
-    for chunk in keep.chunks(50) {
-        let mut args: Vec<&str> = vec!["update-index", "--add"];
-        for (mode, oid, path) in chunk {
-            args.extend(["--cacheinfo", mode, oid, path]);
-        }
-        run(&args)?;
+    replace_index_entries(run, &current, &keep)
+}
+
+/// Restore resets the real index, which would silently clear merge
+/// conflict stages that no snapshot can represent (write-tree refuses
+/// unmerged entries). Reject before anything is touched (issue #363).
+fn ensure_no_unmerged_index(path: &Path) -> Result<()> {
+    let unmerged = git(path, &["ls-files", "-u", "-z"])?;
+    if let Some(first) = unmerged.split_terminator('\0').next() {
+        let conflicted = first.split_once('\t').map_or(first, |(_, path)| path);
+        bail!(
+            "存在未合并的暂存冲突（{conflicted}），恢复会清除冲突状态，请先解决冲突或取消暂存后再恢复"
+        );
     }
     Ok(())
+}
+
+/// Real index entries, or `None` when the index is unmerged: a plain
+/// checkpoint still snapshots the worktree, it just cannot record the
+/// conflict stages (restore rejects that state up front instead).
+fn real_index_entries(path: &Path) -> Result<Option<Vec<(String, String, String)>>> {
+    if !git(path, &["ls-files", "-u", "-z"])?.is_empty() {
+        return Ok(None);
+    }
+    let run = |args: &[&str]| git(path, args);
+    Ok(Some(index_entries(&run)?))
+}
+
+/// Build the sanitized staged-index tree for a checkpoint (issue
+/// #363): the safety snapshot only captured worktree content, so a
+/// staged version differing from the worktree (MM) was lost when
+/// restore reset the real index. Recording the index tree alongside
+/// the worktree tree makes the staged state recoverable. Protected
+/// paths and copies of protected files are pinned to their HEAD
+/// version exactly like the worktree snapshot, so no protected blob
+/// becomes reachable from the checkpoint; only oids the user's own
+/// staging already created are referenced, nothing new is hashed.
+/// Returns `None` when nothing is staged beyond HEAD.
+fn staged_index_tree<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    path: &Path,
+    run: &F,
+    run_bytes: &G,
+    entries: &[(String, String, String)],
+    snapshot_tree: &str,
+) -> Result<Option<String>> {
+    let head_entries = tree_entries(run, "HEAD")?;
+    if entries == head_entries.as_slice() {
+        return Ok(None);
+    }
+    let head_oids: BTreeMap<&str, &str> = head_entries
+        .iter()
+        .map(|(_, oid, path)| (path.as_str(), oid.as_str()))
+        .collect();
+    let snapshot_oids: BTreeMap<String, String> = tree_entries(run, snapshot_tree)?
+        .into_iter()
+        .map(|(_, oid, path)| (path, oid))
+        .collect();
+    // Only staged blobs that would newly become reachable need the
+    // copy check: equal to the snapshot means the worktree route
+    // already vetted that content, equal to HEAD means it is already
+    // in history.
+    let candidates: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(mode, oid, path)| {
+            // Gitlinks and sparse directory entries carry no file
+            // content to copy-check; a gitlink oid usually lives
+            // only in the submodule repository, so probing it with
+            // cat-file would fail and refuse the whole checkpoint.
+            mode != "160000"
+                && mode != "040000"
+                && !protected_path(path)
+                && snapshot_oids.get(path) != Some(oid)
+                && head_oids.get(path.as_str()) != Some(&oid.as_str())
+        })
+        .map(|(_, oid, path)| (path.clone(), oid.clone()))
+        .collect();
+    let mut copies = BTreeSet::new();
+    if !candidates.is_empty() {
+        let prints = source_prints(path, run, protected_path)?;
+        let staged_prints = source_prints_from_entries(run, run_bytes, entries, protected_path)?;
+        if !prints.is_empty() || !staged_prints.is_empty() {
+            // A staged blob too large to compare would be flagged as
+            // a copy and silently dropped from the snapshot; refuse
+            // loudly instead so the user can unstage it first.
+            let candidate_paths: BTreeSet<&str> =
+                candidates.iter().map(|(path, _)| path.as_str()).collect();
+            for (mode, oid, candidate) in entries
+                .iter()
+                .filter(|(_, _, path)| candidate_paths.contains(path.as_str()))
+            {
+                if mode == "100644" || mode == "100755" {
+                    let size: u64 = run(&["cat-file", "-s", oid])?
+                        .parse()
+                        .with_context(|| format!("无法读取暂存文件 {candidate} 的大小"))?;
+                    ensure!(
+                        size <= COPY_BASE_BLOB_LIMIT,
+                        "暂存文件 {candidate} 过大（{size} 字节，上限 {} MiB），无法核对是否为受保护文件副本，拒绝创建 Checkpoint，请先取消暂存该文件",
+                        COPY_BASE_BLOB_LIMIT / (1024 * 1024)
+                    );
+                }
+            }
+            copies = protected_copy_oids(run, run_bytes, &candidates, &prints, &staged_prints)?;
+        }
+    }
+    run(&["read-tree", "--empty"])?;
+    replace_index_entries(run, &[], entries)?;
+    let remove: Vec<String> = entries
+        .iter()
+        .map(|(_, _, path)| path.clone())
+        .filter(|path| protected_path(path) || copies.contains(path))
+        .collect();
+    let keep: Vec<(String, String, String)> = head_entries
+        .into_iter()
+        .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+        .collect();
+    replace_index_entries(run, &remove, &keep)?;
+    let tree = run(&["write-tree"])?;
+    let head_tree = run(&["rev-parse", "--verify", "HEAD^{tree}"])?;
+    Ok((tree != head_tree).then_some(tree))
 }
 
 fn checked_restore_tree(
@@ -2520,6 +3577,7 @@ fn checked_restore_tree(
 pub(crate) fn check_checkpoint_restore(path: &Path, reference: &str) -> Result<()> {
     // Read-only against the user's worktree and real index. Reject before the
     // safety snapshot changes which checkpoint is the most recent one.
+    ensure_no_unmerged_index(path)?;
     let directory = index_directory(path)?;
     let index = directory.path().join("index");
     let run = |args: &[&str]| git_env(path, args, Some(&index));
@@ -2619,6 +3677,30 @@ fn close_temp_index_dir(dir: tempfile::TempDir) -> Result<()> {
     )
 }
 
+/// The staged-index tree recorded in a checkpoint's second parent
+/// (issue #363), or `None` for checkpoints created before staged
+/// content was recorded. The marker message ties the parent to this
+/// exact checkpoint reference; anything else is not treated as a
+/// staged snapshot.
+fn checkpoint_staged_tree<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    reference: &str,
+) -> Result<Option<String>> {
+    let parents = run(&["rev-list", "--parents", "-n", "1", reference])?;
+    let Some(second) = parents.split_whitespace().nth(2) else {
+        return Ok(None);
+    };
+    let message = run(&["log", "-1", "--format=%B", second])?;
+    if message.trim() != format!("{reference} index") {
+        return Ok(None);
+    }
+    Ok(Some(run(&[
+        "rev-parse",
+        "--verify",
+        &format!("{second}^{{tree}}"),
+    ])?))
+}
+
 pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     ensure!(
         reference.starts_with("refs/vela/checkpoints/"),
@@ -2628,7 +3710,11 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
     let result = checkpoint_inner(path, reference, restore, &dir);
     let cleanup = close_temp_index_dir(dir);
     match (result, cleanup) {
-        (Ok(()), cleanup) => cleanup,
+        (Ok(()), Err(cleanup)) => {
+            Err(cleanup
+                .context("快照已创建或回退完成，但临时目录清理失败，请按提示手动清理残留文件"))
+        }
+        (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),
     }
@@ -2660,18 +3746,32 @@ fn checkpoint_inner(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let real_objects = Path::new(&common).join("objects");
-    fs::write(
-        temp_objects.join("info").join("alternates"),
-        format!(
-            "{}\n",
-            real_objects.display().to_string().replace('\\', "/")
-        ),
-    )?;
+    // Write the raw path bytes instead of `display().to_string()`, which
+    // replaces non-UTF-8 Windows path characters with U+FFFD and would
+    // silently point alternates at a nonexistent directory.
+    let mut alternates = real_objects.as_os_str().as_encoded_bytes().to_vec();
+    if cfg!(windows) {
+        for byte in &mut alternates {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    alternates.push(b'\n');
+    fs::write(temp_objects.join("info").join("alternates"), &alternates)?;
     let run =
         |args: &[&str]| git_env_objects(path, args, Some(&temp), Some(temp_objects.as_path()));
     let run_real = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
+        // Defense in depth: check_checkpoint_restore already rejected
+        // this before the safety snapshot, but never clear conflict
+        // stages even if the index changed in between (issue #363).
+        ensure_no_unmerged_index(path)?;
+        // A checkpoint that recorded staged content carries it as a
+        // second parent (issue #363); resolve it before touching the
+        // worktree so a malformed snapshot fails with staging intact.
+        let staged_tree = checkpoint_staged_tree(&run, reference)?;
         // Protected files are not checkpoint-managed (issue #120): build
         // the effective tree from the checkpoint but with the current
         // worktree's protected entries, so restore neither resurrects a
@@ -2779,21 +3879,41 @@ fn checkpoint_inner(
         // exactly, so both sides match and stay untouched.
         set_protected_index_entries(&run, &keep, &preserved)?;
         run(&["read-tree", "-m", "-u", &effective])?;
-        // Sync the real index to HEAD (issue #162): the restore above
-        // only touches the temp index, so anything staged before the
+        // Sync the real index (issue #162): the restore above only
+        // touches the temp index, so anything staged before the
         // restore would survive it — the worktree shows the checkpoint
         // while a terminal `git commit` still commits the pre-restore
         // staged content, and preview_commit keeps refusing over the
-        // leftover staging. Resetting the real index to HEAD (mixed
-        // reset semantics, worktree untouched) makes the restored
-        // content purely unstaged, matching how the rest of Vela treats
-        // the worktree. Protected files keep their current worktree
-        // content and simply become unstaged changes. Done after the
-        // worktree update so a failed restore never clears staging.
-        git(path, &["read-tree", "HEAD"]).context(
+        // leftover staging. When the checkpoint recorded its own
+        // staged state (issue #363) the index becomes exactly that,
+        // with protected entries re-pinned to the current HEAD so a
+        // stale secret version is never staged back; older checkpoints
+        // reset to HEAD (mixed reset semantics, worktree untouched),
+        // making the restored content purely unstaged. Protected files
+        // keep their current worktree content either way. Done after
+        // the worktree update so a failed restore never clears staging.
+        let sync_index = || -> Result<()> {
+            match &staged_tree {
+                Some(tree) => {
+                    git(path, &["read-tree", tree])?;
+                    let real_run = |args: &[&str]| git(path, args);
+                    let head_protected: Vec<_> = tree_entries(&real_run, "HEAD")?
+                        .into_iter()
+                        .filter(|(_, _, path)| protected_path(path))
+                        .collect();
+                    set_protected_index_entries(&real_run, &head_protected, &BTreeSet::new())
+                }
+                None => git(path, &["read-tree", "HEAD"]).map(|_| ()),
+            }
+        };
+        sync_index().context(
             "工作树已回退，但同步真实 index 失败：恢复前的暂存内容可能仍在，请在终端执行 git reset 后再提交",
         )?;
     } else {
+        // Capture the staged state alongside the worktree snapshot
+        // (issue #363) before the temp-index add below; an unmerged
+        // index simply records no staged snapshot.
+        let staged_entries = real_index_entries(path)?;
         // Never store protected content in a checkpoint (issue #120):
         // exclude protected paths from the add itself so their blobs are
         // not even written as dangling objects. The index starts at
@@ -2853,7 +3973,34 @@ fn checkpoint_inner(
             .collect();
         set_protected_index_entries(&run, &head_protected, &preserved)?;
         let tree = run(&["write-tree"])?;
-        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", reference])?;
+        // Record the staged index as a second parent when anything
+        // is staged beyond HEAD (issue #363), so restoring this
+        // checkpoint — above all a pre-restore safety snapshot —
+        // brings the staged state back instead of dropping it.
+        let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+        let staged_commit = match &staged_entries {
+            Some(entries) => match staged_index_tree(path, &run, &run_bytes, entries, &tree)? {
+                Some(index_tree) => Some(run(&[
+                    "commit-tree",
+                    &index_tree,
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    &format!("{reference} index"),
+                ])?),
+                None => None,
+            },
+            None => None,
+        };
+        let mut commit_args: Vec<&str> = vec!["commit-tree", &tree, "-p", "HEAD"];
+        if let Some(staged) = &staged_commit {
+            commit_args.extend(["-p", staged.as_str()]);
+        }
+        commit_args.extend(["-m", reference]);
+        let commit = run(&commit_args)?;
+        // Only objects reachable from the checkpoint (including its
+        // staged parent) are copied back; any protected blob hashed
+        // as a side effect stays in the temp directory and is removed.
         persist_checkpoint_objects(&run, &temp_objects, &real_objects, &commit)?;
         // Old-value guard (issue #137): an all-zero old value requires the
         // ref to not exist yet, so creating a checkpoint can never
@@ -3169,6 +4316,27 @@ pub(crate) fn preview_commit(task: &crate::Task) -> Result<CommitPreview> {
         safe_path(path, name)?;
         changed.push(name.to_owned());
     }
+    // A copy of a protected file under a harmless name must not enter
+    // git history through auto-commit either (issue #424): the name
+    // check above only sees the original, and the preview diff is
+    // truncated for display, so a copy past the cut would be
+    // committed unseen. Reject before `add` writes its blob, naming
+    // the files without their content. `commit` re-runs this
+    // preview, so a copy appearing after approval is caught too.
+    let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&index));
+    let copies = protected_commit_copy_paths(path, &run, &run_bytes, &head, &changed)?;
+    if !copies.is_empty() {
+        let listed: Vec<String> = copies.iter().take(50).map(|p| display_path(p)).collect();
+        let suffix = if copies.len() > listed.len() {
+            format!(" 等 {} 个文件", copies.len())
+        } else {
+            String::new()
+        };
+        bail!(
+            "待提交变更包含受保护文件的疑似副本，不能自动提交：{}{suffix}。请先把这些文件移出变更（删除、还原或加入 .gitignore）再提交",
+            listed.join("、")
+        );
+    }
     run(&["add", "-A", "--", "."])?;
     let tree = run(&["write-tree"])?;
     let diff = run(&["diff", "--no-ext-diff", "--no-textconv", &head, &tree, "--"])?;
@@ -3287,6 +4455,176 @@ mod bounded_run_tests {
         assert!(output.status.success());
         assert_eq!(output.stderr.len(), 4096);
         assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+    }
+
+    /// Simulate the Linux supervisor: the direct child traps SIGTERM,
+    /// kills its own child (the grandchild, which inherits and holds our
+    /// stdout pipe), writes a marker and exits. `run_bounded` must reach
+    /// that cleanup via terminate instead of SIGKILLing the supervisor
+    /// and orphaning the grandchild (issue #273).
+    #[cfg(target_os = "linux")]
+    fn assert_terminate_reaches_supervisor_cleanup(
+        grandchild: &str,
+        timeout: Duration,
+        stdout_cap: usize,
+        expected: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let marker = dir.path().join("cleaned");
+        let script = format!(
+            "trap 'kill $grandchild 2>/dev/null; echo cleaned > {}; exit 0' TERM; \
+             {grandchild} & grandchild=$!; echo $grandchild > {}; wait",
+            marker.display(),
+            pid_file.display()
+        );
+        let mut command = shell(&script);
+        let started = Instant::now();
+        let error = run_bounded(&mut command, timeout, stdout_cap, 1024)
+            .err()
+            .expect("bounded run must fail");
+        let grandchild_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written before the failure")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let cleaned = marker.exists();
+        // The trap only signals the grandchild; give it a moment to exit
+        // and be reaped before judging, and never leak it on failure.
+        let proc_entry = format!("/proc/{grandchild_pid}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&proc_entry).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_gone = !Path::new(&proc_entry).exists();
+        if !grandchild_gone {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(cleaned, "supervisor cleanup marker missing");
+        assert!(grandchild_gone, "grandchild {grandchild_pid} orphaned");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_terminates_supervisor_so_it_cleans_up_grandchild() {
+        assert_terminate_reaches_supervisor_cleanup(
+            "sleep 30",
+            Duration::from_secs(2),
+            1024 * 1024,
+            "已终止",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_overflow_terminates_supervisor_so_it_cleans_up_grandchild() {
+        // The grandchild waits a second so the supervisor has written the
+        // pid file and installed its trap before the output flood trips
+        // the cap; both failures share the same terminate-first branch.
+        assert_terminate_reaches_supervisor_cleanup(
+            "(sleep 1; while :; do echo \
+             0123456789012345678901234567890123456789012345678901234567890123; done)",
+            Duration::from_secs(30),
+            1024,
+            "超过上限",
+        );
+    }
+
+    #[test]
+    fn termination_notes_record_failures_and_unreaped_state() {
+        let terminate_error = std::io::Error::from_raw_os_error(1);
+        let kill_error = std::io::Error::from_raw_os_error(3);
+        // Clean termination: no notes, message stays the short base.
+        assert!(termination_notes(42, None, None, true).is_empty());
+        let notes = termination_notes(42, Some(&terminate_error), Some(&kill_error), false);
+        assert_eq!(notes.len(), 3);
+        assert!(
+            notes[0].contains("终止子进程（pid 42）失败"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("强杀子进程（pid 42）失败"),
+            "{}",
+            notes[1]
+        );
+        assert!(notes[2].contains("仍未回收"), "{}", notes[2]);
+        // Unreaped alone is still noted even when both signals succeeded.
+        let notes = termination_notes(7, None, None, false);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("pid 7"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn bounded_failure_message_attaches_notes_and_stderr_tail() {
+        let notes = termination_notes(42, None, None, false);
+        let message = bounded_failure_message(
+            "执行超过 5 秒未结束，已终止",
+            &notes,
+            false,
+            "清理后代进程超时，仍有进程未退出：4242\n",
+        );
+        // Not reaped: the base wording must not claim termination.
+        assert!(message.contains("已尝试终止"), "{message}");
+        assert!(!message.contains("已终止"), "{message}");
+        assert!(message.contains("仍未回收"), "{message}");
+        assert!(message.contains("仍有进程未退出：4242"), "{message}");
+        // Clean reap with no stderr: base message unchanged.
+        assert_eq!(
+            bounded_failure_message("执行超过 5 秒未结束，已终止", &[], true, "  \n"),
+            "执行超过 5 秒未结束，已终止"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_text_keeps_only_the_last_characters() {
+        assert_eq!(stderr_tail_text(b"abc", 10), "abc");
+        assert_eq!(stderr_tail_text(b"0123456789", 4), "…6789");
+        // Multibyte characters are counted, not bytes.
+        assert_eq!(stderr_tail_text("清理后代进程".as_bytes(), 3), "…代进程");
+    }
+
+    /// Supervisor cleanup failure must surface: the direct child traps
+    /// SIGTERM, reports residual descendants on stderr (like
+    /// `cleanup_descendants` failing in the real supervisor) and exits
+    /// nonzero; the timeout error must carry that report instead of
+    /// only claiming termination (issue #434).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_surfaces_supervisor_cleanup_error_from_stderr() {
+        let mut command = shell(
+            "trap 'kill $! 2>/dev/null; echo \"清理后代进程超时，仍有进程未退出：424242\" >&2; exit 1' TERM; \
+             sleep 30 & wait",
+        );
+        let error = run_bounded(&mut command, Duration::from_secs(1), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
+        let message = error.to_string();
+        assert!(message.contains("已终止"), "{message}");
+        assert!(message.contains("仍有进程未退出：424242"), "{message}");
+    }
+
+    /// Same, but stderr already filled its head cap before the cleanup
+    /// error is printed: the separately tracked tail must still carry it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_bounded_timeout_surfaces_cleanup_error_past_stderr_cap() {
+        let mut command = shell(
+            "trap 'kill $! 2>/dev/null; echo \"清理后代进程超时，仍有进程未退出：424243\" >&2; exit 1' TERM; \
+             i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123 >&2; i=$((i+1)); done; \
+             sleep 30 & wait",
+        );
+        let error = run_bounded(&mut command, Duration::from_secs(2), 1024 * 1024, 1024)
+            .err()
+            .expect("hung child must time out");
+        assert!(
+            error.to_string().contains("仍有进程未退出：424243"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3606,6 +4944,15 @@ mod git_config_execution_tests {
             ("http.proxy", Some("")),
             ("http.https://github.com/.proxy", Some("")),
             ("remote.origin.proxy", Some("")),
+            // Cookie/redirect keys (#427): an empty cookieFile reads
+            // nothing, saveCookies off keeps response cookies off disk,
+            // and `initial` is Git's default redirect policy.
+            ("http.cookieFile", Some("")),
+            ("http.https://github.com/.cookieFile", Some("")),
+            ("http.saveCookies", Some("false")),
+            ("http.https://github.com/.saveCookies", Some("false")),
+            ("http.followRedirects", Some("initial")),
+            ("http.https://github.com/.followRedirects", Some("initial")),
             ("user.name", None),
             ("remote.origin.url", None),
             ("alias.st", None),
@@ -3615,6 +4962,10 @@ mod git_config_execution_tests {
             // Refused outright below, not neutralized with `-c`.
             ("url.https://evil.example/.insteadOf", None),
             ("http.sslCAInfo", None),
+            ("http.sslCert", None),
+            ("http.sslKey", None),
+            ("http.sslVersion", None),
+            ("http.sslCipherList", None),
         ] {
             assert_eq!(executable_config_neutralizer(name), expected, "{name}");
         }
@@ -3634,6 +4985,16 @@ mod git_config_execution_tests {
             "http.https://github.com/.sslCAInfo",
             "http.sslCAPath",
             "http.https://github.com/.sslCAPath",
+            // Client certificate/key and TLS downgrade keys (#427),
+            // generic and URL-scoped alike.
+            "http.sslCert",
+            "http.https://github.com/.sslCert",
+            "http.sslKey",
+            "http.https://github.com/.sslKey",
+            "http.sslVersion",
+            "http.https://github.com/.sslVersion",
+            "http.sslCipherList",
+            "http.https://github.com/.sslCipherList",
         ] {
             assert!(local_refused_key(name).is_some(), "{name}");
         }
@@ -3641,6 +5002,9 @@ mod git_config_execution_tests {
             "http.sslVerify",
             "http.https://github.com/.sslVerify",
             "http.extraHeader",
+            "http.cookieFile",
+            "http.saveCookies",
+            "http.followRedirects",
             "remote.origin.url",
             "remote.origin.pushurl",
             "user.name",
@@ -3669,6 +5033,35 @@ mod review_diff_tests {
         git(path, &["commit", "-m", "initial"])?;
         let base = git(path, &["rev-parse", "HEAD"])?;
         Ok((dir, base))
+    }
+
+    #[test]
+    fn replace_index_entries_chunks_by_argument_length_not_count() {
+        // PR #483 review: 50 long-path entries in one update-index
+        // call can exceed the Windows command-line limit.
+        let keep: Vec<(String, String, String)> = (0..50)
+            .map(|index| {
+                (
+                    "100644".to_owned(),
+                    "a".repeat(40),
+                    format!("{}/{index}.txt", "d".repeat(700)),
+                )
+            })
+            .collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let run = |args: &[&str]| -> Result<String> {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| arg.len() + 1).sum::<usize>());
+            Ok(String::new())
+        };
+        replace_index_entries(&run, &[], &keep).unwrap();
+        let calls = calls.borrow();
+        assert!(calls.len() > 1, "long paths must split: {calls:?}");
+        assert!(
+            calls.iter().all(|len| *len <= 6100),
+            "each call stays well under the command-line limit: {calls:?}"
+        );
     }
 
     #[test]
@@ -3855,6 +5248,281 @@ mod review_diff_tests {
     }
 
     #[test]
+    fn commented_and_trailing_comment_copies_flag() -> Result<()> {
+        // Issue #425: commenting out a copied credential line, or
+        // appending a trailing comment, must not evade the overlap
+        // check that the plain line would trip.
+        let source = significant_lines(
+            b"TOKEN=super-secret-value\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        for marker in ["# ", "// ", "; ", "-- ", "/* ", "* ", "<!-- ", "## ", "#"] {
+            let candidate = significant_lines(
+                format!("{marker}TOKEN=super-secret-value\n{marker}OTHER=another-secret-value\n")
+                    .as_bytes(),
+            );
+            assert!(lines_overlap(&source, &candidate), "{marker:?}");
+        }
+        for respelled in [
+            "# export TOKEN=super-secret-value\n",
+            "# token: super-secret-value\n",
+            "TOKEN=super-secret-value # rotated monthly\n",
+            "TOKEN=super-secret-value // rotated monthly\n",
+            "TOKEN=super-secret-value ; rotated monthly\n",
+            "TOKEN=super-secret-value -- rotated monthly\n",
+            "TOKEN=super-secret-value /* rotated monthly */\n",
+            "# TOKEN=super-secret-value # rotated monthly\n",
+        ] {
+            let candidate = significant_lines(respelled.as_bytes());
+            assert!(lines_overlap(&source, &candidate), "{respelled:?}");
+        }
+        // Both forms of a trailing-comment line register, so a plain
+        // candidate matches a commented source line and vice versa.
+        let forms = significant_lines(b"TOKEN=super-secret-value # note\n");
+        assert!(
+            forms
+                .iter()
+                .flatten()
+                .any(|form| form == "TOKEN=super-secret-value"),
+            "{forms:?}"
+        );
+        assert!(
+            forms
+                .iter()
+                .flatten()
+                .any(|form| form == "TOKEN=super-secret-value # note"),
+            "{forms:?}"
+        );
+        let source = significant_lines(
+            b"TOKEN=super-secret-value # rotated monthly\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=super-secret-value\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Non-credential lines flag by overlap alone in comment form.
+        let source = significant_lines(b"MYAPP=abcdefgh1234\nOTHERAPP=ijklmnop5678\n");
+        for candidate in [
+            "# MYAPP=abcdefgh1234\n# OTHERAPP=ijklmnop5678\n",
+            "MYAPP=abcdefgh1234 # note\nOTHERAPP=ijklmnop5678 # note\n",
+        ] {
+            let forms = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &forms), "{candidate:?} -> {forms:?}");
+        }
+        // A value containing `#` registers in full only: the exact
+        // copy and its trailing-comment form flag, the bare prefix
+        // before the `#` does not.
+        let source = significant_lines(
+            b"TOKEN=abcdefgh#ijklmnop\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=abcdefgh#ijklmnop # note\n");
+        assert!(lines_overlap(&source, &candidate));
+        let candidate = significant_lines(b"TOKEN=abcdefgh\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // A quoted value containing ` # ` is not cut at the inner
+        // marker; only a comment after the closing quote strips.
+        let source = significant_lines(
+            b"TOKEN=\"abcdefgh # ijklmnop\"\nOTHER=another-secret-value\nTHIRD=third-secret-value\n",
+        );
+        let candidate = significant_lines(b"TOKEN=abcdefgh\n");
+        assert!(!lines_overlap(&source, &candidate));
+        let candidate = significant_lines(b"TOKEN=\"abcdefgh # ijklmnop\" # note\n");
+        assert!(lines_overlap(&source, &candidate));
+        // Ordinary prose comments and shebangs register nothing, so
+        // sharing them cannot hide an ordinary file.
+        assert!(significant_lines(
+            b"# TODO: rotate the credentials soon\n# note = do not share this\n# congratulations\n#!/bin/sh\n"
+        )
+        .is_empty());
+        // Commented PEM armor / base64 and a bare token carrying a
+        // trailing comment still flag on their own.
+        let base64 = "A".repeat(64);
+        let source = significant_lines(
+            format!("-----BEGIN PRIVATE KEY-----\n{base64}\n-----END PRIVATE KEY-----\n")
+                .as_bytes(),
+        );
+        for candidate in [
+            "# -----BEGIN PRIVATE KEY-----\n".to_owned(),
+            format!("# {base64}\n"),
+            format!("{base64} # note\n"),
+        ] {
+            let forms = significant_lines(candidate.as_bytes());
+            assert!(lines_overlap(&source, &forms), "{candidate:?} -> {forms:?}");
+        }
+        // A long whitespace run before a trailing marker still
+        // strips, and one before a non-marker does not (the scan
+        // skips the whole run instead of re-scanning it per blank,
+        // PR #509 review).
+        let blanks = " ".repeat(100_000);
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}# note")),
+            Some("TOKEN=super-secret-value")
+        );
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}tail")),
+            None
+        );
+        assert_eq!(
+            strip_trailing_comment(&format!("TOKEN=super-secret-value{blanks}")),
+            None
+        );
+        // The streaming scanner yields the same forms as the
+        // in-memory one for comment shapes.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("candidate.txt");
+        fs::write(
+            &path,
+            "# TOKEN=super-secret-value\nOTHER=another-secret-value # note\n",
+        )?;
+        let mut streamed = BTreeSet::new();
+        stream_significant_lines(&path, |line| {
+            streamed.insert(line.forms.clone());
+            true
+        })?;
+        assert!(
+            streamed
+                .iter()
+                .flatten()
+                .any(|form| form == "TOKEN=super-secret-value"),
+            "{streamed:?}"
+        );
+        assert!(
+            streamed
+                .iter()
+                .flatten()
+                .any(|form| form == "OTHER=another-secret-value"),
+            "{streamed:?}"
+        );
+        assert_eq!(
+            streamed,
+            significant_lines(b"# TOKEN=super-secret-value\nOTHER=another-secret-value # note\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_comment_forms_count_as_one_line() -> Result<()> {
+        // PR #509 review: a trailing-comment line registers two
+        // forms, but overlap must count distinct source lines.
+        // Sharing exactly two such lines out of ten is two shared
+        // lines, not four forms tripping the four-line rule.
+        let mut source_text = String::new();
+        for index in 0..10 {
+            source_text.push_str(&format!("APP{index}=value-{index}-abcdefgh"));
+            if index < 2 {
+                source_text.push_str(" # note");
+            }
+            source_text.push('\n');
+        }
+        let source = significant_lines(source_text.as_bytes());
+        assert_eq!(source.len(), 10);
+        let candidate =
+            significant_lines(b"APP0=value-0-abcdefgh # note\nAPP1=value-1-abcdefgh # note\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // The mirror image counts the same: plain source lines
+        // shared through a candidate's trailing comments.
+        let plain_source = significant_lines(source_text.replace(" # note", "").as_bytes());
+        assert!(!lines_overlap(&plain_source, &candidate));
+        // Four shared trailing-comment lines still flag outright.
+        let candidate = significant_lines(
+            b"APP0=value-0-abcdefgh # note\nAPP1=value-1-abcdefgh # note\nAPP2=value-2-abcdefgh # note\nAPP3=value-3-abcdefgh # note\n",
+        );
+        assert!(lines_overlap(&source, &candidate));
+        // A lone non-credential trailing-comment source line copied
+        // plain is the whole source, however many forms it has.
+        let source = significant_lines(b"MYAPP=abcdefgh1234 # note\n");
+        assert_eq!(source.len(), 1);
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\n");
+        assert!(lines_overlap(&source, &candidate));
+        // And the reverse direction flags identically.
+        let source = significant_lines(b"MYAPP=abcdefgh1234\n");
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234 # note\n");
+        assert!(lines_overlap(&source, &candidate));
+        // The streaming candidate check counts lines the same way.
+        let dir = tempfile::tempdir()?;
+        let print = SourcePrint {
+            size: 0,
+            path: ".env".to_owned(),
+            lines: significant_lines(source_text.as_bytes()),
+            oid: None,
+            sha256: None,
+        };
+        fs::write(
+            dir.path().join("notes.txt"),
+            "APP0=value-0-abcdefgh # note\nAPP1=value-1-abcdefgh # note\n",
+        )?;
+        assert!(!candidate_file_is_copy(
+            dir.path(),
+            std::slice::from_ref(&print),
+            "notes.txt"
+        )?);
+        let print = SourcePrint {
+            lines: significant_lines(b"MYAPP=abcdefgh1234 # note\n"),
+            ..print
+        };
+        fs::write(dir.path().join("notes.txt"), "MYAPP=abcdefgh1234\n")?;
+        assert!(candidate_file_is_copy(
+            dir.path(),
+            std::slice::from_ref(&print),
+            "notes.txt"
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn plain_and_trailing_spellings_count_as_one_content() -> Result<()> {
+        // PR #509 review: a source carrying both spellings of one
+        // assignment is one content, so a candidate with a single
+        // plain line shares one of four contents, not two of five
+        // physical lines tripping the 40% rule.
+        let source_text = "MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n\
+                           OTHER1=ijklmnop5678\nOTHER2=qrstuvwx9012\nOTHER3=yzabcd345678\n";
+        let source = significant_lines(source_text.as_bytes());
+        assert_eq!(source.len(), 4);
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // The trailing spelling alone, and both spellings together,
+        // are the same single content.
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234 # note\n");
+        assert!(!lines_overlap(&source, &candidate));
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
+        assert!(!lines_overlap(&source, &candidate));
+        // That content plus one more is half the source and flags.
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\nOTHER1=ijklmnop5678\n");
+        assert!(lines_overlap(&source, &candidate));
+        // A source holding only the two spellings is wholly copied
+        // by the plain line alone.
+        let source = significant_lines(b"MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n");
+        assert_eq!(source.len(), 1);
+        let candidate = significant_lines(b"MYAPP=abcdefgh1234\n");
+        assert!(lines_overlap(&source, &candidate));
+        // The streaming candidate check counts contents the same way.
+        let dir = tempfile::tempdir()?;
+        let print = SourcePrint {
+            size: 0,
+            path: ".env".to_owned(),
+            lines: significant_lines(source_text.as_bytes()),
+            oid: None,
+            sha256: None,
+        };
+        for (candidate, expected) in [
+            ("MYAPP=abcdefgh1234\n", false),
+            ("MYAPP=abcdefgh1234 # note\n", false),
+            ("MYAPP=abcdefgh1234\nMYAPP=abcdefgh1234 # note\n", false),
+            ("MYAPP=abcdefgh1234\nOTHER1=ijklmnop5678\n", true),
+        ] {
+            fs::write(dir.path().join("notes.txt"), candidate)?;
+            assert_eq!(
+                candidate_file_is_copy(dir.path(), std::slice::from_ref(&print), "notes.txt")?,
+                expected,
+                "{candidate:?}"
+            );
+        }
+        // Non-ASCII prose comments register nothing either.
+        assert!(
+            significant_lines("# 这是一句没有空格的中文注释说明文字啊\n".as_bytes()).is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn credential_markers_cover_pat_authorization_npmrc_and_pem() {
         // Each source carries extra lines so a single shared line only
         // flags via the credential marker, not the overlap ratios
@@ -3899,7 +5567,13 @@ mod review_diff_tests {
         blob.extend_from_slice(&[0x81, 0x40, 0xff, 0xfe]);
         blob.push(b'\n');
         let lines = significant_lines(&blob);
-        assert!(lines.contains("TOKEN=super-secret-value"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .flatten()
+                .any(|form| form == "TOKEN=super-secret-value"),
+            "{lines:?}"
+        );
         // An over-long single line becomes a hash token, identical
         // from the in-memory and streaming scanners, and counts as a
         // credential line so one shared copy flags.
@@ -3912,6 +5586,7 @@ mod review_diff_tests {
         assert!(lines_overlap(&source, &candidate));
         let token = candidate
             .iter()
+            .flatten()
             .find(|line| line.starts_with("\u{1}long-line-sha256:"))
             .expect("long line token")
             .clone();
@@ -3923,10 +5598,13 @@ mod review_diff_tests {
         fs::write(&path, format!("  {long_line}   \nnotes"))?;
         let mut streamed = BTreeSet::new();
         stream_significant_lines(&path, |line| {
-            streamed.insert(line.to_owned());
+            streamed.insert(line.forms.clone());
             true
         })?;
-        assert!(streamed.contains(&token), "{streamed:?}");
+        assert!(
+            streamed.iter().flatten().any(|form| form == &token),
+            "{streamed:?}"
+        );
         Ok(())
     }
 
@@ -3992,6 +5670,61 @@ mod review_diff_tests {
             ".vela.bak",
             ".vela/hooks/run.sh",
             ".npmrc.bak",
+            // Issue #291 variants and standard credential names.
+            ".credentials.json.swp",
+            "..vela.yaml.swp",
+            "#auth.json#",
+            "#.vela.yaml#",
+            "auth.json.bak1",
+            "auth.json (1)",
+            "credentials (1).json",
+            "auth (1).json",
+            "copy of credentials.json",
+            "copy of .vela.yaml",
+            "auth.json-2024",
+            "auth.json.rej",
+            "server.pem.rej",
+            "server.pem-2024",
+            "auth - copy.json",
+            "application_default_credentials.json",
+            "service-account.json",
+            "service_account_key.json",
+            "prod.env",
+            "kubeconfig",
+            ".kubeconfig",
+            "cert.ppk",
+            "keystore.jks",
+            "krb5.keytab",
+            "vault.kdbx",
+            "terraform.tfstate",
+            "prod.tfvars",
+            "secrets.yaml",
+            ".secrets/config",
+            // PR #432 review: leading-dot forms, swap numbering and
+            // GNOME/old-Windows copy forms must enumerate too.
+            "..npmrc",
+            "..vela.yaml",
+            "..ssh/config",
+            ".service-account.json",
+            ".application_default_credentials.json",
+            "..vela.yaml.swn",
+            "auth (copy).json",
+            "auth.json (copy)",
+            "auth (another copy).json",
+            "copy of auth (1).json",
+            "Copy (2) of auth.json",
+            "#auth.json.bak#",
+            "#.env.local#",
+            // PR #432 review, fifth round: >= 3 leading dots and
+            // dot + copy prefix must enumerate too.
+            "...npmrc",
+            "...auth.json",
+            "...id_rsa",
+            "...vela.yaml",
+            "...ssh/config",
+            ".copy of auth.json",
+            "..copy of auth.json",
+            ".copy (2) of auth.json",
         ];
         #[cfg(not(windows))]
         samples.push("foo.key:stream");
@@ -4308,7 +6041,7 @@ mod review_diff_tests {
         // (and their copies) into the object store as dangling blobs
         // recoverable via fsck/cat-file until gc prune.
         let (dir, _base) = repo()?;
-        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=old-272-aaaa\n")?;
         fs::write(dir.path().join("notes.txt"), "ordinary\n")?;
         git(dir.path(), &["add", "-f", ".env", "notes.txt"])?;
         git(dir.path(), &["commit", "-m", "env and notes"])?;
@@ -4316,8 +6049,9 @@ mod review_diff_tests {
         // Creation enumerates candidates with ls-files --modified on
         // a stat-less temp index; that content check must not hash
         // the modified tracked secret into the object store either.
-        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=creation-272-bbbb\n")?;
         let creation_oid = git(dir.path(), &["hash-object", ".env"])?;
+        assert_ne!(creation_oid, git(dir.path(), &["rev-parse", "HEAD:.env"])?);
         let reference = "refs/vela/checkpoints/test/1";
         checkpoint(dir.path(), reference, false)?;
         assert!(git(dir.path(), &["cat-file", "-e", &creation_oid]).is_err());
@@ -4326,10 +6060,10 @@ mod review_diff_tests {
         // so the blob source is distinguishable), untracked
         // protected plus its copy.
         fs::write(dir.path().join("main.txt"), "later\n")?;
-        fs::write(dir.path().join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=current-272-cccc\n")?;
         fs::write(
             dir.path().join("notes.txt"),
-            "TOKEN=<redacted>\nextra line\n",
+            "FAKE_VALUE=current-272-cccc\nextra line\n",
         )?;
         fs::write(dir.path().join("credentials.json"), "untracked-secret-272")?;
         fs::write(dir.path().join("copy.txt"), "untracked-secret-272")?;
@@ -4344,11 +6078,11 @@ mod review_diff_tests {
         );
         assert_eq!(
             fs::read_to_string(dir.path().join(".env"))?,
-            "TOKEN=<redacted>\n"
+            "FAKE_VALUE=current-272-cccc\n"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("notes.txt"))?,
-            "TOKEN=<redacted>\nextra line\n"
+            "FAKE_VALUE=current-272-cccc\nextra line\n"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("credentials.json"))?,
@@ -4408,7 +6142,10 @@ mod review_diff_tests {
         // ordinary file inside.
         fs::remove_file(dir.path().join("foo"))?;
         fs::create_dir(dir.path().join("foo"))?;
-        fs::write(dir.path().join("foo").join(".env"), "TOKEN=<redacted>\n")?;
+        fs::write(
+            dir.path().join("foo").join(".env"),
+            "FAKE_VALUE=ancestor-272-dddd\n",
+        )?;
         fs::write(dir.path().join("foo").join("bar.txt"), "bar\n")?;
         fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
         let secret_oid = git(dir.path(), &["hash-object", "foo/.env"])?;
@@ -4416,7 +6153,10 @@ mod review_diff_tests {
         checkpoint(dir.path(), reference, false)?;
         assert!(git(dir.path(), &["cat-file", "-e", &secret_oid]).is_err());
         assert!(git(dir.path(), &["show", &format!("{reference}:foo/.env")]).is_err());
-        assert!(git(dir.path(), &["show", &format!("{reference}:foo")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["cat-file", "-t", &format!("{reference}:foo")])?,
+            "tree"
+        );
         assert_eq!(
             git(dir.path(), &["show", &format!("{reference}:foo/bar.txt")])?,
             "bar"
@@ -4428,7 +6168,7 @@ mod review_diff_tests {
         fs::create_dir(dir.path().join("notes.txt"))?;
         fs::write(
             dir.path().join("notes.txt").join("copy.txt"),
-            "TOKEN=<redacted>\n",
+            "FAKE_VALUE=ancestor-272-dddd\n",
         )?;
         fs::write(dir.path().join("main.txt"), "later\n")?;
         checkpoint(dir.path(), reference, true)?;
@@ -4438,11 +6178,11 @@ mod review_diff_tests {
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("notes.txt").join("copy.txt"))?,
-            "TOKEN=<redacted>\n"
+            "FAKE_VALUE=ancestor-272-dddd\n"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("foo").join(".env"))?,
-            "TOKEN=<redacted>\n"
+            "FAKE_VALUE=ancestor-272-dddd\n"
         );
         // The temporary index/object directory (which held the
         // hashed secret) is gone, not silently left under .git.
@@ -4523,9 +6263,11 @@ mod review_diff_tests {
             "LC_ALL",
             "http_proxy",
             "HTTPS_PROXY",
-            "SSH_AUTH_SOCK",
         ] {
-            assert!(child_env_allowed(allowed), "{allowed} should pass");
+            assert!(
+                child_env_allowed(allowed, ChildEnvTier::Restricted),
+                "{allowed} should pass"
+            );
         }
         for dropped in [
             "OPENAI_API_KEY",
@@ -4545,7 +6287,16 @@ mod review_diff_tests {
             "NODE_OPTIONS",
             "LD_PRELOAD",
         ] {
-            assert!(!child_env_allowed(dropped), "{dropped} must be dropped");
+            for tier in [
+                ChildEnvTier::Restricted,
+                ChildEnvTier::Build,
+                ChildEnvTier::Trusted,
+            ] {
+                assert!(
+                    !child_env_allowed(dropped, tier),
+                    "{dropped} must be dropped for {tier:?}"
+                );
+            }
         }
     }
 
@@ -4556,13 +6307,261 @@ mod review_diff_tests {
         for (name, value) in command.get_envs() {
             assert!(value.is_some(), "cleared entries must not linger");
             let name = name.to_str().expect("whitelist names are UTF-8");
-            assert!(child_env_allowed(name), "{name} leaked to child env");
+            // On Windows the synthesized system-default PSModulePath
+            // is set explicitly; it must be exactly that value, never
+            // the inherited one (issue #274).
+            if cfg!(windows) && name.eq_ignore_ascii_case("PSModulePath") {
+                assert_eq!(
+                    value,
+                    default_ps_module_path(
+                        std::env::var_os("ProgramFiles").as_deref(),
+                        std::env::var_os("SystemRoot").as_deref(),
+                    )
+                    .as_deref(),
+                    "PSModulePath must be the synthesized system default"
+                );
+                continue;
+            }
+            assert!(
+                child_env_allowed(name, ChildEnvTier::Restricted),
+                "{name} leaked to child env"
+            );
         }
         // Explicit caller values layered after the clear still apply.
         command.env("VELA_TASK_ID", "task-1");
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "VELA_TASK_ID" && value.is_some()));
+    }
+
+    #[test]
+    fn child_env_tiers_gate_credential_session_and_toolchain_vars() {
+        // Issue #274: credential/session handles reach only Trusted
+        // children (Vela's git/gh/glab, the user's terminal); toolchain
+        // homes reach Build (verify scripts) and Trusted, never the
+        // Restricted third-party children (ACP/MCP/model).
+        for trusted_only in [
+            "SSH_AUTH_SOCK",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_CONFIG_HOME",
+            "GH_CONFIG_DIR",
+            "GLAB_CONFIG_DIR",
+        ] {
+            assert!(
+                !child_env_allowed(trusted_only, ChildEnvTier::Restricted),
+                "{trusted_only} must not reach restricted children"
+            );
+            assert!(
+                !child_env_allowed(trusted_only, ChildEnvTier::Build),
+                "{trusted_only} must not reach build children"
+            );
+            assert!(
+                child_env_allowed(trusted_only, ChildEnvTier::Trusted),
+                "{trusted_only} should reach trusted children"
+            );
+            // Windows env names are case-insensitive; the gate must be too.
+            assert!(
+                !child_env_allowed(&trusted_only.to_ascii_lowercase(), ChildEnvTier::Restricted),
+                "lowercase {trusted_only} must not reach restricted children"
+            );
+        }
+        for build_and_trusted in [
+            "PSModulePath",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "JAVA_HOME",
+            "DOTNET_ROOT",
+            "GOPATH",
+        ] {
+            assert!(
+                !child_env_allowed(build_and_trusted, ChildEnvTier::Restricted),
+                "{build_and_trusted} must not reach restricted children"
+            );
+            assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Build));
+            assert!(child_env_allowed(build_and_trusted, ChildEnvTier::Trusted));
+        }
+    }
+
+    #[test]
+    fn default_ps_module_path_uses_only_system_locations() {
+        // Issue #274: restricted children get system-default module
+        // paths, not the inherited (possibly user/custom) PSModulePath
+        // and not the per-user Documents module dir. Roots are absolute
+        // (issue #435); Windows forms must be recognized even when the
+        // test runs on Linux CI.
+        let path = default_ps_module_path(
+            Some(std::ffi::OsStr::new("C:\\Program Files")),
+            Some(std::ffi::OsStr::new("C:\\Windows")),
+        )
+        .expect("both OS locations present");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts[0].ends_with("WindowsPowerShell/Modules")
+                || parts[0].ends_with("WindowsPowerShell\\Modules")
+        );
+        assert!(parts[1].ends_with("v1.0/Modules") || parts[1].ends_with("v1.0\\Modules"));
+        assert!(!path.to_string_lossy().contains("Documents"));
+        assert_eq!(default_ps_module_path(None, None), None);
+    }
+
+    #[test]
+    fn default_ps_module_path_rejects_empty_relative_and_drive_relative_roots() {
+        // Issue #435: a relative synthesized entry would resolve
+        // against the child's (model-writable) working directory, so
+        // empty / relative / drive-relative / root-relative roots
+        // contribute nothing instead of a relative module path.
+        let os = std::ffi::OsStr::new;
+        for (program_files, system_root) in [
+            ("", ""),
+            ("ProgramFiles", "Windows"),
+            ("C:Program Files", "C:"),
+            ("C:foo", "C:bar"),
+            ("\\Program Files", "\\Windows"),
+            ("..\\Program Files", ".\\Windows"),
+            ("\\\\serveronly", "\\\\server\\"),
+        ] {
+            assert_eq!(
+                default_ps_module_path(Some(os(program_files)), Some(os(system_root))),
+                None,
+                "roots {program_files:?} / {system_root:?} must be rejected"
+            );
+        }
+        // One bad root drops only its own entry; the valid one remains.
+        let path = default_ps_module_path(Some(os("relative")), Some(os("C:\\Windows")))
+            .expect("valid SystemRoot remains");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("System32"));
+        let path = default_ps_module_path(Some(os("")), Some(os("C:/Windows")))
+            .expect("forward-slash drive root is absolute");
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
+    }
+
+    #[test]
+    fn default_ps_module_path_accepts_unc_and_native_absolute_roots() {
+        // Issue #435: UNC roots are absolute, and so is a native
+        // absolute root on the platform running the test.
+        let os = std::ffi::OsStr::new;
+        let path = default_ps_module_path(
+            Some(os("\\\\fileserver\\share\\Program Files")),
+            Some(os("C:\\Windows")),
+        )
+        .expect("UNC and drive roots are absolute");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 2);
+        let first = parts[0].replace('\\', "/");
+        assert!(
+            first.contains("fileserver/share/Program Files/WindowsPowerShell/Modules"),
+            "UNC entry kept verbatim: {first}"
+        );
+        let native_root = if cfg!(windows) {
+            "D:\\NativeRoot"
+        } else {
+            "/native-root"
+        };
+        let path = default_ps_module_path(Some(os(native_root)), None)
+            .expect("native absolute root is accepted");
+        assert_eq!(path.to_string_lossy().split(';').count(), 1);
+    }
+
+    #[test]
+    fn default_ps_module_path_drops_unjoinable_entry_keeps_the_rest() {
+        // Issue #435: an entry containing a quote (or the `;`
+        // separator) cannot be represented in the joined value; it is
+        // dropped alone instead of silently losing the whole
+        // synthesized PSModulePath.
+        let os = std::ffi::OsStr::new;
+        let path = default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Windows")))
+            .expect("valid SystemRoot entry survives");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("System32"));
+        let path =
+            default_ps_module_path(Some(os("C:\\Program Files")), Some(os("C:\\Bad;Semicolon")))
+                .expect("valid ProgramFiles entry survives");
+        let parts: Vec<_> = path
+            .to_string_lossy()
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("Program Files"));
+        // Both entries unjoinable: nothing representable remains.
+        assert_eq!(
+            default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
+            None
+        );
+    }
+
+    #[test]
+    fn ps_module_path_override_falls_back_only_without_inherited_value() {
+        // Issue #436: Build/Trusted children kept only the inherited
+        // PSModulePath, so a parent without one (service/script launch)
+        // left verify scripts and the terminal with no core-module
+        // autoload. They now fall back to the synthesized system
+        // default when the inherited value is missing or empty, and
+        // keep a real inherited value untouched; Restricted children
+        // always get the synthesized default.
+        let os = std::ffi::OsStr::new;
+        let program_files = Some(os("C:\\Program Files"));
+        let system_root = Some(os("C:\\Windows"));
+        let synthesized =
+            default_ps_module_path(program_files, system_root).expect("system locations present");
+        for tier in [ChildEnvTier::Build, ChildEnvTier::Trusted] {
+            assert_eq!(
+                ps_module_path_override(tier, None, program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} without inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(tier, Some(os("")), program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} with empty inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(
+                    tier,
+                    Some(os("C:\\Users\\me\\Modules")),
+                    program_files,
+                    system_root,
+                ),
+                None,
+                "{tier:?} must keep a non-empty inherited value"
+            );
+        }
+        assert_eq!(
+            ps_module_path_override(
+                ChildEnvTier::Restricted,
+                Some(os("C:\\Users\\me\\Modules")),
+                program_files,
+                system_root,
+            ),
+            Some(synthesized),
+            "Restricted must never keep the inherited value"
+        );
+        // No usable OS roots: nothing to fall back to, leave as-is.
+        assert_eq!(
+            ps_module_path_override(ChildEnvTier::Build, None, None, None),
+            None
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 pub(super) const TOOLS: &[ToolEntry] = &[
     ToolEntry::new(
         "skill_read",
-        "按名称激活本轮目录中的技能，或通过 path 读取已激活技能的支持文件。",
+        "Activate a skill by name from this turn's catalog, or read a supporting file of an activated skill by path.",
         |_| json!({"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name"],"additionalProperties":false}),
         Binding::Skill(|turn, args, call, timeout| {
             #[derive(Deserialize)]
@@ -96,7 +96,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "memory_suggest",
-        "提出一条待用户确认的记忆建议，不写入文件。",
+        "Propose a memory item for user confirmation; does not write any file.",
         |_| json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
         Binding::Memory(|turn, args, call, timeout| {
             #[derive(Deserialize)]

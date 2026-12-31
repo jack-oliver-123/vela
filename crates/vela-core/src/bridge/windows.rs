@@ -129,8 +129,14 @@ fn run_wsl(
     crate::workspace::run_bounded(command, timeout, WSL_OUTPUT_CAP, WSL_OUTPUT_CAP).map_err(
         |error| {
             if started.elapsed() >= timeout {
+                // Keep the original error: it carries terminate/kill
+                // failures, unreaped state and the stderr tail, which
+                // must not be swallowed by the friendlier wording
+                // (issue #434). The outer wording must not claim the
+                // child was terminated either; only the original error
+                // states how termination actually went.
                 anyhow::anyhow!(
-                    "{distro}：{action}超过 {} 秒未完成，已终止；请确认该 WSL 发行版能正常启动后重试",
+                    "{distro}：{action}超过 {} 秒未完成；请确认该 WSL 发行版能正常启动后重试（{error:#}）",
                     timeout.as_secs()
                 )
             } else {
@@ -248,9 +254,10 @@ fn handshake(child: &mut Child) -> Result<Channel> {
         response == json!(["connected", VERSION, PROTOCOL]),
         "WSL 连接失败：{response}"
     );
-    // Per-call budgets are enforced by Remote while waiting for the reply
-    // matched by request id; the socket itself stays open for other calls.
-    // Clear the write timeout too, not just the read side (issue #182).
+    // Per-call deadlines in Remote cover queueing, sending and waiting
+    // for the reply matched by request id; the socket itself stays open
+    // for other calls. Replace the handshake write timeout with the
+    // session write stall bound too, not just the read side (#182/#394).
     enter_session(&channel.stream)?;
     Ok(channel)
 }

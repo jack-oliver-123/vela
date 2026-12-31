@@ -29,14 +29,14 @@ const CANCEL_CHECK_INTERVAL: usize = 128;
 pub(super) const TOOLS: &[ToolEntry] = &[
     ToolEntry::new(
         "read_file",
-        "读取任务工作区内的 UTF-8 文本文件。",
+        "Read a UTF-8 text file inside the task worktree.",
         |_| json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         Binding::File(|root, args, _cancelled| {
             let path = args["path"].as_str().context("缺少 path")?;
             let path = safe_read_path(root, path)?;
             // 只读普通文件：FIFO 长度为 0、设备文件长度不可信，
             // 只查长度会让 read 永久阻塞（issue #124）。
-            let bytes = read_regular_bytes(&path, MAX_FILE_BYTES, "文件过大")?;
+            let bytes = read_regular_bytes(root, &path, MAX_FILE_BYTES, "文件过大")?;
             let text = String::from_utf8(bytes).context("文件不是 UTF-8 文本")?;
             // Result-level truncation is reported by the tool itself;
             // exactly 100_000 chars is complete, not truncated.
@@ -46,7 +46,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "glob",
-        "在任务工作区内按文件名模式查找文件。",
+        "Find files by filename pattern inside the task worktree.",
         |_| json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
         Binding::File(|root, args, cancelled| {
             let pattern = args["pattern"].as_str().unwrap_or_default();
@@ -59,7 +59,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "grep",
-        "在任务工作区内按字面量搜索文本。",
+        "Search for literal text inside the task worktree.",
         |_| json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
         Binding::File(|root, args, cancelled| {
             let query = args["query"].as_str().unwrap_or_default();
@@ -69,7 +69,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
     ),
     ToolEntry::new(
         "write_file",
-        "写入任务工作区内文件，执行前必须审批。",
+        "Write a file inside the task worktree; requires user approval before execution.",
         |_| json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
         Binding::Write(|turn, args, call, timeout| {
             let path = args["path"]
@@ -89,6 +89,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
                     sensitive,
                 )),
                 !sensitive,
+                false,
             )?;
             turn.write(&path, content)
         }),
@@ -216,7 +217,7 @@ fn grep(
         }
         // 单个文件读失败（权限、扫描中被删、被换成特殊文件等）
         // 只跳过该文件，不让整次搜索失败。
-        let Ok(bytes) = read_regular_bytes(path, MAX_FILE_BYTES, "文件过大") else {
+        let Ok(bytes) = read_regular_bytes(root, path, MAX_FILE_BYTES, "文件过大") else {
             skipped += 1;
             return Ok(ControlFlow::Continue(()));
         };

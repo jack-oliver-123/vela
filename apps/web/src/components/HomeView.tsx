@@ -11,10 +11,14 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { canOfferSessionLaunch, homepageShowsAddRepoCard } from '../lib/sessionLaunch';
+import {
+  canOfferSessionLaunch,
+  composerBlockReason,
+  homepageShowsAddRepoCard,
+} from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
-import { VelaHeroLogo } from './VelaLogo';
+import { ModelPicker } from './ModelPicker';
 import { WorktreePopover } from './home/WorktreePopover';
 import { TaskPlanDialog } from './TaskPlanDialog';
 import { TeamTaskGraphDialog } from './TeamTaskGraphDialog';
@@ -34,6 +38,7 @@ interface HomeViewProps {
   onReloadPreview: () => void;
   busy: boolean;
   error: string;
+  onError: (message: string) => void;
   onSelectRepo: (id: string) => void;
   onSelectEngine: (id: string) => void;
   onRegister: (path: string) => Promise<boolean>;
@@ -54,6 +59,7 @@ export function HomeView({
   onReloadPreview,
   busy,
   error,
+  onError,
   onSelectRepo,
   onSelectEngine,
   onRegister,
@@ -78,14 +84,17 @@ export function HomeView({
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const wtBtnRef = useRef<HTMLButtonElement>(null);
   const engineBtnRef = useRef<HTMLButtonElement>(null);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
   const submitting = useRef(false);
   const registering = useRef(false);
 
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
-  const trusted = !!selectedRepo && !!preview && selectedRepo.trusted === preview.hash;
+  // 普通文件夹没有仓库配置与钩子，不需要信任预览；Git 仓库沿用原信任门禁。
+  const trusted = !!selectedRepo && (selectedRepo.isGit === false || (!!preview && selectedRepo.trusted === preview.hash));
+  const effectiveManaged = managed && selectedRepo?.isGit !== false;
 
   useEffect(() => {
-    if (!managed || !trusted || !selectedRepoId) return;
+    if (!effectiveManaged || !trusted || !selectedRepoId || selectedRepo?.isGit === false) return;
     const repo = selectedRepoId;
     let active = true;
     api.localBranchRefs(repo).then(
@@ -99,10 +108,10 @@ export function HomeView({
     return () => {
       active = false;
     };
-  }, [managed, trusted, selectedRepoId]);
+  }, [effectiveManaged, trusted, selectedRepoId, selectedRepo?.isGit]);
 
   const localBranches = branchList?.repo === selectedRepoId ? branchList : null;
-  const baseRef = managed && localBranches?.refs.includes(branch) ? branch : undefined;
+  const baseRef = effectiveManaged && localBranches?.refs.includes(branch) ? branch : undefined;
   const branchShort = baseRef
     ? baseRef.startsWith('refs/heads/')
       ? baseRef.slice('refs/heads/'.length)
@@ -136,6 +145,18 @@ export function HomeView({
     busy,
   );
   const showAddRepoCard = homepageShowsAddRepoCard(addingRepo);
+  const blockReason = composerBlockReason(
+    !!selectedRepo,
+    trusted,
+    preview ? 'ready' : previewError ? 'failed' : previewLoading ? 'loading' : 'missing',
+  );
+
+  // 信任完成前 composer 禁用并明示原因；信任后把主焦点交回任务框（草稿保留）。
+  const wasTrusted = useRef(trusted);
+  useEffect(() => {
+    if (trusted && !wasTrusted.current) draftRef.current?.focus();
+    wasTrusted.current = trusted;
+  }, [trusted]);
 
   useEffect(() => {
     setAddingRepo(false);
@@ -145,7 +166,7 @@ export function HomeView({
     if (!canSubmit || submitting.current) return;
     submitting.current = true;
     try {
-      if (await onCreate(outgoing.trim(), managed, baseRef)) {
+      if (await onCreate(outgoing.trim(), effectiveManaged, baseRef)) {
         setDraft('');
         setAppliedPlan(null);
       }
@@ -169,10 +190,7 @@ export function HomeView({
 
   return (
     <section className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-16 pt-8">
-      <div className="flex w-full max-w-[680px] -translate-y-4 flex-col items-center">
-        <VelaHeroLogo className="mb-4" />
-        <h1 className="text-hero mb-7 text-center text-foreground">今天推进什么？</h1>
-
+      <div className="flex w-full max-w-[680px] flex-col items-center">
         {error && (
           <div
             role="alert"
@@ -186,11 +204,11 @@ export function HomeView({
           <div className="glass-composer w-full p-5">
             <div className="flex items-center gap-2 text-sm font-medium text-foreground">
               <FolderGit2 size={16} />
-              <span>添加本地 Git 仓库</span>
+              <span>打开本地文件夹</span>
             </div>
             <div className="mt-3.5 flex gap-2">
               <Input
-                aria-label="Git 仓库路径"
+                aria-label="文件夹路径"
                 value={path}
                 readOnly={busy}
                 onChange={(event) => setPath(event.target.value)}
@@ -206,12 +224,15 @@ export function HomeView({
                 取消
               </Button>
             </div>
+            <p className="mt-2.5 text-[12px] leading-relaxed text-muted-foreground">
+              普通文件夹也能直接开始；Git 仓库会额外启用隔离工作树与提交记录。
+            </p>
           </div>
         )}
 
         {!showAddRepoCard && (
           <div className="w-full">
-            {selectedRepo && !preview && previewError && (
+            {selectedRepo && selectedRepo.isGit !== false && !preview && previewError && (
               <div className="glass-approval mb-4 p-4">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
@@ -231,7 +252,7 @@ export function HomeView({
               </div>
             )}
 
-            {selectedRepo && preview && !trusted && (
+            {selectedRepo && selectedRepo.isGit !== false && preview && !trusted && (
               <div className="glass-approval mb-4 p-4">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-accent-foreground">
                   <ShieldCheck size={15} />
@@ -276,7 +297,7 @@ export function HomeView({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          disabled={busy}
+                          disabled={busy || !!blockReason}
                           onClick={() => setPlanOpen(true)}
                         >
                           编辑
@@ -301,7 +322,10 @@ export function HomeView({
                   </div>
                 ) : (
                   <textarea
+                    ref={draftRef}
                     value={draft}
+                    disabled={!!blockReason}
+                    aria-describedby={blockReason ? 'home-composer-block-reason' : undefined}
                     readOnly={busy}
                     rows={2}
                     onChange={(event) => setDraft(event.target.value)}
@@ -316,8 +340,8 @@ export function HomeView({
                       }
                     }}
                     aria-label="任务描述"
-                    placeholder="输入任务…"
-                    className="block min-h-[52px] w-full resize-none border-0 bg-transparent pr-1 pb-2.5 text-[14px] leading-[1.65] text-foreground outline-none"
+                    placeholder={blockReason ?? '输入任务…'}
+                    className="block min-h-[52px] w-full resize-none border-0 bg-transparent pr-1 pb-2.5 text-[14px] leading-[1.65] text-foreground outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 )}
 
@@ -349,11 +373,12 @@ export function HomeView({
                       >
                         <button
                           type="button"
+                          disabled={!!blockReason}
                           onClick={() => {
                             setPlusOpen(false);
                             setPlanOpen(true);
                           }}
-                          className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
+                          className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground disabled:opacity-40"
                         >
                           <ListTodo size={14} className="text-muted-foreground" />
                           <span>{appliedPlan ? '编辑任务计划' : '任务计划'}</span>
@@ -361,11 +386,12 @@ export function HomeView({
                         {selectedRepoId && (
                           <button
                             type="button"
+                            disabled={!!blockReason}
                             onClick={() => {
                               setPlusOpen(false);
                               setGraphOpen(true);
                             }}
-                            className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
+                            className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground disabled:opacity-40"
                           >
                             <Network size={14} className="text-muted-foreground" />
                             <span>多 Agent 任务图</span>
@@ -381,7 +407,7 @@ export function HomeView({
                           className="hover-surface-strong flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] text-foreground"
                         >
                           <Folder size={14} className="text-muted-foreground" />
-                          <span>添加仓库</span>
+                          <span>打开文件夹 / Git 仓库</span>
                         </button>
                       </PopoverPanel>
                     </div>
@@ -416,15 +442,16 @@ export function HomeView({
                         open={wtOpen}
                         onOpenChange={setWtOpen}
                         triggerRef={wtBtnRef}
-                        managed={managed}
+                        managed={effectiveManaged}
                         onChangeManaged={(next) => {
-                          if (next === managed) return;
+                          if (next === effectiveManaged) return;
                           setManaged(next);
                           setBranch('');
                           setBranchList(null);
                         }}
                         repos={repos}
                         selectedRepoId={selectedRepoId}
+                        selectedIsGit={selectedRepo?.isGit !== false}
                         onSelectRepo={(id) => {
                           if (id === selectedRepoId) return;
                           setBranch('');
@@ -455,7 +482,7 @@ export function HomeView({
                         className="hover-surface-strong inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-[12px] whitespace-nowrap disabled:opacity-40"
                       >
                         <span className="font-medium text-foreground">
-                          {selectedEngine?.id ?? selectedEngineId}
+                          {selectedEngine?.name ?? selectedEngineId}
                         </span>
                         <span className="text-faint">
                           {selectedEngine?.status === 'verified' ? 'Auto' : '待验证'}
@@ -470,7 +497,7 @@ export function HomeView({
                         label="选择引擎"
                         className="min-w-[210px]"
                       >
-                        {engines.map((engine) => {
+                        {engines.filter((engine) => engine.id !== 'mock-acp').map((engine) => {
                           const active = engine.id === selectedEngineId;
                           return (
                             <button
@@ -495,10 +522,20 @@ export function HomeView({
                       </PopoverPanel>
                     </div>
 
+                    {!busy && (
+                      <ModelPicker
+                        disabled={busy}
+                        onChanged={() => undefined}
+                        onError={onError}
+                      />
+                    )}
+
                     <button
                       type="button"
                       onClick={submit}
                       disabled={!canSubmit}
+                      aria-describedby={blockReason ? 'home-composer-block-reason' : undefined}
+                      title={blockReason ?? undefined}
                       aria-label="开始会话"
                       className="focus-fade inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                     >
@@ -509,7 +546,15 @@ export function HomeView({
               </div>
             </div>
 
-            {selectedEngine && selectedEngine.status !== 'verified' ? (
+            {blockReason ? (
+              <p
+                id="home-composer-block-reason"
+                role="status"
+                className="mt-3 text-center text-[11px] text-amber"
+              >
+                {blockReason}
+              </p>
+            ) : selectedEngine && selectedEngine.status !== 'verified' ? (
               <p className="mt-3 text-center text-[11px] text-amber">
                 {selectedEngine.reason || '请在设置中验证当前 Agent。'}
               </p>
@@ -526,7 +571,7 @@ export function HomeView({
             <TaskPlanDialog
               draft={draft}
               applied={appliedPlan}
-              disabled={busy}
+              disabled={busy || !!blockReason}
               onApply={setAppliedPlan}
               open={planOpen}
               onOpenChange={setPlanOpen}
@@ -536,7 +581,7 @@ export function HomeView({
                 key={JSON.stringify([graphStorageScope, selectedRepoId])}
                 storageScope={graphStorageScope}
                 repoId={selectedRepoId}
-                disabled={busy}
+                disabled={busy || !!blockReason}
                 open={graphOpen}
                 onOpenChange={setGraphOpen}
               />

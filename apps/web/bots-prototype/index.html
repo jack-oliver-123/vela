@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- Offline prototype. Default AB fuses sidebar Bots group with composer picker and quick avatar bar; A/B/C remain for comparison. -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Vela · Bots 交互原型</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="shell">
+    <aside id="nav" aria-label="侧栏"></aside>
+    <button id="veil" tabindex="-1" aria-hidden="true" data-action="sidebar"></button>
+    <main>
+      <header id="header"></header>
+      <section id="scroll"><div id="feed"></div></section>
+      <div id="footer">
+        <div id="composer">
+          <div id="picker" hidden></div>
+          <div id="target"></div>
+          <textarea id="message" rows="2" aria-label="消息" placeholder="发送消息，输入 @ 选择 Bot"></textarea>
+          <div id="tools"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <nav id="switch" aria-label="原型方案"></nav>
+  <div id="notice" role="status" hidden></div>
+  <dialog id="panel" aria-labelledby="panelTitle"></dialog>
+  <script src="avatars.js"></script>
+  <script src="settings.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
