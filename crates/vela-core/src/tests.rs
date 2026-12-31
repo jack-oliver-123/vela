@@ -4516,6 +4516,99 @@ fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn plain_folder_git_init_reregister_refused_until_tasks_archived() -> Result<()> {
+    // Issue #458：普通文件夹 git init 后重注册翻成 Git，会让存量普通
+    // 任务 sleep/wake 被「仅支持受管工作树」挡住；有未归档任务时拒绝。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("归档"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git, "拒绝翻转后登记类型不得变化");
+    // 归档全部任务后允许翻转，且仍是同一登记行。
+    core.archive(&task)?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    Ok(())
+}
+
+#[test]
+fn git_repo_dot_git_removed_reregister_refused_and_flip_clears_trust() -> Result<()> {
+    // Issue #458：Git 仓库删 .git 后重注册翻成普通文件夹会挡住存量
+    // 任务的 Diff/归档/Checkpoint；有未归档任务时拒绝，无任务翻转
+    // 时必须清 trusted_config_hash。
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(git_repo.path())?;
+    let (hash, _) = core.preview(&repo_id)?;
+    core.trust(&repo_id, &hash)?;
+    // 同类型重注册保留信任。
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    assert_eq!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .trusted
+            .as_deref(),
+        Some(hash.as_str())
+    );
+    let task = core.create_with_engine(&repo_id, "本地任务", false, None)?;
+    fs::remove_dir_all(git_repo.path().join(".git"))?;
+    let error = core.register(git_repo.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("恢复 .git"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(registered.is_git, "拒绝翻转后登记类型不得变化");
+    assert_eq!(registered.trusted.as_deref(), Some(hash.as_str()));
+    core.archive(&task)?;
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(
+        registered.trusted.is_none(),
+        "翻转后必须清信任哈希，重新按新类型信任"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_canonical_root_normalizes_verbatim_prefixes() {

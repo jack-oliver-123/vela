@@ -722,6 +722,9 @@ impl Core {
                 (root, false)
             }
         };
+        // 与建任务/归档串行：翻转检查与写入之间不能插入新任务，
+        // 否则新任务会按旧类型建、登记却已翻成新类型（issue #458）。
+        let _guard = self.workspace_lock()?;
         self.insert_repository(&root, is_git)
     }
 
@@ -730,7 +733,85 @@ impl Core {
         crate::linux::native_path(root)?;
         let environment = if cfg!(windows) { "windows" } else { "wsl" };
         let name = root.file_name().context("无效目录")?.to_string_lossy();
-        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,is_git=excluded.is_git RETURNING id",params![id(),name,root.to_string_lossy(),environment,i64::from(is_git),now()],|row|row.get(0))?;
+        let root_text = root.to_string_lossy().into_owned();
+        let db = self.db()?;
+        // 同一物理目录可能以不同字符串形态登记（普通文件夹是 canonical
+        // 路径，Git 根是 rev-parse 输出，Windows 上斜杠/短路径都可能不同），
+        // 只按 root_path 字符串认同一目录会漏掉翻转、还会建重复行。
+        let canonical = canonical_root(root).ok();
+        let mut stmt = db.prepare("SELECT id,root_path,is_git FROM repositories")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        let mut existing: Vec<(String, bool)> = Vec::new();
+        let mut exact: Option<String> = None;
+        for row in rows {
+            let (row_id, row_root, row_is_git) = row?;
+            let same = row_root == root_text
+                || canonical.as_ref().is_some_and(|canonical| {
+                    canonical_root(Path::new(&row_root)).is_ok_and(|other| &other == canonical)
+                });
+            if same {
+                if row_root == root_text {
+                    exact = Some(row_id.clone());
+                }
+                existing.push((row_id, row_is_git));
+            }
+        }
+        drop(stmt);
+        let preferred = exact.or_else(|| existing.first().map(|(row_id, _)| row_id.clone()));
+        if let Some(repo_id) = preferred {
+            // 类型翻转（普通文件夹 git init / Git 仓库删 .git）会让存量
+            // 任务的门禁错位：普通任务被要求受管工作树、受管任务被挡在
+            // Diff/归档/Checkpoint 之外。仍有未归档任务时拒绝翻转并给出
+            // 出路；无任务时允许翻转，但必须清信任哈希重新信任。
+            for (row_id, row_is_git) in &existing {
+                if *row_is_git == is_git {
+                    continue;
+                }
+                let active: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE repo_id=? AND worktree_path IS NOT NULL",
+                    [row_id],
+                    |row| row.get(0),
+                )?;
+                if active > 0 {
+                    let (from, to, remedy) = if is_git {
+                        (
+                            "普通文件夹",
+                            "Git 仓库",
+                            "请先归档这些任务后重新添加，或移走 .git 恢复普通文件夹",
+                        )
+                    } else {
+                        (
+                            "Git 仓库",
+                            "普通文件夹",
+                            "请恢复 .git 后归档这些任务再重新添加，或恢复 .git 继续按仓库使用",
+                        )
+                    };
+                    anyhow::bail!(
+                        "该目录已登记为{from}，现检测为{to}；仍有 {active} 个未归档任务，拒绝变更登记类型，以免存量任务门禁错位。{remedy}"
+                    );
+                }
+            }
+            // 保留原 root_path 字符串：存量任务的 path 与 entry.root 做
+            // 字符串相等校验，换形态会让它们对不上。
+            db.execute(
+                "UPDATE repositories SET name=?1,\
+                 trusted_config_hash=CASE WHEN is_git<>?2 THEN NULL ELSE trusted_config_hash END,\
+                 trusted_at=CASE WHEN is_git<>?2 THEN NULL ELSE trusted_at END,\
+                 is_git=?2 WHERE id=?3",
+                params![name, i64::from(is_git), repo_id],
+            )?;
+            drop(db);
+            self.changed();
+            return Ok(repo_id);
+        }
+        let repo: String = db.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,trusted_config_hash=CASE WHEN repositories.is_git<>excluded.is_git THEN NULL ELSE repositories.trusted_config_hash END,trusted_at=CASE WHEN repositories.is_git<>excluded.is_git THEN NULL ELSE repositories.trusted_at END,is_git=excluded.is_git RETURNING id",params![id(),name,root_text,environment,i64::from(is_git),now()],|row|row.get(0))?;
+        drop(db);
         self.changed();
         Ok(repo)
     }
