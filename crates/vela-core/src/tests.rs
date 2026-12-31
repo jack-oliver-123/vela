@@ -4609,6 +4609,56 @@ fn git_repo_dot_git_removed_reregister_refused_and_flip_clears_trust() -> Result
     Ok(())
 }
 
+#[test]
+fn reregister_flip_matches_canonical_form_not_root_path_string() -> Result<()> {
+    // Issue #458 / PR #530 审核 P3：登记行 root_path 与重注册根字符串
+    // 形态不同（canonical 路径 vs rev-parse 输出，Windows 斜杠/短路径
+    // 同理）时，必须靠 canonical 形态认同一目录：翻转拒绝不能漏检，
+    // 也不能建重复行。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("sub"))?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // 把登记行改成同一目录的另一种字符串形态，模拟历史登记形态与
+    // rev-parse 输出不一致。
+    let canonical = super::catalog::canonical_root(dir.path())?;
+    let alias = format!("{}/sub/..", canonical.display());
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("未归档任务"), "unexpected error: {error}");
+    assert_eq!(core.repositories()?.len(), 1, "canonical 形态匹配不得建重复行");
+    // 归档后同一形态仍认同一登记行并完成翻转（归档前先恢复 root_path
+    // 形态，存量任务 path 与 entry.root 做字符串相等校验）。
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![canonical.display().to_string(), repo_id],
+    )?;
+    core.archive(&task)?;
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    let registered = core.repositories()?;
+    assert_eq!(registered.len(), 1);
+    assert!(registered[0].is_git);
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_canonical_root_normalizes_verbatim_prefixes() {
