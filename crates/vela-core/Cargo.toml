@@ -33,7 +33,7 @@ rmcp = { version = "=3.16.0", default-features = false, features = ["server", "m
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-junction = "1"
+junction = "2"
 vt100 = "0.18"
 winreg = "0.55"
 windows-sys = { version = "0.101", features = ["Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
