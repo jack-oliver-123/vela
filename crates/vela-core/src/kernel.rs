@@ -288,6 +288,22 @@ const MAX_READ_DEPTH: usize = 128;
 /// FIFO 长度为 0、设备文件长度不可信：打开后查句柄类型，Linux
 /// 以 `O_NONBLOCK` 打开，换成 FIFO 也不会阻塞在打开上。读取本身
 /// 同样封顶，文件在读取中变大也不能无界读入。
+///
+/// 硬链接不是链接类对象（普通文件、非 reparse），逐级拒绝链接
+/// 拦不住它：并发写者在工作区内建指向工作区外/受保护文件的硬
+/// 链接、改个无害名字，`safe_read_path` 的路径名判定不命中
+/// （issue #444）。因此打开后按句柄查链接数，>1 即拒绝
+/// （fail-closed）。代价是合法的多硬链接文件（如 pnpm store、
+/// git 对象式布局、某些构建产物）也会被拒读——无法仅凭链接数
+/// 区分「别名在工作区内」与「别名指向受保护文件」，而本函数是
+/// 模型可达读取（read_file/grep、ACP read 绑定、AGENTS.md、
+/// .vela.yaml 与钩子、信任预览）的共同入口，宁可误拒也不能把
+/// 受保护内容回传。检查放在已打开句柄上：植入的别名在打开前
+/// 已存在时链接数必然 ≥2，不存在「查完再换」的窗口；打开之后
+/// 才新增的别名不改变已打开 inode 的内容，无新增泄露。Linux
+/// bind mount 把外部目录挂进工作区时，文件链接数仍为 1，此处
+/// 拦不住（设备号检查会误伤跨盘工作区且同盘 bind 无效），仍为
+/// 已知残留。
 pub(crate) fn read_regular_bytes(
     root: &Path,
     path: &Path,
@@ -313,11 +329,56 @@ pub(crate) fn read_regular_bytes(
     let file = open_no_links(root, &components)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "不是普通文件，拒绝读取");
+    ensure_single_link(&file, &metadata)?;
     ensure!(metadata.len() <= max_bytes, "{too_large}");
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= max_bytes, "{too_large}");
     Ok(bytes)
+}
+
+/// 硬链接拒绝（issue #444）：链接数取自已打开句柄的元数据，
+/// 与随后读取的是同一 inode。查不到链接数时同样拒绝，不放行
+/// 未核实的文件。
+#[cfg(unix)]
+fn ensure_single_link(_file: &fs::File, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        metadata.nlink() <= 1,
+        "拒绝硬链接文件（链接数 {}），拒绝读取",
+        metadata.nlink()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_single_link(file: &fs::File, _metadata: &fs::Metadata) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: file 是已打开的有效句柄，info 是可写的出参；
+    // 调用不保留指针，返回后只读 nNumberOfLinks 字段。
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    ensure!(
+        ok != 0,
+        "无法核实文件链接数，拒绝读取：{}",
+        std::io::Error::last_os_error()
+    );
+    ensure!(
+        info.nNumberOfLinks <= 1,
+        "拒绝硬链接文件（链接数 {}），拒绝读取",
+        info.nNumberOfLinks
+    );
+    Ok(())
+}
+
+/// 其他平台（非 Unix/Windows 的受支持面之外）：与 `open_no_links`
+/// 的兜底口径一致，不作为安全边界宣传。
+#[cfg(not(any(unix, windows)))]
+fn ensure_single_link(_file: &fs::File, _metadata: &fs::Metadata) -> Result<()> {
+    Ok(())
 }
 
 /// Linux：`openat` 逐级打开，`O_NOFOLLOW` 使任一级符号链接在
@@ -599,6 +660,59 @@ fn read_regular_bytes_rejects_parent_and_final_junctions() -> Result<()> {
     let error = read_regular_bytes(root.path(), &root.path().join("linkdir"), 1024, "文件过大")
         .unwrap_err();
     assert!(error.to_string().contains("链接"), "{error}");
+    Ok(())
+}
+
+/// issue #444：硬链接是普通文件、非 reparse，逐级拒绝链接拦不
+/// 住，必须按打开后句柄的链接数拒绝。工作区外文件与工作区内受
+/// 保护文件改个无害名字植入都不能读；两个别名都在工作区内也
+/// 同样拒绝（fail-closed，无法仅凭链接数区分）；删掉别名后恢
+/// 复单链接即可正常读。
+#[cfg(any(unix, windows))]
+#[test]
+fn read_regular_bytes_rejects_hard_links() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    // 工作区外文件硬链接进工作区、改无害名字。
+    fs::write(outside.path().join("secret.txt"), "outside")?;
+    fs::hard_link(
+        outside.path().join("secret.txt"),
+        root.path().join("innocent.txt"),
+    )?;
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("innocent.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("硬链接"), "{error}");
+    // 工作区内受保护文件硬链接成无害名字。
+    fs::write(root.path().join(".env"), "secret")?;
+    fs::hard_link(root.path().join(".env"), root.path().join("notes.txt"))?;
+    let error = read_regular_bytes(
+        root.path(),
+        &root.path().join("notes.txt"),
+        1024,
+        "文件过大",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("硬链接"), "{error}");
+    // AGENTS.md 是硬链接时同样拒绝，不把外部内容塞进上下文前缀。
+    fs::hard_link(
+        outside.path().join("secret.txt"),
+        root.path().join("AGENTS.md"),
+    )?;
+    assert!(read_agents(root.path()).is_err());
+    // 两个别名都在工作区内也拒绝；删掉一个别名后恢复可读。
+    fs::write(root.path().join("real.txt"), "inside")?;
+    fs::hard_link(root.path().join("real.txt"), root.path().join("alias.txt"))?;
+    assert!(
+        read_regular_bytes(root.path(), &root.path().join("real.txt"), 1024, "文件过大").is_err()
+    );
+    fs::remove_file(root.path().join("alias.txt"))?;
+    let bytes = read_regular_bytes(root.path(), &root.path().join("real.txt"), 1024, "文件过大")?;
+    assert_eq!(bytes, b"inside");
     Ok(())
 }
 
