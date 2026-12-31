@@ -11,7 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CommitPreview, Task, TranscriptState } from '../lib/types';
+import type { CommitPreview, Task } from '../lib/types';
+import type { TaskStream } from '../app/taskStream';
 import { cn } from '../lib/utils';
 import {
   diffDisplayNotices,
@@ -44,7 +45,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 
 interface ReviewViewProps {
   task: Task;
-  transcript: TranscriptState;
+  stream: TaskStream;
   portSource: 'local' | 'remote' | 'unavailable';
   inlineScope: string | null;
   reviewPlacement?: ReviewDraftPlacement;
@@ -320,13 +321,14 @@ function DiffView({
 
 export function ReviewView({
   task,
-  transcript,
+  stream,
   portSource,
   inlineScope,
   reviewPlacement,
   navigation,
   sync: { onChanged, onError },
 }: ReviewViewProps) {
+  const transcript = useSyncExternalStore(stream.subscribe, stream.reviewSnapshot);
   const [tab, setTab] = useState<string>(navigation?.tab ?? 'review');
   const [verifyRunId, setVerifyRunId] = useState('');
   const requestedTab = navigation?.tab;

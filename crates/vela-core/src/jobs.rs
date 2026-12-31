@@ -42,6 +42,9 @@ pub trait Work: Send {
     fn accepts_follow_up(&self) -> bool {
         false
     }
+    fn accepts_steer(&self) -> bool {
+        false
+    }
     fn follow_up(&mut self, _turn: &str, _text: &str) -> Result<FollowUpDelivery> {
         anyhow::bail!("当前执行不支持排队")
     }
@@ -62,8 +65,19 @@ pub trait Work: Send {
 /// and the log is reported as truncated instead of joining them unbounded.
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long to wait for a terminated verify process to exit before force
-/// killing it, and again after the force kill before giving up on it.
-const TERMINATE_WAIT: Duration = Duration::from_secs(5);
+/// killing it. On Linux the direct child is the `vela-wsl --job`
+/// supervisor, whose descendant cleanup may take up to
+/// `SUPERVISOR_CLEANUP_DEADLINE`; force-killing it sooner (the old 5s)
+/// bypasses cleanup mid-way and orphans the remaining descendants, so
+/// this shares the supervisor grace with `workspace::run_bounded`
+/// (issue #433). On Windows terminate is already a kill and the wait
+/// returns at once.
+const TERMINATE_WAIT: Duration = workspace::SUPERVISOR_TERMINATE_GRACE;
+/// How long to wait after the force kill before giving up on reaping the
+/// verify process. SIGKILL cannot be caught, so only a process stuck in
+/// uninterruptible sleep can outlast this; it does not need the full
+/// supervisor grace again.
+const FORCE_KILL_WAIT: Duration = Duration::from_secs(5);
 /// Most chunks one `drain_available` call may collect before returning to
 /// the caller. A process (or a pipe-holding descendant) writing continuously
 /// can refill the bounded channel as fast as it is drained, so an uncapped
@@ -267,7 +281,7 @@ fn run_bounded(
             let mut exit = wait_bounded(&mut child, terminate_wait)?;
             if exit.is_none() {
                 let _ = child.kill();
-                exit = wait_bounded(&mut child, terminate_wait)?;
+                exit = wait_bounded(&mut child, FORCE_KILL_WAIT)?;
             }
             if exit.is_none() {
                 notes.push("验收进程终止后仍未退出，已放弃等待".into());
@@ -462,6 +476,7 @@ pub(crate) fn verify_attempt(
                         None,
                         Some(detail),
                         true,
+                        false,
                     )?;
                     let decision = reply.blocking_recv().context("钩子审批已取消")?;
                     ensure!(
@@ -528,7 +543,7 @@ pub(crate) fn verify_attempt(
         if matches!(result, Ok(true)) {
             core.state(&key, "READY_FOR_REVIEW", "验收通过")
         } else {
-            core.state(&key, "NEEDS_YOU", "验收失败")
+            core.state_with_code(&key, "NEEDS_YOU", "验收失败", "verify-failed")
         }
     })?;
     if !settled {
@@ -548,7 +563,9 @@ fn step_command(
         Some(relative) => workspace::safe_path(&task.path, relative)?,
     };
     ensure!(cwd.is_dir(), "验收目录不存在：{}", cwd.display());
-    let mut command = workspace::job(&cwd, "shell")?;
+    // Verify script: Build tier (toolchain homes, no
+    // credential/session handles, issue #274).
+    let mut command = workspace::job_with_tier(&cwd, "shell", workspace::ChildEnvTier::Build)?;
     let script = if cfg!(windows) {
         step.run
             .replace("${VELA_ARTIFACTS_DIR}", "%VELA_ARTIFACTS_DIR%")
@@ -733,6 +750,51 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "run took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn terminate_wait_covers_supervisor_cleanup_deadline() {
+        // Issue #433: the verify terminate grace must outlast the Linux
+        // supervisor's descendant-cleanup deadline, with margin, or the
+        // force kill orphans descendants mid-cleanup. Both sides derive
+        // from the shared constants in workspace.rs; this locks the
+        // relationship if either value is ever retuned.
+        assert!(
+            TERMINATE_WAIT >= workspace::SUPERVISOR_CLEANUP_DEADLINE + Duration::from_secs(5),
+            "terminate grace {TERMINATE_WAIT:?} must exceed cleanup deadline {:?} plus margin",
+            workspace::SUPERVISOR_CLEANUP_DEADLINE
+        );
+    }
+
+    /// A supervisor stand-in whose SIGTERM cleanup takes longer than the
+    /// old 5s grace: it must be allowed to finish (marker written) rather
+    /// than being force-killed mid-cleanup (issue #433). Uses the
+    /// production `run` so the real `TERMINATE_WAIT` is exercised.
+    #[cfg(not(windows))]
+    #[test]
+    fn slow_supervisor_cleanup_is_not_force_killed() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("cleaned");
+        let script = format!(
+            "trap 'sleep 6; echo done > {}; exit 0' TERM; \
+             while true; do sleep 1; done",
+            marker.display()
+        );
+        let (_work, cancelled, _ack) = cancel_channel();
+        let started = Instant::now();
+        let (status, _log, _code) = run(
+            &mut shell(&script),
+            Duration::from_secs(2),
+            &cancelled,
+            directory.path(),
+        )
+        .unwrap();
+        assert_eq!(status, "timeout");
+        assert!(
+            marker.exists(),
+            "cleanup was force-killed before finishing after {:?}",
             started.elapsed()
         );
     }

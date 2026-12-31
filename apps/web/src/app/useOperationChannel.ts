@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { approvalTextChoice } from '../lib/approval';
 import { refreshUnconfirmedMessage, retryRefreshOnly, runOperationThenRefresh } from '../lib/operationSync';
 import { OperationGate } from '../lib/operationFlight';
+import { syncProvidersForWsl } from '../lib/providerSync';
 import { handoffTargets as sameProjectHandoffTargets, sessionDraftKey, SessionDraftStore, type HandoffPlacement } from '../lib/sessionHandoff';
 import type { Workspace } from './useSnapshot';
 import type { useTaskProjection } from './useTaskProjection';
@@ -122,22 +123,20 @@ export function useTaskOperations(
   channel: OperationChannel,
   {
     hasApproval, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
-    approvalAllowBlockedFor, transcript,
+    approvalAllowBlockedFor, complete,
   }: ReturnType<typeof useTaskProjection>,
   navigateSession: (id: string | null, knownRepo?: string) => void,
 ) {
   const { busy, lifecycleBusy, lockedApprovals, runApproval, composeKey, run } = channel;
   const [sessionDrafts] = useState(() => new SessionDraftStore());
-  useSyncExternalStore(sessionDrafts.subscribe, sessionDrafts.snapshot);
   if (!selectedTask) return null;
 
-  const composer = sessionDrafts.read(composeKey);
   const draftAvailable = composeKey !== null;
   const handoffAvailable = draftAvailable && inboxStatus === 'ready';
   const reviewPlacement = composeKey && handoffAvailable && !busy
     ? {
-      revision: composer.revision,
-      hasText: composer.text !== '',
+      subscribe: sessionDrafts.subscribe,
+      read: () => sessionDrafts.read(composeKey),
       apply: (revision: number, text: string, append: boolean) => sessionDrafts.placeReview(composeKey, revision, text, append),
     }
     : undefined;
@@ -157,11 +156,12 @@ export function useTaskOperations(
     return true;
   };
 
-  function onApprovalText(turn: string, request: string, text: string) {
-    if (!composeKey || busy || lifecycleBusy || !selectedTask) return;
+  function onApprovalText(turn: string, request: string, text: string, revision: number) {
+    // 事件历史未追平前，打字「允许」不得操作可能已裁决的审批卡（issue #314）。
+    if (!complete || !composeKey || busy || lifecycleBusy || !selectedTask) return;
     const current = sessionDrafts.read(composeKey);
     if (selectedTask.engine !== 'vela-builtin' || !hasApproval(turn, request) ||
-        !current.approvalReply || current.text !== text || current.revision !== composer.revision) {
+        !current.approvalReply || current.text !== text || current.revision !== revision) {
       setError('审批已失效');
       return;
     }
@@ -184,11 +184,16 @@ export function useTaskOperations(
     const current = sessionDrafts.read(composeKey);
     if (current.text.trim() !== text) return;
     void run(
-      () => mode === 'prompt'
-        ? api.prompt(selectedTask.id, text)
-        : mode === 'steer'
-          ? api.steer(selectedTask.id, text)
-          : api.queue(selectedTask.id, text),
+      async () => {
+        await syncProvidersForWsl();
+        if (mode === 'prompt') {
+          await api.prompt(selectedTask.id, text);
+        } else if (mode === 'steer') {
+          await api.steer(selectedTask.id, text);
+        } else {
+          await api.queue(selectedTask.id, text);
+        }
+      },
       () => sessionDrafts.clearIfUnchanged(composeKey, current.revision),
     );
   }
@@ -196,10 +201,9 @@ export function useTaskOperations(
   return {
     composeKey, reviewPlacement,
     draft: {
-      text: composer.text, draftAvailable, draftRevision: composer.revision,
-      undoHandoffAvailable: composer.beforeHandoff !== undefined,
-      undoReviewAvailable: composer.beforeReview !== undefined,
-      approvalReply: !!composer.approvalReply,
+      subscribe: sessionDrafts.subscribe,
+      read: () => sessionDrafts.read(composeKey),
+      draftAvailable,
       onChangeText: (text: string, reply: boolean) => composeKey ? sessionDrafts.set(composeKey, text, reply) : 0,
       onUndoHandoff: () => { if (composeKey) sessionDrafts.undoHandoff(composeKey); },
       onUndoReview: () => { if (composeKey) sessionDrafts.undoReview(composeKey); },
@@ -208,10 +212,10 @@ export function useTaskOperations(
     },
     approval: {
       lockedApprovals,
-      projectionComplete: transcript.complete,
+      projectionComplete: complete,
       approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onApprovalText,
       onDecide: (request: string, choice: string) => {
-        if (!transcript.complete) return;
+        if (!complete) return;
         // 预览未就绪时 allow 不发出（issue #227）；拒绝照常。
         if (choice !== 'deny' && approvalAllowBlockedFor(request)) {
           setError('内容预览还没加载好，暂时不能允许；可以等预览出来，或先拒绝');

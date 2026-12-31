@@ -188,6 +188,13 @@ fn events_page_is_bounded_and_pages_by_cursor() -> Result<()> {
     let rest = core.events_page(&task, first[1].seq, 2)?;
     assert_eq!(rest.len(), 1);
     assert!(rest[0].seq > first[1].seq);
+    let tail = core.events_tail(&task, 0, 2)?;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].seq, first[1].seq);
+    assert_eq!(tail[1].seq, rest[0].seq);
+    assert_eq!(core.events_tail(&task, tail[0].seq, 2)?.len(), 1);
+    assert!(core.events_tail(&task, tail[1].seq, 2)?.is_empty());
+    assert_eq!(core.events_tail(&task, 0, -1)?.len(), 1);
     // Non-positive and oversized limits clamp instead of unbounding.
     assert_eq!(core.events_page(&task, 0, 0)?.len(), 1);
     assert_eq!(core.events_page(&task, 0, i64::MAX)?.len(), 3);
@@ -576,6 +583,281 @@ fn failed_create_cleans_worktree_and_branch_after_database_failure() {
 }
 
 #[test]
+fn failed_create_cleanup_preserves_external_directory_and_advanced_branch() {
+    // Issue #376: 预检与 add 非原子，外部可在窗口内抢建同名
+    // 目录与分支并推进分支。清理不得按存在即删：目录与分支
+    // 都保留，只报告残留。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    git(root, &["branch", "vela/task-deadbeef", &base]).unwrap();
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+    let advanced = git(root, &["commit-tree", &tree, "-p", &base, "-m", "external"]).unwrap();
+    git(
+        root,
+        &["update-ref", "refs/heads/vela/task-deadbeef", &advanced],
+    )
+    .unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "external\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap(),
+        advanced
+    );
+}
+
+#[test]
+fn failed_create_cleanup_preserves_external_registered_worktree() {
+    // Issue #376: 路径已被登记为其他分支的工作树时，清理
+    // 不得强制移除它。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "external-branch",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(target.join("keep.txt"), "external\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/external-branch"]).unwrap(),
+        base
+    );
+}
+
+#[test]
+fn failed_create_cleanup_removes_own_registered_worktree_and_branch() {
+    // Issue #376 的所有权核对不得挡住正常清理：登记与分支
+    // 均属本次创建时，工作树（含未跟踪文件）与分支照常删除。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt/cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(target.join(".env.local"), "secret\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(!target.exists());
+    assert!(!workspace::local_branch_refs(root)
+        .unwrap()
+        .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
+}
+
+#[test]
+fn failed_create_cleanup_removes_own_registration_after_dir_deleted() {
+    // PR #484 审核 P2：Windows 下 porcelain 输出正斜杠路径，
+    // target 是反斜杠路径；目录已被删时 canonicalize 双双
+    // 失败，词法比较必须归一化分隔符，否则自有登记匹配
+    // 不上，清理静默漏报、登记成孤儿。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(
+        failures.is_empty(),
+        "target={} {failures:?}",
+        target.display()
+    );
+    let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(
+        !list.contains("cafef00d"),
+        "登记不得残留：target={} failures={failures:?}\n{list}",
+        target.display()
+    );
+    assert!(!workspace::local_branch_refs(root)
+        .unwrap()
+        .contains(&"refs/heads/vela/task-cafef00d".to_owned()));
+}
+
+#[test]
+fn failed_create_cleanup_preserves_residual_dir_with_dangling_git_file() {
+    // PR #484 审核 P3：未登记残缺目录的 `.git` 回指不存在的
+    // 登记时证明不了所有权，只报告、不删除。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("deadbeef");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "residual\n").unwrap();
+    fs::write(
+        target.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            root.join(".git")
+                .join("worktrees")
+                .join("ghost")
+                .to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "residual\n"
+    );
+}
+
+#[test]
+fn failed_create_cleanup_reports_locked_worktree_and_keeps_branch() {
+    // PR #484 审核 P2：自有登记被 lock 时首次 remove --force
+    // 失败、删目录后重试仍失败，旧代码吞掉重试错误，再用
+    // update-ref 把仍被残留登记检出的分支删掉，failures
+    // 为空、留 HEAD 悬空的孤儿登记。清理必须报告失败，
+    // 并保留分支与登记，不静默消失。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt").join("cafef00d");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-cafef00d",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    git(root, &["worktree", "lock", &target.to_string_lossy()]).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-cafef00d", &base);
+    assert!(!failures.is_empty(), "锁定残留必须报告：{failures:?}");
+    assert!(
+        failures.iter().any(|failure| failure.contains("检出")),
+        "应说明分支仍被检出而未删：{failures:?}"
+    );
+    assert!(!target.exists(), "残留目录兜底删除应已生效");
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-cafef00d"]).unwrap(),
+        base,
+        "分支不得被删到悬空"
+    );
+    let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(
+        list.contains("branch refs/heads/vela/task-cafef00d"),
+        "登记不得静默消失：{list}"
+    );
+}
+
+#[test]
+fn failed_create_cleanup_keeps_branch_checked_out_elsewhere() {
+    // PR #484 审核 P2：分支被外部工作树检出时，plumbing
+    // 条件删除没有检出保护，清理不得把外部工作树的 HEAD
+    // 删到悬空，只报告不删。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let external = home.path().join("external-wt");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-deadbeef",
+            &external.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(external.join("keep.txt"), "external\n").unwrap();
+    let target = home.path().join("wt").join("deadbeef");
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap(),
+        base
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_create_cleanup_preserves_external_symlink_target() {
+    // Issue #376: 残留路径是外部建的链接时，清理不得删链接
+    // 本身，更不得触及链接目标。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let external = home.path().join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), "external\n").unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&external, &target).unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(target.symlink_metadata().is_ok());
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "external\n"
+    );
+}
+
+#[test]
 fn archive_recovers_after_git_removal_and_sqlite_failure() {
     let home = tempfile::tempdir().unwrap();
     let repo = repo();
@@ -734,7 +1016,15 @@ fn archive_recovery_mismatch_stops_retrying_and_manual_archive_forces_finish() {
     let core = Core::open(home.path().to_owned()).unwrap();
     assert_eq!(failures(&core), 1, "落了 aborted 后不得再次自动重试");
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
-    // 已被警告过，手动归档即确认强制收尾：只清资源记录，分支保留。
+    // 启动恢复落的 aborted 不算手动警告（#315）：重启后第一次手动
+    // 归档只展示原因警告并保留记录，第二次才确认强制收尾。
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 只清资源记录，分支保留。
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
@@ -755,12 +1045,140 @@ fn manual_archive_warns_once_before_forcing_a_missing_worktree() {
         "{error:#}"
     );
     assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告绑定最近 archive_started 的 seq 与当时分支 head。
+    let events = core.events(&key, 0).unwrap();
+    let started = events
+        .iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap();
+    let warning = events.last().unwrap();
+    assert_eq!(warning.kind, "worktree.archive_aborted");
+    assert_eq!(warning.data["forceWarning"], json!(true));
+    assert_eq!(warning.data["archiveStartedSeq"], json!(started.seq));
+    assert_eq!(warning.data["mismatch"]["branchHead"], json!(moved));
     core.archive(&key).unwrap();
     assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
     assert_eq!(
         git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
         moved
     );
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_branch_moves_again() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 第一次手动归档警告当时的不符状态。
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    // 警告后分支再移动：旧确认针对的已不是当前状态，不得直接强制，
+    // 必须重新警告；新警告后再次归档才强制收尾。
+    fs::write(repo.path().join("moved-again.txt"), "moved again\n").unwrap();
+    git(repo.path(), &["add", "."]).unwrap();
+    git(repo.path(), &["commit", "-m", "moved again"]).unwrap();
+    git(repo.path(), &["branch", "-f", &task.branch, "HEAD"]).unwrap();
+    let moved = git(repo.path(), &["rev-parse", &task.branch]).unwrap();
+    let error = core.archive(&key).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("再次归档将强制收尾"),
+        "{error:#}"
+    );
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert_eq!(
+        git(repo.path(), &["rev-parse", &task.branch]).unwrap(),
+        moved
+    );
+}
+
+#[test]
+fn archive_force_warning_expires_after_any_intervening_event() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 警告之后任务又发生了其他事件（继续工作/状态变化等），旧警告
+    // 失效：下一次手动归档重新警告而不是强制收尾。
+    core.event(
+        &key,
+        "message.delta",
+        json!({"role":"user", "chunk":"继续处理", "turnId":"later"}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_is_bound_to_the_latest_archive_started() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 新的 archive_started（同一份证据内容）使旧警告绑定的 seq
+    // 过期：即使不符状态没变，也必须重新警告。
+    let evidence = core
+        .events(&key, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "worktree.archive_started")
+        .unwrap()
+        .data;
+    core.event(&key, "worktree.archive_started", evidence)
+        .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn legacy_archive_aborted_without_warning_fields_never_forces() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    // 旧版本落的 aborted 只有 worktreeMissing，没有警告绑定字段：
+    // 按未警告处理（fail-closed），第一次手动归档只警告。
+    core.event(
+        &key,
+        "worktree.archive_aborted",
+        json!({"reason":"工作树目录已消失但对账不符", "worktreeMissing":true}),
+    )
+    .unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn archive_force_warning_expires_when_the_directory_reappears() {
+    let (_home, repo, core, key, task) = interrupted_archive();
+    move_task_branch(repo.path(), &task);
+    assert!(core.archive(&key).is_err());
+    // 目录重现后归档尝试观察到它，旧警告失效；目录再消失时必须
+    // 重新警告，不能凭旧确认直接强制收尾。
+    fs::create_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    fs::remove_dir(&task.path).unwrap();
+    assert!(core.archive(&key).is_err());
+    assert_eq!(core.task(&key).unwrap().slot, task.slot);
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+}
+
+#[test]
+fn missing_worktree_that_reconciles_archives_without_a_warning() {
+    let (_home, _repo, core, key, _task) = interrupted_archive();
+    // 对账通过的正常路径不变：直接收尾，不需要警告确认。
+    core.archive(&key).unwrap();
+    assert!(!core.tasks().unwrap().iter().any(|item| item.id == key));
+    assert!(!core
+        .events(&key, 0)
+        .unwrap()
+        .iter()
+        .any(|event| event.data["forceWarning"] == json!(true)));
 }
 
 #[test]
@@ -1160,12 +1578,14 @@ fn approval_controls_gate_builtin_tools_in_windows_desktop() -> Result<()> {
     ensure!(denied_results
         .iter()
         .any(|result| result.data["outputPreview"] == "审批拒绝：NATIVE_APPROVAL · 用户拒绝"));
-    ensure!(events.iter().any(|event| {
-        event.kind == "kernel.interrupt"
-            && event.data["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("禁止建任务"))
-    }));
+    ensure!(!events.iter().any(|event| event.kind == "kernel.interrupt"));
+    for result in denied_results {
+        ensure!(events.iter().any(|event| {
+            event.seq > result.seq
+                && event.data["turnId"] == result.data["turnId"]
+                && event.data["role"] == "agent"
+        }));
+    }
     let tasks = core.tasks()?;
     ensure!(tasks.len() == 3, "应只新增一个获准任务");
     ensure!(tasks
@@ -1456,10 +1876,73 @@ fn adapter_version_drift_is_rejected_and_diagnosed() {
 #[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
 fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
     verify_live_mcp(
+        repo(),
         "serena",
         "search_for_pattern",
         json!({"relative_path":"README.md","substring_pattern":"base"}),
         &["README.md", "base"],
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
+fn live_serena_ignored_paths_hide_protected_backup_despite_gitignore_negation() {
+    // Issue #437：真实 Serena/pathspec 语义（无斜杠模式任意层级、
+    // 目录段命中排除子内容、.gitignore 否定优先级）CI 内的自制
+    // 匹配器证明不了，只能在这里对真实进程验证，手动跑并记录
+    // 结果。全树搜索（不带 relative_path）同一标记模式：公开
+    // 标记必须命中（正对照，证明搜索真的扫了全树），受保护
+    // 备份/目录内的秘密标记与文件名不得出现，即使 .gitignore
+    // 用否定把它们重新纳入。
+    let repo = repo();
+    let root = repo.path();
+    fs::write(root.join("README.md"), "base\nVELA_SERENA_PUBLIC_MARKER\n").unwrap();
+    fs::write(root.join("auth.json.bak"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(
+        root.join("nested/server.pem.bak"),
+        "VELA_SERENA_SECRET_MARKER\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".kube")).unwrap();
+    fs::write(root.join(".kube/config"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "*.bak\n!auth.json.bak\n!nested/server.pem.bak\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "-m", "protected backup fixtures"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    verify_live_mcp(
+        repo,
+        "serena",
+        "search_for_pattern",
+        json!({
+            "substring_pattern":"VELA_SERENA_[A-Z]+_MARKER",
+            "restrict_search_to_code_files":false
+        }),
+        &["README.md", "VELA_SERENA_PUBLIC_MARKER"],
+        &[
+            "VELA_SERENA_SECRET_MARKER",
+            "auth.json.bak",
+            "server.pem.bak",
+            ".kube/config",
+        ],
     );
 }
 
@@ -1467,16 +1950,24 @@ fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
 #[ignore = "requires a local Playwright MCP distribution and matching browser"]
 fn live_playwright_mcp_reject_then_allow_isolated_tabs() {
     verify_live_mcp(
+        repo(),
         "playwright",
         "browser_tabs",
         json!({"action":"list"}),
         &["about:blank"],
+        &[],
     );
 }
 
-fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]) {
+fn verify_live_mcp(
+    repo: tempfile::TempDir,
+    preset: &str,
+    tool: &str,
+    arguments: Value,
+    expected: &[&str],
+    forbidden: &[&str],
+) {
     let home = tempfile::tempdir().unwrap();
-    let repo = repo();
     let core = Core::open(home.path().to_owned()).unwrap();
     let server = core.add_mcp_template(preset).unwrap();
     let profile = core.probe_mcp(&server).unwrap();
@@ -1535,6 +2026,10 @@ fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]
             .collect::<String>();
         if allow {
             assert!(expected.iter().all(|text| reply.contains(text)), "{reply}");
+            assert!(
+                forbidden.iter().all(|text| !reply.contains(text)),
+                "reply leaked forbidden content: {reply}"
+            );
         } else {
             assert!(reply.contains("被拒绝"), "{reply}");
         }
@@ -1688,6 +2183,84 @@ fn managed_commit_confirms_exact_tree_and_leaves_main_unchanged() {
     assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]).unwrap(), main);
     assert_eq!(wait_event(&core, &key, "git.committed").data["commit"], oid);
     core.archive(&key).unwrap();
+}
+
+#[test]
+fn preview_commit_refuses_protected_copy_under_harmless_name() {
+    // Issue #424: the ignored `.env` copied to `notes.txt` passed the
+    // name check and entered git history through auto-commit, while
+    // diff/review/checkpoint already hid or refused it.
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "副本提交", true).unwrap();
+    let task = core.task(&key).unwrap();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(task.path.join(".gitignore"), ".env\n").unwrap();
+    fs::write(task.path.join(".env"), secret).unwrap();
+    fs::write(task.path.join("notes.txt"), secret).unwrap();
+    fs::write(task.path.join("change.txt"), "ok\n").unwrap();
+    let error = core.preview_commit(&key).err().unwrap().to_string();
+    assert!(error.contains("notes.txt"), "{error}");
+    assert!(!error.contains("super-secret"), "{error}");
+    // Removing the copy lets the ordinary change through, and the
+    // ignored original never enters the preview.
+    fs::remove_file(task.path.join("notes.txt")).unwrap();
+    let preview = core.preview_commit(&key).unwrap();
+    assert!(preview.diff.contains("+ok"), "{}", preview.diff);
+    assert!(!preview.diff.contains("super-secret"), "{}", preview.diff);
+}
+
+#[test]
+fn preview_commit_refuses_copy_of_tracked_protected_source() {
+    // Issue #424: a tracked, unchanged `.env` is not itself in the
+    // changed list, but its copy under a harmless name must still be
+    // refused — the source fingerprints come from the worktree and
+    // from HEAD, whose exact-predicate enumeration also backstops
+    // the worktree pathspec approximation (issue #441).
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(repo.path().join(".env"), secret).unwrap();
+    git(repo.path(), &["add", "-A"]).unwrap();
+    git(repo.path(), &["commit", "-m", "env"]).unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "基准副本", true).unwrap();
+    let task = core.task(&key).unwrap();
+    fs::write(task.path.join("notes.txt"), secret).unwrap();
+    let error = core.preview_commit(&key).err().unwrap().to_string();
+    assert!(error.contains("notes.txt"), "{error}");
+    assert!(!error.contains("super-secret"), "{error}");
+}
+
+#[test]
+fn preview_commit_allows_cleaning_a_committed_copy() {
+    // The base-side check fingerprints HEAD protected sources, not
+    // HEAD candidates: replacing a committed copy with clean content
+    // is the cleanup and must stay committable.
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let secret = "TOKEN=<redacted>\n";
+    fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.path().join("notes.txt"), secret).unwrap();
+    git(repo.path(), &["add", "-A"]).unwrap();
+    git(repo.path(), &["commit", "-m", "notes"]).unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let repo_id = core.register(repo.path()).unwrap();
+    core.trust(&repo_id, &core.preview(&repo_id).unwrap().0)
+        .unwrap();
+    let key = core.create(&repo_id, "清理副本", true).unwrap();
+    let task = core.task(&key).unwrap();
+    fs::write(task.path.join(".env"), secret).unwrap();
+    fs::write(task.path.join("notes.txt"), "clean\n").unwrap();
+    let preview = core.preview_commit(&key).unwrap();
+    assert!(preview.diff.contains("+clean"), "{}", preview.diff);
 }
 
 #[test]
@@ -1997,6 +2570,71 @@ fn kernel_interrupt_is_isolated_to_builtin_engine() -> Result<()> {
         assert_eq!(reopened.task(task)?.state, "READY_FOR_REVIEW");
     }
     Ok(())
+}
+
+#[test]
+fn system_prompts_state_only_stable_contracts() {
+    let repo = repo();
+    let prefix = kernel::context_prefix(repo.path(), &kernel::tools()).unwrap();
+    assert_eq!(prefix.len(), 3);
+    assert!(prefix.iter().all(|message| message.role == "system"));
+    assert_eq!(prefix[0].content, kernel::SYSTEM_PROMPT);
+    assert_eq!(
+        kernel::context_prefix(repo.path(), &kernel::tools()).unwrap()[0].content,
+        kernel::SYSTEM_PROMPT
+    );
+    for phrase in [
+        "工作区边界",
+        "审批被拒绝",
+        "没有终端工具",
+        "一次只提一个调用",
+        "自动附加的状态、记忆和技能块",
+        "AGENTS.md",
+    ] {
+        assert!(
+            kernel::SYSTEM_PROMPT.contains(phrase),
+            "内核契约缺少：{phrase}"
+        );
+    }
+    for phrase in [
+        "AGENTS.md",
+        "worktree",
+        "approval",
+        "never claim unverified results",
+    ] {
+        assert!(
+            kernel::ACP_APPEND_PROMPT.contains(phrase),
+            "ACP 追加契约缺少：{phrase}"
+        );
+    }
+    // Per-turn facts must never enter the cache prefix or the ACP append
+    // prompt; they belong in the latest user message tail via append_dynamic.
+    // These are the exact markers emitted by kernel::dynamic_context.
+    for marker in [
+        "[Dynamic context]",
+        "Timestamp:",
+        "Task state:",
+        "Branch:",
+        "Engine:",
+        "reasoning_effort:",
+    ] {
+        assert!(
+            !kernel::SYSTEM_PROMPT.contains(marker),
+            "内核契约含动态字段：{marker}"
+        );
+        assert!(
+            !kernel::ACP_APPEND_PROMPT.contains(marker),
+            "ACP 追加契约含动态字段：{marker}"
+        );
+    }
+    // `[Dynamic context]` is the reserved marker for the user-tail block; the
+    // stable prefix must never mention it, or fixture guards treat it as
+    // dynamic context leaking into the cache prefix.
+    assert!(!kernel::SYSTEM_PROMPT.contains("[Dynamic context]"));
+    assert!(!prefix
+        .iter()
+        .any(|message| message.content.contains("[Dynamic context]\nTimestamp:")));
+    assert!(!kernel::ACP_APPEND_PROMPT.contains("[Dynamic context]"));
 }
 
 #[test]
@@ -2814,6 +3452,119 @@ fn legacy_uppercase_policy_migration_keeps_ascii_case_insensitive() {
 }
 
 #[test]
+fn beta1_migrated_policies_are_remediated_on_open() {
+    // v0.2.0-beta.1 已把旧 LIKE 规则迁移为 pattern_syntax=1：字面 `*`
+    // 被写成通配、ASCII 大小写不敏感丢失，与当时新建规则不可区分
+    // （issue #409）。经 Core::open 重开后：Deny/Ask 恢复不敏感，
+    // 含未转义 `*` 的 Allow 降级为 Ask 待复核，无 `*`/已转义的 Allow
+    // 不受影响；新建规则标 3，通配与大小写敏感都不被误伤。
+    let home = tempfile::tempdir().unwrap();
+    let core = Core::open(home.path().to_owned()).unwrap();
+    {
+        let db = core.db().unwrap();
+        for (id, pattern, decision) in [
+            ("beta-deny", "MCP:*", "Deny"),
+            ("beta-ask", "Kernel:Ask:*", "Ask"),
+            ("beta-allow-star", "kernel:write?file:*", "Allow"),
+            ("beta-allow-plain", "file:read:notes.txt", "Allow"),
+            ("beta-allow-escaped", "file:read:\\*", "Allow"),
+        ] {
+            db.execute(
+                "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,'beta.1 已迁移规则',1,1)",
+                params![id, pattern, decision],
+            )
+            .unwrap();
+        }
+    }
+    drop(core);
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let db = core.db().unwrap();
+    let syntax = |id: &str| {
+        db.query_row(
+            "SELECT pattern_syntax FROM operator_policies WHERE id=?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(syntax("beta-deny"), 2);
+    assert_eq!(syntax("beta-ask"), 2);
+    assert_eq!(syntax("beta-allow-star"), 1);
+    // 含大写的旧 Deny/Ask 恢复命中小写 target，不再静默失效
+    assert_eq!(
+        approvals::evaluate(&db, "mcp:prompt_send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Deny"
+    );
+    assert_eq!(
+        approvals::evaluate(&db, "kernel:ask:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Ask"
+    );
+    // 被放大的 Allow 不再免审：降级 Ask 且原因说明复核方式
+    let downgraded = approvals::evaluate(&db, "kernel:write_file:AGENTS.md")
+        .unwrap()
+        .unwrap();
+    assert_eq!(downgraded.0, "beta-allow-star");
+    assert_eq!(downgraded.1, "Ask");
+    assert!(downgraded.2.contains("旧版策略待复核"));
+    // 无通配与字面转义的存量 Allow 保持免审
+    assert_eq!(
+        approvals::evaluate(&db, "file:read:notes.txt")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Allow"
+    );
+    assert_eq!(
+        approvals::evaluate(&db, "file:read:*").unwrap().unwrap().1,
+        "Allow"
+    );
+    assert!(approvals::evaluate(&db, "file:read:other.txt")
+        .unwrap()
+        .is_none());
+    drop(db);
+    // 策略列表只给待复核的存量 Allow 打标记
+    let policies = core.policies().unwrap();
+    let review = |id: &str| {
+        policies.iter().find(|policy| policy["id"] == id).unwrap()["legacyReview"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(review("beta-allow-star"));
+    assert!(!review("beta-allow-plain"));
+    assert!(!review("beta-deny"));
+    // 新建规则标 3：有意写的 Allow 通配正常免审、Deny 大小写敏感，
+    // 且重开后不被补救逻辑改写
+    core.set_policy("shell:send:*", "Allow", "新规则").unwrap();
+    core.set_policy("ACP:*", "Deny", "新规则").unwrap();
+    drop(core);
+    let core = Core::open(home.path().to_owned()).unwrap();
+    let db = core.db().unwrap();
+    assert_eq!(
+        approvals::evaluate(&db, "shell:send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Allow"
+    );
+    assert!(approvals::evaluate(&db, "acp:prompt_send:task-1")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        approvals::evaluate(&db, "ACP:prompt_send:task-1")
+            .unwrap()
+            .unwrap()
+            .1,
+        "Deny"
+    );
+}
+
+#[test]
 fn operator_deny_is_loud_and_session_grants_cannot_override_it() {
     let home = tempfile::tempdir().unwrap();
     let repo = repo();
@@ -3498,4 +4249,132 @@ fn config_hash_changes_with_trusted_bytes_and_rejects_unsafe_paths() {
     assert!(workspace::safe_path(repo.path(), ".git/config").is_err());
     assert!(workspace::safe_path(repo.path(), "../outside").is_err());
     assert!(workspace::safe_path(repo.path(), "src/file").is_ok());
+}
+
+#[test]
+fn plain_folder_can_register_and_create_task_without_git() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("note.txt"), "hello\n")?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert_eq!(registered.root, super::catalog::canonical_root(dir.path())?);
+
+    let task = core.create_with_engine(&repo_id, "普通目录", false, None)?;
+    let created = core.task(&task)?;
+    assert_eq!(created.path, registered.root);
+    assert!(created.branch.is_empty());
+    assert!(!created.managed);
+    let error = core
+        .check_checkpoint_worktree(&created)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("不是 Git 仓库"),
+        " unexpected error: {error}"
+    );
+    let managed_error = core
+        .create_with_engine(&repo_id, "受管", true, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        managed_error.contains("不支持受管 Git 工作树"),
+        " unexpected error: {managed_error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn session_workspace_scaffolds_plain_folder_on_first_message() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("修复登录")?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(home.path())?.join("sessions")));
+    for sub in ["outputs", "work", "tmp"] {
+        assert!(registered.root.join(sub).is_dir());
+    }
+    let task = core.create_with_engine(&repo_id, "首轮", false, None)?;
+    assert_eq!(core.task(&task)?.path, registered.root);
+    Ok(())
+}
+
+#[test]
+fn git_repo_still_registers_as_git() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(git_repo.path())?;
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    let (hash, _) = core.preview(&repo_id)?;
+    core.trust(&repo_id, &hash)?;
+    let task = core.create_with_engine(&repo_id, "隔离", true, None)?;
+    assert!(core.task(&task)?.managed);
+    Ok(())
+}
+
+#[test]
+fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    // 有 .git 但内容损坏：git rev-parse 必然失败，不能因此降级成普通文件夹。
+    fs::create_dir(dir.path().join(".git"))?;
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
+    let git_repo = repo();
+    let home = git_repo.path().join(".vela-home");
+    let core = Core::open(home.clone())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(registered
+        .root
+        .starts_with(super::catalog::canonical_root(&home)?.join("sessions")));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_canonical_root_normalizes_verbatim_prefixes() {
+    use super::catalog::normalize_windows_canonical;
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"\\?\UNC\server\share\project"),
+        Path::new(r"\\server\share\project")
+    );
+    assert_eq!(
+        normalize_windows_canonical(r"C:\Users\Jack\project"),
+        Path::new(r"C:\Users\Jack\project")
+    );
 }

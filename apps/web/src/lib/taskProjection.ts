@@ -22,7 +22,8 @@ export type ReasonKind = 'verify-failed' | 'awaiting-approval' | 'other';
  * 中文 reason 文案与业务语义的耦合只此一处：后端改文案时改这里，
  * 未知文案降级为 'other'（收件箱显示「需要处理」），不误判类别。
  */
-export function normalizeReasonKind(reason: string): ReasonKind {
+export function normalizeReasonKind(reason: string, code?: unknown): ReasonKind {
+  if (code !== undefined) return code === 'awaiting-approval' || code === 'verify-failed' ? code : 'other';
   if (reason === '验收失败') return 'verify-failed';
   if (reason === '等待批准') return 'awaiting-approval';
   return 'other';
@@ -34,7 +35,7 @@ export interface TaskProjection extends TranscriptState {
   /** 最近一次 state_changed 的原始 reason（仅展示/诊断，不作枚举）。 */
   reason: string;
   reasonKind: ReasonKind;
-  /** 待审批 reqId 队列（到达顺序）；离开「需要你」时清空（收件箱语义）。 */
+  /** 待审批 reqId 队列（到达顺序）；只由 permission.decision 按 reqId 清除。 */
   requests: string[];
 }
 
@@ -124,13 +125,14 @@ function formatKernelInterrupt(data: Record<string, unknown>) {
   const kind = str(data, 'kind');
   const reason = str(data, 'reason').trim();
   if (kind === 'skill_invalidated') return reason || '技能已失效';
+  if (kind === 'loop_guard' || kind === 'budget_exhausted') return reason || '本轮已停止';
   const prefix =
     kind === 'user_stop'
       ? '已停止'
       : kind === 'user_cancel'
         ? '已取消'
         : kind === 'model_error'
-          ? '模型中断'
+          ? 'Vela'
           : kind === 'crash_reopen'
             ? '重启恢复'
             : '任务中断';
@@ -189,7 +191,7 @@ function reduceTaskEvents(
     // 摘要形态不建行、不建审批卡：rows/approvals 原样共享且永不写入，
     // 收件箱扫全历史时不为每个任务物化整份聊天记录。
     rows: buildRows ? [...state.rows] : state.rows,
-    approvals: buildRows ? [...state.approvals] : state.approvals,
+    approvals: state.approvals,
     memoryWarnings: [...state.memoryWarnings],
     requests: [...state.requests],
   };
@@ -224,13 +226,18 @@ function reduceTaskEvents(
     if (event.kind === 'task.state_changed') {
       next.state = str(data, 'nextState');
       next.reason = str(data, 'reason');
-      next.reasonKind = normalizeReasonKind(next.reason);
-      // 离开「需要你」后收件箱不再把旧请求算作待审批；聊天审批卡
-      // 仍等 permission.decision 逐条清除（原两套语义在此并存注明）。
-      if (!taskState(next.state).needsYou) next.requests = [];
+      next.reasonKind = normalizeReasonKind(next.reason, data.reasonCode);
+      // state_changed 只更新 state/reason，不动待审批队列（issue #362）：
+      // 同任务可多条 pending，决定其中一条后 core 可能先发 WORKING，
+      // 整队清空会把其余仍 pending 的 reqId 一并丢掉，之后回到
+      // NEEDS_YOU/等待批准时无新 request 事件，收件箱徽章永久消失。
+      // 队列与聊天审批卡一致，只由 permission.decision 按 reqId 清除
+      // （正常裁决/超时/取消结算都落 decision）；任务不在「需要你」
+      // 时 inboxKind 本就不给 approval，保留队列不会误报。
     }
 
     if (buildRows && event.kind === 'permission.request') {
+      if (next.approvals === state.approvals) next.approvals = [...state.approvals];
       const turnId = str(data, 'turnId');
       const callId = str(data, 'callId');
       const detail = data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
@@ -251,6 +258,8 @@ function reduceTaskEvents(
           detail: {
             kind: str(detail, 'kind') || undefined,
             previewTruncated: bool(detail, 'previewTruncated'),
+            previewUnavailable: bool(detail, 'previewUnavailable'),
+            unknownSemantics: bool(detail, 'unknownSemantics'),
             bytes: typeof detail.bytes === 'number' ? detail.bytes : undefined,
             sha256: str(detail, 'sha256') || undefined,
             sensitive: bool(detail, 'sensitive'),
@@ -267,7 +276,10 @@ function reduceTaskEvents(
       const index = next.approvals.findIndex(
         (item) => item.request === str(data, 'reqId'),
       );
-      if (index >= 0) next.approvals.splice(index, 1);
+      if (index >= 0) {
+        if (next.approvals === state.approvals) next.approvals = [...state.approvals];
+        next.approvals.splice(index, 1);
+      }
     }
 
     const instruction = str(data, 'queueId') || str(data, 'steerId');
@@ -334,6 +346,11 @@ function reduceTaskEvents(
         });
         break;
       }
+      case 'kernel.tool_skipped': {
+        const error = data.error as { reason?: unknown } | undefined;
+        next.rows.push({kind: 'system', text: typeof error?.reason === 'string' ? error.reason : '工具未执行'});
+        break;
+      }
       case 'kernel.interrupt': {
         next.pendingManualCompactTurn = null;
         const reason = str(data, 'reason').trim();
@@ -372,6 +389,16 @@ function reduceTaskEvents(
           } else {
             next.rows.push({ kind: 'agent', text });
           }
+        } else if (role === 'thinking') {
+          const last = next.rows[next.rows.length - 1];
+          if (last?.kind === 'thinking') {
+            replaceRow(next.rows, next.rows.length - 1, {
+              kind: 'thinking',
+              text: last.text + text,
+            });
+          } else {
+            next.rows.push({ kind: 'thinking', text });
+          }
         } else if (role === 'user') {
           next.pendingManualCompactTurn = null;
           next.rows.push({ kind: 'user', text });
@@ -400,9 +427,13 @@ function reduceTaskEvents(
         for (let index = 0; index < next.rows.length; index += 1) {
           const row = next.rows[index];
           if (row.kind === 'tool' && row.call === call && row.status === '运行中') {
+            const denial = data.denial as { rule?: unknown; reason?: unknown } | undefined;
+            const status = typeof denial?.rule === 'string' && typeof denial.reason === 'string'
+              ? `审批拒绝：${denial.rule} · ${denial.reason}`
+              : `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`;
             replaceRow(next.rows, index, {
               ...row,
-              status: `${str(data, 'status', 'completed')} · ${num(data, 'durationMs')}ms`,
+              status,
             });
             break;
           }
@@ -639,11 +670,15 @@ export function inboxKind(
  */
 export function chatTaskView(
   task: Pick<Task, 'id' | 'state' | 'slot' | 'terminal_open' | 'engine'>,
-  projection: TaskProjection,
+  projection: Pick<TaskProjection, 'task' | 'approvals'>,
 ) {
   const current = projection.task === task.id;
   const builtin = task.engine === 'vela-builtin';
   const hasPendingApproval = current && projection.approvals.length > 0;
+  // 可见待审批总数与卡片渲染口径一致：approvals 全部逐条渲染，decision
+  // 才移除（含无 turnId/callId 的非 kernel 卡）。文字审批的多卡守卫必须
+  // 按这个总数判断，只数合格卡会在混合队列里盲批（issue #361）。
+  const pendingApprovalCount = current ? projection.approvals.length : 0;
   // 文字审批只能绑定唯一一张合格卡：多条待审批时整句指令指代不明，
   // 不得盲批任意一张，须在卡片上逐条处理（issue #156，延续 #203 绑定）。
   const eligibleApprovals =
@@ -654,5 +689,12 @@ export function chatTaskView(
         )
       : [];
   const meta = taskCapabilities(task, hasPendingApproval);
-  return { meta, running: meta.running, builtin, hasPendingApproval, eligibleApprovals };
+  return {
+    meta,
+    running: meta.running,
+    builtin,
+    hasPendingApproval,
+    pendingApprovalCount,
+    eligibleApprovals,
+  };
 }

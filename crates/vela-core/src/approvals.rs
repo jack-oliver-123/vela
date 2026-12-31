@@ -47,6 +47,25 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
     })
 }
 
+/// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
+/// #410）；含无法核对的未知语义字段时同样不可用（issue #411，
+/// 未知字段可能改变目标/范围，预览与实际执行可不一致）；预览
+/// 被截断时同样不可用（issue #413，哈希覆盖全文但用户只看得
+/// 到前 2000 字符，尾部从未审阅，allow_once 与会话授权都是
+/// 盲批；完整预览分页需改协议/存储，暂 fail-closed 只能拒绝，
+/// 超长内容拆小后重新请求）。ACP 侧已把这几类请求自动拒绝，
+/// 这里再兜底其他生产方（kernel write_file、hook、prompt 等）
+/// 与旧事件，前端同口径门控。拒绝不受影响。受保护文件 read
+/// 的 detail 故意不带预览且 previewTruncated=false（按路径+
+/// 哈希审批），不在此列。
+pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
+    detail.is_some_and(|detail| {
+        detail["unknownSemantics"] == true
+            || detail["previewTruncated"] == true
+            || detail["sensitive"] == true && detail["previewUnavailable"] == true
+    })
+}
+
 impl Approval {
     /// 会话授权键：带内容哈希时绑定到这一份内容，同目标换内容重新审批；
     /// 旧版按裸 target 落的授权因此不再命中（issue #95）。
@@ -83,7 +102,7 @@ impl Approval {
             data["callId"] = json!(call);
         }
         append(db, &self.task, "permission.request", data)?;
-        transition(db, &self.task, "NEEDS_YOU", "等待批准")
+        crate::transition_with_code(db, &self.task, "NEEDS_YOU", "等待批准", "awaiting-approval")
     }
 }
 
@@ -99,6 +118,7 @@ pub(crate) enum DecisionSource<'a> {
     Gui,
     BuiltinChat { task: &'a str, turn: &'a str },
     Timeout { task: &'a str, turn: &'a str },
+    AgentTool,
 }
 
 /// 待审项对外摘要：detail 只带事件里的元数据，缺失时不输出该字段。
@@ -135,13 +155,19 @@ fn session_granted(db: &Connection, task: &str, target: &str) -> Result<bool> {
     )?)
 }
 
-/// 策略 pattern 语法（pattern_syntax=1）：`*` 匹配任意长度字符，`?` 匹配单个字符，
-/// `\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）都是字面量，匹配大小写敏感。
-/// 不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与 ASCII 大小写不敏感会让 Allow 被意外放大，
-/// 而界面提示的 `*` 在 LIKE 里只是字面量、Deny 会静默失效（issue #96）。
+/// 策略 pattern 语法（pattern_syntax=3，新建规则）：`*` 匹配任意长度字符，
+/// `?` 匹配单个字符，`\` 转义下一个字符为字面量；其余字符（含 `%`、`_`）
+/// 都是字面量，匹配大小写敏感。不再用 SQL LIKE：LIKE 的 `%`/`_` 通配与
+/// ASCII 大小写不敏感会让 Allow 被意外放大，而界面提示的 `*` 在 LIKE 里
+/// 只是字面量、Deny 会静默失效（issue #96）。
 /// pattern_syntax=2 是从旧版 LIKE 迁移来的规则：语法同上，但字面量保留旧 LIKE 的
 /// ASCII 大小写不敏感（`ascii_case_insensitive`），否则含大写字母的旧 Deny/Ask
-/// 迁移后不再命中小写 target、静默失效（issue #226）。新建规则一律为 1、大小写敏感。
+/// 迁移后不再命中小写 target、静默失效（issue #226）。
+/// pattern_syntax=1 是 #409 修复前的存量规则：已发布的 v0.2.0-beta.1 把旧
+/// LIKE 规则迁移成 1（字面 `*` 被写成通配、大小写不敏感丢失），与当时
+/// 新建的规则不可区分。补救口径见 `migrate_legacy_policy_patterns` 与
+/// `evaluate`：Deny/Ask 升级为 2 恢复不敏感；含未转义 `*` 的 Allow 降级
+/// 为 Ask 待用户复核（删除后重新添加即按 3 生效）。
 pub(crate) fn policy_pattern_matches(
     pattern: &str,
     target: &str,
@@ -226,6 +252,28 @@ fn legacy_policy_pattern(pattern: &str, decision: &str) -> String {
     migrated
 }
 
+/// pattern 是否含未转义的 `*` 通配（`\\*` 是字面量，不算）。
+fn pattern_has_unescaped_star(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => return true,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 存量规则是否需要用户复核：pattern_syntax=1 的 Allow 含未转义 `*` 时，
+/// 该 `*` 可能是 beta.1 迁移把旧字面量放大成的通配（issue #409），
+/// 也可能是用户当时有意写的通配，两者不可区分，只能降级确认。
+fn policy_needs_legacy_review(pattern: &str, decision: &str, pattern_syntax: i64) -> bool {
+    pattern_syntax == 1 && decision == "Allow" && pattern_has_unescaped_star(pattern)
+}
+
 pub(crate) fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
     let legacy = {
         let mut stmt = db.prepare(
@@ -246,6 +294,16 @@ pub(crate) fn migrate_legacy_policy_patterns(db: &Connection) -> Result<()> {
             params![legacy_policy_pattern(&pattern, &decision), id],
         )?;
     }
+    // issue #409 补救：beta.1 已把旧 LIKE 规则迁移为 pattern_syntax=1 并
+    // 丢失大小写不敏感，含大写字母的旧 Deny/Ask 因此静默失效。存量 1 与
+    // 当时新建的规则不可区分，Deny/Ask 一律升级为 2 恢复 ASCII 不敏感：
+    // 这只会让拦截/确认更宽（失败关闭），新建规则改标 3 不受影响。
+    // 含未转义 `*` 的存量 Allow 不在此改写，由 evaluate 降级为 Ask 待复核。
+    db.execute(
+        "UPDATE operator_policies SET pattern_syntax=2
+         WHERE pattern_syntax=1 AND decision IN ('Deny','Ask')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -267,6 +325,18 @@ pub(crate) fn evaluate(db: &Connection, target: &str) -> Result<Option<(String, 
         let (id, pattern, decision, reason, pattern_syntax) = row?;
         // 只有从旧版 LIKE 迁移来的规则（pattern_syntax=2）保留 ASCII 大小写不敏感。
         if policy_pattern_matches(&pattern, target, pattern_syntax == 2) {
+            // issue #409：存量 Allow 的未转义 `*` 可能是 beta.1 迁移放大
+            // 的字面量，不再免审放行，降级为 Ask 并在原因里说明复核方式；
+            // 用户确认通配无误后删除重新添加，新规则标 3 恢复 Allow。
+            if policy_needs_legacy_review(&pattern, &decision, pattern_syntax) {
+                return Ok(Some((
+                    id,
+                    "Ask".into(),
+                    format!(
+                        "{reason}（旧版策略待复核：这条 Allow 的 * 可能来自旧版迁移放大，已暂时改为每次确认；确认无误后在设置中删除并重新添加即可恢复免审。）"
+                    ),
+                )));
+            }
             return Ok(Some((id, decision, reason)));
         }
     }
@@ -322,23 +392,66 @@ fn policy_decision(
 }
 
 /// 会话授权落库的唯一写入点（与 session_granted 的查询口径同处一地）。
-fn grant_session(db: &Connection, task: &str, grant_target: &str) -> Result<()> {
+/// 返回授权行 id：裁决交付失败时按 id 回滚这一行，不误删既有授权。
+fn grant_session(db: &Connection, task: &str, grant_target: &str) -> Result<String> {
+    let grant = id();
     db.execute(
         "INSERT INTO session_grants(id,session_id,action_pattern,granted_at) VALUES(?1,'session-'||?2,?3,?4)",
-        params![id(), task, grant_target, now()],
+        params![grant, task, grant_target, now()],
     )?;
     append(
         db,
         task,
         "session_grant.created",
         json!({"sessionId":format!("session-{task}"),"target":grant_target}),
-    )
+    )?;
+    Ok(grant)
+}
+
+/// 裁决交付失败时回滚刚落的会话授权（issue #271）：等待方已退出
+/// 说明这次批准没有被任何回合消费，不能留作之后自动免审。
+fn revoke_session_grant(
+    db: &mut Connection,
+    task: &str,
+    grant: &str,
+    grant_target: &str,
+) -> Result<()> {
+    let tx = db.transaction()?;
+    let removed = tx.execute("DELETE FROM session_grants WHERE id=?1", [grant])?;
+    if removed == 1 {
+        append(
+            &tx,
+            task,
+            "session_grant.revoked",
+            json!({"sessionId":format!("session-{task}"),"target":grant_target}),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 启动恢复：会话授权只活在本进程内，重启即清空。
 pub(crate) fn clear_session_grants(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM session_grants", [])?;
     Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct Denied {
+    pub rule: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "审批拒绝：{} · {}", self.rule, self.reason)
+    }
+}
+
+pub(crate) fn denied(core: &Core, task: &str, request: &str) -> Result<Denied> {
+    let (rule, reason) =
+        latest_decision_rule_reason(&*core.db()?, task, request)?.context("审批裁决记录缺失")?;
+    Ok(Denied { rule, reason })
 }
 
 /// 某次审批最近一条裁决的规则与原因（内核拒绝时拼报错用）。
@@ -358,14 +471,20 @@ impl Core {
 
     pub fn policies(&self) -> Result<Vec<serde_json::Value>> {
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT id,scope,action_pattern,decision,reason FROM operator_policies ORDER BY created_at DESC")?;
+        let mut stmt = db.prepare("SELECT id,scope,action_pattern,decision,reason,pattern_syntax FROM operator_policies ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
+            let pattern = row.get::<_, String>(2)?;
+            let decision = row.get::<_, String>(3)?;
+            let pattern_syntax = row.get::<_, i64>(5)?;
             Ok(json!({
                 "id":row.get::<_,String>(0)?,
                 "scope":row.get::<_,String>(1)?,
-                "pattern":row.get::<_,String>(2)?,
-                "decision":row.get::<_,String>(3)?,
-                "reason":row.get::<_,String>(4)?
+                "pattern":pattern,
+                "decision":decision,
+                "reason":row.get::<_,String>(4)?,
+                // issue #409：存量 Allow 待复核标记，界面据此提示用户
+                // 删除重新添加以确认通配（evaluate 已降级为 Ask）。
+                "legacyReview":policy_needs_legacy_review(&pattern,&decision,pattern_syntax)
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -376,8 +495,10 @@ impl Core {
         ensure!(!pattern.trim().is_empty(), "策略目标不能为空");
         ensure!(!reason.trim().is_empty(), "策略原因不能为空");
         let id = id();
+        // 新建规则标 pattern_syntax=3，与 #409 修复前的存量 1 区分，
+        // 否则新写的 Allow 通配会被误判为待复核、Deny 会被改成不敏感。
         self.db()?.execute(
-            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,1)",
+            "INSERT INTO operator_policies(id,scope,action_pattern,decision,reason,created_at,pattern_syntax) VALUES(?1,'global',?2,?3,?4,?5,3)",
             params![id, pattern.trim(), decision, reason.trim(), now()],
         )?;
         self.changed();
@@ -400,7 +521,7 @@ impl Core {
         request: &str,
         target: &str,
     ) -> Result<oneshot::Receiver<String>> {
-        self.request_approval_inner(task, turn, request, target, None, None, true)
+        self.request_approval_inner(task, turn, request, target, None, None, true, false)
     }
 
     /// 当前待审项（含内容预览），供桌面审批卡展示；无待审返回 None。
@@ -408,6 +529,7 @@ impl Core {
         Ok(self
             .active()?
             .get(task)
+            .filter(|entry| !entry.cancelled)
             .and_then(|entry| entry.pending.as_ref())
             .map(|pending| pending.info.clone()))
     }
@@ -422,6 +544,7 @@ impl Core {
         kernel_call: Option<&str>,
         detail: Option<Value>,
         session_allowed: bool,
+        force_prompt: bool,
     ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
@@ -447,8 +570,14 @@ impl Core {
             // 不允许会话授权的操作（敏感路径等）不查授权表，
             // 旧版裸 target 授权也不能让它免审（issue #95）。
             let grant_target = Approval::grant_target_for(target, detail.as_ref());
-            let granted =
-                session_allowed && policy.is_none() && session_granted(&tx, task, &grant_target)?;
+            // 无可核对预览/未知语义/预览截断时连既有会话授权也
+            // 不重放（issue #410、#411、#413）：旧版落的授权不能
+            // 让未完整审阅的内容免审，只呈现可拒绝的卡片。
+            let allow_blocked = approval_allow_blocked(detail.as_ref());
+            let granted = session_allowed
+                && !allow_blocked
+                && policy.is_none()
+                && session_granted(&tx, task, &grant_target)?;
             let (rule, decision, reason) = policy.unwrap_or_else(|| {
                 (
                     "NATIVE_APPROVAL".into(),
@@ -456,10 +585,16 @@ impl Core {
                     "需要确认后继续。".into(),
                 )
             });
-            if granted || decision != "Ask" {
+            // 敏感且无可核对预览、含未知语义字段或预览截断时，
+            // 连显式 Allow 策略也不自动放行（issue #410、#411、
+            // #413）。
+            if granted
+                || !force_prompt && decision == "Allow" && !allow_blocked
+                || decision == "Deny"
+            {
                 let choice = if granted {
                     "allow_session"
-                } else if decision == "Allow" {
+                } else if decision == "Allow" && !force_prompt {
                     "allow_once"
                 } else {
                     "deny"
@@ -488,7 +623,7 @@ impl Core {
                 task: task.into(),
                 request: request.into(),
                 target: target.into(),
-                session: session_allowed && rule == "NATIVE_APPROVAL",
+                session: session_allowed && !allow_blocked && rule == "NATIVE_APPROVAL",
                 rule,
                 reason,
                 detail,
@@ -508,6 +643,10 @@ impl Core {
 
     pub fn decide(&self, request: &str, choice: &str) -> Result<()> {
         self.decide_from(request, choice, DecisionSource::Gui)
+    }
+
+    pub(crate) fn decide_for_agent(&self, request: &str, choice: &str) -> Result<()> {
+        self.decide_from(request, choice, DecisionSource::AgentTool)
     }
 
     pub fn decide_builtin_chat(
@@ -537,7 +676,7 @@ impl Core {
             "无效审批选项"
         );
         let mut choice = choice;
-        let pending = {
+        let (pending, granted) = {
             let mut active = self.active()?;
             let Some((task, entry)) = active.iter_mut().find(|(_, entry)| {
                 entry
@@ -551,7 +690,24 @@ impl Core {
                 }
                 bail!("审批已失效");
             };
+            // stop 已发起（预取消/teardown）的审批一律失效：GUI
+            // 来源此前不做轮次校验，stop 窗口内点「会话允许」会
+            // 先落 grant 再因等待方退出报错且不回滚（issue #271）。
+            if entry.cancelled {
+                if matches!(source, DecisionSource::Timeout { .. }) {
+                    return Ok(());
+                }
+                bail!("审批已失效");
+            }
             let pending = entry.pending.as_ref().context("审批已失效")?;
+            if choice != "deny" && approval_allow_blocked(pending.info.detail.as_ref()) {
+                bail!("该操作没有完整可核对的内容预览，不能允许，只能拒绝");
+            }
+            // 等待方已退出时批准无从交付，先失效再谈落库，避免
+            // grant 落了却没人消费（交付竞态另有回滚兜底）。
+            if choice != "deny" && pending.reply.is_closed() {
+                bail!("审批已失效");
+            }
             if let DecisionSource::BuiltinChat {
                 task: expected,
                 turn,
@@ -576,12 +732,14 @@ impl Core {
             }
             let decided_by = match source {
                 DecisionSource::Gui => "user",
+                DecisionSource::AgentTool => "agent_tool",
                 DecisionSource::BuiltinChat { .. } => "builtin_harness_user",
                 DecisionSource::Timeout { .. } => {
                     ensure!(choice == "deny", "无效审批选项");
                     "timeout"
                 }
             };
+            let mut granted: Option<(String, String, String)> = None;
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let info = &pending.info;
@@ -606,7 +764,9 @@ impl Core {
             } else {
                 if choice == "allow_session" {
                     ensure!(info.session && policy.is_none(), "此操作不允许会话授权");
-                    grant_session(&tx, task, &info.grant_target())?;
+                    let target = info.grant_target();
+                    let grant = grant_session(&tx, task, &target)?;
+                    granted = Some((task.clone(), grant, target));
                 }
                 let extra = if choice == "deny" {
                     json!({"rule":info.rule,"reason":if matches!(source, DecisionSource::Timeout { .. }) {
@@ -638,13 +798,20 @@ impl Core {
             if let Some(key) = remove {
                 active.remove(&key);
             }
-            pending
+            (pending, granted)
         };
         self.changed();
-        pending
-            .reply
-            .send(choice.into())
-            .map_err(|_| anyhow::anyhow!("审批已记录，但等待方已退出"))
+        if pending.reply.send(choice.into()).is_err() {
+            // 交付失败回滚刚落的会话授权：这次批准没被消费，
+            // 不能留作之后同 target 自动免审（issue #271）。
+            if let Some((task, grant, target)) = granted {
+                let mut db = self.db()?;
+                revoke_session_grant(&mut db, &task, &grant, &target)?;
+                self.changed();
+            }
+            bail!("审批已记录，但等待方已退出");
+        }
+        Ok(())
     }
 
     pub fn prompt_from_mcp(
@@ -687,7 +854,11 @@ impl Core {
         if decision == "Deny" {
             return Ok(PromptDispatchResult::Denied { rule, reason });
         }
-        if decision == "Allow" {
+        // 预览截断的超长指令连显式 Allow 策略也不自动派发
+        // （issue #413），与 request_approval_inner 同口径：只
+        // 呈现可拒绝的卡片，拆小后重新请求。
+        let detail = content_approval_detail("prompt", text, false);
+        if decision == "Allow" && !approval_allow_blocked(Some(&detail)) {
             tx.commit()?;
             drop(db);
             drop(active);
@@ -702,7 +873,7 @@ impl Core {
             rule: rule.clone(),
             reason: reason.clone(),
             session: false,
-            detail: Some(content_approval_detail("prompt", text, false)),
+            detail: Some(detail),
         };
         info.request(&tx, None)?;
         let (reply, mut answer) = oneshot::channel();
@@ -847,5 +1018,40 @@ mod tests {
             Approval::grant_target_for("write:a.txt", Some(&other))
         );
         assert_eq!(detail["bytes"], 5);
+    }
+
+    #[test]
+    fn sensitive_without_preview_blocks_allow() {
+        let blocked = json!({"kind":"acp_edit","sensitive":true,"previewUnavailable":true});
+        assert!(approval_allow_blocked(Some(&blocked)));
+        let shown = json!({"kind":"acp_edit","sensitive":true,"preview":"x"});
+        assert!(!approval_allow_blocked(Some(&shown)));
+        let plain = json!({"kind":"acp_edit","sensitive":false,"previewUnavailable":true});
+        assert!(!approval_allow_blocked(Some(&plain)));
+        // Unknown semantics block allow even with a preview and a
+        // non-sensitive target (issue #411).
+        let unknown =
+            json!({"kind":"acp_edit","sensitive":false,"preview":"hi","unknownSemantics":true});
+        assert!(approval_allow_blocked(Some(&unknown)));
+        assert!(!approval_allow_blocked(None));
+    }
+
+    #[test]
+    fn truncated_preview_blocks_allow() {
+        // Preview cut at 2000 chars while the hash covers the
+        // whole content: the tail was never reviewed, so neither
+        // allow_once nor a session grant may approve it (issue
+        // #413). Exactly at the cap nothing is hidden.
+        let long = content_approval_detail("write_file", &"a".repeat(2001), false);
+        assert_eq!(long["previewTruncated"], true);
+        assert!(approval_allow_blocked(Some(&long)));
+        let exact = content_approval_detail("write_file", &"a".repeat(2000), false);
+        assert_eq!(exact["previewTruncated"], false);
+        assert!(!approval_allow_blocked(Some(&exact)));
+        // Protected-file read detail carries no preview by design
+        // and reports previewTruncated=false (path+hash approval);
+        // it stays approvable.
+        let protected = json!({"kind":"acp_read","sensitive":true,"previewTruncated":false});
+        assert!(!approval_allow_blocked(Some(&protected)));
     }
 }

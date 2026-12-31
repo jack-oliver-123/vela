@@ -167,6 +167,7 @@ jobs:
       - name: Install and build web UI
         run: |
           pnpm --dir apps/web install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm --dir apps/web build
       - name: Format
         run: cargo fmt --all -- --check
@@ -263,34 +264,43 @@ jobs:
             title="Vela ${RELEASE_VERSION}（尝鲜版）"
           else
             header="> **稳定版（Stable）**：默认数据目录为 %USERPROFILE%\\.vela。本次发布以全量 CI 与打包自动验收通过为准，真机交互验收情况以正文披露为准。"
-            channel_flags=(--latest)
+            channel_flags=(--prerelease=false --latest)
             title="Vela ${RELEASE_VERSION}"
           fi
 
           view_err="$(mktemp)"
           if gh release view "$RELEASE_TAG" > /dev/null 2>"$view_err"; then
-            echo "Release $RELEASE_TAG already exists; completing missing assets only."
-            assets_json="$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq '(.isDraft|tostring), (.assets[] | [.state, .name, .url] | @tsv)')"
-            is_draft="$(printf '%s\n' "$assets_json" | sed -n '1p')"
-            existing_lines="$(printf '%s\n' "$assets_json" | tail -n +3)"
+            echo "Release $RELEASE_TAG already exists; completing assets and forcing channel markers."
+            assets_json="$(gh release view "$RELEASE_TAG" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')"
+            existing_lines="$assets_json"
             for asset in "$zip" "$sha_asset"; do
               base="$(basename "$asset")"
               uploaded=""
-              while IFS="$(printf '\t')" read -r state name url; do
+              while IFS="$(printf '\t')" read -r state name api_url; do
                 [ "$name" = "$base" ] || continue
                 if [ "$state" = "uploaded" ]; then
                   uploaded=1
                 else
-                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${url##*/}"
+                  asset_id="${api_url##*/}"
+                  asset_id_bad=""
+                  if [ -z "$asset_id" ]; then asset_id_bad=1; fi
+                  if [ -n "${asset_id//[0-9]/}" ]; then asset_id_bad=1; fi
+                  if [ -n "$asset_id_bad" ]; then
+                    echo "Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url" >&2
+                    exit 1
+                  fi
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
                 fi
               done <<< "$existing_lines"
               if [ -z "$uploaded" ]; then
                 gh release upload "$RELEASE_TAG" "$asset"
               fi
             done
-            if [ "$is_draft" = "true" ]; then
-              gh release edit "$RELEASE_TAG" --draft=false
-            fi
+            # An existing release may have been created by hand or
+            # edited after a previous run, so force the channel
+            # markers (and title) to match this run instead of
+            # trusting its current prerelease/latest state.
+            gh release edit "$RELEASE_TAG" --draft=false --title "$title" "${channel_flags[@]}"
           elif grep -qi "release not found" "$view_err"; then
             gh release create "$RELEASE_TAG" \
               "$zip" "$sha_asset" \

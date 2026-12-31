@@ -1,61 +1,65 @@
 import {
   approvalAllowBlocked,
-  approvalCardKey,
   approvalDetailMeta,
-  approvalDraftBound,
-  approvalDraftCardChanged,
+  approvalPreviewMatches,
   approvalPreviewState,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
   editApprovalDraftBinding,
+  textApprovalDecision,
   type ApprovalDraftBinding,
+  type ApprovalPreview,
   type ApprovalPreviewFetch,
   type ApprovalPreviewState,
 } from '../lib/approval';
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { TaskStream } from '../app/taskStream';
 import {
   Archive,
   ArrowUp,
+  AtSign,
   CheckCircle2,
   ChevronRight,
   Circle,
   Loader2,
   Moon,
   Sun,
+  X,
   XCircle,
 } from 'lucide-react';
-import type { Approval, MemorySave, Task, TranscriptRow } from '../lib/types';
+import { botMentionCandidates, botMentionQuery, isComposingKey, stripBotMentionQuery } from '../lib/bots';
+import type { Approval, Bot, MemorySave, Task, TranscriptRow } from '../lib/types';
 import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { IconTooltip } from './ui/tooltip';
 import { SessionHandoffDialog } from './SessionHandoffDialog';
+import { ModelPicker } from './ModelPicker';
 import { MemoryCandidateRow, SkillRow } from './ChatSkillMemory';
-import type { HandoffPlacement } from '../lib/sessionHandoff';
+import type { HandoffPlacement, SessionDraft } from '../lib/sessionHandoff';
 import { verifyStatusLabel, verifyStatusTone } from '../lib/verify-status';
 import {
   TRANSCRIPT_RENDER_WINDOW,
   chatTaskView,
   transcriptRowKey,
   visibleTranscriptRows,
-  type TaskProjection,
 } from '../lib/taskProjection';
 
 interface ChatViewProps {
   task: Task;
-  transcript: TaskProjection;
+  stream: TaskStream;
+  approvals: Approval[] | null;
   busy: boolean;
   reviewOpen: boolean;
+  bots?: Bot[];
+  onDelegate?: (botId: string, text: string) => Promise<string | null>;
   onStop: () => void;
   onArchive: () => void;
   onToggleReview: () => void;
   draft: {
-    text: string;
+    subscribe: (listener: () => void) => () => void;
+    read: () => SessionDraft;
     draftAvailable: boolean;
-    undoHandoffAvailable: boolean;
-    undoReviewAvailable: boolean;
-    draftRevision: number;
-    approvalReply: boolean;
     onChangeText: (text: string, approvalReply: boolean) => number;
     onUndoHandoff: () => void;
     onUndoReview: () => void;
@@ -70,12 +74,12 @@ interface ChatViewProps {
     lockedApprovals: ReadonlySet<string>;
     /** 事件历史尚未追平前禁止操作审批与待操作行，避免已裁决卡闪现可点（issue #314）。 */
     projectionComplete: boolean;
-    /** 待审内容预览（只驻内存，按 request 绑定；issue #95）。 */
-    approvalPreview?: { request: string; preview: string } | null;
+    /** 待审内容预览（只驻内存，按任务+request+哈希绑定；issue #95/#412）。 */
+    approvalPreview?: ApprovalPreview | null;
     /** 预览取数状态：未就绪时禁止盲批允许（issue #227）。 */
     approvalPreviewFetch: ApprovalPreviewFetch;
     onRetryApprovalPreview: () => void;
-    onApprovalText: (turn: string, request: string, text: string) => void;
+    onApprovalText: (turn: string, request: string, text: string, revision: number) => void;
     onDecide: (request: string, choice: string) => void;
   };
   lifecycle: {
@@ -208,10 +212,20 @@ function ApprovalCard({
 
       {previewState === 'unavailable' && (
         <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-danger">
-          <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
-          <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
-            重试加载预览
-          </Button>
+          {approval.detail?.unknownSemantics ? (
+            <span>这个请求含无法核对的未知字段，实际执行范围可能与预览不一致，不能允许。请拒绝，让它去掉未知字段再请求。</span>
+          ) : approval.detail?.previewTruncated ? (
+            <span>内容过长，预览已截断，尾部无法核对，不能允许。请拒绝，让它拆小后重新请求。</span>
+          ) : approval.detail?.previewUnavailable ? (
+            <span>敏感操作没有可核对的内容预览，不能允许。请拒绝，让它带上内容再请求。</span>
+          ) : (
+            <>
+              <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
+              <Button size="sm" variant="secondary" disabled={disabled} onClick={onRetryPreview} className="h-7 px-2.5">
+                重试加载预览
+              </Button>
+            </>
+          )}
         </div>
       )}
 
@@ -271,6 +285,22 @@ const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
           {row.text}
         </div>
       );
+    case 'thinking':
+      return (
+        <details className="group text-[12px] text-faint">
+          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 py-0.5 leading-[1.4] transition-colors duration-150 ease-[var(--ease-out)] hover:text-muted-foreground">
+            <ChevronRight
+              size={12}
+              strokeWidth={1.5}
+              className="transition-transform duration-180 ease-[var(--ease-out)] group-open:rotate-90"
+            />
+            <span>思考过程</span>
+          </summary>
+          <div className="mt-1 ml-1.5 border-l border-border pl-3 whitespace-pre-wrap break-words text-[12px] leading-[1.6] text-muted-foreground">
+            {row.text}
+          </div>
+        </details>
+      );
     case 'system':
       return (
         <div className="break-words border-l border-border pl-3 text-[12px] leading-relaxed text-faint">
@@ -309,101 +339,102 @@ const RowView = memo(function RowView({ row }: { row: TranscriptRow }) {
   }
 });
 
-export function ChatView({
-  task,
-  transcript,
-  busy,
-  onStop,
-  onArchive,
-  draft: {
-    text,
-    draftAvailable,
-    undoHandoffAvailable,
-    undoReviewAvailable,
-    draftRevision,
-    approvalReply,
-    onChangeText,
-    onUndoHandoff,
-    onUndoReview,
-    handoffAvailable,
-    handoffTargets,
-    readHandoffTarget,
-    onApplyHandoff,
-    onSend,
-  },
-  approval: {
-    projectionComplete,
-    lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview,
-    onApprovalText, onDecide,
-  },
-  lifecycle: { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake },
-  rows: { onSkillFeedback, onReadMemory, onResolveMemory },
-}: ChatViewProps) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  // Only the latest window of rows is mounted; older rows expand on demand
-  // so a long session does not mount its whole history (issue #143).
-  const [renderWindow, setRenderWindow] = useState<{ task: string; limit: number } | null>(null);
-  const renderLimit =
-    renderWindow?.task === task.id ? renderWindow.limit : TRANSCRIPT_RENDER_WINDOW;
-  const { visible: visibleRows, hidden: hiddenRows } = visibleTranscriptRows(
-    transcript.rows,
-    renderLimit,
-  );
+function useComposer({
+  task, approvals, busy, draft, approval, bots = [], onDelegate, stickRef,
+}: Pick<PanelProps, 'task' | 'approvals' | 'busy' | 'draft' | 'approval' | 'bots' | 'onDelegate' | 'stickRef'>) {
+  const { text, revision: draftRevision, approvalReply, beforeHandoff, beforeReview } =
+    useSyncExternalStore(draft.subscribe, draft.read);
+  const { draftAvailable, onChangeText, onSend } = draft;
+  const { projectionComplete, approvalPreview, approvalPreviewFetch, onApprovalText } = approval;
   const [binding, setBinding] = useState<ApprovalDraftBinding | null>(null);
+  const [mention, setMention] = useState<{ query: string; cursor?: number } | null>(null);
+  const [pickerIndex, setPickerIndex] = useState(0);
+  const [delegations, setDelegations] = useState<Bot[]>([]);
+  const [delegateError, setDelegateError] = useState('');
+  const [delegating, setDelegating] = useState(false);
+  const composingRef = useRef(false);
+  const candidates = mention
+    ? botMentionCandidates(bots, mention.query, delegations.map((entry) => entry.id))
+    : [];
+  const closePicker = () => {
+    setMention(null);
+    setPickerIndex(0);
+  };
+  const updateMention = (element: HTMLTextAreaElement) => {
+    if (composingRef.current || !bots.length) return;
+    const cursor = element.selectionStart;
+    const found = botMentionQuery(element.value, cursor);
+    setMention(found ? { query: found.query, cursor } : null);
+    setPickerIndex(0);
+  };
+  const toggleQuick = (bot: Bot) => {
+    setDelegations((current) => current.some((entry) => entry.id === bot.id)
+      ? current.filter((entry) => entry.id !== bot.id)
+      : [...current, bot]);
+    setDelegateError('');
+    closePicker();
+  };
+  const selectCandidate = (bot: Bot) => {
+    // 仅键入 @ 打开的候选有光标位置，按钮打开的选择器保留原文。
+    if (mention?.cursor !== undefined) onChangeText(stripBotMentionQuery(text, mention.cursor), false);
+    toggleQuick(bot);
+  };
+  const sendDelegation = async (value: string) => {
+    if (!onDelegate) return;
+    setDelegating(true);
+    setDelegateError('');
+    closePicker();
+    stickRef.current = true;
+    try {
+      for (const bot of delegations) {
+        const failure = await onDelegate(bot.id, value).catch(String);
+        if (failure) {
+          setDelegateError('委派给 ' + bot.name + ' 失败：' + failure);
+          return;
+        }
+      }
+      setDelegations([]);
+      if (draft.read().revision === draftRevision) onChangeText('', false);
+    } finally {
+      setDelegating(false);
+    }
+  };
 
-  // 运行/审批态只消费任务投影的派生字段（issue #241）。
-  const view = chatTaskView(task, transcript);
-  const eligible = view.eligibleApprovals;
-  const card = eligible.length === 1 ? eligible[0] : null;
-  const cardKey = approvalCardKey(card);
-  const choice = eligible.length > 0 || approvalReply ? approvalTextChoice(text) : null;
-  // 绑定锚定草稿开始输入时的卡片（issue #203）：打字中途换卡后，
-  // 继续编辑不改绑，须清空重输，避免盲批未审阅的新 target。
-  const bound = approvalDraftBound(binding, {
-    task: task.id,
-    card: cardKey,
-    revision: draftRevision,
+  const view = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
+  // 历史未追平前不得把可能已裁决的卡当成待审批来绑定或提交（issue #314）。
+  const { card, cardKey, choice, approvalError } = textApprovalDecision({
+    projectionComplete,
+    taskId: task.id,
+    pendingApprovalCount: view.pendingApprovalCount,
+    eligibleApprovals: view.eligibleApprovals,
+    approvalPreview,
+    approvalPreviewFetch,
     text,
+    approvalReply,
+    binding,
+    draftRevision,
   });
-  // 文字审批与卡片同一门控：预览未就绪时不能盲批允许，拒绝不受影响（issue #227）。
-  const cardPreviewState = card
-    ? approvalPreviewState(card, approvalPreview, approvalPreviewFetch)
-    : null;
-  const approvalError =
-    eligible.length > 1
-      ? '多个待审批，请在卡片上逐条处理'
-      : !bound
-        ? approvalDraftCardChanged(binding, { task: task.id, card: cardKey })
-          ? '审批已变更，请清空后重新输入'
-          : '审批已失效'
-        : choice && choice !== 'deny' && cardPreviewState && approvalAllowBlocked(cardPreviewState)
-          ? cardPreviewState === 'loading'
-            ? '内容预览还在加载，加载好之前不能允许'
-            : '内容预览没取到，暂时不能允许；请在卡片上重试预览，或先拒绝'
-          : choice === 'allow_session' && !card?.session
-            ? '此操作不允许会话授权'
-            : null;
 
-  const meta = view.meta;
   const running = view.running;
   const skillCommand = view.builtin && text.trim().startsWith('/skill:');
-  const steerAllowed = task.accepting_prompts && !skillCommand;
-
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (element && stickRef.current) {
-      element.scrollTop = element.scrollHeight;
-    }
-  }, [transcript.rows.length, transcript.cursor]);
+  const steerAllowed = task.accepting_steers === true && !skillCommand;
+  const canSend = projectionComplete && !!approvals && (!running || steerAllowed || task.accepting_prompts);
+  const readOnly = busy || !draftAvailable || delegating;
+  const sendDisabled = !text.trim() || readOnly || !projectionComplete || !approvals ||
+    (delegations.length > 0 ? !onDelegate : choice ? Boolean(approvalError) : !canSend);
 
   const submit = (mode?: 'prompt' | 'steer' | 'queue') => {
+    if (sendDisabled || !projectionComplete) return;
     const value = text.trim();
-    if (!value || busy || !draftAvailable) return;
-    if (choice) {
-      if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text);
+    if (delegations.length > 0) {
+      void sendDelegation(value);
       return;
     }
+    if (choice) {
+      if (!approvalError && card?.turnId) onApprovalText(card.turnId, card.request, text, draftRevision);
+      return;
+    }
+    if (!canSend) return;
     const fallback: 'prompt' | 'steer' | 'queue' = running
       ? steerAllowed
         ? 'steer'
@@ -413,6 +444,20 @@ export function ChatView({
     stickRef.current = true;
     onSend(value, resolved);
   };
+  return {
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, sendDisabled, readOnly,
+    bots, delegations, delegateError, toggleQuick, composingRef, updateMention,
+    mention, setMention, candidates, pickerIndex, setPickerIndex, closePicker, selectCandidate,
+    undoHandoffAvailable: beforeHandoff !== undefined, undoReviewAvailable: beforeReview !== undefined,
+  };
+}
+
+export function ChatView(props: ChatViewProps) {
+  const { task, approvals, busy, onArchive, draft, lifecycle } = props;
+  const { handoffAvailable, handoffTargets, readHandoffTarget, onApplyHandoff } = draft;
+  const { lifecycleAvailable, lifecycleError, onRefreshLifecycle, onSleep, onWake } = lifecycle;
+  const stickRef = useRef(true);
+  const { meta, running } = chatTaskView(task, { task: task.id, approvals: approvals ?? [] });
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -488,6 +533,27 @@ export function ChatView({
         </div>
       )}
 
+      <ChatTranscript {...props} stickRef={stickRef} />
+      <Composer {...props} stickRef={stickRef} />
+    </section>
+  );
+}
+
+type PanelProps = ChatViewProps & { stickRef: React.RefObject<boolean> };
+
+function ChatTranscript({ task, stream, approvals, busy, stickRef, approval, rows }: PanelProps) {
+  const { projectionComplete, lockedApprovals, approvalPreview, approvalPreviewFetch, onRetryApprovalPreview, onDecide } = approval;
+  const { onSkillFeedback, onReadMemory, onResolveMemory } = rows;
+  const transcript = useSyncExternalStore(stream.subscribe, stream.snapshot);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [renderLimit, setRenderLimit] = useState(TRANSCRIPT_RENDER_WINDOW);
+  const { visible: visibleRows, hidden: hiddenRows } = visibleTranscriptRows(transcript.rows, renderLimit);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element && stickRef.current) element.scrollTop = element.scrollHeight;
+  }, [stickRef, transcript.rows.length, transcript.cursor, approvals]);
+
+  return (
       <div
         ref={scrollRef}
         onScroll={(event) => {
@@ -505,18 +571,14 @@ export function ChatView({
           {hiddenRows > 0 && (
             <button
               type="button"
-              onClick={() =>
-                setRenderWindow({
-                  task: task.id,
-                  limit: renderLimit + TRANSCRIPT_RENDER_WINDOW,
-                })
-              }
+              onClick={() => setRenderLimit(limit => limit + TRANSCRIPT_RENDER_WINDOW)}
               className="self-center rounded-full px-3 py-1 text-[12px] text-faint transition-colors hover:text-muted-foreground"
             >
               显示更早的 {Math.min(hiddenRows, TRANSCRIPT_RENDER_WINDOW)} 条（还有 {hiddenRows} 条未显示）
             </button>
           )}
           {visibleRows.map((row) => {
+            if (!approvals && (row.kind === 'memory' || row.kind === 'skill')) return null;
             if (row.kind === 'skill') {
               return (
                 <SkillRow
@@ -527,7 +589,7 @@ export function ChatView({
               );
             }
             if (row.kind === 'memory') {
-              return view.builtin ? (
+              return task.engine === 'vela-builtin' ? (
                 <MemoryCandidateRow
                   key={transcriptRowKey(row)}
                   row={row}
@@ -538,11 +600,11 @@ export function ChatView({
             }
             return <RowView key={transcriptRowKey(row)} row={row} />;
           })}
-          {transcript.approvals.map((pending, index) => (
+          {approvals?.map((pending, index) => (
             <ApprovalCard
               key={pending.request || `approval-${index}`}
               approval={
-                approvalPreview?.request === pending.request
+                approvalPreviewMatches(pending, approvalPreview)
                   ? {
                       ...pending,
                       detail: { ...pending.detail, preview: approvalPreview.preview },
@@ -558,9 +620,82 @@ export function ChatView({
         </div>
       </div>
 
-      {/* Soft scroll-edge fade + 25px unified liquid glass composer */}
+  );
+}
+
+function Composer(props: PanelProps) {
+  const { task, busy, onStop, draft } = props;
+  const { onUndoReview, onUndoHandoff, onChangeText } = draft;
+  const {
+    text, card, cardKey, choice, approvalError, setBinding, submit, running, steerAllowed, sendDisabled, readOnly,
+    bots, delegations, delegateError, toggleQuick, composingRef, updateMention,
+    mention, setMention, candidates, pickerIndex, setPickerIndex, closePicker, selectCandidate,
+    undoHandoffAvailable, undoReviewAvailable,
+  } = useComposer(props);
+  return (
       <div className="composer-dock px-5 pt-1 pb-4">
         <div className="mx-auto w-full max-w-[720px]">
+          {delegateError && (
+            <div role="alert" className="mb-1.5 px-1 text-xs text-danger">{delegateError}</div>
+          )}
+          {bots.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
+              <span className="text-[11px] text-faint">快捷委派</span>
+              {bots.filter((entry) => entry.enabled).map((entry) => {
+                const selected = delegations.some((item) => item.id === entry.id);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    disabled={readOnly}
+                    onClick={() => toggleQuick(entry)}
+                    aria-label={'快捷委派给 ' + entry.name}
+                    aria-pressed={selected}
+                    title={entry.name}
+                    className={cn(
+                      'inline-flex size-6 items-center justify-center rounded-[var(--radius-xs)] border text-[11px] font-semibold transition-colors duration-150 ease-[var(--ease-out)]',
+                      selected
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {entry.name.slice(0, 1)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {mention && (
+            <div
+              role="listbox"
+              aria-label="选择要委派的 Bot"
+              className="glass-popover absolute bottom-full right-5 left-5 z-20 mb-2 max-h-56 overflow-y-auto p-1.5"
+            >
+              {candidates.length === 0 ? (
+                <div className="px-2.5 py-2 text-xs text-muted-foreground">没有匹配的可用 Bot</div>
+              ) : candidates.map((entry, index) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="option"
+                  disabled={readOnly}
+                  aria-selected={index === pickerIndex}
+                  onMouseEnter={() => setPickerIndex(index)}
+                  onClick={() => selectCandidate(entry)}
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px]',
+                    index === pickerIndex ? 'bg-active text-foreground' : 'hover-surface text-foreground',
+                  )}
+                >
+                  <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-border bg-subtle text-[11px] font-semibold text-muted-foreground">
+                    {entry.name.slice(0, 1)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                  {entry.permission === 'discuss' && <span className="text-[11px] text-faint">仅讨论</span>}
+                </button>
+              ))}
+            </div>
+          )}
           {undoReviewAvailable && (
             <div className="mb-1.5 flex items-center justify-between gap-2 px-2 text-xs text-muted-foreground">
               <span role="status">已加入审查反馈，尚未发送。</span>
@@ -568,7 +703,7 @@ export function ChatView({
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={busy || !draftAvailable}
+                disabled={readOnly}
                 onClick={onUndoReview}
               >
                 撤销审查附加
@@ -582,7 +717,7 @@ export function ChatView({
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={busy || !draftAvailable}
+                disabled={readOnly}
                 onClick={onUndoHandoff}
               >
                 撤销交接
@@ -591,11 +726,33 @@ export function ChatView({
           )}
 
           <div className="glass-composer px-4 pt-3 pb-2.5 pr-3">
+            {delegations.length > 0 && (
+              <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                {delegations.map((entry) => (
+                  <span
+                    key={entry.id}
+                    className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[11px] font-medium text-accent-foreground"
+                  >
+                    <span>@{entry.name}</span>
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() => toggleQuick(entry)}
+                      aria-label={'取消委派给 ' + entry.name}
+                      className="inline-flex size-3.5 items-center justify-center rounded-full hover:bg-[rgb(124_74_11/12%)]"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                <span className="text-[11px] text-muted-foreground">将发送到独立私聊</span>
+              </div>
+            )}
             <textarea
               value={text}
               rows={1}
               aria-label="消息草稿"
-              readOnly={busy || !draftAvailable}
+              readOnly={readOnly}
               onChange={(event) => {
                 const next = event.currentTarget.value;
                 const reply = card && approvalTextChoice(next);
@@ -609,30 +766,78 @@ export function ChatView({
                     revision,
                   }),
                 );
+                updateMention(event.currentTarget);
+              }}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                closePicker();
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false;
+                updateMention(event.currentTarget);
               }}
               onKeyDown={(event) => {
-                if (
-                  event.key === 'Enter' &&
-                  !event.shiftKey &&
-                  !event.nativeEvent.isComposing &&
-                  event.keyCode !== 229
-                ) {
+                if (readOnly || isComposingKey(event.nativeEvent, composingRef.current)) return;
+                if (mention && event.key === 'Escape') {
+                  event.preventDefault();
+                  closePicker();
+                  return;
+                }
+                if (mention && candidates.length > 0) {
+                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    setPickerIndex((current) =>
+                      (current + (event.key === 'ArrowDown' ? 1 : -1) + candidates.length) % candidates.length,
+                    );
+                    return;
+                  }
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    if (!event.repeat) selectCandidate(candidates[pickerIndex] ?? candidates[0]);
+                    return;
+                  }
+                }
+                if (event.key === 'Enter' && !event.shiftKey) {
                   event.preventDefault();
                   if (!event.repeat) submit();
                 }
               }}
               placeholder={
-                running
-                  ? skillCommand
+                delegations.length > 0
+                  ? '描述要委派的任务，Enter 发送到 Bot 私聊…'
+                  : running && !steerAllowed && task.accepting_prompts
                     ? '排队发送…'
-                    : '继续对话，Enter 发送…'
-                  : '继续对话…'
+                    : bots.length > 0
+                      ? '继续对话，输入 @ 选择 Bot…'
+                      : running ? '继续对话，Enter 发送…' : '继续对话…'
               }
               className="block min-h-[28px] w-full resize-none border-0 bg-transparent pb-2 text-[14px] leading-[1.6] text-foreground outline-none"
             />
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
-                {choice ? (
+                {delegations.length === 0 && bots.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={readOnly}
+                    aria-label="选择 Bot"
+                    onClick={() => {
+                      if (mention) closePicker();
+                      else {
+                        setMention({ query: '' });
+                        setPickerIndex(0);
+                      }
+                    }}
+                    className="h-7 gap-1 rounded-full px-2 text-[12px]"
+                  >
+                    <AtSign size={13} />
+                    选择 Bot
+                  </Button>
+                )}
+                {delegations.length > 0 ? (
+                  <span className="text-[12px] text-muted-foreground">委派到独立私聊，不插话或排队</span>
+                ) : choice ? (
                   approvalError ? (
                     <span role="alert" className="text-xs text-danger">
                       {approvalError}
@@ -640,7 +845,7 @@ export function ChatView({
                   ) : (
                     <Button
                       size="sm"
-                      disabled={busy || !draftAvailable}
+                      disabled={readOnly}
                       onClick={() => submit()}
                     >
                       {text.trim()}
@@ -653,29 +858,28 @@ export function ChatView({
                         size="sm"
                         variant="soft"
                         onClick={() => submit('steer')}
-                        disabled={!text.trim() || busy || !draftAvailable}
+                        disabled={sendDisabled}
                         className="h-7 rounded-full px-2.5 text-[12px]"
                       >
                         插话
                       </Button>
                     )}
-                    <Button
+                    {task.accepting_prompts && <Button
                       size="sm"
                       variant="ghost"
                       onClick={() => submit('queue')}
-                      disabled={!text.trim() || busy || !draftAvailable}
+                      disabled={sendDisabled}
                       className="h-7 rounded-full px-2.5 text-[12px]"
                     >
                       排队
-                    </Button>
+                    </Button>}
                   </>
                 ) : (
-                  <span className="text-[12px] text-faint">
-                    <span className="font-medium text-foreground">
-                      {task.engine === 'vela-builtin' ? 'vela-builtin' : task.engine}
-                    </span>
-                    <span className="ml-1.5">Auto</span>
-                  </span>
+                  <ModelPicker
+                    taskId={task.id}
+                    disabled={busy || running}
+                    onChanged={() => undefined}
+                  />
                 )}
               </div>
 
@@ -708,8 +912,8 @@ export function ChatView({
                     <button
                       type="button"
                       onClick={() => submit()}
-                      disabled={!text.trim() || busy || !draftAvailable || Boolean(choice && approvalError)}
-                      aria-label="发送"
+                      disabled={sendDisabled}
+                      aria-label={delegations.length > 0 ? '委派发送' : '发送'}
                       className="focus-fade inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_2px_6px_rgb(31_30_28/18%),inset_0_1px_0_rgb(255_255_255/18%)] hover:opacity-90 disabled:opacity-35"
                     >
                       <ArrowUp size={15} strokeWidth={1.8} />
@@ -721,6 +925,5 @@ export function ChatView({
           </div>
         </div>
       </div>
-    </section>
   );
 }

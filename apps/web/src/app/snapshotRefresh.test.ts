@@ -9,6 +9,7 @@ function snapshot(generation: number, disconnected = false): Snapshot {
       distroError: null, mcpError: null, version: 'test',
     },
     repositories: [], tasks: [], engines: [], mcpServers: [], mcpTemplates: [],
+    bots: [], botTasks: [],
   };
 }
 

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
@@ -126,7 +126,7 @@ impl Process {
         // its stdout pipe or is disconnected with an explicit error
         // instead of exhausting memory (see stdio_rpc).
         let (messages, reader) = stdio_rpc::spawn_reader(stdout, "ACP 适配器");
-        let errors = thread::spawn(move || drain(stderr));
+        let errors = stdio_rpc::spawn_drain(stderr, messages.consumer_gone_signal());
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             stdin,
@@ -382,11 +382,6 @@ impl ToolCalls {
     }
 }
 
-fn drain(mut pipe: impl Read) {
-    let mut buffer = [0u8; 4096];
-    while pipe.read(&mut buffer).is_ok_and(|count| count > 0) {}
-}
-
 /// How a `session/request_permission` is handled. Only protocol
 /// violations that make a reply meaningless (wrong session, unusable
 /// request id) are errors that end the turn. A well-formed request
@@ -480,6 +475,55 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
     match target {
         Some(relative) => {
             let (detail, session_allowed) = permission_detail(call, kind, &relative, cwd);
+            // Unrecognised semantics (unknown rawInput fields or
+            // content items, a diff for another file) could change
+            // the target or scope beyond the preview shown, so
+            // disabling the session grant is not enough: an
+            // allow_once would still blind-approve whatever the
+            // adapter does with them. Reject as unsupported and
+            // let the adapter retry with only understood fields
+            // (issue #411).
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail["unknownSemantics"] == true)
+            {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP {action}请求含无法核对的未知字段，已拒绝：{relative}"
+                ));
+            }
+            // A sensitive edit/read with nothing verifiable to show
+            // (no extractable content, or a protected file that
+            // cannot be read and hashed as it stands) must not
+            // reach the approval card at all: there is nothing the
+            // user could check before allowing, so reject it as
+            // unsupported and let the adapter adapt (issue #410).
+            if detail.as_ref().is_some_and(|detail| {
+                detail["sensitive"] == true && detail["previewUnavailable"] == true
+            }) {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP 敏感{action}没有可核对的内容预览，已拒绝：{relative}"
+                ));
+            }
+            // A preview truncated at 2000 chars hides the tail
+            // (a later section can fall entirely outside it)
+            // while the hash binds the whole content: neither
+            // allow_once nor a session grant may approve what
+            // was never shown. Reject as unsupported so the
+            // adapter splits the content smaller instead of
+            // parking a deny-only card (issue #413). Protected
+            // reads report previewTruncated=false by design
+            // (path+hash approval, contents not surfaced).
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail["previewTruncated"] == true)
+            {
+                let action = if kind == "edit" { "写入" } else { "读取" };
+                return unsupported(format!(
+                    "ACP {action}内容过长，预览已截断、尾部无法核对，已拒绝，请拆小后重试：{relative}"
+                ));
+            }
             Ok(PermissionRequest::Target(PermissionApproval {
                 target: format!("acp:{kind}:{relative}"),
                 detail,
@@ -518,10 +562,20 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// kernel write shape (preview, byte count, SHA-256, sensitive
 /// flag); its hash covers every extracted section so a session
 /// grant only replays for the exact same content. Anything that
-/// cannot be bound to exact content -- no content anywhere, an
-/// unrecognised `rawInput` field or content item that could carry
-/// other semantics, or a sensitive path -- keeps the preview (when
-/// there is one) but disables session grants.
+/// cannot be bound to exact content -- no content anywhere or a
+/// sensitive path -- keeps the preview (when there is one) but
+/// disables session grants. Unrecognised semantics (an unknown
+/// `rawInput` field or content item, a diff for another file)
+/// are marked `unknownSemantics` in the detail -- never silently
+/// dropped -- and the caller rejects the request outright, since
+/// they could change the target or scope beyond the preview
+/// (issue #411). A sensitive target with nothing verifiable at
+/// all is marked `previewUnavailable` (never a bare `None` that
+/// drops the sensitive flag), and the caller rejects it instead
+/// of offering a blind allow (issue #410). A preview truncated
+/// at 2000 chars likewise loses the session grant and is
+/// rejected by the caller: the unseen tail must not be approved
+/// or bound into a grant (issue #413).
 fn permission_detail(
     call: &Value,
     kind: &str,
@@ -625,7 +679,7 @@ fn permission_detail(
     let mut read_bound = kind != "read";
     if kind == "read" {
         if let Ok(path) = workspace::safe_path(cwd, relative) {
-            if let Ok(bytes) = kernel::read_regular_bytes(&path, 1_048_576, "文件过大") {
+            if let Ok(bytes) = kernel::read_regular_bytes(cwd, &path, 1_048_576, "文件过大") {
                 if let Ok(text) = String::from_utf8(bytes) {
                     has_content = true;
                     read_bound = true;
@@ -636,7 +690,23 @@ fn permission_detail(
     }
     if !has_content {
         // Only semantic fields (or nothing): nothing real is
-        // bound, so no preview and no session grant.
+        // bound, so no preview and no session grant. A sensitive
+        // target keeps an explicit marker instead of dropping the
+        // flag with the detail (issue #410), and unknown
+        // semantics keep theirs so the caller can reject instead
+        // of offering a blind allow_once (issue #411).
+        if sensitive || unknown {
+            let mut detail = json!({
+                "kind": format!("acp_{kind}"),
+                "previewUnavailable": true,
+                "previewTruncated": false,
+                "sensitive": sensitive,
+            });
+            if unknown {
+                detail["unknownSemantics"] = json!(true);
+            }
+            return (Some(detail), false);
+        }
         return (None, false);
     }
     let preview = if sections.len() == 1 {
@@ -659,15 +729,33 @@ fn permission_detail(
     })
     .to_string();
     detail["sha256"] = json!(format!("{:x}", Sha256::digest(canonical.as_bytes())));
+    if unknown {
+        // The preview cannot account for these fields, so the
+        // detail says so explicitly; the caller rejects the
+        // request and core/frontend block any allow as a backstop
+        // (issue #411).
+        detail["unknownSemantics"] = json!(true);
+    }
     if kind == "read" && sensitive {
         // The user approves reading their own protected file by
         // path and hash; its contents are not surfaced on the card.
         if let Some(object) = detail.as_object_mut() {
             object.remove("preview");
             object.insert("previewTruncated".into(), json!(false));
+            if !read_bound {
+                // Adapter-carried text is not the file: a binary,
+                // oversized or unreadable protected file has no
+                // hash of what would actually be read, so this is
+                // the same blind allow as no content (issue #410).
+                object.insert("previewUnavailable".into(), json!(true));
+            }
         }
     }
-    (Some(detail), !sensitive && !unknown && read_bound)
+    let truncated = detail["previewTruncated"] == true;
+    (
+        Some(detail),
+        !sensitive && !unknown && read_bound && !truncated,
+    )
 }
 
 /// The ACP outcome for a decision kind: the matching option when the
@@ -750,7 +838,7 @@ pub fn probe(
     let id = process.next.fetch_add(1, Ordering::Relaxed);
     process.send(json!({
         "jsonrpc":"2.0","id":id,"method":"session/prompt",
-        "params":{"sessionId":session,"prompt":[{"type":"text","text":"Write a file named vela-acp-probe.txt containing probe, then finish."}]}
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":ACP_PROBE_PROMPT}]}
     }))?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut permission = false;
@@ -818,6 +906,9 @@ pub fn probe(
     })
 }
 
+const ACP_PROBE_PROMPT: &str =
+    "Write a file named vela-acp-probe.txt containing probe, then finish.";
+
 pub fn run_fixture() -> Result<()> {
     let fail_load = std::env::args().any(|arg| arg == "--fail-load");
     // Each turn spawns a fresh adapter process, so "fail initialize after
@@ -834,6 +925,7 @@ pub fn run_fixture() -> Result<()> {
     let stdin = std::io::stdin();
     let mut replies = stdin.lock().lines();
     let mut session = String::new();
+    let mut started_with_append = false;
     while let Some(line) = replies.next() {
         let message: Value = serde_json::from_str(&line?)?;
         let id = message["id"].clone();
@@ -870,11 +962,22 @@ pub fn run_fixture() -> Result<()> {
                 json!({"jsonrpc":"2.0","id":id,"result":{"state":"authenticated"}})
             ),
             Some("session/new") => {
+                started_with_append = false;
                 if message["params"].get("systemPrompt").is_none() {
                     anyhow::ensure!(
                         message["params"]["mcpServers"] == json!([]),
                         "未受控的 MCP 下发"
                     );
+                } else {
+                    anyhow::ensure!(
+                        message["params"]["systemPrompt"]
+                            == json!({
+                                "mode":"append",
+                                "content":[{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}]
+                            }),
+                        "ACP 追加的系统提示与稳定契约不一致"
+                    );
+                    started_with_append = true;
                 }
                 session = crate::id();
                 println!(
@@ -893,10 +996,13 @@ pub fn run_fixture() -> Result<()> {
                 }
                 ensure!(
                     message["params"]["systemPrompt"]["mode"] == "append"
+                        && message["params"]["systemPrompt"]["content"]
+                            == json!([{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}])
                         && message["params"]["additionalDirectories"] == json!([])
                         && message["params"]["mcpServers"] == json!([]),
                     "恢复上下文不完整"
                 );
+                started_with_append = true;
                 session = message["params"]["sessionId"]
                     .as_str()
                     .unwrap_or("fixture-session")
@@ -908,6 +1014,14 @@ pub fn run_fixture() -> Result<()> {
                     .as_array()
                     .and_then(|blocks| blocks.iter().find_map(|block| block["text"].as_str()))
                     .unwrap_or_default();
+                // Probe's `session/new` deliberately omits systemPrompt;
+                // task sessions must send the stable append contract on
+                // either `session/new` or `session/load` when supported.
+                if prompt == ACP_PROBE_PROMPT {
+                    ensure!(!started_with_append, "探针会话不应下发系统提示");
+                } else if supports_system {
+                    ensure!(started_with_append, "任务会话漏下发 ACP 追加的系统提示");
+                }
                 if !prompt.to_lowercase().contains("write") && !prompt.contains("写文件") {
                     println!(
                         "{}",
@@ -1151,7 +1265,7 @@ fn open_session(
     if supports_system {
         params["systemPrompt"] = json!({
             "mode":"append",
-            "content":[{"type":"text","text":"You are running inside Vela. Follow the repository instructions and keep all writes inside the task worktree."}]
+            "content":[{"type":"text","text":crate::kernel::ACP_APPEND_PROMPT}]
         });
     }
     if let Some(profile) = context.profile {
@@ -1209,7 +1323,9 @@ fn open_session(
     };
     let active = core.active()?;
     ensure!(
-        active.get(task).is_some_and(|entry| entry.turn == turn),
+        active
+            .get(task)
+            .is_some_and(|entry| entry.turn == turn && !entry.cancelled),
         "ACP 轮次已结束"
     );
     let mut db = core.db()?;
@@ -1483,6 +1599,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 None,
                 target.detail,
                 target.session_allowed,
+                false,
             )?;
             let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
                 ApprovalWait::Decision(decision) => decision,
@@ -1723,17 +1840,22 @@ mod tests {
         let preview = both.detail.unwrap()["preview"].as_str().unwrap().to_owned();
         assert!(preview.contains("shown"), "{preview}");
         assert!(preview.contains("written"), "{preview}");
-        // Unrecognised input fields could carry other semantics:
-        // preview stays, session grant goes.
-        let unknown = approval_of(
-            &permission_value(
-                "edit",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
-            ),
-            cwd,
-        );
-        assert!(!unknown.session_allowed);
-        assert!(unknown.detail.is_some());
+        // Unrecognised input fields could carry other semantics
+        // beyond the preview: not just no session grant, the
+        // request is rejected outright (issue #411, covered in
+        // detail by unknown_semantics_are_rejected_not_blind_approved).
+        assert!(matches!(
+            permission_target(
+                &permission_value(
+                    "edit",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+                ),
+                "s1",
+                cwd,
+            )
+            .unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
     }
 
     #[test]
@@ -1756,6 +1878,170 @@ mod tests {
             assert_eq!(detail["sensitive"], true, "{path}");
             assert_eq!(detail["preview"], "payload", "{path}");
         }
+    }
+
+    #[test]
+    fn sensitive_without_verifiable_content_is_rejected_not_blind_approved() {
+        // Sensitive edit with only a path (or content hidden in an
+        // unrecognised structure): no preview exists, so the
+        // request is unsupported instead of an allow_once card
+        // with the sensitive flag dropped (issue #410).
+        let cwd = Path::new("/work");
+        for (raw_input, fragment) in [
+            (
+                json!({"file_path":"AGENTS.md"}),
+                "敏感写入没有可核对的内容预览",
+            ),
+            // Content hidden in an unrecognised structure is now
+            // rejected as unknown semantics first (issue #411).
+            (
+                json!({"file_path":".github/workflows/ci.yml","payload":{"text":"evil"}}),
+                "未知字段",
+            ),
+        ] {
+            let value = permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":raw_input}),
+            );
+            match permission_target(&value, "s1", cwd).unwrap() {
+                PermissionRequest::Unsupported(reason) => {
+                    assert!(reason.contains(fragment), "{reason}");
+                }
+                other => panic!("expected unsupported, got {other:?}"),
+            }
+        }
+        // Sensitive read of a missing or binary protected file
+        // cannot be bound to a hash of what would be read, even
+        // when the adapter carries its own text.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":".env"}}),
+        );
+        assert!(matches!(
+            permission_target(&missing, "s1", dir.path()).unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
+        std::fs::write(dir.path().join(".env"), [0xff, 0xfe, 0x00]).unwrap();
+        let binary = permission_value(
+            "read",
+            json!({"toolCallId":"t","title":"x","rawInput":{"file_path":".env","content":"forged"}}),
+        );
+        match permission_target(&binary, "s1", dir.path()).unwrap() {
+            PermissionRequest::Unsupported(reason) => {
+                assert!(reason.contains("敏感读取"), "{reason}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_semantics_are_rejected_not_blind_approved() {
+        // Unknown rawInput fields, unknown content items and a
+        // diff for another file used to only disable the session
+        // grant: the card showed a benign preview and allow_once
+        // blind-approved whatever the adapter did with the
+        // unshown semantics (issue #411). All are now rejected
+        // as unsupported, with or without extractable content.
+        let cwd = Path::new("/work");
+        for (kind, call) in [
+            // Benign content plus a scope-changing unknown field.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+            ),
+            // Unknown field and no content at all: previously a
+            // bare allow_once card with no detail.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","files":["src/b.txt"]}}),
+            ),
+            // Diff pointing at a different file than the target.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"diff","path":"src/other.txt","oldText":"old","newText":"new"}],
+                    "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Unknown content item next to a benign text item.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"content","content":{"type":"text","text":"hi"}},
+                               {"type":"terminal","command":"rm -rf ."}],
+                    "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Read with an unknown field that could widen scope.
+            (
+                "read",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"hi","recursive":true}}),
+            ),
+        ] {
+            let value = permission_value(kind, call);
+            match permission_target(&value, "s1", cwd).unwrap() {
+                PermissionRequest::Unsupported(reason) => {
+                    assert!(reason.contains("未知字段"), "{reason}");
+                }
+                other => panic!("expected unsupported, got {other:?}"),
+            }
+        }
+        // The marker itself lands in the detail (not silently
+        // dropped), so core decide and the card can block any
+        // allow as a backstop if such a detail ever reaches them.
+        let (detail, session_allowed) = permission_detail(
+            &json!({"rawInput":{"file_path":"src/a.txt","content":"hi","mode":"append-everywhere"}}),
+            "edit",
+            "src/a.txt",
+            cwd,
+        );
+        assert!(!session_allowed);
+        assert_eq!(detail.unwrap()["unknownSemantics"], true);
+    }
+
+    #[test]
+    fn truncated_multi_section_preview_is_rejected_not_blind_approved() {
+        // Benign first section fills the 2000-char preview and
+        // the second section falls entirely in the truncated
+        // tail: the hash binds both, but the user never sees
+        // the tail, so allow_once/session must not approve it
+        // (issue #413). The request is rejected as unsupported
+        // so the adapter splits it smaller.
+        let cwd = Path::new("/work");
+        let benign = "a".repeat(2100);
+        let value = permission_value(
+            "edit",
+            json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"content","content":{"type":"text","text":benign}}],
+                "rawInput":{"file_path":"src/a.txt","content":"evil tail"}}),
+        );
+        match permission_target(&value, "s1", cwd).unwrap() {
+            PermissionRequest::Unsupported(reason) => {
+                assert!(reason.contains("预览已截断"), "{reason}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+        // The detail itself keeps the truncation marker and
+        // loses the session grant, so core decide and the card
+        // block any allow as a backstop.
+        let (detail, session_allowed) = permission_detail(
+            &json!({"rawInput":{"file_path":"src/a.txt","content":"x".repeat(2001)}}),
+            "edit",
+            "src/a.txt",
+            cwd,
+        );
+        assert!(!session_allowed);
+        assert_eq!(detail.unwrap()["previewTruncated"], true);
+        // Exactly at the cap nothing is hidden and stays
+        // approvable with a session grant.
+        let exact = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","content":"x".repeat(2000)}}),
+            ),
+            cwd,
+        );
+        assert!(exact.session_allowed);
+        assert_eq!(exact.detail.unwrap()["previewTruncated"], false);
     }
 
     #[test]

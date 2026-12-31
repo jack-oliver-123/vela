@@ -326,3 +326,188 @@ fn checkpoint_retry_never_overwrites_unregistered_orphan_ref() -> Result<()> {
     assert_ne!(second, reference);
     Ok(())
 }
+
+#[test]
+fn checkpoint_restore_preserves_staged_only_content_in_safety_snapshot() -> Result<()> {
+    // issue #363: a staged version differing from the worktree (MM)
+    // used to be lost when restore reset the real index, because the
+    // safety snapshot only captured worktree content.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    let tracked = task.path.join("tracked.txt");
+    fs::write(&tracked, "checkpoint\n")?;
+    core.checkpoint(&id, false)?;
+
+    fs::write(&tracked, "staged version\n")?;
+    git_task(&["add", "tracked.txt"])?;
+    fs::write(&tracked, "worktree version\n")?;
+    let staged_new = task.path.join("staged-only.txt");
+    fs::write(&staged_new, "staged new file\n")?;
+    git_task(&["add", "staged-only.txt"])?;
+    fs::write(&staged_new, "worktree new file\n")?;
+    let status = git_task(&["status", "--porcelain"])?;
+    assert!(status.contains("MM tracked.txt"), "{status}");
+    assert!(status.contains("AM staged-only.txt"), "{status}");
+
+    let safety = core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "checkpoint\n");
+    assert!(!staged_new.exists(), "a restore applies the recorded tree");
+    assert_eq!(
+        git_task(&["show", ":tracked.txt"])?,
+        "root",
+        "restore clears the pre-restore staging from the real index"
+    );
+    assert_eq!(
+        git_task(&["show", &format!("{safety}^2:tracked.txt")])?,
+        "staged version",
+        "the safety snapshot records the staged index tree"
+    );
+    assert_eq!(
+        git_task(&["show", &format!("{safety}^2:staged-only.txt")])?,
+        "staged new file"
+    );
+
+    // Restoring the safety snapshot brings back both the worktree
+    // content and the exact staged state.
+    core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "worktree version\n");
+    assert_eq!(fs::read_to_string(&staged_new)?, "worktree new file\n");
+    assert_eq!(git_task(&["show", ":tracked.txt"])?, "staged version");
+    assert_eq!(git_task(&["show", ":staged-only.txt"])?, "staged new file");
+    let status = git_task(&["status", "--porcelain"])?;
+    assert!(status.contains("MM tracked.txt"), "{status}");
+    assert!(status.contains("AM staged-only.txt"), "{status}");
+    Ok(())
+}
+
+#[test]
+fn staged_protected_content_never_enters_checkpoint() -> Result<()> {
+    // issue #363 with #120: recording the staged index must not make
+    // a staged protected blob reachable from the checkpoint ref.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    let tracked = task.path.join("tracked.txt");
+    let env_file = task.path.join(".env");
+    fs::write(&tracked, "checkpoint\n")?;
+    core.checkpoint(&id, false)?;
+
+    fs::write(&env_file, "TOKEN=staged-secret\n")?;
+    git_task(&["add", ".env"])?;
+    let staged_oid = git_task(&["rev-parse", ":.env"])?;
+    fs::write(&env_file, "TOKEN=worktree-secret\n")?;
+    fs::write(&tracked, "staged version\n")?;
+    git_task(&["add", "tracked.txt"])?;
+    fs::write(&tracked, "worktree version\n")?;
+
+    let safety = core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "checkpoint\n");
+    assert_eq!(
+        fs::read_to_string(&env_file)?,
+        "TOKEN=worktree-secret\n",
+        "restore preserves the current protected worktree file"
+    );
+    let objects = git_task(&["rev-list", "--objects", &safety])?;
+    assert!(
+        !objects.contains(&staged_oid),
+        "staged protected blob must not be reachable from the checkpoint: {objects}"
+    );
+    let index_names = git_task(&["ls-tree", "-r", "--name-only", &format!("{safety}^2")])?;
+    assert!(
+        !index_names.lines().any(|name| name == ".env"),
+        "{index_names}"
+    );
+
+    core.checkpoint(&id, true)?;
+    assert_eq!(fs::read_to_string(&tracked)?, "worktree version\n");
+    assert_eq!(git_task(&["show", ":tracked.txt"])?, "staged version");
+    assert_eq!(
+        git_task(&["ls-files", ".env"])?,
+        "",
+        "the staged protected entry is not restored into the index"
+    );
+    assert_eq!(fs::read_to_string(&env_file)?, "TOKEN=worktree-secret\n");
+    Ok(())
+}
+
+#[test]
+fn restore_rejects_unmerged_index_without_touching_anything() -> Result<()> {
+    // issue #363: conflict stages cannot be recorded in a snapshot,
+    // so restore must refuse instead of clearing them.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    let tracked = task.path.join("tracked.txt");
+    fs::write(&tracked, "checkpoint\n")?;
+    core.checkpoint(&id, false)?;
+    fs::write(&tracked, "worktree version\n")?;
+
+    let head_blob = git_task(&["rev-parse", "HEAD:tracked.txt"])?;
+    let index_info = format!(
+        "100644 {head_blob} 1\ttracked.txt\n100644 {head_blob} 2\ttracked.txt\n100644 {head_blob} 3\ttracked.txt\n"
+    );
+    let mut child = std::process::Command::new("git")
+        .args(["update-index", "--index-info"])
+        .current_dir(&task.path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(index_info.as_bytes())?;
+    assert!(child.wait()?.success());
+    assert!(!git_task(&["ls-files", "-u"])?.is_empty());
+
+    let before = core.events(&id, 0)?.len();
+    let error = core.checkpoint(&id, true).unwrap_err();
+    assert!(error.to_string().contains("未合并"), "{error}");
+    assert_eq!(fs::read_to_string(&tracked)?, "worktree version\n");
+    assert!(
+        !git_task(&["ls-files", "-u"])?.is_empty(),
+        "conflict stages must survive the rejected restore"
+    );
+    assert_eq!(
+        core.events(&id, 0)?.len(),
+        before,
+        "rejection must not move the latest checkpoint"
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_with_staged_gitlink_and_protected_file_succeeds() -> Result<()> {
+    // PR #483 review: a staged gitlink (submodule) differing from
+    // HEAD and the worktree snapshot entered the protected-copy
+    // check, where cat-file on an oid that lives only in the
+    // submodule repository failed and refused the whole checkpoint
+    // whenever a protected source existed.
+    let (_home, _repo, core, id) = workspace()?;
+    let task = core.task(&id)?;
+    let git_task = |args: &[&str]| git(&task.path, args);
+    fs::write(task.path.join(".env"), "TOKEN=secret\n")?;
+    fs::write(task.path.join("tracked.txt"), "staged version\n")?;
+    git_task(&["add", "tracked.txt"])?;
+    fs::write(task.path.join("tracked.txt"), "worktree version\n")?;
+    let gitlink = "1".repeat(40);
+    git_task(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{gitlink},submod"),
+    ])?;
+
+    let reference = core.checkpoint(&id, false)?;
+    assert_eq!(
+        git_task(&["show", &format!("{reference}^2:tracked.txt")])?,
+        "staged version"
+    );
+    let staged = git_task(&["ls-tree", &format!("{reference}^2"), "submod"])?;
+    assert!(
+        staged.starts_with(&format!("160000 commit {gitlink}")),
+        "{staged}"
+    );
+    Ok(())
+}

@@ -3,8 +3,8 @@ import { missingTaskView, retainedTaskSelection, taskNavigation } from './taskNa
 import type { Repository, Task } from './types';
 
 const repos: Repository[] = [
-  { id: 'api', name: '订单 API', root: '/api', trusted: null },
-  { id: 'ui', name: 'Dashboard', root: '/ui', trusted: null },
+  { id: 'api', name: '订单 API', root: '/api', trusted: null, isGit: true },
+  { id: 'ui', name: 'Dashboard', root: '/ui', trusted: null, isGit: true },
 ];
 
 function task(id: string, repo: string, title: string, branch: string, state: string): Task {
