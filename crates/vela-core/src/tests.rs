@@ -4516,6 +4516,153 @@ fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn plain_folder_git_init_reregister_refused_until_tasks_archived() -> Result<()> {
+    // Issue #458：普通文件夹 git init 后重注册翻成 Git，会让存量普通
+    // 任务 sleep/wake 被「仅支持受管工作树」挡住；有未归档任务时拒绝。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("归档"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git, "拒绝翻转后登记类型不得变化");
+    // 归档全部任务后允许翻转，且仍是同一登记行。
+    core.archive(&task)?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    Ok(())
+}
+
+#[test]
+fn git_repo_dot_git_removed_reregister_refused_and_flip_clears_trust() -> Result<()> {
+    // Issue #458：Git 仓库删 .git 后重注册翻成普通文件夹会挡住存量
+    // 任务的 Diff/归档/Checkpoint；有未归档任务时拒绝，无任务翻转
+    // 时必须清 trusted_config_hash。
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(git_repo.path())?;
+    let (hash, _) = core.preview(&repo_id)?;
+    core.trust(&repo_id, &hash)?;
+    // 同类型重注册保留信任。
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    assert_eq!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .trusted
+            .as_deref(),
+        Some(hash.as_str())
+    );
+    let task = core.create_with_engine(&repo_id, "本地任务", false, None)?;
+    fs::remove_dir_all(git_repo.path().join(".git"))?;
+    let error = core.register(git_repo.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("恢复 .git"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(registered.is_git, "拒绝翻转后登记类型不得变化");
+    assert_eq!(registered.trusted.as_deref(), Some(hash.as_str()));
+    core.archive(&task)?;
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(
+        registered.trusted.is_none(),
+        "翻转后必须清信任哈希，重新按新类型信任"
+    );
+    Ok(())
+}
+
+#[test]
+fn reregister_flip_matches_canonical_form_not_root_path_string() -> Result<()> {
+    // Issue #458 / PR #530 审核 P3：登记行 root_path 与重注册根字符串
+    // 形态不同（canonical 路径 vs rev-parse 输出，Windows 斜杠/短路径
+    // 同理）时，必须靠 canonical 形态认同一目录：翻转拒绝不能漏检，
+    // 也不能建重复行。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("sub"))?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // 把登记行改成同一目录的另一种字符串形态，模拟历史登记形态与
+    // rev-parse 输出不一致。
+    let canonical = super::catalog::canonical_root(dir.path())?;
+    let alias = format!("{}/sub/..", canonical.display());
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("未归档任务"), "unexpected error: {error}");
+    assert_eq!(
+        core.repositories()?.len(),
+        1,
+        "canonical 形态匹配不得建重复行"
+    );
+    // 归档后同一形态仍认同一登记行并完成翻转（归档前先恢复 root_path
+    // 形态，存量任务 path 与 entry.root 做字符串相等校验）。
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![canonical.display().to_string(), repo_id],
+    )?;
+    core.archive(&task)?;
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    let registered = core.repositories()?;
+    assert_eq!(registered.len(), 1);
+    assert!(registered[0].is_git);
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_canonical_root_normalizes_verbatim_prefixes() {

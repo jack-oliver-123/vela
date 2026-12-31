@@ -722,6 +722,9 @@ impl Core {
                 (root, false)
             }
         };
+        // 与建任务/归档串行：翻转检查与写入之间不能插入新任务，
+        // 否则新任务会按旧类型建、登记却已翻成新类型（issue #458）。
+        let _guard = self.workspace_lock()?;
         self.insert_repository(&root, is_git)
     }
 
@@ -730,9 +733,92 @@ impl Core {
         crate::linux::native_path(root)?;
         let environment = if cfg!(windows) { "windows" } else { "wsl" };
         let name = root.file_name().context("无效目录")?.to_string_lossy();
-        let repo: String = self.db()?.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,is_git=excluded.is_git RETURNING id",params![id(),name,root.to_string_lossy(),environment,i64::from(is_git),now()],|row|row.get(0))?;
-        self.changed();
-        Ok(repo)
+        let root_text = root.to_string_lossy().into_owned();
+        // 同一物理目录可能以不同字符串形态登记（普通文件夹是 canonical
+        // 路径，Git 根是 rev-parse 输出，Windows 上斜杠/短路径都可能不同），
+        // 只按 root_path 字符串认同一目录会漏掉翻转、还会建重复行。
+        // canonicalize 是慢 IO（已删除的 UNC/映射盘/WSL 路径在 Windows
+        // 上可长时间超时），不能持 db Mutex 做全表扫描，否则所有 DB 读
+        // 都被挡住（PR #530 审核 P2）：先在 db 锁内快照登记行，释放 db
+        // 锁再逐行 canonicalize，重新拿锁后复核快照未变，再做翻转检查
+        // 与写入；快照变了就重扫。register 路径另有 workspace_lock 挡住
+        // 建任务插入，计数与 UPDATE 之间不会插入新任务。
+        let canonical = canonical_root(root).ok();
+        loop {
+            let snapshot = {
+                let db = self.db()?;
+                repository_rows(&db)?
+            };
+            let mut existing: Vec<(String, bool)> = Vec::new();
+            let mut exact: Option<String> = None;
+            for (row_id, row_root, row_is_git) in &snapshot {
+                let same = *row_root == root_text
+                    || canonical.as_ref().is_some_and(|canonical| {
+                        canonical_root(Path::new(row_root)).is_ok_and(|other| &other == canonical)
+                    });
+                if same {
+                    if *row_root == root_text {
+                        exact = Some(row_id.clone());
+                    }
+                    existing.push((row_id.clone(), *row_is_git));
+                }
+            }
+            let db = self.db()?;
+            if repository_rows(&db)? != snapshot {
+                continue;
+            }
+            let preferred = exact.or_else(|| existing.first().map(|(row_id, _)| row_id.clone()));
+            if let Some(repo_id) = preferred {
+                // 类型翻转（普通文件夹 git init / Git 仓库删 .git）会让存量
+                // 任务的门禁错位：普通任务被要求受管工作树、受管任务被挡在
+                // Diff/归档/Checkpoint 之外。仍有未归档任务时拒绝翻转并给出
+                // 出路；无任务时允许翻转，但必须清信任哈希重新信任。
+                for (row_id, row_is_git) in &existing {
+                    if *row_is_git == is_git {
+                        continue;
+                    }
+                    let active: i64 = db.query_row(
+                        "SELECT COUNT(*) FROM tasks WHERE repo_id=? AND worktree_path IS NOT NULL",
+                        [row_id],
+                        |row| row.get(0),
+                    )?;
+                    if active > 0 {
+                        let (from, to, remedy) = if is_git {
+                            (
+                                "普通文件夹",
+                                "Git 仓库",
+                                "请先归档这些任务后重新添加，或移走 .git 恢复普通文件夹",
+                            )
+                        } else {
+                            (
+                                "Git 仓库",
+                                "普通文件夹",
+                                "请恢复 .git 后归档这些任务再重新添加，或恢复 .git 继续按仓库使用",
+                            )
+                        };
+                        anyhow::bail!(
+                            "该目录已登记为{from}，现检测为{to}；仍有 {active} 个未归档任务，拒绝变更登记类型，以免存量任务门禁错位。{remedy}"
+                        );
+                    }
+                }
+                // 保留原 root_path 字符串：存量任务的 path 与 entry.root 做
+                // 字符串相等校验，换形态会让它们对不上。
+                db.execute(
+                    "UPDATE repositories SET name=?1,\
+                     trusted_config_hash=CASE WHEN is_git<>?2 THEN NULL ELSE trusted_config_hash END,\
+                     trusted_at=CASE WHEN is_git<>?2 THEN NULL ELSE trusted_at END,\
+                     is_git=?2 WHERE id=?3",
+                    params![name, i64::from(is_git), repo_id],
+                )?;
+                drop(db);
+                self.changed();
+                return Ok(repo_id);
+            }
+            let repo: String = db.query_row("INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) VALUES(?1,?2,?3,?4,'HEAD',?5,?6) ON CONFLICT(root_path) DO UPDATE SET name=excluded.name,trusted_config_hash=CASE WHEN repositories.is_git<>excluded.is_git THEN NULL ELSE repositories.trusted_config_hash END,trusted_at=CASE WHEN repositories.is_git<>excluded.is_git THEN NULL ELSE repositories.trusted_at END,is_git=excluded.is_git RETURNING id",params![id(),name,root_text,environment,i64::from(is_git),now()],|row|row.get(0))?;
+            drop(db);
+            self.changed();
+            return Ok(repo);
+        }
     }
 
     /// 无仓库时按首条任务懒建会话工作区（普通文件夹，不依赖 Git）。
@@ -856,6 +942,20 @@ fn ensure_writable_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("目录不可写：{}", path.display()))?;
     drop(probe);
     Ok(())
+}
+
+/// 登记行快照（id, root_path, is_git）；按 id 排序，两次快照可直接比较，
+/// 供 insert_repository 在 db 锁外 canonicalize 后复核登记表未变。
+fn repository_rows(db: &Connection) -> Result<Vec<(String, String, bool)>> {
+    let mut stmt = db.prepare("SELECT id,root_path,is_git FROM repositories ORDER BY id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)? != 0,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Windows 的 canonicalize 会带 `\\?\` 前缀，与 git 输出的普通路径不一致；
