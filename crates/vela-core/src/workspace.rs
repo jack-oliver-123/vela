@@ -154,7 +154,7 @@ fn bounded_failure_message(
         failure.replace("已终止", "已尝试终止")
     };
     for note in notes {
-        message.push_str("；");
+        message.push('；');
         message.push_str(note);
     }
     let tail = stderr_tail.replace('\r', "\n");
@@ -192,16 +192,14 @@ pub(crate) fn run_bounded(
     stdout_cap: usize,
     stderr_cap: usize,
 ) -> Result<BoundedOutput> {
-    fn reader(
-        mut pipe: impl Read + Send + 'static,
-        cap: usize,
-        tail_cap: usize,
-    ) -> (
-        Arc<Mutex<Vec<u8>>>,
-        Arc<AtomicBool>,
-        Arc<AtomicBool>,
-        Arc<Mutex<Vec<u8>>>,
-    ) {
+    struct ReaderOutput {
+        buffer: Arc<Mutex<Vec<u8>>>,
+        overflow: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        tail: Arc<Mutex<Vec<u8>>>,
+    }
+
+    fn reader(mut pipe: impl Read + Send + 'static, cap: usize, tail_cap: usize) -> ReaderOutput {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let overflow = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -235,7 +233,12 @@ pub(crate) fn run_bounded(
             }
             finished.store(true, Ordering::Release);
         });
-        (buffer, overflow, done, tail)
+        ReaderOutput {
+            buffer,
+            overflow,
+            done,
+            tail,
+        }
     }
 
     command
@@ -243,9 +246,18 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let (stdout, stdout_overflow, stdout_done, _stdout_tail) =
-        reader(child.stdout.take().expect("stdout piped"), stdout_cap, 0);
-    let (stderr, _stderr_overflow, stderr_done, stderr_tail) = reader(
+    let ReaderOutput {
+        buffer: stdout,
+        overflow: stdout_overflow,
+        done: stdout_done,
+        tail: _stdout_tail,
+    } = reader(child.stdout.take().expect("stdout piped"), stdout_cap, 0);
+    let ReaderOutput {
+        buffer: stderr,
+        overflow: _stderr_overflow,
+        done: stderr_done,
+        tail: stderr_tail,
+    } = reader(
         child.stderr.take().expect("stderr piped"),
         stderr_cap,
         STDERR_TAIL_BYTES,
@@ -4180,7 +4192,7 @@ mod bounded_run_tests {
         assert_eq!(stderr_tail_text(b"abc", 10), "abc");
         assert_eq!(stderr_tail_text(b"0123456789", 4), "…6789");
         // Multibyte characters are counted, not bytes.
-        assert_eq!(stderr_tail_text("清理后代进程".as_bytes(), 3), "…后代进程");
+        assert_eq!(stderr_tail_text("清理后代进程".as_bytes(), 3), "…代进程");
     }
 
     /// Supervisor cleanup failure must surface: the direct child traps
