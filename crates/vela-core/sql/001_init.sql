@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS events (
   created_at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+-- Keep this predicate in sync with event_log::ACTIVITY_SQL.
+CREATE INDEX IF NOT EXISTS idx_events_activity ON events(task_id, seq)
+  WHERE kind IN ('tool.call','message.delta','permission.request','prompt.queued','prompt.dispatching');
 CREATE TRIGGER IF NOT EXISTS advance_session_event_cursor AFTER INSERT ON events
 BEGIN
   UPDATE sessions SET last_event_seq = NEW.seq WHERE id = NEW.session_id;

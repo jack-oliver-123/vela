@@ -16,6 +16,8 @@ interface AgentTaskLogProps {
   items: AgentLogItem[];
   open: boolean;
   busy?: boolean;
+  pauseSummary: string;
+  onClose: () => void;
   onSelectTask: (id: string) => void;
   onNewTask: () => void;
   onPauseAll: () => void;
@@ -64,6 +66,8 @@ export function AgentTaskLog({
   items,
   open,
   busy = false,
+  pauseSummary,
+  onClose,
   onSelectTask,
   onNewTask,
   onPauseAll,
@@ -73,12 +77,17 @@ export function AgentTaskLog({
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node | null)) setMenuOpen(false);
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!menuRef.current?.contains(target)) setMenuOpen(false);
+      if (!target.closest('#agent-task-log, [aria-controls="agent-task-log"]')) onClose();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.isComposing) setMenuOpen(false);
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      if (menuOpen) setMenuOpen(false);
+      else onClose();
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -86,7 +95,7 @@ export function AgentTaskLog({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [menuOpen]);
+  }, [open, menuOpen, onClose]);
 
   useEffect(() => {
     if (!open) setMenuOpen(false);
@@ -94,7 +103,6 @@ export function AgentTaskLog({
 
   if (!open) return null;
 
-  const runningCount = items.filter((item) => item.running).length;
   const avatarByKey = new Map<string, EngineAvatar>(
     engineAvatars(items, 99).shown.map((avatar) => [avatar.key, avatar]),
   );
@@ -118,9 +126,10 @@ export function AgentTaskLog({
           <button
             type="button"
             role="menuitem"
-            disabled={busy || runningCount === 0}
+            disabled={busy || items.length === 0}
             onClick={() => {
               setMenuOpen(false);
+              setExpanded(true);
               onPauseAll();
             }}
             className="hover-surface flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] text-foreground disabled:opacity-40"
@@ -148,6 +157,7 @@ export function AgentTaskLog({
   if (!expanded) {
     return (
       <div
+        id="agent-task-log"
         data-agent-task-log="collapsed"
         className="glass-popover fixed top-14 right-4 z-30 flex items-center gap-1.5 rounded-full py-1 pr-1.5 pl-2.5"
       >
@@ -169,6 +179,7 @@ export function AgentTaskLog({
 
   return (
     <section
+      id="agent-task-log"
       data-agent-task-log="expanded"
       aria-label="任务日志"
       className="glass-popover fixed top-14 right-4 z-30 flex max-h-[min(70vh,540px)] w-[340px] flex-col rounded-[var(--radius-lg)] p-1.5"
@@ -189,6 +200,7 @@ export function AgentTaskLog({
       </div>
 
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-0.5 pb-0.5">
+        {pauseSummary && <p role="status" className="px-2.5 py-1 text-xs text-muted-foreground">{pauseSummary}</p>}
         {items.map((item) => (
           <div
             key={item.id}

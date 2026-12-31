@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildAgentTaskLog, engineAvatars, formatElapsed } from './agentTaskLog';
+import { buildAgentTaskLog, engineAvatars, formatElapsed, pauseLogTasks } from './agentTaskLog';
 import type { Engine, Task, TaskActivity } from './types';
 
 const task = (id: string, state: string, engine = 'vela-builtin', updated = 0) =>
@@ -40,6 +40,27 @@ describe('任务日志投影', () => {
     });
     expect(items[1]).toMatchObject({ tone: 'cyan', running: true, elapsed: '2 分钟' });
     expect(items[2]).toMatchObject({ tone: 'normal', running: true, elapsed: '4 分钟' });
+  });
+
+  it('全部暂停包括待审批任务，跳过已结束的任务，并汇总其余失败', async () => {
+    const items = buildAgentTaskLog([
+      task('approval', 'NEEDS_YOU'), task('done', 'WORKING'), task('broken', 'VERIFYING'),
+      task('last', 'WORKING'), task('asleep', 'SLEEPING_DONE'),
+    ], [], engines);
+    const attempted: string[] = [];
+    const result = await pauseLogTasks(items, async (id) => {
+      attempted.push(id);
+      if (id === 'done') throw '任务未运行';
+      if (id === 'broken') throw new Error('连接中断');
+    });
+    expect(attempted).toEqual(['approval', 'done', 'broken', 'last']);
+    expect(result).toEqual({ paused: 2, ended: 1, failures: ['任务 broken：连接中断'] });
+  });
+
+  it('只有待审批任务时也能全部暂停', async () => {
+    const items = buildAgentTaskLog([task('approval', 'NEEDS_YOU')], [], engines);
+    const result = await pauseLogTasks(items, async () => { throw new Error('任务未运行'); });
+    expect(result).toEqual({ paused: 0, ended: 1, failures: [] });
   });
 
   it('无活动事件时按状态给出真实兜底，不编造进展文案', () => {

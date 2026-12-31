@@ -119,7 +119,10 @@ async fn vela_snapshot(app: AppHandle) -> std::result::Result<Snapshot, String> 
             environment,
             repositories: endpoint.repositories()?,
             tasks: endpoint.tasks()?,
-            activities: endpoint.activities()?,
+            activities: endpoint.activities().unwrap_or_else(|error| {
+                eprintln!("任务日志读取失败，暂用任务状态：{error:#}");
+                Vec::new()
+            }),
             engines: endpoint.engines()?,
             mcp_servers: endpoint.mcp_servers()?,
             mcp_templates: endpoint.mcp_templates()?,

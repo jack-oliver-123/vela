@@ -111,42 +111,31 @@ impl Core {
     /// 活跃任务各自最近一条可展示的活动，供任务日志消费。
     /// 只读取归一化事件流：不扫描 ACP 原始报文，也不为长任务拉全量事件页。
     pub fn activities(&self) -> Result<Vec<TaskActivity>> {
-        let db = self.db()?;
+        let mut rows = event_log::activity_rows(&*self.db()?)?;
+        {
+            let active = self.active()?;
+            for row in &mut rows {
+                if let Some(started) = active.get(&row.task).and_then(|entry| entry.started_at) {
+                    row.started = started;
+                }
+            }
+        }
+        // 数据库锁和运行时锁均已释放，再解析事件、生成文案。
         let timestamp = now();
-        let mut result = Vec::new();
-        for row in projection::task_rows(&db)? {
-            if !matches!(row.state.as_str(), "WORKING" | "VERIFYING" | "NEEDS_YOU") {
-                continue;
-            }
-            let Some(event) = event_log::latest(
-                &db,
-                &row.id,
-                &[
-                    "tool.call",
-                    "message.delta",
-                    "permission.request",
-                    "prompt.queued",
-                    "prompt.dispatching",
-                ],
-            )?
-            else {
-                continue;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let event = Event {
+                task: row.task,
+                seq: row.seq,
+                kind: row.kind,
+                data: serde_json::from_str(&row.payload)?,
             };
-            let started: i64 = db.query_row(
-                "SELECT MIN(created_at) FROM events WHERE task_id=?1",
-                params![row.id],
-                |row| row.get(0),
-            )?;
-            let label = activity_label(&event);
-            if label.is_empty() {
-                continue;
-            }
             result.push(TaskActivity {
-                task: row.id,
+                label: activity_label(&event),
+                task: event.task,
                 seq: event.seq,
                 kind: event.kind,
-                label,
-                elapsed_ms: (timestamp - started).max(0),
+                elapsed_ms: timestamp.saturating_sub(row.started).max(0),
             });
         }
         Ok(result)

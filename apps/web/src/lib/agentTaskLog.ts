@@ -89,6 +89,24 @@ export function buildAgentTaskLog(
     });
 }
 
+/** 日志只包含运行中和待处理任务。是否仍有活动回合由 stop 最终确认。 */
+export async function pauseLogTasks(items: AgentLogItem[], stop: (id: string) => Promise<void>) {
+  let paused = 0;
+  let ended = 0;
+  const failures: string[] = [];
+  for (const item of items) {
+    try {
+      await stop(item.id);
+      paused++;
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (message === '任务未运行') ended++;
+      else failures.push(`${item.title}：${message}`);
+    }
+  }
+  return { paused, ended, failures };
+}
+
 export function engineAvatars(items: AgentLogItem[], limit = 3): {
   shown: EngineAvatar[];
   extra: number;

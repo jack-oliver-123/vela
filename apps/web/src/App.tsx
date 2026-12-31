@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from './lib/api';
-import { buildAgentTaskLog } from './lib/agentTaskLog';
+import { buildAgentTaskLog, pauseLogTasks } from './lib/agentTaskLog';
 import { missingTaskView } from './lib/taskNavigation';
 import {
   applyAppearance,
@@ -60,12 +60,22 @@ export default function App() {
     () => buildAgentTaskLog(tasks, activities, engines),
     [tasks, activities, engines],
   );
-  const pauseAll = () => {
-    const running = logItems.filter((item) => item.running);
-    if (running.length === 0) return;
-    void channel.run(async () => {
-      for (const item of running) await api.stop(item.id);
+  const [pauseSummary, setPauseSummary] = useState('');
+  const pauseAll = async () => {
+    if (!logItems.length) return;
+    let failure = '';
+    const completed = await channel.run(async () => {
+      setPauseSummary('');
+      const { paused, ended, failures } = await pauseLogTasks(logItems, api.stop);
+      const summary = `已暂停 ${paused} 个任务${ended ? `，${ended} 个已结束` : ''}`;
+      if (failures.length) {
+        failure = `${summary}，${failures.length} 个暂停失败。${failures.join('。')}`;
+      } else {
+        setPauseSummary(summary);
+      }
     });
+    // 部分成功也需要刷新快照，等通道完成刷新并清理旧错误后再报告。
+    if (completed && failure) setError(failure);
   };
 
   // Keep appearance & window focus state synced (Mica inactive fallback + reduced transparency).
@@ -109,7 +119,10 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         taskLogOpen={taskLogOpen}
         runningCount={logItems.length}
-        onToggleTaskLog={() => setTaskLogOpen((value) => !value)}
+        onToggleTaskLog={() => {
+          setPauseSummary('');
+          setTaskLogOpen((value) => !value);
+        }}
       />
 
       <div className="shell-body">
@@ -216,7 +229,9 @@ export default function App() {
       <AgentTaskLog
         items={logItems}
         open={taskLogOpen}
-        busy={busy}
+        busy={busy || lifecycleBusy}
+        pauseSummary={pauseSummary}
+        onClose={() => setTaskLogOpen(false)}
         onSelectTask={(id) => {
           navigation.navigateSession(id);
           setTaskLogOpen(false);

@@ -4165,8 +4165,13 @@ fn activities_summarize_latest_normalized_event_of_active_tasks() -> Result<()> 
     let repo_id = core.register(repo.path())?;
     let active = core.create(&repo_id, "进行中", false)?;
     let sleeping = core.create(&repo_id, "已休眠", false)?;
+    core.start(&active, Box::new(IdleWork))?;
     {
         let db = core.db()?;
+        db.execute(
+            "UPDATE tasks SET updated_at=?1 WHERE id=?2",
+            params![now() - 60 * 60_000, active],
+        )?;
         for (task, kind, payload, created_at) in [
             (
                 &active,
@@ -4202,7 +4207,9 @@ fn activities_summarize_latest_normalized_event_of_active_tasks() -> Result<()> 
     assert_eq!(items[0].task, active);
     assert_eq!(items[0].kind, "message.delta");
     assert_eq!(items[0].label, "已经复现问题");
-    assert!((3 * 60_000..=5 * 60_000).contains(&items[0].elapsed_ms));
+    // 历史事件和上次状态更新时间都早于当前回合。
+    assert!((0..60_000).contains(&items[0].elapsed_ms));
+    core.stop(&active)?;
     Ok(())
 }
 

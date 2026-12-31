@@ -201,6 +201,7 @@ export function WindowTitlebar({
               onClick={onToggleTaskLog}
               aria-label="任务日志"
               aria-expanded={taskLogOpen}
+              aria-controls={taskLogOpen ? 'agent-task-log' : undefined}
               className={cn(
                 'hover-surface-strong relative inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
                 taskLogOpen && 'bg-active text-foreground',
