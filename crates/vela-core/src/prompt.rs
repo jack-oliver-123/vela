@@ -24,6 +24,26 @@ impl Core {
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.has_active_turn(task)?, "任务正在运行");
+        // Bot 权限模式不能覆盖 operator_policies 全局裁决：命中 Deny/Ask 时
+        // 显式透传规则名与原因，Bot 侧没有写策略或自批入口。
+        let bot_id = {
+            let db = self.db()?;
+            crate::bots::bot_for_task(&db, task)?
+        };
+        if let Some(bot_id) = bot_id {
+            let target = ["bot:prompt:", bot_id.as_str()].concat();
+            let policy = {
+                let db = self.db()?;
+                crate::approvals::evaluate(&db, &target)?
+            };
+            if let Some((rule, decision, reason)) = policy {
+                if decision != "Allow" {
+                    anyhow::bail!(
+                        "全局策略优先于 Bot 权限模式：{decision}（规则 {rule}：{reason}）"
+                    );
+                }
+            }
+        }
         Ok(current)
     }
 
@@ -43,7 +63,7 @@ impl Core {
     }
 
     pub(crate) fn work_for(
-        &self,
+        self: &Arc<Self>,
         engine_id: &str,
         text: &str,
         cwd: &Path,
@@ -53,6 +73,7 @@ impl Core {
         }
         if engine_id == kernel::ENGINE_ID {
             return Ok(Box::new(kernel::KernelWork::new(
+                self,
                 text.to_owned(),
                 cwd.to_owned(),
             )?));
@@ -87,13 +108,26 @@ impl Core {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务未运行")?;
         let work = entry.work.as_mut().context("任务未运行")?;
+        if entry.step_steering {
+            ensure!(
+                !text.trim_start().starts_with("/skill:"),
+                "技能指令请排队发送"
+            );
+        } else {
+            ensure!(work.accepts_steer(), "当前引擎不支持当前轮插话");
+        }
         let request = id();
         self.event(
             task,
             "prompt.steer_requested",
             json!({"turnId":entry.turn,"steerId":request,"text":text.trim()}),
         )?;
-        if let Err(error) = work.steer(&request, text.trim()) {
+        let delivery = if entry.step_steering {
+            Ok(())
+        } else {
+            work.steer(&request, text.trim())
+        };
+        if let Err(error) = delivery {
             self.event(
                 task,
                 "prompt.steer_rejected",
@@ -101,8 +135,27 @@ impl Core {
             )?;
             return Err(error);
         }
-        entry.steering.insert(request, text.trim().into());
+        entry.steering.push((request, text.trim().into()));
         Ok(())
+    }
+
+    pub(crate) fn model_steers(
+        &self,
+        task: &str,
+        turn: &str,
+        finishing: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let mut active = self.active()?;
+        let entry = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn)
+            .context("插话轮次已结束")?;
+        let accepting = !finishing || !entry.steering.is_empty();
+        if entry.step_steering != accepting {
+            entry.step_steering = accepting;
+            self.changed();
+        }
+        Ok(entry.steering.clone())
     }
 
     pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
@@ -110,6 +163,14 @@ impl Core {
         let entry = active.get_mut(task).context("任务已停止")?;
         ensure!(entry.turn == turn && !entry.cancelled, "回复轮次已失效");
         match message["type"].as_str() {
+            Some("reasoning") => {
+                let text = message["text"].as_str().context("缺少思考内容")?;
+                self.event(
+                    task,
+                    "message.delta",
+                    json!({"role":"thinking","chunk":text,"turnId":turn}),
+                )?;
+            }
             Some("chunk") => {
                 let text = message["text"].as_str().context("缺少消息内容")?;
                 if let Some(coalescer) = entry.coalescer.as_mut() {
@@ -141,13 +202,14 @@ impl Core {
                     )?;
                 }
                 let request = message["steerId"].as_str().context("缺少插话编号")?;
-                if let Some(text) = entry.steering.get(request) {
+                if let Some(index) = entry.steering.iter().position(|(id, _)| id == request) {
+                    let text = &entry.steering[index].1;
                     self.event(
                         task,
                         "prompt.steered",
                         json!({"turnId":turn,"steerId":request,"text":text}),
                     )?;
-                    entry.steering.remove(request);
+                    entry.steering.remove(index);
                 }
             }
             _ => bail!("未知引擎事件"),

@@ -63,7 +63,7 @@ impl Control {
         cwd: &Path,
         messages: &[Message],
         mut chunk: impl FnMut(&str) -> Result<()>,
-        mut idle: impl FnMut() -> Result<()>,
+        mut tick: impl FnMut() -> Result<()>,
         timeout: Duration,
     ) -> Result<Reply> {
         let input = serde_json::to_vec(messages)?;
@@ -112,18 +112,22 @@ impl Control {
                 let mut tool = None;
                 let mut usage = None;
                 let mut bytes = 0;
+                let mut next_flush = Instant::now() + super::CHUNK_FLUSH_INTERVAL;
                 loop {
+                    let now = Instant::now();
+                    ensure!(now < deadline, "模型响应超时");
+                    ensure!(!self.cancelled(), "模型已取消");
+                    if now >= next_flush {
+                        tick()?;
+                        next_flush = now + super::CHUNK_FLUSH_INTERVAL;
+                    }
                     let wait = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(50));
+                        .min(next_flush)
+                        .saturating_duration_since(Instant::now());
                     let line = match receiver.recv_timeout(wait) {
                         Ok(line) => line?,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            ensure!(Instant::now() < deadline, "模型响应超时");
-                            idle()?;
-                            continue;
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     };
                     bytes += line.len() + 1;
                     ensure!(bytes <= 2_097_152, "模型输出超过 2 MiB");
@@ -137,10 +141,7 @@ impl Control {
                             text.push_str(value);
                         }
                         Some("tool_call") => {
-                            ensure!(
-                                tool.is_none() && event["arguments"].is_object(),
-                                "模型工具请求无效"
-                            );
+                            ensure!(tool.is_none(), "模型重复返回工具请求");
                             tool = Some((
                                 event["name"].as_str().context("缺少工具名")?.to_owned(),
                                 event["arguments"].clone(),

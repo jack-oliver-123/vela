@@ -1,7 +1,8 @@
 import { taskState } from '../lib/taskState';
 import { VerificationBatch } from './VerificationBatch';
 import { ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { SnapshotRevision } from '../app/snapshotRefresh';
 import { workspacePortRows } from '../lib/workspacePorts';
 import { api } from '../lib/api';
 import {
@@ -23,7 +24,7 @@ const labels: Record<Exclude<InboxKind, 'review'>, string> = {
 };
 
 export function TaskInbox({
-  open, onOpenChange, tasks, repos, status, scope, revision, onNavigate, onRetry, local,
+  open, onOpenChange, tasks, repos, status, scope, revisions, onNavigate, onRetry, local,
 }: {
   open: boolean;
   local: boolean;
@@ -32,10 +33,11 @@ export function TaskInbox({
   repos: Repository[];
   status: LoadStatus;
   scope: string;
-  revision: number;
+  revisions: SnapshotRevision;
   onNavigate: (taskId: string, destination: InboxDestination) => void;
   onRetry: () => void;
 }) {
+  const revision = useSyncExternalStore(revisions.subscribe, () => open ? revisions.read() : 0);
   const [view, setView] = useState<'pending' | 'trees' | 'batch'>('pending');
   const worktrees = view === 'trees';
   const batch = local && view === 'batch';

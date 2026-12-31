@@ -21,7 +21,7 @@ export function handoffContent(value: string): string | null {
   return text && text.length <= MAX_HANDOFF_LENGTH && !text.includes('\0') ? text : null;
 }
 
-interface SessionDraft {
+export interface SessionDraft {
   revision: number;
   text: string;
   beforeHandoff?: string;
@@ -42,8 +42,6 @@ export class SessionDraftStore {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-
-  snapshot = () => this.version;
 
   read(key: string | null): SessionDraft {
     return key ? this.entries.get(key) ?? emptyDraft : emptyDraft;

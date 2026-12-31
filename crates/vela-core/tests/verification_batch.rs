@@ -87,11 +87,30 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     assert!(core
         .retry_verification_batch(&first.run_id, first.revision, ids[0].clone())
         .is_err());
-    // Simulate a crash after reserving a node but before recording a result.
+    // Simulate a crash after reserving a node but before recording a
+    // result, with the independent node's failure already confirmed.
     let mut interrupted_plan = vela_core::scheduler_model::Scheduler::new(graph(&ids), 2)?;
-    use vela_core::scheduler_model::{Change, Lease, SchedulerEvent};
+    use vela_core::scheduler_model::{Change, Lease, Outcome, SchedulerEvent};
+    let confirmed = Lease {
+        node: ids[2].clone(),
+        attempt: 1,
+        token: "confirmed".into(),
+    };
     interrupted_plan.apply(SchedulerEvent {
         seq: 1,
+        change: Change::Reserve {
+            lease: confirmed.clone(),
+        },
+    })?;
+    interrupted_plan.apply(SchedulerEvent {
+        seq: 2,
+        change: Change::Finish {
+            lease: confirmed,
+            outcome: Outcome::Failed,
+        },
+    })?;
+    interrupted_plan.apply(SchedulerEvent {
+        seq: 3,
         change: Change::Reserve {
             lease: Lease {
                 node: ids[0].clone(),
@@ -112,12 +131,86 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
     assert_eq!(interrupted.phase, "interrupted");
     assert_eq!(interrupted.steps[0].1, Status::Unreconciled);
     assert_eq!(interrupted.steps[1].1, Status::Blocked);
+    assert_eq!(interrupted.steps[2].1, Status::Failed);
+    // The unreconciled step itself cannot retry, but the confirmed failure
+    // can, without re-running the unknown step or its dependent.
     assert!(core
         .retry_verification_batch(&interrupted.run_id, interrupted.revision, ids[0].clone())
         .is_err());
     for id in &ids {
         assert_eq!(count(&core, id), if id == &ids[0] { 2 } else { 1 });
     }
+    let retried =
+        core.retry_verification_batch(&interrupted.run_id, interrupted.revision, ids[2].clone())?;
+    assert_eq!(retried.phase, "settled");
+    assert_eq!(retried.steps[0].1, Status::Unreconciled);
+    assert_eq!(retried.steps[1].1, Status::Blocked);
+    assert_eq!(retried.steps[2].1, Status::Succeeded);
+    assert_eq!(
+        ids.iter().map(|id| count(&core, id)).collect::<Vec<_>>(),
+        [2, 1, 2]
+    );
+
+    // Same crash at parallel=1: the unreconciled step holds the only
+    // admission slot, so retrying the confirmed failure must fail loudly
+    // instead of consuming it into a ready step that can never dispatch,
+    // and must leave the persisted failure and revision untouched.
+    let mut starved_plan = vela_core::scheduler_model::Scheduler::new(graph(&ids), 1)?;
+    starved_plan.apply(SchedulerEvent {
+        seq: 1,
+        change: Change::Reserve {
+            lease: Lease {
+                node: ids[2].clone(),
+                attempt: 1,
+                token: "starved-failed".into(),
+            },
+        },
+    })?;
+    starved_plan.apply(SchedulerEvent {
+        seq: 2,
+        change: Change::Finish {
+            lease: Lease {
+                node: ids[2].clone(),
+                attempt: 1,
+                token: "starved-failed".into(),
+            },
+            outcome: Outcome::Failed,
+        },
+    })?;
+    starved_plan.apply(SchedulerEvent {
+        seq: 3,
+        change: Change::Reserve {
+            lease: Lease {
+                node: ids[0].clone(),
+                attempt: 1,
+                token: "starved-running".into(),
+            },
+        },
+    })?;
+    drop(core);
+    let db = rusqlite::Connection::open(home.path().join("native.db"))?;
+    db.execute(
+        "UPDATE verification_batch SET phase='running',journal=?1",
+        [starved_plan.checkpoint()?],
+    )?;
+    drop(db);
+    let core = Core::open(home.path().into())?;
+    let starved = core.verification_batch()?.unwrap();
+    assert_eq!(starved.phase, "interrupted");
+    assert_eq!(starved.steps[2].1, Status::Failed);
+    let error = core
+        .retry_verification_batch(&starved.run_id, starved.revision, ids[2].clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("占满"), "{error}");
+    let unchanged = core.verification_batch()?.unwrap();
+    assert_eq!(unchanged.phase, "interrupted");
+    assert_eq!(unchanged.revision, starved.revision);
+    assert_eq!(unchanged.steps[0].1, Status::Unreconciled);
+    assert_eq!(unchanged.steps[2].1, Status::Failed);
+    assert_eq!(
+        ids.iter().map(|id| count(&core, id)).collect::<Vec<_>>(),
+        [2, 1, 2]
+    );
 
     // Simultaneous pending hooks consume slots and require distinct decisions.
     fs::create_dir_all(root.join(".vela/hooks"))?;

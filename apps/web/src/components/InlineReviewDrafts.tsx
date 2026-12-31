@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import {
   exportReviewFeedback,
   formatReviewPlacement,
@@ -67,20 +67,24 @@ function InlineReviewContents({ start, scope, diff, revision, ready, drafts, rev
     text: string;
   } | null>(null);
   const [append, setAppend] = useState(false);
+  const message = useSyncExternalStore(
+    reviewPlacement?.subscribe ?? (() => () => {}),
+    () => reviewPlacement?.read(),
+  );
   const currentPreview = preview && ready && !selected && reviewPlacement
     && preview.diffRevision === revision && preview.draftList === drafts
-    && preview.messageRevision === reviewPlacement.revision ? preview : null;
+    && preview.messageRevision === message?.revision ? preview : null;
   const proposedText = ready ? formatReviewPlacement(drafts) : null;
 
   function previewPlacement() {
-    if (!proposedText || !reviewPlacement || selected) return;
+    if (!proposedText || !message || selected) return;
     setAppend(false);
     setFeedback('');
-    setPreview({draftList: drafts, diffRevision: revision, messageRevision: reviewPlacement.revision, text: proposedText});
+    setPreview({draftList: drafts, diffRevision: revision, messageRevision: message.revision, text: proposedText});
   }
 
   function place() {
-    if (!currentPreview || !reviewPlacement || (reviewPlacement.hasText && !append)) return;
+    if (!currentPreview || !reviewPlacement || (message?.text && !append)) return;
     // Check the live review store as well as the projected props; the draft store
     // separately compare-and-swaps the current composer revision.
     if (inlineDraftStore.read(scope) !== currentPreview.draftList
@@ -185,13 +189,13 @@ function InlineReviewContents({ start, scope, diff, revision, ready, drafts, rev
             <div className="space-y-2">
               <Textarea aria-label="审查消息预览" value={currentPreview.text} readOnly rows={4} />
               <p className="text-xs text-muted-foreground">只放入当前会话，不会发送。</p>
-              {reviewPlacement?.hasText && (
+              {message?.text && (
                 <label className="flex items-center gap-2 text-xs">
                   <input type="checkbox" checked={append} onChange={(event) => setAppend(event.currentTarget.checked)} />
                   追加到现有消息草稿
                 </label>
               )}
-              <Button size="sm" disabled={!!reviewPlacement?.hasText && !append} onClick={place}>放入当前消息草稿</Button>
+              <Button size="sm" disabled={!!message?.text && !append} onClick={place}>放入当前消息草稿</Button>
             </div>
           )}
           {!ready && <span className="ml-2 text-xs text-muted-foreground">当前 Diff 尚未确认。</span>}
