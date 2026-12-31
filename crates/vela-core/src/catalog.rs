@@ -947,8 +947,7 @@ impl Core {
         let same_root = other_roots.iter().any(|other| {
             *other == root_text
                 || canonical.as_ref().is_some_and(|canonical| {
-                    canonical_root(Path::new(other))
-                        .is_ok_and(|other| &other == canonical)
+                    canonical_root(Path::new(other)).is_ok_and(|other| &other == canonical)
                 })
         });
         ensure!(!same_root, "同一目录还有其他登记行，不能回滚删除");
@@ -1129,8 +1128,8 @@ fn repository_rows(db: &Connection) -> Result<Vec<(String, String, bool)>> {
 /// 防止 discard 递归删掉用户文件（PR #543 审核 P2-1）。
 fn empty_session_scaffold(root: &Path) -> Result<Vec<PathBuf>> {
     let mut scaffold = Vec::new();
-    for entry in fs::read_dir(root)
-        .with_context(|| format!("读取会话工作区目录失败：{}", root.display()))?
+    for entry in
+        fs::read_dir(root).with_context(|| format!("读取会话工作区目录失败：{}", root.display()))?
     {
         let entry = entry?;
         let name = entry.file_name();
