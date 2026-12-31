@@ -4400,6 +4400,105 @@ fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
 }
 
 #[test]
+fn symlinked_broken_git_repo_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：经链接指向损坏仓库子目录时词法祖先上没有 .git，
+    // 必须先 canonicalize 再查真实祖先，不能降级成普通文件夹。
+    let home = tempfile::tempdir()?;
+    let repo_dir = tempfile::tempdir()?;
+    fs::create_dir(repo_dir.path().join(".git"))?;
+    let sub = repo_dir.path().join("sub");
+    fs::create_dir(&sub)?;
+    let link_parent = tempfile::tempdir()?;
+    let link = link_parent.path().join("link");
+    junction::create(&sub, &link)?;
+    let core = Core::open(home.path().into())?;
+    let result = core.register(&link);
+    junction::delete(&link)?;
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("Git 仓库探测失败"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_repo_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：bare 仓库没有 .git 子目录，靠 HEAD + objects + refs 识别。
+    let home = tempfile::tempdir()?;
+    let parent = tempfile::tempdir()?;
+    let bare = parent.path().join("repo.git");
+    let output = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(&bare).is_err());
+    // bare 仓库子目录同样不能降级。
+    assert!(core.register(&bare.join("objects/pack")).is_err());
+    Ok(())
+}
+
+#[test]
+fn near_bare_layout_still_registers_as_plain_folder() -> Result<()> {
+    // Issue #457：bare 标记缺一或类型不对的普通文件夹不能被误伤。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let missing_refs = tempfile::tempdir()?;
+    fs::write(missing_refs.path().join("HEAD"), "notes\n")?;
+    fs::create_dir(missing_refs.path().join("objects"))?;
+    let head_is_dir = tempfile::tempdir()?;
+    fs::create_dir(head_is_dir.path().join("HEAD"))?;
+    fs::create_dir(head_is_dir.path().join("objects"))?;
+    fs::create_dir(head_is_dir.path().join("refs"))?;
+    for dir in [missing_refs.path(), head_is_dir.path()] {
+        let repo_id = core.register(dir)?;
+        assert!(
+            !core
+                .repositories()?
+                .into_iter()
+                .find(|entry| entry.id == repo_id)
+                .unwrap()
+                .is_git
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_dot_git_symlink_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：.git 是悬空链接属于损坏仓库，条目存在即不能降级。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(dir.path().join("missing-git-dir"), dir.path().join(".git"))?;
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn git_marker_probe_permission_error_is_loud() -> Result<()> {
+    // Issue #457：标记探测遇权限错误必须响亮传播，不能 fail-open 成没有仓库。
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("parent");
+    fs::create_dir_all(parent.join("sub"))?;
+    fs::create_dir(parent.join(".git"))?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000))?;
+    let result = super::catalog::has_git_marker_ancestor(&parent.join("sub"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+    assert!(result.is_err(), "权限错误必须响亮报错：{result:?}");
+    Ok(())
+}
+
+#[test]
 fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
     let git_repo = repo();
     let home = git_repo.path().join(".vela-home");
