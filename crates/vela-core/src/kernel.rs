@@ -2644,8 +2644,7 @@ impl Turn<'_> {
                 // 停用/已删除 Bot 的任务工具一律拒绝（issue
                 // #476）：停用/删除本应已 interrupt 本轮；若
                 // 停止失败，模型也不能靠工具继续执行。
-                if let Some((rule, reason)) =
-                    crate::bots::dispatch_denial(&*core.db()?, self.task)?
+                if let Some((rule, reason)) = crate::bots::dispatch_denial(&*core.db()?, self.task)?
                 {
                     bail!(crate::approvals::Denied {
                         rule: rule.into(),

@@ -314,13 +314,8 @@ fn disabling_bot_stops_active_turn_queue_steer_and_pending_approval() -> Result<
     insert_active(&core, &task);
     core.queue(&task, "排队追问")?;
     core.steer(&task, "插话")?;
-    let answer = core.request_approval(
-        &task,
-        Some("turn-1"),
-        "req-476",
-        "acp:edit:note.txt",
-        true,
-    )?;
+    let answer =
+        core.request_approval(&task, Some("turn-1"), "req-476", "acp:edit:note.txt", true)?;
 
     core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", false)?;
 
@@ -331,17 +326,15 @@ fn disabling_bot_stops_active_turn_queue_steer_and_pending_approval() -> Result<
     assert!(answer.blocking_recv().is_err());
     assert!(core.decide("req-476", "allow_once").is_err());
     let events = core.events(&task, 0)?;
-    assert!(events.iter().any(|event| {
-        event.kind == "prompt.cancelled" && event.data["text"] == "排队追问"
-    }));
+    assert!(events
+        .iter()
+        .any(|event| { event.kind == "prompt.cancelled" && event.data["text"] == "排队追问" }));
     assert!(events
         .iter()
         .any(|event| event.kind == "prompt.steer_rejected"));
     let decision = events
         .iter()
-        .find(|event| {
-            event.kind == "permission.decision" && event.data["reqId"] == "req-476"
-        })
+        .find(|event| event.kind == "permission.decision" && event.data["reqId"] == "req-476")
         .expect("缺少 permission.decision");
     assert_eq!(decision.data["decision"], "deny");
     assert!(decision.data["note"]
@@ -401,15 +394,13 @@ fn approval_and_queued_dispatch_recheck_bot_state() -> Result<()> {
                 .as_str()
                 .is_some_and(|reason| reason.contains("BOT_DISABLED"))
     }));
-    assert!(!events.iter().any(|event| {
-        event.kind == "message.delta" && event.data["chunk"] == "排队追问"
-    }));
+    assert!(!events
+        .iter()
+        .any(|event| { event.kind == "message.delta" && event.data["chunk"] == "排队追问" }));
     for request in ["req-before", "req-after"] {
         let decision = events
             .iter()
-            .find(|event| {
-                event.kind == "permission.decision" && event.data["reqId"] == request
-            })
+            .find(|event| event.kind == "permission.decision" && event.data["reqId"] == request)
             .expect("缺少 permission.decision");
         assert_eq!(decision.data["rule"], "BOT_DISABLED");
     }
