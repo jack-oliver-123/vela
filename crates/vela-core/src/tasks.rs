@@ -403,9 +403,7 @@ impl Core {
             Ok(_) => Some(format!(
                 "分支 {branch} 不存在，无法确认工作树属于本次创建，未删除工作树目录"
             )),
-            Err(error) => Some(format!(
-                "确认新建分支状态失败，未删除工作树目录：{error:#}"
-            )),
+            Err(error) => Some(format!("确认新建分支状态失败，未删除工作树目录：{error:#}")),
         };
         match Self::registered_worktree_branch(root, path) {
             Ok(Some(registered))
@@ -487,8 +485,8 @@ impl Core {
                         && worktree_delete_blocked.is_some() =>
                 {
                     if let Some(blocked) = &worktree_delete_blocked {
-                    failures.push(blocked.clone());
-                }
+                        failures.push(blocked.clone());
+                    }
                 }
                 // add 部分失败可能留下未登记的残缺目录：`.git`
                 // 回指本仓登记才证明是本次创建的残留，可删。
