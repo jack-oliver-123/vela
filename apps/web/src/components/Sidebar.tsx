@@ -270,8 +270,8 @@ function RepoSection({
   onSelectTask: (id: string) => void;
   onFavorite?: (id: string) => void;
 }) {
-  if (tasks.length === 0) return null;
   const contentId = useId();
+  if (tasks.length === 0) return null;
   const hasActive = selectedTaskId !== null && tasks.some((task) => task.id === selectedTaskId);
   return (
     <div className="mb-2.5" data-repo-group={id}>
