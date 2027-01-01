@@ -133,6 +133,12 @@ pub fn requires_reasoning_echo(base_url: &str) -> bool {
 }
 
 fn is_loopback_authority(authority: &str) -> bool {
+    // 存量配置可能含 userinfo（正常保存已被 normalize_base_url 拒绝）：
+    // 先剥掉 userinfo 再判主机，避免把 userinfo 里的 127.* 误认成回环主机。
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
     } else {
@@ -141,13 +147,21 @@ fn is_loopback_authority(authority: &str) -> bool {
             .map(|(host, _)| host)
             .unwrap_or(authority)
     };
-    host.eq_ignore_ascii_case("localhost")
-        || host.eq_ignore_ascii_case("::1")
-        || (host.starts_with("127.")
-            && host
-                .split('.')
-                .skip(1)
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("::1") {
+        return true;
+    }
+    // 127.0.0.0/8 严格四段十进制：每段 0..=255、无前导零，
+    // 127.999.999.999 一类非法地址不算回环（不靠下游拒绝兜底）。
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "127"
+        && octets.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u16>().is_ok_and(|value| value <= 255)
+        })
 }
 
 pub fn normalize_base_url(raw: &str, wire: WireApi) -> anyhow::Result<String> {
@@ -225,13 +239,38 @@ fn is_remote_plain_http(base_url: &str) -> bool {
     !is_loopback_authority(authority)
 }
 
+/// extra 字段名长度上限：合法参数名（如 enable_thinking、anthropic-beta）
+/// 远短于此；超长字段名更像把密钥/编码数据藏进键名，直接拒绝。
+const MAX_EXTRA_FIELD_NAME_LEN: usize = 128;
+
+/// extra 字段名本身是否疑似凭据：键名同样会明文落库、回前端并随请求发送，
+/// 不能只查值。所有层级的 body 键名与 extra_headers / extra_query 键名
+/// 共用本判定：凭据类名称（secret_key）、可识别密钥形态（secret_value，
+/// 如 sk-…、ghp_…）或超长，一律拒绝。裸随机串作键名无法可靠判定，
+/// 属残留取舍（远程明文下字符串值已结构性拒绝，键名仍有此残留）。
+fn extra_field_name_is_secret(name: &str) -> bool {
+    name.len() > MAX_EXTRA_FIELD_NAME_LEN || secret_key(name) || secret_value(name)
+}
+
+/// 错误信息里展示字段名时脱敏：疑似密钥/超长的字段名不回显，
+/// 避免经 test_provider 等路径把密钥原文写入 DB reason。
+fn display_extra_name(name: &str) -> &str {
+    if extra_field_name_is_secret(name) {
+        "（字段名已隐藏）"
+    } else {
+        name
+    }
+}
+
 /// 远程明文 HTTP 下 extra_body 是否只含非字符串参数：凭据必然是字符串，
 /// 数字/布尔参数（如 enable_thinking、temperature）无法携带凭据，可保留；
-/// 字段名也必须是普通标识符，避免把密钥藏进字段名。
+/// 字段名也必须是普通标识符且不得疑似凭据，避免把密钥藏进字段名
+/// （如 {"sk-live-…": false}）。
 fn extra_body_has_only_plain_params(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(object) => object.iter().all(|(name, child)| {
             !name.is_empty()
+                && !extra_field_name_is_secret(name)
                 && name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -283,6 +322,17 @@ pub(crate) fn validate_provider_for_send(
     provider: &Provider,
     api_key: Option<&str>,
 ) -> anyhow::Result<()> {
+    // 纵深防御：存量 base_url 若含 userinfo（正常保存不可达），发送前拒绝，
+    // 不让 URL 内嵌凭据随请求发出，也不让回环判定被 userinfo 干扰。
+    let authority = provider
+        .base_url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        !authority.contains('@'),
+        "接口地址不能包含用户名或密码，请重新保存提供商配置"
+    );
     validate_plain_http_credentials(
         &provider.base_url,
         api_key.is_some_and(|key| !key.trim().is_empty()),
@@ -365,6 +415,9 @@ fn secret_key(name: &str) -> bool {
         "secret",
         "password",
         "passwd",
+        "passphrase",
+        "passcode",
+        "totp",
         "credential",
         "cookie",
         "authorization",
@@ -408,8 +461,11 @@ fn secret_value(value: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     const PREFIXES: &[&str] = &[
         "bearer ",
+        "bearer:",
         "basic ",
+        "basic:",
         "token ",
+        "token:",
         "apikey ",
         "api-key ",
         "digest ",
@@ -478,6 +534,12 @@ fn secret_value(value: &str) -> bool {
         "password=",
         "jwt=",
         "sid=",
+        // 预签名 URL 参数：签名本身即凭据。
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-amz-security-token=",
+        "x-goog-signature=",
+        "x-goog-credential=",
     ];
     if ASSIGNMENTS.iter().any(|needle| lower.contains(needle)) {
         return true;
@@ -521,32 +583,34 @@ pub fn validate_extra_json(
     };
     for (name, value) in extra_headers {
         anyhow::ensure!(
-            !secret_key(name),
-            "密钥类请求头 {name} 请通过鉴权头 + API Key 配置"
+            !extra_field_name_is_secret(name),
+            "密钥类请求头请通过鉴权头 + API Key 配置，不要把密钥写进请求头名称"
         );
         anyhow::ensure!(validate_header_token(name), "自定义请求头名称无效");
-        anyhow::ensure!(value.is_string(), "自定义请求头 {name} 必须是字符串");
+        let shown = display_extra_name(name);
+        anyhow::ensure!(value.is_string(), "自定义请求头 {shown} 必须是字符串");
         safe_value(
             value.as_str().unwrap_or_default(),
-            &format!("自定义请求头 {name}"),
+            &format!("自定义请求头 {shown}"),
         )?;
     }
     for (name, value) in extra_query {
         anyhow::ensure!(
-            !secret_key(name),
-            "密钥类参数 {name} 请放在 API Key 栏，不要写入附加 Query"
+            !extra_field_name_is_secret(name),
+            "密钥类参数请放在 API Key 栏，不要把密钥写进附加 Query 参数名称"
         );
+        let shown = display_extra_name(name);
         anyhow::ensure!(
             !name.is_empty()
                 && name.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
                 }),
-            "附加 Query 参数名称 {name} 无效"
+            "附加 Query 参数名称 {shown} 无效"
         );
-        anyhow::ensure!(value.is_string(), "附加 Query 参数 {name} 必须是字符串");
+        anyhow::ensure!(value.is_string(), "附加 Query 参数 {shown} 必须是字符串");
         safe_value(
             value.as_str().unwrap_or_default(),
-            &format!("附加 Query 参数 {name}"),
+            &format!("附加 Query 参数 {shown}"),
         )?;
     }
     anyhow::ensure!(
@@ -558,10 +622,10 @@ pub fn validate_extra_json(
             serde_json::Value::Object(object) => {
                 for (name, child) in object {
                     anyhow::ensure!(
-                        !secret_key(name),
-                        "密钥类参数 {path}{name} 请放在 API Key 栏"
+                        !extra_field_name_is_secret(name),
+                        "密钥类参数请放在 API Key 栏，不要把密钥写进附加请求体字段名"
                     );
-                    validate_body(child, &format!("{path}{name}."))?;
+                    validate_body(child, &format!("{path}{}.", display_extra_name(name)))?;
                 }
             }
             serde_json::Value::Array(items) => {
@@ -917,6 +981,94 @@ mod tests {
             &json!({"enable_thinking": false, "reasoning_effort": "high"})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn extra_field_names_must_not_carry_recognizable_secrets() {
+        let empty = serde_json::Map::new();
+        // 字段名本身是可识别密钥（值只是布尔/数字）：远程明文与 HTTPS
+        // 两条路径都拒绝，嵌套对象键名同样查。
+        for body in [
+            json!({"sk-live-abc123": false}),
+            json!({"a": {"ghp_0123456789abcdefghij": 1}}),
+            json!({"items": [{"sk-live-abc123": false}]}),
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &empty,
+                    &empty,
+                    &body
+                )
+                .is_err(),
+                "远程明文应拒绝密钥形态字段名 {body}"
+            );
+            assert!(
+                validate_extra_json(&empty, &empty, &body).is_err(),
+                "HTTPS 路径应拒绝密钥形态字段名 {body}"
+            );
+        }
+        // extra_headers / extra_query 键名同类残留一并覆盖。
+        let headers = map_of(&[("sk-live-abc123", "plain")]);
+        assert!(validate_extra_json(&headers, &empty, &Value::Null).is_err());
+        let query = map_of(&[("ghp_0123456789abcdefghij", "plain")]);
+        assert!(validate_extra_json(&empty, &query, &Value::Null).is_err());
+        // 超长字段名拒绝（合法参数名远短于上限）。
+        let long_name = "a".repeat(MAX_EXTRA_FIELD_NAME_LEN + 1);
+        let mut body = serde_json::Map::new();
+        body.insert(long_name, json!(false));
+        assert!(validate_extra_json(&empty, &empty, &Value::Object(body)).is_err());
+        // 合法字段名不误杀：远程明文非字符串参数与 HTTPS 均放行。
+        let body = json!({"enable_thinking": false, "temperature": 0.7, "num_ctx": 8192});
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            false,
+            &empty,
+            &empty,
+            &body
+        )
+        .is_ok());
+        assert!(validate_extra_json(&empty, &empty, &body).is_ok());
+        // 错误信息不回显疑似密钥字段名，避免经 test_provider 写入 DB。
+        let err = validate_extra_json(&empty, &empty, &json!({"sk-live-abc123": false}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("sk-live-abc123"), "错误信息不应回显密钥：{err}");
+    }
+
+    #[test]
+    fn credential_detection_covers_passphrase_and_colon_schemes() {
+        let empty = serde_json::Map::new();
+        for name in ["X-Passphrase", "X-Passcode", "X-Totp"] {
+            let headers = map_of(&[(name, "whatever")]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝凭据类请求头 {name}"
+            );
+        }
+        for value in [
+            "Bearer: abc123",
+            "https://example.com/hook?X-Amz-Signature=deadbeef&X-Amz-Expires=60",
+        ] {
+            let headers = map_of(&[("X-Custom", value)]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝凭据形态值 {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_detection_rejects_invalid_127_and_userinfo_tricks() {
+        assert!(is_remote_plain_http("http://127.999.999.999:11434/v1/"));
+        assert!(is_remote_plain_http("http://127.0.0.1.evil.example:11434/v1/"));
+        assert!(is_remote_plain_http(
+            "http://127.0.0.1@evil.example:11434/v1/"
+        ));
+        assert!(!is_remote_plain_http("http://127.0.0.1:11434/v1/"));
+        assert!(!is_remote_plain_http("http://127.1.2.3:11434/v1/"));
+        assert!(!is_remote_plain_http("http://[::1]:11434/v1/"));
     }
 
     #[test]
