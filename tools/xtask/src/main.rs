@@ -7982,13 +7982,7 @@ fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
 
 fn yget<'a>(value: &'a YamlValue, key: &str) -> Option<&'a YamlValue> {
     let map = value.as_mapping()?;
-    if let Some(found) = map.get(YamlValue::String(key.to_owned())) {
-        return Some(found);
-    }
-    if key == "on" {
-        return map.get(YamlValue::Bool(true));
-    }
-    None
+    map.get(YamlValue::String(key.to_owned()))
 }
 
 fn parse_yaml(text: &str, label: &str) -> Result<YamlValue> {
@@ -8163,11 +8157,15 @@ const WORKFLOW_CANONICAL_KEYS: &[&str] = &[
 /// Fail closed instead of folding case into `yget`: any known
 /// key spelled non-canonically is rejected, and two keys in one
 /// mapping that differ only by case (`uses:` pinned beside
-/// `Uses:` floating, quoted `"on":` beside bare `on:`) are
-/// rejected as duplicates whichever one GitHub would honor.
-/// The unquoted `on:` key parses as boolean true in YAML 1.1
-/// and stays accepted as the canonical trigger key, matching
-/// `yget`'s existing special case; a quoted `"On":` does not.
+/// `Uses:` floating beside a second `uses:`) are rejected as
+/// duplicates whichever one GitHub would honor. Boolean keys
+/// are rejected outright: serde_yaml parses only
+/// `true`/`True`/`TRUE` (and `false` spellings) as Bool --
+/// `on`/`On`/`yes` stay strings -- so accepting Bool(true) as
+/// the trigger key would let `true:` impersonate `on:` for
+/// these checks while GitHub treats `true` as an unknown key
+/// and never triggers the workflow. A name that really is
+/// `true` (e.g. an env var) must be quoted as a string.
 /// Runs on every workflow document before any other check, in
 /// both the pin checker and the gated-workflow checker, so no
 /// entry point can be reached with a case-variant key.
@@ -8198,10 +8196,12 @@ fn check_workflow_key_case(name: &str, node: &YamlValue) -> Result<()> {
                         }
                         text.to_ascii_lowercase()
                     }
-                    // Bare `on:` (and any other YAML 1.1 true
-                    // spelling, indistinguishable after parsing).
-                    YamlValue::Bool(true) => "on".to_owned(),
-                    YamlValue::Bool(false) => "off".to_owned(),
+                    YamlValue::Bool(flag) => bail!(
+                        "{name} workflow mapping key `{flag}` is a \
+                         boolean, not a string; GitHub workflow keys \
+                         are strings, so quote it (e.g. \"true\":) \
+                         if that name is intended"
+                    ),
                     YamlValue::Number(number) => number.to_string(),
                     _ => bail!("{name} workflow mapping keys must be scalars"),
                 };
@@ -19789,6 +19789,22 @@ mod tests {
                 format!("\"On\": push\n{WORKFLOW_PINS_OK}"),
             ),
             (
+                "unquoted On trigger variant",
+                format!("On: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "true impersonates the on trigger",
+                format!("true: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "True impersonates the on trigger",
+                format!("True: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "false boolean key",
+                format!("false: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
                 "keys differing only by case",
                 format!("Path: /tmp/evil\nPATH: /usr/bin\n{WORKFLOW_PINS_OK}"),
             ),
@@ -19807,9 +19823,9 @@ mod tests {
                 "must reject: {label}"
             );
         }
-        // Bare `on:` (boolean true after YAML 1.1 parsing) and
-        // quoted canonical `"on":` stay accepted, as does the
-        // shipped lowercase shape.
+        // Bare `on:` (a plain string to serde_yaml) and quoted
+        // canonical `"on":` stay accepted, as does the shipped
+        // lowercase shape.
         for ok in [
             format!("on: push\n{WORKFLOW_PINS_OK}"),
             format!("\"on\": push\n{WORKFLOW_PINS_OK}"),
