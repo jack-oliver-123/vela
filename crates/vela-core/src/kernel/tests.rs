@@ -2428,6 +2428,7 @@ fn memory_suggestion_tail_skips_discuss_bot() -> Result<()> {
     let repo = crate::tests::repo();
     let core = Core::open(home.path().to_owned())?;
     let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
     let bot = core.bot_create("Matcha", "编排", None, "ask")?;
     let task = core.bot_chat(&bot.id, &repo_id)?;
     core.set_memory(&task, true)?;
