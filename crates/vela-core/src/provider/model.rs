@@ -253,25 +253,19 @@ fn extra_field_name_is_secret(name: &str) -> bool {
     name.len() > MAX_EXTRA_FIELD_NAME_LEN || secret_key(name) || secret_value_in_name(name)
 }
 
-/// 字段名任意位置的可识别密钥形态：secret_value 的前缀判定锚定开头，
-/// 只查整个名字会放过加一个前缀段的变体（x-sk-live-…、my_ghp_…、
-/// a.github_pat_…）。故对每个分隔符（任意非字母数字字符）之后的后缀
-/// 再跑 secret_value，任意分隔位置都覆盖；无分隔符拼接（xsk-live-…）
-/// 只查长特征前缀的 contains，短前缀不做裸 contains，避免误杀
-/// task-force / disk-io（sk-）、task_force（sk_）、chf_rate（hf_）
-/// 一类合法字段名。裸 sk-… 无分隔拼接且不带 live/proj/ant 等长特征
-/// 的形态与 task-force 结构上不可区分，属残留取舍。
-fn secret_value_in_name(name: &str) -> bool {
-    if secret_value(name) {
-        return true;
-    }
-    for (index, ch) in name.char_indices() {
-        if !ch.is_ascii_alphanumeric() && secret_value(&name[index + ch.len_utf8()..]) {
-            return true;
-        }
-    }
-    let lower = name.to_ascii_lowercase();
-    const EMBEDDED: &[&str] = &[
+/// 长特征密钥形态的任意位置扫描：值侧（secret_value）与字段名侧
+/// （secret_value_in_name）共用同一张特征表，避免两侧口径不一致时
+/// 可识别密钥从一侧漏过（如 rk_live_/whsec_/xapp- 只查字段名、
+/// AKIA/AIza/JWT 只查值开头）。字面长特征直接 contains；带结构
+/// 的形态（AWS Access Key ID、JWT）做模式扫描；ghp_ 等短特征
+/// 要求后接足够长的字母数字串，避免误杀 highp_rate 一类合法名。
+/// 短前缀（sk-、hf_ 等）不做裸 contains，避免误杀 task-force /
+/// disk-io / chf_rate，靠分隔符后后缀判定与长特征（sk-live- 等）
+/// 覆盖；裸 sk-… 无分隔拼接且不带长特征的形态与 task-force
+/// 结构上不可区分，属残留取舍。
+fn secret_feature_anywhere(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const FEATURES: &[&str] = &[
         "sk-live-",
         "sk_live_",
         "sk-test-",
@@ -281,11 +275,6 @@ fn secret_value_in_name(name: &str) -> bool {
         "rk_live_",
         "rk_test_",
         "whsec_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
         "github_pat_",
         "glpat-",
         "xoxb-",
@@ -295,9 +284,100 @@ fn secret_value_in_name(name: &str) -> bool {
         "xoxs-",
         "xapp-",
         "ya29.",
+        "aiza",
         "-----begin",
+        // 鉴权方案串：加前缀段拼接（xbasic:…）同样命中。
+        "basic:",
+        "digest:",
+        "hmac:",
+        "bearer:",
+        "token:",
     ];
-    EMBEDDED.iter().any(|needle| lower.contains(needle))
+    if FEATURES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    // ghp_ 等 GitHub 短特征：后接至少 8 位字母数字才算密钥形态，
+    // highp_rate（ghp_ 后只有 rate）不误杀。
+    const SHORT_FEATURES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+    for needle in SHORT_FEATURES {
+        let mut rest = lower.as_str();
+        while let Some(index) = rest.find(needle) {
+            let after = &rest[index + needle.len()..];
+            let trailing = after
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric())
+                .count();
+            if trailing >= 8 {
+                return true;
+            }
+            rest = &rest[index + needle.len()..];
+        }
+    }
+    // AWS Access Key ID：任意位置的 AKIA/ASIA + 16 位大写字母数字，
+    // 覆盖加前缀拼接（xAKIA…）与带尾缀（x-AKIA…-extra）。
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len().saturating_sub(19) {
+        let head = &bytes[index..index + 4];
+        if (head == b"AKIA" || head == b"ASIA")
+            && bytes[index + 4..index + 20]
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // JWT：任意位置的 eyJ 开头三段 base64url，覆盖加前缀拼接
+    // （xeyJ….….…）；每段取连续 base64url 字符判定。
+    let mut rest = text;
+    while let Some(index) = rest.find("eyJ") {
+        let candidate = &rest[index..];
+        let mut segments = Vec::new();
+        let mut tail = candidate;
+        for _ in 0..3 {
+            let segment_len = tail
+                .bytes()
+                .take_while(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                })
+                .count();
+            segments.push(segment_len);
+            tail = &tail[segment_len..];
+            if segments.len() < 3 {
+                if !tail.starts_with('.') {
+                    break;
+                }
+                tail = &tail[1..];
+            }
+        }
+        if segments.len() == 3
+            && segments[0] >= 8
+            && segments[1] >= 3
+            && segments[2] >= 3
+            && segments.iter().sum::<usize>() + 2 >= 20
+        {
+            return true;
+        }
+        rest = &rest[index + 3..];
+    }
+    false
+}
+
+/// 字段名任意位置的可识别密钥形态：secret_value 的前缀判定锚定开头，
+/// 只查整个名字会放过加一个前缀段的变体（x-sk-live-…、my_ghp_…、
+/// a.github_pat_…）。故对每个分隔符（任意非字母数字字符）之后的后缀
+/// 再跑 secret_value，任意分隔位置都覆盖；无分隔符拼接（xsk-live-…、
+/// xAKIA…、xeyJ…）由与值侧共用的长特征模式扫描
+/// （secret_feature_anywhere）覆盖。
+fn secret_value_in_name(name: &str) -> bool {
+    if secret_value(name) || secret_feature_anywhere(name) {
+        return true;
+    }
+    for (index, ch) in name.char_indices() {
+        if !ch.is_ascii_alphanumeric() && secret_value(&name[index + ch.len_utf8()..]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 错误信息里展示字段名时脱敏：疑似密钥/超长的字段名不回显，
@@ -468,7 +548,15 @@ pub fn models_url(base_url: &str, wire: WireApi) -> String {
 /// 拒绝全部 extra，不依赖本名单）。强特征子串直接命中；auth/key/pwd 等短词
 /// 按分段判断，避免误杀 author、monkey 一类合法名称。
 fn secret_key(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    // session_timeout / private_ip 是合法参数名（超时、内网地址），
+    // 不因含 session/private 子串误杀；先剔除这些短语再判定，
+    // 其余部分仍查。只豁免名称判定，值侧密钥形态照常查。
+    let lower = name
+        .to_ascii_lowercase()
+        .replace("session_timeout", "")
+        .replace("session-timeout", "")
+        .replace("private_ip", "")
+        .replace("private-ip", "");
     const NEEDLES: &[&str] = &[
         "token",
         "secret",
@@ -528,10 +616,15 @@ fn secret_value(value: &str) -> bool {
         "apikey ",
         "api-key ",
         "digest ",
+        "digest:",
         "hmac ",
+        "hmac:",
         "aws4-hmac-sha256",
         "sk-",
         "sk_",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
         "ghp_",
         "gho_",
         "ghu_",
@@ -543,6 +636,7 @@ fn secret_value(value: &str) -> bool {
         "xoxa-",
         "xoxr-",
         "xoxs-",
+        "xapp-",
         "glpat-",
         "hf_",
         "aiza",
@@ -550,6 +644,11 @@ fn secret_value(value: &str) -> bool {
         "-----begin",
     ];
     if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // 与字段名侧共用同一张长特征表做任意位置扫描：值里嵌着
+    // rk_live_/whsec_/AKIA/JWT 等可识别形态同样拒绝，两侧口径一致。
+    if secret_feature_anywhere(trimmed) {
         return true;
     }
     // AWS Access Key ID：AKIA/ASIA + 16 位大写字母数字（避免误杀 "Asia/..."）。
@@ -863,6 +962,10 @@ mod tests {
             "xsk-live-abc123",
             "ghp_0123456789abcdefghij",
             "my_ghp_0123456789abcdefghij",
+            // 长特征模式扫描：AWS Key ID / Google API Key 加前缀拼接。
+            "xAKIAIOSFODNN7EXAMPLE",
+            "x-AKIAIOSFODNN7EXAMPLE-extra",
+            "xaizaSyD0123456789abcdefghij",
         ] {
             let err = validate_auth_header(Some(name)).unwrap_err().to_string();
             assert!(!err.contains(name), "错误信息不应回显密钥：{err}");
@@ -1130,6 +1233,73 @@ mod tests {
                 "应拒绝加前缀段的密钥 Query 名 {name}"
             );
         }
+        // 长特征模式扫描（与值侧共用特征表）：AWS Key ID、Google
+        // API Key、JWT、鉴权方案串加一字符前缀拼接，或带尾缀，
+        // 远程明文 body 与 HTTPS 两路都拒绝。
+        for body in [
+            json!({"xAKIAIOSFODNN7EXAMPLE": false}),
+            json!({"xASIAIOSFODNN7EXAMPLE": false}),
+            json!({"x-AKIAIOSFODNN7EXAMPLE-extra": false}),
+            json!({"xaizaSyD0123456789abcdefghij": false}),
+            json!({"xeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c": false}),
+            json!({"xbasic:dXNlcjpwYXNz": false}),
+            json!({"xdigest:0123456789abcdef": false}),
+            json!({"xhmac:0123456789abcdef": false}),
+            json!({"a": {"xAKIAIOSFODNN7EXAMPLE": 1}}),
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &empty,
+                    &empty,
+                    &body
+                )
+                .is_err(),
+                "远程明文应拒绝长特征密钥字段名 {body}"
+            );
+            assert!(
+                validate_extra_json(&empty, &empty, &body).is_err(),
+                "HTTPS 路径应拒绝长特征密钥字段名 {body}"
+            );
+        }
+        // HTTPS 头/Query 键名同口径（头名限 token 字符，取可达形态）。
+        for name in [
+            "xAKIAIOSFODNN7EXAMPLE",
+            "x-AKIAIOSFODNN7EXAMPLE-extra",
+            "xaizaSyD0123456789abcdefghij",
+        ] {
+            let headers = map_of(&[(name, "plain")]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝长特征密钥请求头名 {name}"
+            );
+            let query = map_of(&[(name, "plain")]);
+            assert!(
+                validate_extra_json(&empty, &query, &Value::Null).is_err(),
+                "应拒绝长特征密钥 Query 名 {name}"
+            );
+        }
+        // 值侧与字段名侧同一特征表：rk_live_/whsec_/xapp- 作值
+        // （含嵌在普通文本里）同样拒绝，不再只查字段名。
+        for value in [
+            "rk_live_0123456789abcdefghij",
+            "whsec_0123456789abcdefghij",
+            "xapp-1-0123456789abcdefghij",
+            "prefix rk_live_0123456789abcdefghij",
+            "xAKIAIOSFODNN7EXAMPLE",
+        ] {
+            let headers = map_of(&[("X-Custom", value)]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝长特征密钥值 {value:?}"
+            );
+            let body = json!({"note": value});
+            assert!(
+                validate_extra_json(&empty, &empty, &body).is_err(),
+                "应拒绝请求体中的长特征密钥值 {value:?}"
+            );
+        }
         // 超长字段名拒绝（合法参数名远短于上限）。
         let long_name = "a".repeat(MAX_EXTRA_FIELD_NAME_LEN + 1);
         let mut body = serde_json::Map::new();
@@ -1145,7 +1315,11 @@ mod tests {
             "task-force": false,
             "disk-io": 1,
             "task_force": true,
-            "chf_rate": 1
+            "chf_rate": 1,
+            // ghp_ 后接短串、session/private 合法参数名不误杀。
+            "highp_rate": 1,
+            "session_timeout": 30,
+            "private_ip": false
         });
         assert!(validate_plain_http_credentials(
             "http://192.168.1.8:11434/v1/",
@@ -1179,6 +1353,23 @@ mod tests {
             .to_string();
         assert!(
             !err.contains("sk-live-abc123"),
+            "错误信息不应回显密钥：{err}"
+        );
+        // 长特征键名同样脱敏，不经错误信息回显原文。
+        let body = json!({"nested": {"xAKIAIOSFODNN7EXAMPLE": false}});
+        let err = validate_extra_json(&empty, &empty, &body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("AKIAIOSFODNN7EXAMPLE"),
+            "错误信息不应回显密钥：{err}"
+        );
+        let headers = map_of(&[("xaizaSyD0123456789abcdefghij", "plain")]);
+        let err = validate_extra_json(&headers, &empty, &Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("aizaSyD"),
             "错误信息不应回显密钥：{err}"
         );
     }
