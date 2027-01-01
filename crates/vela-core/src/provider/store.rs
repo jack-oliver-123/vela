@@ -484,10 +484,13 @@ impl Core {
             return Ok(());
         }
         set_key(id, key)?;
-        let updated = match self.db()?.execute(
+        // 先落变量再 match：直接 match 临时 DB 锁守卫会活满整个 match，
+        // Err 分支里再拿 DB 锁复核标记将自死锁。
+        let update_result = self.db()?.execute(
             "UPDATE providers SET api_key_configured=1, updated_at=?1 WHERE id=?2",
             params![crate::now(), id],
-        ) {
+        );
+        let updated = match update_result {
             Ok(updated) => updated,
             Err(error) => {
                 // UPDATE 报错时新密钥已写入凭据库（issue #470）：若 DB
