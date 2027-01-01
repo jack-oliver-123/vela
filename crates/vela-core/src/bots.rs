@@ -144,11 +144,19 @@ pub(crate) fn dispatch_denial(
 
 /// 任务是否曾属于已删除的 Bot（记忆隔离用，issue #476）。
 pub(crate) fn former_bot_task(db: &Connection, task: &str) -> Result<bool> {
+    Ok(former_bot_id(db, task)?.is_some())
+}
+
+/// 曾属已删除 Bot 的任务原 Bot 编号（记忆写侧分流用，
+/// issue #477）：墓碑保留 bot_id，已落盘候选补记事件时
+/// 仍能定位原 Bot 记忆文件，不回退共享记忆。
+pub(crate) fn former_bot_id(db: &Connection, task: &str) -> Result<Option<String>> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_task_tombstones WHERE task_id=?1)",
+        "SELECT bot_id FROM bot_task_tombstones WHERE task_id=?1",
         [task],
         |row| row.get(0),
     )
+    .optional()
     .map_err(Into::into)
 }
 

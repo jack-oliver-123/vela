@@ -2327,9 +2327,16 @@ impl Turn<'_> {
                 }
                 "agents" => commands::agents(&core.engines()?),
                 "memory" => {
-                    let personal = core.memory_status(task, false)?;
-                    let project = core.memory_status(task, true)?;
-                    commands::memory(core.memory_enabled(task)?, &personal, &project)
+                    // Bot 任务只有 Bot 作用域一层（issue #477）：
+                    // 报告 Bot 路径，不显示共享记忆位置。
+                    if core.bot_task_id(task)?.is_some() {
+                        let bot = core.memory_status(task, true)?;
+                        commands::memory_bot(core.memory_enabled(task)?, &bot)
+                    } else {
+                        let personal = core.memory_status(task, false)?;
+                        let project = core.memory_status(task, true)?;
+                        commands::memory(core.memory_enabled(task)?, &personal, &project)
+                    }
                 }
                 _ => bail!("未知命令：{command}"),
             };
@@ -2947,9 +2954,14 @@ fn model_dynamic(
         if !memory.is_empty() {
             dynamic.push_str(&memory);
         }
-        dynamic.push_str(
-            "\n\n[Memory suggestions]\nWhen you encounter stable facts or explicit corrections, call memory_suggest to propose them; the user confirms before anything is written.",
-        );
+        // 「仅讨论」Bot 的 memory_suggest 在派发层必被拒绝
+        // （issue #475），不再提示模型调用（issue #477）；
+        // ask Bot 的候选确认后写入其 Bot 作用域，不进共享记忆。
+        if crate::bots::discuss_denial(&*core.db()?, task)?.is_none() {
+            dynamic.push_str(
+                "\n\n[Memory suggestions]\nWhen you encounter stable facts or explicit corrections, call memory_suggest to propose them; the user confirms before anything is written.",
+            );
+        }
     }
     dynamic.push_str(&skill_dynamic(core, task, turn, explicit_body));
     Ok(dynamic)
