@@ -133,12 +133,14 @@ pub fn requires_reasoning_echo(base_url: &str) -> bool {
 }
 
 fn is_loopback_authority(authority: &str) -> bool {
-    let host = authority
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(authority)
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    };
     host.eq_ignore_ascii_case("localhost")
         || host.eq_ignore_ascii_case("::1")
         || (host.starts_with("127.")
@@ -210,22 +212,90 @@ pub fn normalize_base_url(raw: &str, wire: WireApi) -> anyhow::Result<String> {
     Ok(format!("{value}/"))
 }
 
+/// 非回环明文 HTTP（局域网/公网 http://）判定：这类地址上任何凭据都会明文传输。
+fn is_remote_plain_http(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    if !lower.starts_with("http://") {
+        return false;
+    }
+    let authority = lower
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    !is_loopback_authority(authority)
+}
+
+/// 远程明文 HTTP 下 extra_body 是否只含非字符串参数：凭据必然是字符串，
+/// 数字/布尔参数（如 enable_thinking、temperature）无法携带凭据，可保留；
+/// 字段名也必须是普通标识符，避免把密钥藏进字段名。
+fn extra_body_has_only_plain_params(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => object.iter().all(|(name, child)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                && extra_body_has_only_plain_params(child)
+        }),
+        serde_json::Value::Array(items) => items.iter().all(extra_body_has_only_plain_params),
+        serde_json::Value::String(_) => false,
+        _ => true,
+    }
+}
+
 /// 明文 HTTP 只在本机回环地址允许携带密钥，避免 API Key 经局域网/公网泄露。
+/// 远程明文 HTTP 一律拒绝非空 extra_headers / extra_query：不靠名称或值嗅探
+/// 判断里面有没有凭据（Cookie、裸密钥等变体无法靠名单穷举），结构性关闭；
+/// extra_body 同理只允许非字符串参数。extra 字段会明文落库并回前端，
+/// 疑似凭据应走 API Key 栏（keyring）+ HTTPS/回环。
 pub fn validate_plain_http_credentials(
     base_url: &str,
     has_credentials: bool,
+    extra_headers: &serde_json::Map<String, serde_json::Value>,
+    extra_query: &serde_json::Map<String, serde_json::Value>,
+    extra_body: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    if has_credentials && base_url.starts_with("http://") {
-        let authority = base_url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-            .unwrap_or_default();
-        anyhow::ensure!(
-            is_loopback_authority(authority),
-            "明文 HTTP 地址仅允许本机回环携带 API Key，远程地址请使用 HTTPS"
-        );
+    if !is_remote_plain_http(base_url) {
+        return Ok(());
     }
+    anyhow::ensure!(
+        !has_credentials,
+        "明文 HTTP 地址仅允许本机回环携带 API Key，远程地址请使用 HTTPS 或清空 API Key"
+    );
+    anyhow::ensure!(
+        extra_headers.is_empty(),
+        "远程明文 HTTP 不允许携带附加请求头（其中可能包含凭据，且会明文发送、落库并回前端）：请改用 HTTPS、本机回环地址，或清空附加请求头；密钥请通过 HTTPS/回环 + API Key 栏配置"
+    );
+    anyhow::ensure!(
+        extra_query.is_empty(),
+        "远程明文 HTTP 不允许携带附加 Query（其中可能包含凭据，且会明文发送、落库并回前端）：请改用 HTTPS、本机回环地址，或清空附加 Query；密钥请通过 HTTPS/回环 + API Key 栏配置"
+    );
+    anyhow::ensure!(
+        extra_body_has_only_plain_params(extra_body),
+        "远程明文 HTTP 的附加请求体只允许数字/布尔等非字符串参数（字符串参数可能包含凭据，且会明文发送、落库并回前端）：请改用 HTTPS、本机回环地址，或移除字符串参数"
+    );
     Ok(())
+}
+
+/// 发送前统一校验：存量旧配置（保存时规则更宽松）也不能继续把疑似凭据
+/// 明文发出去。保存、WSL 同步、取密钥与 transport 发送共用同一套规则。
+pub(crate) fn validate_provider_for_send(
+    provider: &Provider,
+    api_key: Option<&str>,
+) -> anyhow::Result<()> {
+    validate_plain_http_credentials(
+        &provider.base_url,
+        api_key.is_some_and(|key| !key.trim().is_empty()),
+        &provider.extra_headers,
+        &provider.extra_query,
+        &provider.extra_body,
+    )?;
+    validate_extra_json(
+        &provider.extra_headers,
+        &provider.extra_query,
+        &provider.extra_body,
+    )?;
+    validate_auth_header(provider.auth_header.as_deref())
 }
 
 fn validate_header_token(name: &str) -> bool {
@@ -285,18 +355,141 @@ pub fn models_url(base_url: &str, wire: WireApi) -> String {
     format!("{base}/models")
 }
 
+/// 疑似凭据字段名（HTTPS/回环下 extra 的第二道防线；远程明文 HTTP 已结构性
+/// 拒绝全部 extra，不依赖本名单）。强特征子串直接命中；auth/key/pwd 等短词
+/// 按分段判断，避免误杀 author、monkey 一类合法名称。
 fn secret_key(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [
-        "key",
+    const NEEDLES: &[&str] = &[
         "token",
         "secret",
         "password",
+        "passwd",
+        "credential",
+        "cookie",
         "authorization",
+        "authentication",
+        "oauth",
+        "apikey",
         "api-key",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+        "api_key",
+        "session",
+        "private",
+        "signature",
+        "bearer",
+        "certificate",
+        "jwt",
+    ];
+    if NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .any(|segment| {
+            matches!(
+                segment,
+                "key" | "auth" | "pwd" | "basic" | "cert" | "otp" | "sig" | "sso"
+            ) || (segment.starts_with("key")
+                && !matches!(segment, "keyboard" | "keynote" | "keystone"))
+                || (segment.ends_with("key")
+                    && !matches!(segment, "monkey" | "donkey" | "hockey" | "turkey"))
+                || segment.ends_with("pwd")
+                || (segment.starts_with("auth")
+                    && !matches!(segment, "author" | "authors" | "authority"))
+        })
+}
+
+/// 疑似凭据值形态：鉴权方案前缀、常见密钥前缀、JWT、Cookie/赋值串、
+/// URL userinfo。裸随机串在 HTTPS 下无法可靠判定，不做熵嗅探以免误杀
+/// 合法非密钥值（如 x-custom 的普通标识）。
+fn secret_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "bearer ",
+        "basic ",
+        "token ",
+        "apikey ",
+        "api-key ",
+        "digest ",
+        "hmac ",
+        "aws4-hmac-sha256",
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "glpat-",
+        "hf_",
+        "aiza",
+        "ya29.",
+        "-----begin",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // AWS Access Key ID：AKIA/ASIA + 16 位大写字母数字（避免误杀 "Asia/..."）。
+    if trimmed.len() >= 20
+        && (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return true;
+    }
+    // JWT：eyJ 开头的三段 base64url。
+    let segments: Vec<&str> = trimmed.split('.').collect();
+    if segments.len() == 3
+        && trimmed.len() >= 20
+        && segments[0].starts_with("eyJ")
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return true;
+    }
+    // Cookie / 查询串式赋值：session=、access_token= 等藏在普通值里。
+    const ASSIGNMENTS: &[&str] = &[
+        "session=",
+        "sessionid=",
+        "session_id=",
+        "connect.sid=",
+        "phpsessid=",
+        "jsessionid=",
+        "auth=",
+        "auth_token=",
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "password=",
+        "jwt=",
+        "sid=",
+    ];
+    if ASSIGNMENTS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    // URL userinfo：https://user:pass@host 形式的凭据。
+    if let Some((_, rest)) = lower.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn validate_extra_json(
@@ -315,13 +508,6 @@ pub fn validate_extra_json(
         "store",
         "include",
     ];
-    let secret_value = |value: &str| -> bool {
-        let lower = value.trim().to_ascii_lowercase();
-        lower.starts_with("bearer ")
-            || lower.starts_with("basic ")
-            || lower.starts_with("token ")
-            || lower.starts_with("sk-")
-    };
     let safe_value = |value: &str, label: &str| -> anyhow::Result<()> {
         anyhow::ensure!(
             !value.chars().any(|ch| ch.is_control()),
@@ -389,8 +575,7 @@ pub fn validate_extra_json(
                     "附加请求体 {path} 不能包含控制字符"
                 );
                 anyhow::ensure!(
-                    !(text.trim().to_ascii_lowercase().starts_with("bearer ")
-                        || text.trim().to_ascii_lowercase().starts_with("sk-")),
+                    !secret_value(text),
                     "附加请求体 {path} 不得包含密钥值，请放在 API Key 栏"
                 );
             }
@@ -502,10 +687,39 @@ mod tests {
             normalize_base_url("http://127.0.0.1:11434/v1/", WireApi::OpenAiChat).unwrap(),
             "http://127.0.0.1:11434/v1/"
         );
-        assert!(validate_plain_http_credentials("http://127.0.0.1:11434/v1/", true).is_ok());
-        assert!(validate_plain_http_credentials("https://api.example.com/v1/", true).is_ok());
-        assert!(validate_plain_http_credentials("http://192.168.1.8:11434/v1/", false).is_ok());
-        assert!(validate_plain_http_credentials("http://192.168.1.8:11434/v1/", true).is_err());
+        let empty = serde_json::Map::new();
+        assert!(validate_plain_http_credentials(
+            "http://127.0.0.1:11434/v1/",
+            true,
+            &empty,
+            &empty,
+            &Value::Null
+        )
+        .is_ok());
+        assert!(validate_plain_http_credentials(
+            "https://api.example.com/v1/",
+            true,
+            &empty,
+            &empty,
+            &Value::Null
+        )
+        .is_ok());
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            false,
+            &empty,
+            &empty,
+            &Value::Null
+        )
+        .is_ok());
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            true,
+            &empty,
+            &empty,
+            &Value::Null
+        )
+        .is_err());
     }
 
     #[test]
@@ -541,6 +755,214 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &json!({"nested": {"enable_thinking": false}, "items": ["ok"]})
+        )
+        .is_ok());
+    }
+
+    fn map_of(pairs: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), json!(value)))
+            .collect()
+    }
+
+    #[test]
+    fn remote_plain_http_rejects_any_extra_headers_and_query() {
+        let empty = serde_json::Map::new();
+        // Cookie 头、任意自定义头（含裸值）、任意 Query 参数一律拒绝，
+        // 不靠名称/值嗅探；api_key 留空也一样。
+        for headers in [
+            map_of(&[("Cookie", "session=abc123")]),
+            map_of(&[("X-Custom", "bare-secret-value")]),
+            map_of(&[("X-Title", "my-app")]),
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &headers,
+                    &empty,
+                    &Value::Null
+                )
+                .is_err(),
+                "远程明文 HTTP 应拒绝附加请求头：{headers:?}"
+            );
+        }
+        for query in [
+            map_of(&[("api-version", "2024-10-21")]),
+            map_of(&[("session", "abc123")]),
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &empty,
+                    &query,
+                    &Value::Null
+                )
+                .is_err(),
+                "远程明文 HTTP 应拒绝附加 Query：{query:?}"
+            );
+        }
+        // extra_body：字符串参数拒绝，数字/布尔参数保留。
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            false,
+            &empty,
+            &empty,
+            &json!({"reasoning_effort": "high"})
+        )
+        .is_err());
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            false,
+            &empty,
+            &empty,
+            &json!({"enable_thinking": false, "temperature": 0.7, "num_ctx": 8192})
+        )
+        .is_ok());
+        // 回环 http 与 https 不受明文规则限制（疑似凭据由 validate_extra_json 管）。
+        let headers = map_of(&[("X-Custom", "plain-value")]);
+        let query = map_of(&[("api-version", "2024-10-21")]);
+        for base in [
+            "http://127.0.0.1:11434/v1/",
+            "http://[::1]:11434/v1/",
+            "https://api.example.com/v1/",
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    base,
+                    true,
+                    &headers,
+                    &query,
+                    &json!({"reasoning_effort": "high"})
+                )
+                .is_ok(),
+                "{base} 应允许 extra"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_json_rejects_credential_names_and_values_on_https() {
+        let empty = serde_json::Map::new();
+        for name in [
+            "Cookie",
+            "Set-Cookie",
+            "X-Auth",
+            "X-Credential",
+            "X-Session-Id",
+            "Passwd",
+            "X-Pwd",
+            "X-Private-Key",
+            "Authorization",
+            "X-Api-Key",
+        ] {
+            let headers = map_of(&[(name, "whatever")]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝凭据类请求头 {name}"
+            );
+        }
+        for value in [
+            "Bearer abc",
+            "Basic dXNlcjpwYXNz",
+            "token abc",
+            "sk-live-abc",
+            "session=abc123; Path=/",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart",
+            "ghp_0123456789abcdefghij",
+            "https://user:pass@example.com/hook",
+        ] {
+            let headers = map_of(&[("X-Custom", value)]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝凭据形态值 {value:?}"
+            );
+        }
+        for name in ["session_id", "auth", "passwd", "credential"] {
+            let query = map_of(&[(name, "abc")]);
+            assert!(
+                validate_extra_json(&empty, &query, &Value::Null).is_err(),
+                "应拒绝凭据类 Query {name}"
+            );
+        }
+        for body in [
+            json!({"cookie": "session=abc"}),
+            json!({"nested": {"auth": "abc"}}),
+            json!({"nested": {"passwd": "abc"}}),
+            json!({"note": "Basic dXNlcjpwYXNz"}),
+            json!({"items": ["sk-live-abc"]}),
+        ] {
+            assert!(
+                validate_extra_json(&empty, &empty, &body).is_err(),
+                "应拒绝凭据类请求体 {body}"
+            );
+        }
+        // 合法非密钥 extra 在 https/回环下仍可用。
+        let headers = map_of(&[
+            ("anthropic-beta", "output-128k-2025-02-19"),
+            ("x-title", "my-app"),
+            ("http-referer", "https://example.com/app"),
+            ("user-agent", "vela/1.0"),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-custom", "plain-value"),
+            ("x-author", "team-a"),
+        ]);
+        let query = map_of(&[("api-version", "2024-10-21")]);
+        assert!(validate_extra_json(
+            &headers,
+            &query,
+            &json!({"enable_thinking": false, "reasoning_effort": "high"})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn send_guard_blocks_legacy_remote_http_extra() {
+        let provider = |base_url: &str, headers: serde_json::Map<String, Value>| Provider {
+            id: "legacy".into(),
+            name: "Legacy".into(),
+            base_url: base_url.into(),
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key_configured: false,
+            auth_header: None,
+            extra_headers: headers,
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![],
+            status: "untested".into(),
+            reason: String::new(),
+        };
+        // 存量远程 http + Cookie / 任意 extra：无 api_key 也不能发送。
+        assert!(validate_provider_for_send(
+            &provider("http://192.168.1.8:11434/v1/", map_of(&[("Cookie", "session=abc")])),
+            None
+        )
+        .is_err());
+        assert!(validate_provider_for_send(
+            &provider("http://192.168.1.8:11434/v1/", map_of(&[("X-Custom", "plain")])),
+            None
+        )
+        .is_err());
+        // 存量 https + Cookie 同样拦截；https + 非密钥 extra 放行。
+        assert!(validate_provider_for_send(
+            &provider("https://api.example.com/v1/", map_of(&[("Cookie", "session=abc")])),
+            Some("key")
+        )
+        .is_err());
+        assert!(validate_provider_for_send(
+            &provider("https://api.example.com/v1/", map_of(&[("x-title", "my-app")])),
+            Some("key")
+        )
+        .is_ok());
+        // 回环 http + 非密钥 extra + key 放行。
+        assert!(validate_provider_for_send(
+            &provider("http://127.0.0.1:11434/v1/", map_of(&[("X-Custom", "plain")])),
+            Some("key")
         )
         .is_ok());
     }
