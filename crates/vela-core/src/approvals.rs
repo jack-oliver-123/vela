@@ -47,6 +47,28 @@ pub(crate) fn content_approval_detail(kind: &str, content: &str, sensitive: bool
     })
 }
 
+/// 递归剔除 detail 里的内容预览与命令清单，只留可落库/可回给模型
+/// 的元数据（哈希/大小/标记）。预览只驻内存经审批卡展示（#95），
+/// steps 含 verify/hook 命令原文（#466）；嵌套转发原待审 detail
+/// （#467）时子对象里的同名字段同样不得泄漏。
+pub(crate) fn strip_preview_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("preview");
+            object.remove("steps");
+            for child in object.values_mut() {
+                strip_preview_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_preview_fields(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
 /// #410）；含无法核对的未知语义字段时同样不可用（issue #411，
 /// 未知字段可能改变目标/范围，预览与实际执行可不一致）；预览
@@ -91,12 +113,10 @@ impl Approval {
         let mut data = json!({"reqId":self.request,"riskLevel":"L2","ruleName":self.rule,"target":self.target,"reason":self.reason,"allowSessionOption":self.session,"options":options});
         if let Some(detail) = &self.detail {
             // 事件只记元数据（哈希/大小/敏感标记），预览不落库；steps 含
-            // verify/hook 命令原文，同样不得落库（#251/#466）。
+            // verify/hook 命令原文，同样不得落库（#251/#466）。嵌套转发
+            // 原待审 detail 时（#467）预览可能藏在子对象里，递归剔除。
             let mut meta = detail.clone();
-            if let Some(object) = meta.as_object_mut() {
-                object.remove("preview");
-                object.remove("steps");
-            }
+            strip_preview_fields(&mut meta);
             data["detail"] = meta;
         }
         if let Some((turn, call)) = kernel {
@@ -1055,5 +1075,32 @@ mod tests {
         // it stays approvable.
         let protected = json!({"kind":"acp_read","sensitive":true,"previewTruncated":false});
         assert!(!approval_allow_blocked(Some(&protected)));
+    }
+
+    #[test]
+    fn strip_preview_fields_removes_nested_preview_and_steps() {
+        // decide 卡嵌套转发原待审 detail（#467）：落库元数据里任何
+        // 层级的 preview/steps 都不得保留，哈希等元数据保留。
+        let mut detail = json!({
+            "kind": "decide",
+            "preview": "outer",
+            "approval": {
+                "detail": {
+                    "kind": "write_file",
+                    "preview": "inner",
+                    "steps": [{"run": "echo hi"}],
+                    "sha256": "abc",
+                }
+            },
+            "items": [{"preview": "listed", "bytes": 3}],
+        });
+        strip_preview_fields(&mut detail);
+        let persisted = detail.to_string();
+        assert!(!persisted.contains("outer"), "{persisted}");
+        assert!(!persisted.contains("inner"), "{persisted}");
+        assert!(!persisted.contains("echo hi"), "{persisted}");
+        assert!(!persisted.contains("listed"), "{persisted}");
+        assert_eq!(detail["approval"]["detail"]["sha256"], "abc");
+        assert_eq!(detail["items"][0]["bytes"], 3);
     }
 }
