@@ -7982,17 +7982,249 @@ fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
 
 fn yget<'a>(value: &'a YamlValue, key: &str) -> Option<&'a YamlValue> {
     let map = value.as_mapping()?;
-    if let Some(found) = map.get(YamlValue::String(key.to_owned())) {
-        return Some(found);
-    }
-    if key == "on" {
-        return map.get(YamlValue::Bool(true));
-    }
-    None
+    map.get(YamlValue::String(key.to_owned()))
 }
 
 fn parse_yaml(text: &str, label: &str) -> Result<YamlValue> {
     serde_yaml::from_str(text).with_context(|| format!("parse {label} as YAML"))
+}
+
+/// Canonical spellings of every key the workflow checks look up
+/// (via `yget`, direct mapping gets, or key matches) plus the
+/// GitHub Actions schema keys whose presence changes execution,
+/// permissions, or pinning. `yget` itself stays exact-match: it
+/// is shared with `.vela.yaml` (whose consumer is case-sensitive,
+/// so a `Run:` step must not satisfy the verify gate), job ids,
+/// output names, and env names, where folding case would create
+/// false matches instead of closing bypasses.
+const WORKFLOW_CANONICAL_KEYS: &[&str] = &[
+    // Top level, job, and step schema.
+    "name",
+    "run-name",
+    "on",
+    "permissions",
+    "env",
+    "defaults",
+    "concurrency",
+    "jobs",
+    "needs",
+    "if",
+    "runs-on",
+    "environment",
+    "outputs",
+    "steps",
+    "timeout-minutes",
+    "strategy",
+    "continue-on-error",
+    "container",
+    "services",
+    "uses",
+    "with",
+    "secrets",
+    "id",
+    "run",
+    "working-directory",
+    "shell",
+    "args",
+    "entrypoint",
+    // `on:` triggers and their filters / input properties.
+    "push",
+    "pull_request",
+    "pull_request_target",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "workflow_call",
+    "workflow_dispatch",
+    "workflow_run",
+    "schedule",
+    "release",
+    "create",
+    "delete",
+    "deployment",
+    "deployment_status",
+    "discussion",
+    "discussion_comment",
+    "fork",
+    "gollum",
+    "issue_comment",
+    "issues",
+    "label",
+    "merge_group",
+    "milestone",
+    "page_build",
+    "project",
+    "project_card",
+    "project_column",
+    "public",
+    "registry_package",
+    "repository_dispatch",
+    "status",
+    "watch",
+    "branch_protection_rule",
+    "check_run",
+    "check_suite",
+    "types",
+    "branches",
+    "branches-ignore",
+    "tags",
+    "tags-ignore",
+    "paths",
+    "paths-ignore",
+    "workflows",
+    "cron",
+    "inputs",
+    "description",
+    "required",
+    "default",
+    "type",
+    "options",
+    "deprecationMessage",
+    "value",
+    // Concurrency, runs-on, strategy, container/services,
+    // environment sub-keys.
+    "group",
+    "cancel-in-progress",
+    "labels",
+    "matrix",
+    "fail-fast",
+    "max-parallel",
+    "include",
+    "exclude",
+    "image",
+    "credentials",
+    "username",
+    "password",
+    "ports",
+    "volumes",
+    "url",
+    // Permission scopes.
+    "actions",
+    "artifact-metadata",
+    "attestations",
+    "checks",
+    "contents",
+    "deployments",
+    "discussions",
+    "id-token",
+    "models",
+    "packages",
+    "pages",
+    "pull-requests",
+    "repository-projects",
+    "security-events",
+    "statuses",
+    "vulnerability-alerts",
+    // `with:` inputs the checks read or allowlist exactly.
+    "persist-credentials",
+    "fetch-depth",
+    "ref",
+    "repository",
+    "path",
+    "toolchain",
+    "components",
+    "version",
+    "node-version",
+    "node-version-file",
+    "cache",
+    "cache-dependency-path",
+    "retention-days",
+    "if-no-files-found",
+    "run-id",
+    "github-token",
+    "pattern",
+    "merge-multiple",
+    "overwrite",
+    // Keys read by direct mapping get (prepare outputs, release
+    // inputs, checks-job env) and the pinned toolchain env name,
+    // whose canonical spelling is uppercase.
+    "sha",
+    "tag",
+    "channel",
+    "base_version",
+    "REPO_CHECKS",
+    "NATIVE_LINUX",
+    "NATIVE_WINDOWS",
+    "WINDOWS_WORKTREES",
+    "ADE_HEADLESS",
+    "WSL_SMOKE",
+    "RUSTUP_TOOLCHAIN",
+];
+
+/// GitHub Actions keys are case-insensitive, but every check in
+/// this file looks keys up by exact spelling, so `Uses:`,
+/// `RUNS-ON:`, `Env:`, `If:` and friends executed on GitHub
+/// while staying invisible here (issue #478, the #331 residue).
+/// Fail closed instead of folding case into `yget`: any known
+/// key spelled non-canonically is rejected, and two keys in one
+/// mapping that differ only by case (`uses:` pinned beside
+/// `Uses:` floating beside a second `uses:`) are rejected as
+/// duplicates whichever one GitHub would honor. Boolean keys
+/// are rejected outright: serde_yaml parses only
+/// `true`/`True`/`TRUE` (and `false` spellings) as Bool --
+/// `on`/`On`/`yes` stay strings -- so accepting Bool(true) as
+/// the trigger key would let `true:` impersonate `on:` for
+/// these checks while GitHub treats `true` as an unknown key
+/// and never triggers the workflow. A name that really is
+/// `true` (e.g. an env var) must be quoted as a string.
+/// Runs on every workflow document before any other check, in
+/// both the pin checker and the gated-workflow checker, so no
+/// entry point can be reached with a case-variant key.
+fn check_workflow_key_case(name: &str, node: &YamlValue) -> Result<()> {
+    match node {
+        YamlValue::Mapping(map) => {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for (key, value) in map {
+                let mut key_node = key;
+                while let YamlValue::Tagged(tagged) = key_node {
+                    key_node = &tagged.value;
+                }
+                let normalized = match key_node {
+                    YamlValue::String(text) => {
+                        if let Some(canonical) = WORKFLOW_CANONICAL_KEYS
+                            .iter()
+                            .find(|canonical| canonical.eq_ignore_ascii_case(text))
+                        {
+                            if text.as_str() != *canonical {
+                                bail!(
+                                    "{name} workflow key `{text}` must use the \
+                                     canonical spelling `{canonical}`; GitHub \
+                                     keys are case-insensitive, so a variant \
+                                     spelling would bypass the exact-match \
+                                     workflow checks"
+                                );
+                            }
+                        }
+                        text.to_ascii_lowercase()
+                    }
+                    YamlValue::Bool(flag) => bail!(
+                        "{name} workflow mapping key `{flag}` is a \
+                         boolean, not a string; GitHub workflow keys \
+                         are strings, so quote it (e.g. \"true\":) \
+                         if that name is intended"
+                    ),
+                    YamlValue::Number(number) => number.to_string(),
+                    _ => bail!("{name} workflow mapping keys must be scalars"),
+                };
+                if !seen.insert(normalized.clone()) {
+                    bail!(
+                        "{name} workflow mapping has duplicate keys that \
+                         differ only by case (`{normalized}`); which one \
+                         GitHub honors is ambiguous"
+                    );
+                }
+                check_workflow_key_case(name, value)?;
+            }
+            Ok(())
+        }
+        YamlValue::Sequence(items) => {
+            for item in items {
+                check_workflow_key_case(name, item)?;
+            }
+            Ok(())
+        }
+        YamlValue::Tagged(tagged) => check_workflow_key_case(name, &tagged.value),
+        _ => Ok(()),
+    }
 }
 
 fn job<'a>(doc: &'a YamlValue, name: &str, label: &str) -> Result<&'a YamlValue> {
@@ -15412,6 +15644,12 @@ fn check_release_workflow_docs(
     let release = parse_yaml(release_text, "release.yml")?;
     let ci = parse_yaml(ci_text, "ci.yml")?;
     let acceptance = parse_yaml(acceptance_text, "windows-worktree-acceptance.yml")?;
+    // Case-variant keys first (issue #478): every structural
+    // check below looks keys up by exact spelling, so a `Uses:`
+    // or `Env:` variant must be rejected before it can hide.
+    check_workflow_key_case("release.yml", &release)?;
+    check_workflow_key_case("ci.yml", &ci)?;
+    check_workflow_key_case("windows-worktree-acceptance.yml", &acceptance)?;
 
     for (label, doc, pinned) in [
         ("release.yml", &release, PINNED_RELEASE_RUN_SCRIPTS),
@@ -16120,12 +16358,19 @@ fn is_pinned_toolchain(value: &str) -> bool {
 /// of scanning lines for a `uses:` prefix) also catches flow-style
 /// steps (`- {uses: actions/checkout@v4, ...}`), quoted keys
 /// (`"uses": ...`) and spaced keys (`uses : ...`), which a line
-/// scan silently missed (PR #439 round 16).
+/// scan silently missed (PR #439 round 16). The key match is
+/// case-insensitive as defense in depth behind
+/// `check_workflow_key_case` (issue #478): a `Uses:` variant, or
+/// a floating `Uses:` beside a pinned `uses:`, is validated here
+/// even if a future caller forgets the canonical-spelling pass.
 fn check_uses_pinned(name: &str, node: &YamlValue) -> Result<()> {
     match node {
         YamlValue::Mapping(map) => {
             for (key, value) in map {
-                if key.as_str() == Some("uses") {
+                if key
+                    .as_str()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("uses"))
+                {
                     let Some(uses) = value.as_str() else {
                         bail!("{name} uses value must be a string");
                     };
@@ -16177,7 +16422,13 @@ fn check_runs_on(name: &str, value: &YamlValue) -> Result<()> {
             }
             Ok(())
         }
-        YamlValue::Mapping(_) => match yget(value, "labels") {
+        // Case-insensitive `labels` lookup, same defense in depth
+        // as the pin walks (issue #478).
+        YamlValue::Mapping(map) => match map.iter().find_map(|(key, value)| {
+            key.as_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case("labels"))
+                .then_some(value)
+        }) {
             Some(labels) => check_runs_on(name, labels),
             None => Ok(()),
         },
@@ -16385,14 +16636,18 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
 /// must not float, `node-version-file` may only point at the
 /// repo's `.nvmrc`, and `run:` scripts go through
 /// `check_run_script`. Digit-led `version:` values are collected
-/// as pnpm pins for the `packageManager` cross-check.
+/// as pnpm pins for the `packageManager` cross-check. Key
+/// matching is case-insensitive as defense in depth behind
+/// `check_workflow_key_case` (issue #478), so `RUNS-ON:`,
+/// `Toolchain:`, `rustup_toolchain:` and friends are validated
+/// here even if a future caller forgets that pass.
 fn check_pin_values(name: &str, node: &YamlValue, pnpm_versions: &mut Vec<String>) -> Result<()> {
     match node {
         YamlValue::Mapping(map) => {
             for (key, value) in map {
-                match key.as_str() {
+                match key.as_str().map(str::to_ascii_lowercase).as_deref() {
                     Some("runs-on") => check_runs_on(name, value)?,
-                    Some("toolchain" | "RUSTUP_TOOLCHAIN") => {
+                    Some("toolchain" | "rustup_toolchain") => {
                         let pinned = yaml_scalar_string(value)
                             .is_some_and(|text| is_pinned_toolchain(text.trim()));
                         if !pinned {
@@ -16562,6 +16817,7 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
 /// against `packageManager`.
 fn check_workflow_pins_text(name: &str, text: &str) -> Result<Vec<String>> {
     let doc = parse_yaml(text, name)?;
+    check_workflow_key_case(name, &doc)?;
     check_uses_pinned(name, &doc)?;
     let mut pnpm_versions = Vec::new();
     check_pin_values(name, &doc, &mut pnpm_versions)?;
@@ -19418,6 +19674,173 @@ mod tests {
                 "must reject: {bad}"
             );
         }
+    }
+
+    /// Issue #478: GitHub workflow keys are case-insensitive, so
+    /// a case-variant spelling executed while every exact-match
+    /// check looked the other way. Known keys must use the
+    /// canonical spelling (even with a pinned value), and keys
+    /// differing only by case in one mapping are duplicates.
+    #[test]
+    fn workflow_key_case_variants_are_rejected() {
+        let mutations: Vec<(&str, String)> = vec![
+            (
+                "Uses floating tag",
+                WORKFLOW_PINS_OK.replace(
+                    "- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                    "- Uses: actions/checkout@v4",
+                ),
+            ),
+            (
+                "Uses pinned but non-canonical",
+                WORKFLOW_PINS_OK.replace("- uses: actions/checkout@", "- Uses: actions/checkout@"),
+            ),
+            (
+                "RUNS-ON floating runner",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "RUNS-ON: windows-latest"),
+            ),
+            (
+                "Runs-On pinned but non-canonical",
+                WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "Runs-On: windows-2025"),
+            ),
+            (
+                "Jobs variant hides every job",
+                WORKFLOW_PINS_OK.replace("jobs:\n", "Jobs:\n"),
+            ),
+            (
+                "Steps variant hides every step",
+                WORKFLOW_PINS_OK.replace("    steps:\n", "    Steps:\n"),
+            ),
+            (
+                "Env variant hides the toolchain pin",
+                WORKFLOW_PINS_OK.replace("    env:\n", "    Env:\n"),
+            ),
+            (
+                "rustup_toolchain lowercase variant floats",
+                WORKFLOW_PINS_OK.replace(
+                    "RUSTUP_TOOLCHAIN: nightly-2026-12-23",
+                    "rustup_toolchain: stable",
+                ),
+            ),
+            (
+                "With variant hides the toolchain input",
+                WORKFLOW_PINS_OK.replace(
+                    "        with:\n          toolchain:",
+                    "        With:\n          toolchain:",
+                ),
+            ),
+            (
+                "Toolchain variant floats",
+                WORKFLOW_PINS_OK.replace("toolchain: nightly-2026-12-23", "Toolchain: nightly"),
+            ),
+            (
+                "Version variant floats pnpm",
+                WORKFLOW_PINS_OK.replace("version: 11.29.1", "Version: latest"),
+            ),
+            (
+                "Node-Version-File variant repoints",
+                WORKFLOW_PINS_OK.replace(
+                    "node-version-file: .nvmrc",
+                    "Node-Version-File: other.nvmrc",
+                ),
+            ),
+            (
+                "Run variant hides a floating toolchain script",
+                WORKFLOW_PINS_OK.replace(
+                    "- run: cargo clippy --release --locked --workspace -- -D warnings",
+                    "- Run: cargo +nightly clippy --workspace",
+                ),
+            ),
+            (
+                "Permissions variant grants write",
+                format!("Permissions:\n  contents: write\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "Contents scope variant grants write",
+                format!("permissions:\n  Contents: write\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "If variant skips a step",
+                WORKFLOW_PINS_OK.replace(
+                    "      - run: cargo clippy",
+                    "        If: false\n      - run: cargo clippy",
+                ),
+            ),
+            (
+                "Continue-On-Error variant swallows failure",
+                WORKFLOW_PINS_OK.replace(
+                    "      - run: cargo clippy",
+                    "        Continue-On-Error: true\n      - run: cargo clippy",
+                ),
+            ),
+            (
+                "pinned uses beside floating Uses duplicate",
+                WORKFLOW_PINS_OK.replace(
+                    "      - uses: dtolnay/rust-toolchain@",
+                    "        Uses: actions/checkout@v4\n      - uses: dtolnay/rust-toolchain@",
+                ),
+            ),
+            (
+                "quoted on beside bare on duplicate",
+                format!("on: push\n\"on\": pull_request\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "quoted On trigger variant",
+                format!("\"On\": push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "unquoted On trigger variant",
+                format!("On: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "true impersonates the on trigger",
+                format!("true: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "True impersonates the on trigger",
+                format!("True: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "false boolean key",
+                format!("false: push\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "keys differing only by case",
+                format!("Path: /tmp/evil\nPATH: /usr/bin\n{WORKFLOW_PINS_OK}"),
+            ),
+            (
+                "Labels variant floats the runner",
+                WORKFLOW_PINS_OK.replace(
+                    "runs-on: windows-2025",
+                    "runs-on:\n      Labels: [windows-latest]",
+                ),
+            ),
+        ];
+        for (label, bad) in mutations {
+            assert_ne!(bad, WORKFLOW_PINS_OK, "mutation must apply: {label}");
+            assert!(
+                check_workflow_pins_text("ci.yml", &bad).is_err(),
+                "must reject: {label}"
+            );
+        }
+        // Bare `on:` (a plain string to serde_yaml) and quoted
+        // canonical `"on":` stay accepted, as does the shipped
+        // lowercase shape.
+        for ok in [
+            format!("on: push\n{WORKFLOW_PINS_OK}"),
+            format!("\"on\": push\n{WORKFLOW_PINS_OK}"),
+        ] {
+            assert!(check_workflow_pins_text("ci.yml", &ok).is_ok());
+        }
+        // The gated-workflow entry point rejects variants too,
+        // not just the pin checker.
+        let ci_variant =
+            REAL_CI_YML.replacen("uses: actions/checkout@", "Uses: actions/checkout@", 1);
+        assert_ne!(ci_variant, REAL_CI_YML);
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &ci_variant, REAL_ACCEPTANCE_YML)
+                .is_err()
+        );
     }
 
     /// Issue #331: deleting or repointing a pin must not pass just
