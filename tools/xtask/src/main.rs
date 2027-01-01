@@ -16367,7 +16367,10 @@ fn check_uses_pinned(name: &str, node: &YamlValue) -> Result<()> {
     match node {
         YamlValue::Mapping(map) => {
             for (key, value) in map {
-                if key.as_str().is_some_and(|key| key.eq_ignore_ascii_case("uses")) {
+                if key
+                    .as_str()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("uses"))
+                {
                     let Some(uses) = value.as_str() else {
                         bail!("{name} uses value must be a string");
                     };
@@ -19700,7 +19703,10 @@ mod tests {
                 "Runs-On pinned but non-canonical",
                 WORKFLOW_PINS_OK.replace("runs-on: windows-2025", "Runs-On: windows-2025"),
             ),
-            ("Jobs variant hides every job", WORKFLOW_PINS_OK.replace("jobs:\n", "Jobs:\n")),
+            (
+                "Jobs variant hides every job",
+                WORKFLOW_PINS_OK.replace("jobs:\n", "Jobs:\n"),
+            ),
             (
                 "Steps variant hides every step",
                 WORKFLOW_PINS_OK.replace("    steps:\n", "    Steps:\n"),
@@ -19725,10 +19731,7 @@ mod tests {
             ),
             (
                 "Toolchain variant floats",
-                WORKFLOW_PINS_OK.replace(
-                    "toolchain: nightly-2026-12-23",
-                    "Toolchain: nightly",
-                ),
+                WORKFLOW_PINS_OK.replace("toolchain: nightly-2026-12-23", "Toolchain: nightly"),
             ),
             (
                 "Version variant floats pnpm",
@@ -19781,7 +19784,10 @@ mod tests {
                 "quoted on beside bare on duplicate",
                 format!("on: push\n\"on\": pull_request\n{WORKFLOW_PINS_OK}"),
             ),
-            ("quoted On trigger variant", format!("\"On\": push\n{WORKFLOW_PINS_OK}")),
+            (
+                "quoted On trigger variant",
+                format!("\"On\": push\n{WORKFLOW_PINS_OK}"),
+            ),
             (
                 "keys differing only by case",
                 format!("Path: /tmp/evil\nPATH: /usr/bin\n{WORKFLOW_PINS_OK}"),
@@ -19815,12 +19821,10 @@ mod tests {
         let ci_variant =
             REAL_CI_YML.replacen("uses: actions/checkout@", "Uses: actions/checkout@", 1);
         assert_ne!(ci_variant, REAL_CI_YML);
-        assert!(check_release_workflow_docs(
-            REAL_RELEASE_YML,
-            &ci_variant,
-            REAL_ACCEPTANCE_YML
-        )
-        .is_err());
+        assert!(
+            check_release_workflow_docs(REAL_RELEASE_YML, &ci_variant, REAL_ACCEPTANCE_YML)
+                .is_err()
+        );
     }
 
     /// Issue #331: deleting or repointing a pin must not pass just
