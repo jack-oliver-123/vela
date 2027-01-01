@@ -64,6 +64,11 @@ pub(crate) struct Active {
     pub(crate) step_steering: bool,
     pub(crate) work: Option<Box<dyn jobs::Work>>,
     pub(crate) pending: Option<approvals::Pending>,
+    /// prompt 类派发回合（prompt/MCP 派发/修复回喂）：Bot 停用/
+    /// 删除时 interrupt。verify/review/merge 等用户发起的系统
+    /// 回合为 false，不被 Bot 状态打断，历史分支仍可审查/交付/
+    /// 合并（issue #476）。MCP 待派发占位靠 idle_state 区分。
+    pub(crate) prompt_turn: bool,
     /// stop 已发起（预取消或正常 teardown）：审批失效、内核执行前
     /// 复查不通过，但占位保留到 teardown 完成，挡住同任务新操作。
     pub(crate) cancelled: bool,
@@ -76,8 +81,14 @@ pub(crate) struct Active {
 
 impl Active {
     /// 进入运行回合的占位：prompt / 验收 / 审查共用。
-    pub(crate) fn running(turn: String, work: Box<dyn jobs::Work>, batch_chunks: bool) -> Self {
+    pub(crate) fn running(
+        turn: String,
+        work: Box<dyn jobs::Work>,
+        batch_chunks: bool,
+        prompt_turn: bool,
+    ) -> Self {
         Self {
+            prompt_turn,
             turn,
             started_at: Some(super::now()),
             work: Some(work),
@@ -217,6 +228,16 @@ impl Core {
         Ok(self.active()?.contains_key(task))
     }
 
+    /// 任务占位是否应在 Bot 停用/删除时被 interrupt：prompt 类
+    /// 回合与 MCP 待派发占位（idle_state 有值）是；verify/
+    /// review/merge 系统回合不是（issue #476）。
+    pub(crate) fn has_bot_stoppable_turn(&self, task: &str) -> Result<bool> {
+        Ok(self
+            .active()?
+            .get(task)
+            .is_some_and(|entry| entry.prompt_turn || entry.idle_state.is_some()))
+    }
+
     /// 指定回合是否仍是当前占位（未被取消/结算/新回合取代）。
     pub(crate) fn is_turn_current(&self, task: &str, turn: &str) -> Result<bool> {
         Ok(self
@@ -297,14 +318,17 @@ impl Core {
     pub fn start(self: &Arc<Self>, task: &str, work: Box<dyn jobs::Work>) -> Result<()> {
         let _guard = self.workspace_lock()?;
         ensure!(self.task(task)?.slot.is_some(), "请先唤醒任务");
-        self.begin_turn(task, work, id())
+        self.begin_turn(task, work, id(), true)
     }
 
+    /// 进入运行回合。`prompt_turn` 区分 prompt 类派发与
+    /// verify/review/merge 系统回合（见 Active::prompt_turn）。
     pub(crate) fn begin_turn(
         self: &Arc<Self>,
         task: &str,
         mut work: Box<dyn jobs::Work>,
         turn: String,
+        prompt_turn: bool,
     ) -> Result<()> {
         let mut active = self.active()?;
         ensure!(!active.contains_key(task), "任务正在运行");
@@ -314,7 +338,10 @@ impl Core {
             self.state(task, "READY_FOR_REVIEW", "启动失败")?;
             return Err(error);
         }
-        active.insert(task.to_owned(), Active::running(turn, work, batch_chunks));
+        active.insert(
+            task.to_owned(),
+            Active::running(turn, work, batch_chunks, prompt_turn),
+        );
         self.changed();
         Ok(())
     }
@@ -612,10 +639,26 @@ impl Core {
             entry.reject_steers(&db, task, "当前轮已结束，未收到引擎确认")?;
             entry.steering.clear();
         }
-        if let Some(next) = entry
-            .queued
-            .dispatch(self, task, entry.work.as_deref_mut())?
-        {
+        // 排队追问派发前复查 Bot 状态（issue #476）：停用/
+        // 删除本应已 interrupt 本轮并结算队列；若停止失败，
+        // 已排队追问也不能派发续跑，改为取消结算后收尾本轮。
+        let denial = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        };
+        let next = match denial {
+            Some((rule, reason)) => {
+                let db = self.db()?;
+                entry
+                    .queued
+                    .settle(&db, task, &format!("{reason}（规则 {rule}）"))?;
+                None
+            }
+            None => entry
+                .queued
+                .dispatch(self, task, entry.work.as_deref_mut())?,
+        };
+        if let Some(next) = next {
             entry.skills.clear();
             entry.skill_disclosed.clear();
             entry.skill_monitor = false;
@@ -682,13 +725,13 @@ mod tests {
     #[test]
     fn enter_suspend_resume_and_settle_is_idempotent() {
         let (_home, core) = core();
-        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into(), true)
             .unwrap();
         assert!(core.has_active_turn("task").unwrap());
         assert!(core.is_turn_current("task", "turn-1").unwrap());
         // 重复进入同一任务被拒，占位不变。
         assert!(core
-            .begin_turn("task", Box::new(DummyWork), "turn-2".into())
+            .begin_turn("task", Box::new(DummyWork), "turn-2".into(), true)
             .is_err());
         assert!(core.is_turn_current("task", "turn-1").unwrap());
         {
@@ -727,7 +770,7 @@ mod tests {
         let (_home, core) = core();
         // begin 失败走状态落库，任务行不存在时状态写入亦失败；
         // 无论哪条错误，占位都不得留下。
-        let _ = core.begin_turn("missing", Box::new(FailingWork), "turn".into());
+        let _ = core.begin_turn("missing", Box::new(FailingWork), "turn".into(), true);
         assert!(!core.has_active_turn("missing").unwrap());
     }
 
@@ -782,7 +825,7 @@ mod tests {
     #[test]
     fn cancelled_turn_invalidates_approval_and_blocks_settle() {
         let (_home, core) = core();
-        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into(), true)
             .unwrap();
         let (pending, _answer) = pending_approval("req-1");
         {
@@ -820,6 +863,7 @@ mod tests {
             "task",
             Box::new(FlagWork(cancelled.clone())),
             "turn-1".into(),
+            true,
         )
         .unwrap();
         // 占住 workspace_lock 迫使 stop 走预取消路径；任务行不
@@ -841,7 +885,7 @@ mod tests {
         assert!(stopper.join().unwrap().is_err());
         assert!(!core.has_active_turn("task").unwrap());
         // 新回合可进入，任务未被 cancelled 占位永久挡住。
-        core.begin_turn("task", Box::new(DummyWork), "turn-2".into())
+        core.begin_turn("task", Box::new(DummyWork), "turn-2".into(), true)
             .unwrap();
         assert!(core.is_turn_current("task", "turn-2").unwrap());
     }
@@ -849,7 +893,7 @@ mod tests {
     #[test]
     fn bookkeeping_failure_without_pre_cancel_keeps_placeholder() {
         let (_home, core) = core();
-        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into(), true)
             .unwrap();
         // 无任务行使 bookkeeping 失败；非预取消路径引擎未取消、
         // cancelled 未置位，占位保留供 stop 重试/正常结算。
@@ -861,7 +905,7 @@ mod tests {
     #[test]
     fn decide_with_exited_waiter_does_not_grant_session() {
         let (_home, core) = core();
-        core.begin_turn("task", Box::new(DummyWork), "turn-1".into())
+        core.begin_turn("task", Box::new(DummyWork), "turn-1".into(), true)
             .unwrap();
         let (pending, answer) = pending_approval("req-1");
         drop(answer);

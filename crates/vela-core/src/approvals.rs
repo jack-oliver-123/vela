@@ -608,6 +608,24 @@ impl Core {
             ensure!(entry.pending.is_none(), "已有待处理审批");
             let mut db = self.db()?;
             let tx = db.transaction()?;
+            // 停用/已删除 Bot 的 agent 写操作审批拒绝（issue
+            // #476）：停用/删除本应已 interrupt 本轮；若停止
+            // 失败或竞态，批准也不能让它继续执行。只读审批
+            // （agent_mutation=false：verify 钩子、review/
+            // integrate/deliver、merge_queue 合并）豁免，删除
+            // Bot 后历史分支仍可审查/交付/合并；MCP 待派发
+            // 批准后仍经 prompt_task 现查，不留派发通道。规则
+            // 名与原因经 policy_decision 透传，不出审批卡。
+            if agent_mutation {
+                if let Some((rule, reason)) = crate::bots::dispatch_denial(&tx, task)? {
+                    entry.retry = None;
+                    policy_decision(&tx, task, request, "deny", rule, &reason)?;
+                    tx.commit()?;
+                    self.changed();
+                    let _ = reply.send("deny".into());
+                    return Ok(answer);
+                }
+            }
             // 「仅讨论」Bot 的 agent 写操作在审批入口直接拒绝
             // （issue #475）：先于全局 Allow 策略与会话授权检查，
             // allow_session 落的旧授权也不能免审续写；规则名与
@@ -801,11 +819,17 @@ impl Core {
             let tx = db.transaction()?;
             let info = &pending.info;
             let policy = evaluate(&tx, &info.target)?;
-            // 待审期间 Bot 被改成「仅讨论」时，agent 写操作强制
-            // 拒绝（issue #475）：审批卡已出也不能批准，更不能
-            // 落会话授权；与全局 Deny 同口径透传规则名与原因。
+            // 待审期间 Bot 被停用/删除、或被改成「仅讨论」时，
+            // agent 写操作强制拒绝（issue #476/#475）：审批卡
+            // 已出也不能批准，更不能落会话授权；与全局 Deny
+            // 同口径透传规则名与原因。只读审批（verify/review/
+            // merge 等 agent_mutation=false）豁免停用/删除，
+            // 历史分支仍可审查/交付/合并（issue #476）。
             let discuss = if pending.agent_mutation {
-                crate::bots::discuss_denial(&tx, task)?
+                match crate::bots::dispatch_denial(&tx, task)? {
+                    Some(denial) => Some(denial),
+                    None => crate::bots::discuss_denial(&tx, task)?,
+                }
             } else {
                 None
             };

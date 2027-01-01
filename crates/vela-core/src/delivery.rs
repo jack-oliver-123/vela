@@ -154,7 +154,7 @@ impl Core {
         let task = self.commit_task(key)?;
         let (work, cancelled, done) = cancel_channel();
         let turn = crate::id();
-        self.begin_turn(key, Box::new(work), turn.clone())?;
+        self.begin_turn(key, Box::new(work), turn.clone(), false)?;
         let core = self.clone();
         let action = action.to_owned();
         std::thread::spawn(move || {

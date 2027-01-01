@@ -184,6 +184,15 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   PRIMARY KEY (bot_id, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_tasks_bot_repo ON bot_tasks(bot_id, repo_id);
+-- 已删除 Bot 的历史私聊任务标记（issue #476）：bot_tasks 随 Bot
+-- 删除而消失后，靠此表记住任务曾属 Bot，派发一律拒绝、记忆不
+-- 回退个人共享/项目记忆。不引用 bots（Bot 已删），任务删除时级联。
+CREATE TABLE IF NOT EXISTS bot_task_tombstones (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  bot_name TEXT NOT NULL DEFAULT '',
+  deleted_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS merge_queue (
   repo_id TEXT NOT NULL,

@@ -2641,6 +2641,16 @@ impl Turn<'_> {
         let result = tool
             .with_context(|| format!("未知内置工具：{name}"))
             .and_then(|entry| {
+                // 停用/已删除 Bot 的任务工具一律拒绝（issue
+                // #476）：停用/删除本应已 interrupt 本轮；若
+                // 停止失败，模型也不能靠工具继续执行。
+                if let Some((rule, reason)) = crate::bots::dispatch_denial(&*core.db()?, self.task)?
+                {
+                    bail!(crate::approvals::Denied {
+                        rule: rule.into(),
+                        reason,
+                    });
+                }
                 // 「仅讨论」Bot 的写类工具在派发层直接拒绝
                 // （issue #475）：覆盖不走审批的写路径（如
                 // memory_suggest 无 Ask 策略时直接执行）与混合

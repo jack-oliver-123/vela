@@ -24,6 +24,14 @@ impl Core {
         let current = self.task(task)?;
         ensure!(current.slot.is_some(), "请先唤醒任务");
         ensure!(!self.has_active_turn(task)?, "任务正在运行");
+        // 停用/已删除 Bot 的已有私聊任务不能继续派发
+        // （issue #476）：enabled 此前只在 bot_chat 建任务时查。
+        if let Some((rule, reason)) = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        } {
+            anyhow::bail!("{reason}（规则 {rule}）");
+        }
         // Bot 权限模式不能覆盖 operator_policies 全局裁决：命中 Deny/Ask 时
         // 显式透传规则名与原因，Bot 侧没有写策略或自批入口。
         let bot_id = {
@@ -58,7 +66,7 @@ impl Core {
             "message.delta",
             json!({"role":"user","chunk":text,"turnId":turn}),
         )?;
-        self.begin_turn(task, work, turn.clone())?;
+        self.begin_turn(task, work, turn.clone(), true)?;
         Ok(turn)
     }
 
@@ -105,6 +113,13 @@ impl Core {
 
     pub fn steer(&self, task: &str, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty(), "消息不能为空");
+        // 停用/已删除 Bot 的任务不能插话续跑（issue #476）。
+        if let Some((rule, reason)) = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        } {
+            anyhow::bail!("{reason}（规则 {rule}）");
+        }
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务未运行")?;
         let work = entry.work.as_mut().context("任务未运行")?;
@@ -145,6 +160,15 @@ impl Core {
         turn: &str,
         finishing: bool,
     ) -> Result<Vec<(String, String)>> {
+        // 插话结算时复查 Bot 状态（issue #476）：停用/删除
+        // 本应已 interrupt 本轮；若停止失败，已排队插话也不能
+        // 再喂给模型续跑。
+        if let Some((rule, reason)) = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        } {
+            anyhow::bail!("{reason}（规则 {rule}）");
+        }
         let mut active = self.active()?;
         let entry = active
             .get_mut(task)
@@ -307,6 +331,13 @@ impl Core {
 
     pub fn queue(&self, task: &str, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty(), "消息不能为空");
+        // 停用/已删除 Bot 的任务不能排队续跑（issue #476）。
+        if let Some((rule, reason)) = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        } {
+            anyhow::bail!("{reason}（规则 {rule}）");
+        }
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务未运行")?;
         ensure!(
