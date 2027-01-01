@@ -608,6 +608,18 @@ impl Core {
             ensure!(entry.pending.is_none(), "已有待处理审批");
             let mut db = self.db()?;
             let tx = db.transaction()?;
+            // 停用/已删除 Bot 的任务审批一律拒绝（issue
+            // #476）：停用/删除本应已 interrupt 本轮；若停止
+            // 失败或竞态，批准也不能让它继续执行。规则名与
+            // 原因经 policy_decision 透传，不出审批卡。
+            if let Some((rule, reason)) = crate::bots::dispatch_denial(&tx, task)? {
+                entry.retry = None;
+                policy_decision(&tx, task, request, "deny", rule, &reason)?;
+                tx.commit()?;
+                self.changed();
+                let _ = reply.send("deny".into());
+                return Ok(answer);
+            }
             // 「仅讨论」Bot 的 agent 写操作在审批入口直接拒绝
             // （issue #475）：先于全局 Allow 策略与会话授权检查，
             // allow_session 落的旧授权也不能免审续写；规则名与
@@ -801,13 +813,14 @@ impl Core {
             let tx = db.transaction()?;
             let info = &pending.info;
             let policy = evaluate(&tx, &info.target)?;
-            // 待审期间 Bot 被改成「仅讨论」时，agent 写操作强制
-            // 拒绝（issue #475）：审批卡已出也不能批准，更不能
-            // 落会话授权；与全局 Deny 同口径透传规则名与原因。
-            let discuss = if pending.agent_mutation {
-                crate::bots::discuss_denial(&tx, task)?
-            } else {
-                None
+            // 待审期间 Bot 被停用/删除时强制拒绝（issue
+            // #476）；被改成「仅讨论」时 agent 写操作强制拒绝
+            // （issue #475）：审批卡已出也不能批准，更不能落
+            // 会话授权；与全局 Deny 同口径透传规则名与原因。
+            let discuss = match crate::bots::dispatch_denial(&tx, task)? {
+                Some(denial) => Some(denial),
+                None if pending.agent_mutation => crate::bots::discuss_denial(&tx, task)?,
+                None => None,
             };
             if let Some((rule, reason)) = discuss {
                 choice = "deny";

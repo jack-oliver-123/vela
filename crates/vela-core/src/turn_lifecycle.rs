@@ -612,10 +612,26 @@ impl Core {
             entry.reject_steers(&db, task, "当前轮已结束，未收到引擎确认")?;
             entry.steering.clear();
         }
-        if let Some(next) = entry
-            .queued
-            .dispatch(self, task, entry.work.as_deref_mut())?
-        {
+        // 排队追问派发前复查 Bot 状态（issue #476）：停用/
+        // 删除本应已 interrupt 本轮并结算队列；若停止失败，
+        // 已排队追问也不能派发续跑，改为取消结算后收尾本轮。
+        let denial = {
+            let db = self.db()?;
+            crate::bots::dispatch_denial(&db, task)?
+        };
+        let next = match denial {
+            Some((rule, reason)) => {
+                let db = self.db()?;
+                entry
+                    .queued
+                    .settle(&db, task, &format!("{reason}（规则 {rule}）"))?;
+                None
+            }
+            None => entry
+                .queued
+                .dispatch(self, task, entry.work.as_deref_mut())?,
+        };
+        if let Some(next) = next {
             entry.skills.clear();
             entry.skill_disclosed.clear();
             entry.skill_monitor = false;

@@ -495,6 +495,9 @@ impl Core {
             )?;
         }
         approvals::migrate_legacy_policy_patterns(&db)?;
+        // 已删除 Bot 的历史任务补墓碑（issue #476）：据
+        // bot.session 事件恢复曾属 Bot 标记。
+        bots::backfill_bot_task_tombstones(&db)?;
         db.execute("UPDATE engine_profiles SET status='unverified', reason='缺少已核验的适配器版本，请重新探针' WHERE status='verified' AND adapter_version IS NULL", [])?;
         Self::seed_engine_profiles(&db, &home)?;
         let core = Arc::new(Self {

@@ -677,12 +677,21 @@ impl Core {
     }
 
     pub(super) fn memory_context(&self, task: &str, turn: &str, query: &str) -> Result<String> {
-        let bot_id = {
+        let (bot_id, former_bot) = {
             let db = self.db()?;
-            crate::bots::bot_for_task(&db, task)?
+            (
+                crate::bots::bot_for_task(&db, task)?,
+                crate::bots::former_bot_task(&db, task)?,
+            )
         };
         if let Some(bot_id) = bot_id {
             return self.bot_memory_context(&bot_id, task, turn, query);
+        }
+        // 曾属已删除 Bot 的任务不注入任何记忆（issue #476）：
+        // 删除删掉 bot_tasks 映射后，此前会回退注入个人共享
+        // +项目记忆，击穿 Bot 记忆隔离契约。
+        if former_bot {
+            return Ok(String::new());
         }
         if !self.memory_enabled(task)? {
             return Ok(String::new());
