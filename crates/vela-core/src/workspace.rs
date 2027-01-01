@@ -3385,7 +3385,10 @@ fn parse_index_entries<F: Fn(&[&str]) -> Result<String>>(
             fields.next().context("索引清单不完整")?,
             fields.next().context("索引清单不完整")?,
         );
-        ensure!(include_unmerged || stage == "0", "存在未合并的索引条目：{path}");
+        ensure!(
+            include_unmerged || stage == "0",
+            "存在未合并的索引条目：{path}"
+        );
         entries.push((mode.to_owned(), oid.to_owned(), path.to_owned()));
     }
     Ok(entries)
@@ -6237,11 +6240,17 @@ mod review_diff_tests {
         fs::write(dir.path().join(".env"), staged_secret)?;
         fs::write(dir.path().join("notes.txt"), staged_secret)?;
         fs::write(dir.path().join("staged.txt"), "staged ordinary\n")?;
-        git(dir.path(), &["add", "-f", ".env", "notes.txt", "staged.txt"])?;
+        git(
+            dir.path(),
+            &["add", "-f", ".env", "notes.txt", "staged.txt"],
+        )?;
         let staged_oid = git(dir.path(), &["rev-parse", ":.env"])?;
         // Worktree `.env` rolls back; the copy and a partial copy
         // carrying only the credential line stay at v2.
-        fs::write(dir.path().join(".env"), "API_TOKEN=fake-489-worktree-value\n")?;
+        fs::write(
+            dir.path().join(".env"),
+            "API_TOKEN=fake-489-worktree-value\n",
+        )?;
         fs::write(
             dir.path().join("partial.txt"),
             "API_TOKEN=fake-489-staged-value\npadding\n",
@@ -6265,7 +6274,10 @@ mod review_diff_tests {
             git(dir.path(), &["show", &format!("{reference}:ordinary.txt")])?,
             "ordinary"
         );
-        let reachable = git(dir.path(), &["rev-list", "--objects", reference, "--not", "HEAD"])?;
+        let reachable = git(
+            dir.path(),
+            &["rev-list", "--objects", reference, "--not", "HEAD"],
+        )?;
         assert!(
             !reachable
                 .lines()
@@ -6280,14 +6292,20 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
             "checkpoint\n"
         );
-        assert_eq!(fs::read_to_string(dir.path().join("notes.txt"))?, staged_secret);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt"))?,
+            staged_secret
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join(".env"))?,
             "API_TOKEN=fake-489-worktree-value\n"
         );
         assert!(git(dir.path(), &["show", ":notes.txt"]).is_err());
         assert!(git(dir.path(), &["show", ":.env"]).is_err());
-        assert_eq!(git(dir.path(), &["show", ":staged.txt"])?, "staged ordinary");
+        assert_eq!(
+            git(dir.path(), &["show", ":staged.txt"])?,
+            "staged ordinary"
+        );
         Ok(())
     }
 
