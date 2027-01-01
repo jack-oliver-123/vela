@@ -1869,6 +1869,85 @@ fn model_loop_confirms_persisted_steer_when_loop_guard_interrupts() -> Result<()
     Ok(())
 }
 
+#[test]
+fn append_and_confirm_steers_skips_teardown_settled_steer() -> Result<()> {
+    with_turn(|turn| {
+        let core = turn.core;
+        let task = turn.task;
+        let assistant = |text: &str| history::KernelItem::Assistant {
+            text: text.into(),
+            reasoning: None,
+            thought_signatures: Vec::new(),
+            custom_thought_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+        };
+        let user = |text: &str| history::KernelItem::User { text: text.into() };
+        let persisted_user = |text: &str| -> Result<bool> {
+            Ok(history::load_items(core, task)?.iter().any(|item| {
+                matches!(item, history::KernelItem::User { text: saved } if saved == text)
+            }))
+        };
+        // teardown 已抢先结算：插话已发 steer_rejected 且仍留在
+        // 待结算列表（issue #472 审核 P2）。此时落库+确认不得
+        // 再发 prompt.steered，插话也不得进历史；非插话前缀照常
+        // 落库，并以 false 通知调用方结束本轮。
+        {
+            let mut active = core.active()?;
+            let entry = active.get_mut(task).unwrap();
+            entry.cancelled = true;
+            entry.teardown = true;
+            entry.steering.push(("steer-1".into(), "已拒绝插话".into()));
+        }
+        core.event(
+            task,
+            "prompt.steer_rejected",
+            json!({"turnId":turn.turn,"steerId":"steer-1","reason":"已停止"}),
+        )?;
+        let settled = core.append_and_confirm_steers(
+            task,
+            turn.turn,
+            &[assistant("助手回复"), user("已拒绝插话")],
+            &[("steer-1".into(), "已拒绝插话".into())],
+        )?;
+        assert!(!settled, "teardown 已结算时应返回 false");
+        assert!(
+            !core
+                .events(task, 0)?
+                .iter()
+                .any(|event| event.kind == "prompt.steered"),
+            "teardown 已结算的插话不得再确认"
+        );
+        assert!(!persisted_user("已拒绝插话")?, "已拒绝插话不得进历史");
+        assert!(
+            history::load_items(core, task)?.iter().any(|item| matches!(
+                item,
+                history::KernelItem::Assistant { text, .. } if text == "助手回复"
+            )),
+            "非插话前缀仍应落库"
+        );
+        // 预取消（cancelled && !teardown）时 teardown 尚未结算，
+        // 仍应落库并确认。
+        {
+            let mut active = core.active()?;
+            let entry = active.get_mut(task).unwrap();
+            entry.teardown = false;
+            entry.steering.clear();
+            entry.steering.push(("steer-2".into(), "预取消插话".into()));
+        }
+        let settled = core.append_and_confirm_steers(
+            task,
+            turn.turn,
+            &[assistant("后续回复"), user("预取消插话")],
+            &[("steer-2".into(), "预取消插话".into())],
+        )?;
+        assert!(settled, "预取消未 teardown 时应落库并确认");
+        let events = core.events(task, 0)?;
+        assert_eq!(one(&events, "prompt.steered")["steerId"], "steer-2");
+        assert!(persisted_user("预取消插话")?, "已确认插话应进历史");
+        Ok(())
+    })
+}
+
 fn without_dynamic(content: &str) -> &str {
     content
         .rsplit_once("\n\n[Dynamic context]\nTimestamp:")

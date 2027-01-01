@@ -2450,10 +2450,12 @@ impl Turn<'_> {
                             .iter()
                             .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
                     );
-                    history::append_items(core, task, &appended)?;
-                    // 落库即确认（issue #472）：下一步预算/技能检查或
-                    // 模型调用失败时，已落库插话不得再被报未确认。
-                    core.confirm_persisted_steers(task, turn, &steers)?;
+                    // 落库与确认同一临界区（issue #472）：下一步预算/
+                    // 技能检查或模型调用失败时，已落库插话不得再被
+                    // 报未确认；teardown 已抢先结算则结束本轮。
+                    if !core.append_and_confirm_steers(task, turn, &appended, &steers)? {
+                        bail!("轮次已结束");
+                    }
                     steers.clear();
                     current_items.extend(appended);
                     continue;
@@ -2501,10 +2503,13 @@ impl Turn<'_> {
                         .iter()
                         .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
                 );
-                history::append_items(core, task, &committed)?;
-                // 落库即确认（issue #472）：随后的 loop_guard 或下一步
-                // 预算判定中断本轮时，已落库插话不得再被报未确认。
-                core.confirm_persisted_steers(task, turn, &steers)?;
+                // 落库与确认同一临界区（issue #472）：随后的
+                // loop_guard 或下一步预算判定中断本轮时，已落库
+                // 插话不得再被报未确认；teardown 已抢先结算则
+                // 结束本轮。
+                if !core.append_and_confirm_steers(task, turn, &committed, &steers)? {
+                    bail!("轮次已结束");
+                }
                 steers.clear();
                 for (name, args, value) in observations {
                     guard.check_progress(&name, &args, &value)?;
