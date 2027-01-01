@@ -136,6 +136,18 @@ pub fn memory(
     result
 }
 
+/// `/memory`（Bot 任务）：只有 Bot 作用域一层，报告 Bot
+/// 路径与条目数，不再显示个人/项目共享位置（issue #477）。
+pub fn memory_bot(enabled: bool, bot: &crate::MemoryStatus) -> Value {
+    let mut result = json!({
+        "enabled":enabled, "botEntries":bot.entries, "botLocation":bot.location,
+    });
+    if bot.warning || bot.oversized {
+        result["warnings"] = json!([bot]);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +477,18 @@ mod tests {
                 "personalLocation": "memory/INDEX.md",
                 "projectEntries": 1,
                 "projectLocation": "projects/repo-1/memory/INDEX.md",
+            })
+        );
+        // Bot 任务只报告 Bot 作用域路径（issue #477）。
+        assert_eq!(
+            memory_bot(
+                true,
+                &status("bots/bot-1/projects/repo-1/memory/INDEX.md", 3),
+            ),
+            json!({
+                "enabled": true,
+                "botEntries": 3,
+                "botLocation": "bots/bot-1/projects/repo-1/memory/INDEX.md",
             })
         );
     }

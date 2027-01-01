@@ -145,6 +145,149 @@ fn bot_memory_is_scoped_and_capped_at_16_kib() -> Result<()> {
 }
 
 #[test]
+fn bot_task_memory_writes_stay_in_bot_scope() -> Result<()> {
+    // issue #477：memory_suggest 候选确认与 save_memory 对 Bot
+    // 任务都只写 Bot 作用域，个人/项目共享记忆不被写入。
+    let home = plain_dir();
+    let work = plain_dir();
+    let core = Core::open(home.path().to_owned())?;
+    let repo = core.register(work.path())?;
+    let bot = core.bot_create("Matcha", "编排", None, "ask")?;
+    let task = core.bot_chat(&bot.id, &repo)?;
+    core.set_memory(&task, true)?;
+    let bot_location = format!("bots/{}/projects/{repo}/memory/INDEX.md", bot.id);
+    let shared_personal = home.path().join("memory/INDEX.md");
+    let shared_project = home.path().join(format!("projects/{repo}/memory/INDEX.md"));
+
+    // save_memory 的「个人层」对 Bot 任务也落 Bot 作用域。
+    core.save_memory(&task, false, "", "Bot 私有事实\n")?;
+    assert_eq!(
+        fs::read_to_string(home.path().join(&bot_location))?,
+        "Bot 私有事实\n"
+    );
+    assert!(!shared_personal.exists());
+    assert!(!shared_project.exists());
+    // 读侧基线与写侧目标一致：两种 project 取值同一 Bot 文件。
+    assert_eq!(core.memory(&task, false)?, "Bot 私有事实\n");
+    assert_eq!(core.memory(&task, true)?, "Bot 私有事实\n");
+    assert_eq!(core.memory_status(&task, false)?.location, bot_location);
+    assert_eq!(core.memory_status(&task, true)?.location, bot_location);
+
+    // 候选确认（选「个人」）同样只追加到 Bot 作用域；确认前
+    // Bot 被停用也不改道共享记忆，用户显式确认仍落 Bot 文件。
+    insert_active(&core, &task);
+    core.suggest_memory(&task, "turn-1", "候选事实")?;
+    remove_active(&core, &task);
+    core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", false)?;
+    core.resolve_memory_candidate(
+        &task,
+        "turn-1",
+        Some(crate::MemorySave {
+            project: false,
+            expected: "Bot 私有事实\n".into(),
+            text: "候选事实".into(),
+        }),
+    )?;
+    assert_eq!(
+        fs::read_to_string(home.path().join(&bot_location))?,
+        "Bot 私有事实\n候选事实"
+    );
+    assert!(!shared_personal.exists());
+    assert!(!shared_project.exists());
+    core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", true)?;
+
+    // 普通任务仍写共享记忆，且不影响 Bot 文件。
+    let ordinary = core.create(&repo, "普通任务", false)?;
+    core.set_memory(&ordinary, true)?;
+    core.save_memory(&ordinary, false, "", "共享事实\n")?;
+    assert_eq!(fs::read_to_string(&shared_personal)?, "共享事实\n");
+    assert_eq!(
+        fs::read_to_string(home.path().join(&bot_location))?,
+        "Bot 私有事实\n候选事实"
+    );
+
+    // 「仅讨论」Bot 不产生记忆候选（派发层拒绝的落点兜底）。
+    let discuss = core.bot_create("Katsu", "复核", None, "discuss")?;
+    let discuss_task = core.bot_chat(&discuss.id, &repo)?;
+    core.set_memory(&discuss_task, true)?;
+    insert_active(&core, &discuss_task);
+    let error = core
+        .suggest_memory(&discuss_task, "turn-1", "不该产生")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("BOT_DISCUSS_READONLY"), "{error}");
+    remove_active(&core, &discuss_task);
+    Ok(())
+}
+
+#[test]
+fn deleted_bot_task_memory_writes_are_refused_not_shared() -> Result<()> {
+    // issue #477：候选提出后 Bot 被删除，确认保存必须拒绝，
+    // 不能把 Bot 私聊事实写进个人/项目共享记忆。
+    let home = plain_dir();
+    let work = plain_dir();
+    let core = Core::open(home.path().to_owned())?;
+    let repo = core.register(work.path())?;
+    let bot = core.bot_create("Matcha", "编排", None, "ask")?;
+    let task = core.bot_chat(&bot.id, &repo)?;
+    core.set_memory(&task, true)?;
+    core.save_memory(&task, true, "", "Bot 旧事实\n")?;
+    insert_active(&core, &task);
+    core.suggest_memory(&task, "turn-1", "删除前候选")?;
+    remove_active(&core, &task);
+
+    core.bot_delete(&bot.id)?;
+    let error = core
+        .resolve_memory_candidate(
+            &task,
+            "turn-1",
+            Some(crate::MemorySave {
+                project: true,
+                expected: "Bot 旧事实\n".into(),
+                text: "删除前候选".into(),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("已删除"), "{error}");
+    // 候选保留可忽略，共享记忆与 Bot 文件都未被改动。
+    assert_eq!(
+        core.memory_candidate(&task, "turn-1")?,
+        Some("删除前候选".into())
+    );
+    assert!(!home.path().join("memory/INDEX.md").exists());
+    assert!(!home
+        .path()
+        .join(format!("projects/{repo}/memory/INDEX.md"))
+        .exists());
+    assert_eq!(
+        fs::read_to_string(
+            home.path()
+                .join(format!("bots/{}/projects/{repo}/memory/INDEX.md", bot.id))
+        )?,
+        "Bot 旧事实\n"
+    );
+    core.resolve_memory_candidate(&task, "turn-1", None)?;
+
+    // 直接保存与按任务读记忆同样拒绝，不回退共享层。
+    assert!(core
+        .save_memory(&task, false, "", "泄漏")
+        .unwrap_err()
+        .to_string()
+        .contains("已删除"));
+    assert!(core.memory_status(&task, false).is_err());
+    assert!(core.memory(&task, true).is_err());
+    insert_active(&core, &task);
+    assert!(core
+        .suggest_memory(&task, "turn-1", "删除后候选")
+        .unwrap_err()
+        .to_string()
+        .contains("BOT_DELETED"));
+    remove_active(&core, &task);
+    Ok(())
+}
+
+#[test]
 fn global_deny_overrides_bot_permission_mode() -> Result<()> {
     let home = plain_dir();
     let work = plain_dir();

@@ -1759,17 +1759,26 @@ fn memory_skills(
                 content: String,
             }
             let p: P = parse(args)?;
+            // 现查写入目标（issue #477）：Bot 任务落 Bot 作用域，
+            // 已删除 Bot 的任务在此直接拒绝、不出审批卡；审批
+            // 卡面与回执都带实际路径，用户能核对写到哪一层。
+            let location = turn.core.memory_location(&p.task, p.project)?;
             let target = format!("kernel:vela_memory_skills.save_memory:{}", p.task);
             let mut detail = content_detail("save_memory", &p.content);
             let expected = content_detail("memory_expected", &p.expected);
             detail["task"] = json!(p.task);
             detail["project"] = json!(p.project);
+            detail["location"] = json!(location);
             detail["expectedBytes"] = expected["bytes"].clone();
             detail["expectedSha256"] = expected["sha256"].clone();
             turn.approve_force(call, &target, timeout, detail)?;
             turn.core
                 .save_memory(&p.task, p.project, &p.expected, &p.content)?;
-            Ok(receipt(action, &p.task, json!({"project":p.project})))
+            Ok(receipt(
+                action,
+                &p.task,
+                json!({"project":p.project,"location":location}),
+            ))
         }
         "set_skill_enabled" => {
             #[derive(Deserialize)]

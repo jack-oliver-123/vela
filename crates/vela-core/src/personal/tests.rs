@@ -923,3 +923,68 @@ fn memory_save_retry_after_landed_write_does_not_duplicate() -> Result<()> {
     assert_eq!(fx.core.memory(&fx.task, true)?, "旧记录\n记录一\n记录二");
     Ok(())
 }
+
+#[test]
+fn landed_candidate_of_deleted_bot_only_records_events() -> Result<()> {
+    // issue #477：候选文本在 Bot 删除前已落盘（landed 标记）、
+    // 事件未提交时，删除后重试只补记事件，不写共享记忆；
+    // 改成新文本则拒绝，不能借 landed 通道写新内容。
+    let fx = Fixture::new()?;
+    let save = |text: &str| {
+        Some(MemorySave {
+            project: true,
+            expected: "旧记录".into(),
+            text: text.into(),
+        })
+    };
+    fx.activate(&fx.task, "t1");
+    fx.core.suggest_memory(&fx.task, "t1", "记录一")?;
+    let bot_location = format!("bots/bot-1/projects/{}/memory/INDEX.md", fx.repo);
+    fx.write(&bot_location, "旧记录\n记录一")?;
+    {
+        let mut candidates = fx.core.candidates()?;
+        let key = (fx.task.clone(), "t1".to_owned());
+        let mut candidate = decode_candidate(candidates.get(&key).unwrap()).unwrap();
+        candidate.landed = Some(LandedMemory {
+            project: true,
+            text: "记录一".into(),
+            content: "旧记录\n记录一".into(),
+        });
+        candidates.insert(key, encode_candidate(&candidate));
+    }
+    fx.core.db()?.execute(
+        "INSERT INTO bot_task_tombstones(task_id,bot_id,bot_name,deleted_at)
+         VALUES(?1,'bot-1','Matcha',0)",
+        [&fx.task],
+    )?;
+
+    let error = fx
+        .core
+        .resolve_memory_candidate(&fx.task, "t1", save("别的记录"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("已删除"), "{error}");
+    assert_eq!(
+        fx.core.memory_candidate(&fx.task, "t1")?,
+        Some("记录一".into())
+    );
+
+    fx.core
+        .resolve_memory_candidate(&fx.task, "t1", save("记录一"))?;
+    assert_eq!(fx.core.memory_candidate(&fx.task, "t1")?, None);
+    assert_eq!(
+        fs::read_to_string(fx.home.path().join(&bot_location))?,
+        "旧记录\n记录一"
+    );
+    assert!(!fx.home.path().join(fx.project_location()).exists());
+    assert!(!fx.home.path().join("memory/INDEX.md").exists());
+    assert_eq!(
+        fx.core
+            .events(&fx.task, 0)?
+            .iter()
+            .filter(|event| event.kind == "memory.resolved" && event.data["saved"] == true)
+            .count(),
+        1
+    );
+    Ok(())
+}

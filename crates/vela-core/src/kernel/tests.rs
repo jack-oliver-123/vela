@@ -2421,6 +2421,23 @@ fn v1011_disabling_memory_rebuilds_the_next_model_request() -> Result<()> {
 }
 
 #[test]
+fn memory_suggestion_tail_skips_discuss_bot() -> Result<()> {
+    // issue #477：ask Bot 仍提示 memory_suggest（候选落 Bot
+    // 作用域）；「仅讨论」Bot 的该工具必被拒绝，不再提示。
+    let home = tempfile::tempdir()?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    let bot = core.bot_create("Matcha", "编排", None, "ask")?;
+    let task = core.bot_chat(&bot.id, &repo_id)?;
+    core.set_memory(&task, true)?;
+    assert!(model_dynamic(&core, &task, "turn-1", "hello", None)?.contains("[Memory suggestions]"));
+    core.bot_update(&bot.id, &bot.name, &bot.role, None, "discuss", true)?;
+    assert!(!model_dynamic(&core, &task, "turn-1", "hello", None)?.contains("[Memory suggestions]"));
+    Ok(())
+}
+
+#[test]
 fn v1011_explicit_skill_errors_are_specific_without_local_fallback() -> Result<()> {
     let home = tempfile::tempdir()?;
     let repo = crate::tests::repo();

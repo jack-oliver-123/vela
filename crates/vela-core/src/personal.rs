@@ -21,6 +21,23 @@ const OVERSIZED: &str = "记忆超过 16 KiB，请在文件中整理后重新加
 const EXPIRED: &str = "记忆建议已失效";
 const MEMORY_CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_MEMORY_CANDIDATES: usize = 64;
+const FORMER_BOT_MEMORY: &str =
+    "该任务曾属于已删除的 Bot，记忆已隔离，不能读写个人/项目共享记忆；如需继续请新建任务";
+
+/// 任务记忆作用域（issue #477），由 `memory_scope` 现查得出。
+enum MemoryScope {
+    Shared { repo: String },
+    Bot { bot_id: String, repo: String },
+    FormerBot { bot_id: String, repo: String },
+}
+
+fn shared_memory_location(repo: &str, project: bool) -> String {
+    if project {
+        format!("projects/{repo}/memory/INDEX.md")
+    } else {
+        "memory/INDEX.md".into()
+    }
+}
 fn candidate_now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -444,18 +461,48 @@ impl Core {
         Ok(())
     }
 
-    /// 记忆索引相对数据目录的位置，供 `/memory` 报告，不暴露绝对路径。
-    pub(super) fn memory_location(&self, task: &str, project: bool) -> Result<String> {
-        let repo: String =
-            self.db()?
-                .query_row("SELECT repo_id FROM tasks WHERE id=?", [task], |row| {
+    /// 任务的记忆作用域（issue #477）：Bot 任务只有 Bot 作用域
+    /// 一层（`bots/<id>/projects/<repo>/memory/INDEX.md`，与读侧
+    /// `bot_memory_context` 同口径），没有个人/项目共享层；
+    /// 曾属已删除 Bot 的任务不回退共享记忆（issue #476）。
+    /// 每次调用现查映射，候选确认时 Bot 已停用/删除也按现状态
+    /// 分流；写入方持 workspace_lock，与 bot_update/bot_delete
+    /// 落库互斥，不存在查完又被删的窗口。
+    fn memory_scope(&self, task: &str) -> Result<MemoryScope> {
+        let (repo, bot_id, former_id) = {
+            let db = self.db()?;
+            let repo: String =
+                db.query_row("SELECT repo_id FROM tasks WHERE id=?", [task], |row| {
                     row.get(0)
                 })?;
-        Ok(if project {
-            format!("projects/{repo}/memory/INDEX.md")
-        } else {
-            "memory/INDEX.md".into()
+            (
+                repo,
+                crate::bots::bot_for_task(&db, task)?,
+                crate::bots::former_bot_id(&db, task)?,
+            )
+        };
+        Ok(match (bot_id, former_id) {
+            (Some(bot_id), _) => MemoryScope::Bot { bot_id, repo },
+            (None, Some(bot_id)) => MemoryScope::FormerBot { bot_id, repo },
+            (None, None) => MemoryScope::Shared { repo },
         })
+    }
+
+    /// 任务绑定的 Bot（现查），供 `/memory` 报告分流。
+    pub(super) fn bot_task_id(&self, task: &str) -> Result<Option<String>> {
+        crate::bots::bot_for_task(&*self.db()?, task)
+    }
+
+    /// 记忆索引相对数据目录的位置，供 `/memory` 报告，不暴露绝对路径。
+    /// Bot 任务两种 `project` 取值都落 Bot 作用域（无个人层），
+    /// 保证候选确认读取的 `expected` 基线与写入目标一致；
+    /// 已删除 Bot 的任务直接拒绝，绝不回退共享路径。
+    pub(super) fn memory_location(&self, task: &str, project: bool) -> Result<String> {
+        match self.memory_scope(task)? {
+            MemoryScope::Shared { repo } => Ok(shared_memory_location(&repo, project)),
+            MemoryScope::Bot { bot_id, repo } => self.bot_memory_location(&bot_id, &repo),
+            MemoryScope::FormerBot { .. } => anyhow::bail!(FORMER_BOT_MEMORY),
+        }
     }
 
     pub fn memory_status(&self, task: &str, project: bool) -> Result<MemoryStatus> {
@@ -510,7 +557,33 @@ impl Core {
             "\n"
         };
         let intended = format!("{prefix}{separator}{content}");
-        let path = safe_path(&self.home, &self.memory_location(task, project)?)?;
+        // 写侧分流（issue #477）：Bot 任务只写 Bot 作用域，
+        // 不写个人/项目共享记忆；已删除 Bot 的任务拒绝写入，
+        // 唯一例外是候选文本在删除前已落盘（landed 标记）时
+        // 允许重试只补记事件，不再写任何新内容（见下方守卫）。
+        let (location, former_landed_only) = match self.memory_scope(task)? {
+            MemoryScope::Shared { repo } => (shared_memory_location(&repo, project), false),
+            MemoryScope::Bot { bot_id, repo } => (self.bot_memory_location(&bot_id, &repo)?, false),
+            MemoryScope::FormerBot { bot_id, repo }
+                if candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.landed.is_some()) =>
+            {
+                crate::bots::validate_bot_id(&bot_id)?;
+                let repo_exists: bool = self.db()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?1)",
+                    [&repo],
+                    |row| row.get(0),
+                )?;
+                ensure!(repo_exists, "仓库不存在");
+                (
+                    format!("bots/{bot_id}/projects/{repo}/memory/INDEX.md"),
+                    true,
+                )
+            }
+            MemoryScope::FormerBot { .. } => anyhow::bail!(FORMER_BOT_MEMORY),
+        };
+        let path = safe_path(&self.home, &location)?;
         let current = read_index(&path)?.1.context(OVERSIZED)?;
         // The file already holds exactly what this save would write: an
         // earlier attempt persisted it but its event commit failed (the
@@ -527,7 +600,12 @@ impl Core {
         if already_landed {
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            append(&tx, task, "memory.saved", json!({"project":project}))?;
+            append(
+                &tx,
+                task,
+                "memory.saved",
+                json!({"project":project,"location":location}),
+            )?;
             if let Some(candidate) = &candidate {
                 append(
                     &tx,
@@ -541,6 +619,9 @@ impl Core {
             self.changed();
             return Ok(());
         }
+        // 已删除 Bot 只允许上面的 landed 补记事件路径走到这里
+        // 之前返回；文件内容与落盘标记对不上时拒绝任何新写入。
+        ensure!(!former_landed_only, "{FORMER_BOT_MEMORY}");
         ensure!(intended.len() <= MEMORY_LIMIT, "记忆索引不能超过 16 KiB");
         ensure!(current == expected, "记忆已在别处修改，请重新加载");
         let parent = path.parent().context("记忆目录无效")?;
@@ -549,7 +630,12 @@ impl Core {
         file.write_all(intended.as_bytes())?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        append(&tx, task, "memory.saved", json!({"project":project}))?;
+        append(
+            &tx,
+            task,
+            "memory.saved",
+            json!({"project":project,"location":location}),
+        )?;
         if let Some(candidate) = &candidate {
             append(
                 &tx,
@@ -729,6 +815,18 @@ impl Core {
             self.active_turn(task).as_deref() == Some(turn),
             "记忆建议轮次已结束"
         );
+        // 停用/已删除 Bot 与「仅讨论」Bot 不产生记忆候选
+        // （issue #477/#476/#475）：工具派发层已拒绝，这里在
+        // 候选落点再现查兜底，删除/停用竞态下也不留候选。
+        {
+            let db = self.db()?;
+            if let Some((rule, reason)) = crate::bots::dispatch_denial(&db, task)? {
+                anyhow::bail!("{reason}（规则 {rule}）");
+            }
+            if let Some((rule, reason)) = crate::bots::discuss_denial(&db, task)? {
+                anyhow::bail!("{reason}（规则 {rule}）");
+            }
+        }
         ensure!(self.memory_enabled(task)?, "当前会话记忆已关闭");
         ensure!(!text.trim().is_empty(), "记忆建议不能为空");
         ensure!(text.len() <= 4096, "记忆建议不能超过 4096 字节");

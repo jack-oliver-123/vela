@@ -589,6 +589,13 @@ fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
                 ensure!(data["detail"]["preview"] == content, "记忆预览不匹配");
                 ensure!(data["detail"]["project"] == true, "缺少 project 标记");
                 ensure!(
+                    data["detail"]["location"]
+                        .as_str()
+                        .is_some_and(|location| location.starts_with("projects/")
+                            && location.ends_with("/memory/INDEX.md")),
+                    "缺少写入位置"
+                );
+                ensure!(
                     data["detail"]["expectedSha256"].is_string(),
                     "缺少 expected 哈希"
                 );
@@ -596,6 +603,9 @@ fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
             },
         )?;
         assert_eq!(result["ok"], true);
+        assert!(result["location"]
+            .as_str()
+            .is_some_and(|location| location.starts_with("projects/")));
         assert_eq!(core.memory(turn.task, true)?, "编译用 cargo test\n");
 
         let created = approve_call(
