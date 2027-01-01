@@ -113,15 +113,15 @@ impl Core {
     }
 
     pub fn pending_provider_keyring_deletions(&self) -> Result<Vec<String>> {
-        pending_keyring_deletions_in(&self.db()?)
+        pending_keyring_deletions_in(&*self.db()?)
     }
 
     fn record_pending_keyring_deletion(&self, id: &str) -> Result<()> {
-        add_pending_keyring_deletion_in(&self.db()?, id)
+        add_pending_keyring_deletion_in(&*self.db()?, id)
     }
 
     fn clear_pending_keyring_deletion(&self, id: &str) -> Result<()> {
-        remove_pending_keyring_deletion_in(&self.db()?, id)
+        remove_pending_keyring_deletion_in(&*self.db()?, id)
     }
 
     /// 重试清理全部待清理的凭据库条目（孤儿清理入口，issue #470）。
@@ -161,7 +161,7 @@ impl Core {
                 }
             }
         }
-        write_pending_keyring_deletions_in(&self.db()?, &remaining)?;
+        write_pending_keyring_deletions_in(&*self.db()?, &remaining)?;
         match first_error {
             Some(error) => Err(error).with_context(|| {
                 format!(
