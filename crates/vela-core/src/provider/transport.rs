@@ -1,4 +1,4 @@
-use super::model::{endpoint_url, Provider, WireApi};
+use super::model::{endpoint_url, validate_provider_for_send, Provider, WireApi};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use genai::{
     adapter::AdapterKind,
@@ -223,6 +223,7 @@ pub(super) fn probe_models_with_client(
     provider: &Provider,
     api_key: Option<&str>,
 ) -> Result<Vec<String>> {
+    validate_provider_for_send(provider, api_key)?;
     let wire = provider.wire().context("提供商协议无效")?;
     if provider.auth_header.is_some()
         || !provider.extra_headers.is_empty()
@@ -291,6 +292,9 @@ pub(super) fn ping_with_client(
 }
 
 fn build_spec(provider: &Provider, model_id: &str, api_key: Option<&str>) -> Result<ModelSpec> {
+    // ping 与 stream 共用此入口：存量远程明文 HTTP + extra / 疑似凭据
+    // extra 在组装请求前拦截，不发出任何明文凭据。
+    validate_provider_for_send(provider, api_key)?;
     let wire = provider.wire().context("提供商协议无效")?;
     let headers = auth_headers(provider, api_key)?;
     let extra_query = extra_query_map(provider)?;

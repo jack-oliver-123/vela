@@ -772,6 +772,79 @@ fn save_provider_rejects_plaintext_http_with_api_key() {
     assert!(core.save_provider(input).is_ok());
 }
 
+#[test]
+fn save_provider_rejects_remote_plain_http_extra() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let mut input = ProviderInput {
+        name: "LAN".into(),
+        base_url: "http://192.168.1.8:11434/v1".into(),
+        wire_api: "openai_chat".into(),
+        preset: None,
+        api_key: None,
+        auth_header: None,
+        extra_headers: Default::default(),
+        extra_query: Default::default(),
+        extra_body: Value::Null,
+        send_reasoning: false,
+        models: vec![],
+    };
+    // api_key 留空、凭据藏进 Cookie 头：拒绝。
+    input
+        .extra_headers
+        .insert("Cookie".into(), json!("session=abc123"));
+    assert!(core.save_provider(input.clone()).is_err());
+    // 任意自定义头（含裸值）与任意 Query 参数：拒绝，不靠嗅探。
+    input.extra_headers.clear();
+    input
+        .extra_headers
+        .insert("X-Custom".into(), json!("bare-value"));
+    assert!(core.save_provider(input.clone()).is_err());
+    input.extra_headers.clear();
+    input
+        .extra_query
+        .insert("api-version".into(), json!("2024-10-21"));
+    assert!(core.save_provider(input.clone()).is_err());
+    // extra_body 字符串参数拒绝，非字符串参数允许。
+    input.extra_query.clear();
+    input.extra_body = json!({"reasoning_effort": "high"});
+    assert!(core.save_provider(input.clone()).is_err());
+    input.extra_body = json!({"enable_thinking": false});
+    assert!(core.save_provider(input.clone()).is_ok());
+    // 回环 http + 非密钥 extra 允许。
+    input.base_url = "http://127.0.0.1:11434/v1".into();
+    input
+        .extra_headers
+        .insert("X-Custom".into(), json!("plain-value"));
+    input.extra_body = json!({"reasoning_effort": "high"});
+    assert!(core.save_provider(input).is_ok());
+}
+
+#[test]
+fn legacy_remote_plain_http_extra_blocked_at_send() {
+    // 存量配置绕过保存校验直接构造：发送/探测前必须拦截，不发网络请求。
+    let mut legacy = provider("http://192.168.1.8:11434/v1/".into(), "openai_chat");
+    legacy.api_key_configured = false;
+    legacy
+        .extra_headers
+        .insert("Cookie".into(), json!("session=abc123"));
+    let request = ProviderRequest {
+        provider: &legacy,
+        model_id: "test-model",
+        api_key: None,
+        system: "You are Vela",
+        tools_json: "[]",
+        messages: &[ChatMessage::user("hi")],
+        reasoning_effort: None,
+        max_tokens: None,
+        no_tools: true,
+    };
+    let error = transport::stream(&request, |_| Ok(()), || false, || Ok(())).unwrap_err();
+    assert!(format!("{error:#}").contains("明文 HTTP"), "{error:#}");
+    assert!(transport::probe_models(&legacy, None).is_err());
+    assert!(transport::ping(&legacy, "test-model", None).is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn delete_provider_and_clear_api_key_remove_keyring_credentials() {

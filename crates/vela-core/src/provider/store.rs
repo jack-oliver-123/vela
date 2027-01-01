@@ -323,7 +323,13 @@ impl Core {
             .map(str::trim)
             .filter(|key| !key.is_empty());
         let has_key = key.is_some();
-        validate_plain_http_credentials(&base_url, has_key)?;
+        validate_plain_http_credentials(
+            &base_url,
+            has_key,
+            &input.extra_headers,
+            &input.extra_query,
+            &input.extra_body,
+        )?;
         let now = crate::now();
         if let Some(key) = key {
             keyring::set_api_key(&id, key)?;
@@ -454,7 +460,17 @@ impl Core {
         let _guard = self.provider_key_guard()?;
         let provider = self.provider(id)?;
         let key = api_key.trim();
-        validate_plain_http_credentials(&provider.base_url, !key.is_empty())?;
+        // 清空密钥永远允许（存量远程 http + extra 配置也要能先撤下密钥）；
+        // 写入新密钥时按完整规则校验，含存量 extra。
+        if !key.is_empty() {
+            validate_plain_http_credentials(
+                &provider.base_url,
+                true,
+                &provider.extra_headers,
+                &provider.extra_query,
+                &provider.extra_body,
+            )?;
+        }
         if key.is_empty() {
             // 清空先在 DB 落撤销并登记待清理（同事务），再删凭据库条目：
             // 凭据库删除失败时宿主与推送快照都已是无密钥状态，
@@ -769,13 +785,26 @@ impl Core {
     }
 
     pub fn provider_api_key(&self, provider_id: &str) -> Result<Option<String>> {
-        if let Some(cached) = crate::cached_provider_secret(provider_id) {
-            return Ok(cached);
+        let key = if let Some(cached) = crate::cached_provider_secret(provider_id) {
+            cached
+        } else if !self.provider(provider_id)?.api_key_configured {
+            None
+        } else {
+            keyring::get_api_key(provider_id)?
+        };
+        // 取密钥即准备发送/同步：存量远程明文 HTTP 配置（带密钥或 extra）
+        // 在这里就拦截，不把密钥交给会明文发送的路径。
+        if key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
+            let provider = self.provider(provider_id)?;
+            validate_plain_http_credentials(
+                &provider.base_url,
+                true,
+                &provider.extra_headers,
+                &provider.extra_query,
+                &provider.extra_body,
+            )?;
         }
-        if !self.provider(provider_id)?.api_key_configured {
-            return Ok(None);
-        }
-        keyring::get_api_key(provider_id)
+        Ok(key)
     }
 
     pub(crate) fn sync_providers_from_host(

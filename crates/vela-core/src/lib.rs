@@ -142,6 +142,18 @@ pub(crate) fn sync_providers_from_host(
     secrets: Vec<provider::ProviderSecret>,
     default_model: Option<provider::ModelSelection>,
 ) -> Result<()> {
+    // 密钥可能只出现在 secrets 里而 api_key_configured 标志为假，
+    // 明文 HTTP 校验必须按实际将缓存的密钥判断，不能只看标志。
+    let secret_ids: Vec<&str> = secrets
+        .iter()
+        .filter(|secret| {
+            secret
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .map(|secret| secret.provider_id.as_str())
+        .collect();
     let mut validated = Vec::with_capacity(providers.len());
     for item in &providers {
         let (_, base_url) = provider::model::validate_provider_fields(
@@ -153,7 +165,13 @@ pub(crate) fn sync_providers_from_host(
             &item.extra_query,
             &item.extra_body,
         )?;
-        provider::model::validate_plain_http_credentials(&base_url, item.api_key_configured)?;
+        provider::model::validate_plain_http_credentials(
+            &base_url,
+            item.api_key_configured || secret_ids.contains(&item.id.as_str()),
+            &item.extra_headers,
+            &item.extra_query,
+            &item.extra_body,
+        )?;
         for model in &item.models {
             anyhow::ensure!(!model.id.trim().is_empty(), "模型 ID 不能为空");
         }
