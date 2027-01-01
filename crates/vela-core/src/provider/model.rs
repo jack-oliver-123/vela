@@ -1034,7 +1034,10 @@ mod tests {
         let err = validate_extra_json(&empty, &empty, &json!({"sk-live-abc123": false}))
             .unwrap_err()
             .to_string();
-        assert!(!err.contains("sk-live-abc123"), "错误信息不应回显密钥：{err}");
+        assert!(
+            !err.contains("sk-live-abc123"),
+            "错误信息不应回显密钥：{err}"
+        );
     }
 
     #[test]
@@ -1062,7 +1065,9 @@ mod tests {
     #[test]
     fn loopback_detection_rejects_invalid_127_and_userinfo_tricks() {
         assert!(is_remote_plain_http("http://127.999.999.999:11434/v1/"));
-        assert!(is_remote_plain_http("http://127.0.0.1.evil.example:11434/v1/"));
+        assert!(is_remote_plain_http(
+            "http://127.0.0.1.evil.example:11434/v1/"
+        ));
         assert!(is_remote_plain_http(
             "http://127.0.0.1@evil.example:11434/v1/"
         ));
