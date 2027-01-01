@@ -2451,6 +2451,10 @@ impl Turn<'_> {
                             .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
                     );
                     history::append_items(core, task, &appended)?;
+                    // 落库即确认（issue #472）：下一步预算/技能检查或
+                    // 模型调用失败时，已落库插话不得再被报未确认。
+                    core.confirm_persisted_steers(task, turn, &steers)?;
+                    steers.clear();
                     current_items.extend(appended);
                     continue;
                 }
@@ -2498,6 +2502,10 @@ impl Turn<'_> {
                         .map(|(_, text)| history::KernelItem::User { text: text.clone() }),
                 );
                 history::append_items(core, task, &committed)?;
+                // 落库即确认（issue #472）：随后的 loop_guard 或下一步
+                // 预算判定中断本轮时，已落库插话不得再被报未确认。
+                core.confirm_persisted_steers(task, turn, &steers)?;
+                steers.clear();
                 for (name, args, value) in observations {
                     guard.check_progress(&name, &args, &value)?;
                 }

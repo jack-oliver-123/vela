@@ -1811,6 +1811,64 @@ fn model_loop_folds_steers_in_order_before_queued_follow_up() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn model_loop_confirms_persisted_steer_when_loop_guard_interrupts() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let capture = home.path().join("requests.jsonl");
+    let mut env = fixture_model_env();
+    v1011_capture(&mut env, &capture)?;
+    let repo = crate::tests::repo();
+    let core = Core::open(home.path().to_owned())?;
+    let repo_id = core.register(repo.path())?;
+    core.trust(&repo_id, &core.preview(&repo_id)?.0)?;
+    let task = fixture_task(&core, &repo_id, "落库插话")?;
+    v1011_skill_fixture(home.path(), &core, &task, "")?;
+    // 每次 skill_read 都停在审批；第三次审批期间插话，放行后插话随
+    // 工具批落库，紧接着 check_progress 以 loop_guard 中断本轮
+    // （issue #472：已落库插话不得被报未确认）。
+    core.set_policy("kernel:skill_read:*", "Ask", "先确认技能读取")?;
+    core.prompt(&task, "重复读技能")?;
+    let mut cursor = 0;
+    for round in 0..3 {
+        let card = v1011_permission(&core, &task, cursor)?;
+        cursor = core.events(&task, 0)?.last().unwrap().seq;
+        if round == 2 {
+            core.steer(&task, "落库后确认")?;
+        }
+        core.decide(card["reqId"].as_str().unwrap(), "allow_once")?;
+    }
+    wait_task(&core, &task);
+    let events = core.events(&task, 0)?;
+    assert_eq!(one(&events, "kernel.interrupt")["kind"], "loop_guard");
+    assert_eq!(one(&events, "prompt.steered")["text"], "落库后确认");
+    assert_eq!(
+        one(&events, "prompt.steered")["steerId"],
+        one(&events, "prompt.steer_requested")["steerId"]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "prompt.steer_rejected"),
+        "已落库插话不得被报未确认：{events:?}"
+    );
+    // 下一轮请求中插话恰出现一次，与 steered 事件一致。
+    core.prompt(&task, "新消息")?;
+    wait_task(&core, &task);
+    let requests = v1011_requests(&capture)?;
+    assert_eq!(
+        requests
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item.role == "user" && without_dynamic(&item.content) == "落库后确认"
+            })
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 fn without_dynamic(content: &str) -> &str {
     content
         .rsplit_once("\n\n[Dynamic context]\nTimestamp:")

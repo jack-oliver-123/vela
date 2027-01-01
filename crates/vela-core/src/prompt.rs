@@ -158,6 +158,50 @@ impl Core {
         Ok(entry.steering.clone())
     }
 
+    /// 确认已落库的插话（issue #472）：内核把插话以 User 项写入历史后
+    /// 立即结算，发 `prompt.steered` 并从待结算列表移除。此后即使本轮
+    /// 被 loop_guard / 预算 / 模型错误 / 取消中断，teardown 也不会再对
+    /// 已落库插话发 `prompt.steer_rejected`，与下一轮从库中读到的
+    /// 历史保持一致。轮次已被取消时同样结算（插话已在库中）；轮次
+    /// 已不存在则无事可做。未在待结算列表中的编号跳过，避免重复确认。
+    pub(crate) fn confirm_persisted_steers(
+        &self,
+        task: &str,
+        turn: &str,
+        steers: &[(String, String)],
+    ) -> Result<()> {
+        if steers.is_empty() {
+            return Ok(());
+        }
+        let mut active = self.active()?;
+        let Some(entry) = active.get_mut(task).filter(|entry| entry.turn == turn) else {
+            return Ok(());
+        };
+        if let Some(chunk) = entry
+            .coalescer
+            .as_mut()
+            .and_then(kernel::ChunkCoalescer::take)
+        {
+            self.event(
+                task,
+                "message.delta",
+                json!({"role":"agent","chunk":chunk,"turnId":turn}),
+            )?;
+        }
+        for (request, _) in steers {
+            if let Some(index) = entry.steering.iter().position(|(id, _)| id == request) {
+                let text = &entry.steering[index].1;
+                self.event(
+                    task,
+                    "prompt.steered",
+                    json!({"turnId":turn,"steerId":request,"text":text}),
+                )?;
+                entry.steering.remove(index);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务已停止")?;
