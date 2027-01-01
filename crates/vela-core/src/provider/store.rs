@@ -2,7 +2,7 @@ use super::{
     keyring,
     model::{
         validate_plain_http_credentials, validate_provider_fields, ModelInfo, ModelSelection,
-        Provider, ProviderInput, ProviderTestResult,
+        Provider, ProviderInput, ProviderSecret, ProviderTestResult,
     },
     presets, transport,
 };
@@ -203,6 +203,75 @@ impl Core {
         Ok(())
     }
 
+    fn provider_sync_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.provider_sync_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("提供商推送锁异常"))
+    }
+
+    /// 串行化推送提供商快照（issue #470）：读快照、调用推送闭包（RPC）、
+    /// 更新待重试标记全程持 `provider_sync_lock`。各桌面命令在
+    /// spawn_blocking 里并发、WSL dispatch 回复可乱序时，后到的撤销
+    /// 推送必然等旧推送结束后再读新状态覆盖，旧快照不会在撤销之后
+    /// 落到 WSL、也不会误清待重试标记。锁内经 `providers()` 会再拿
+    /// `provider_key_lock` 做待清理重试；密钥设置/撤销/保存只拿后者、
+    /// 不等推送锁（推送在本地操作返回后才发起），无反向加锁顺序。
+    pub fn push_providers_to_host(
+        &self,
+        push: impl FnOnce(Vec<Provider>, Vec<ProviderSecret>, Option<ModelSelection>) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.provider_sync_guard()?;
+        self.push_providers_locked(push)
+    }
+
+    /// 仅在待重试标记置位时推送（列提供商时借机重试，issue #470）。
+    /// 标记检查也在推送锁内：排队期间撤销推送已成功并清标记时，
+    /// 本次重试直接跳过，不再用任何快照覆盖。返回是否实际推送。
+    pub fn retry_pending_provider_push(
+        &self,
+        push: impl FnOnce(Vec<Provider>, Vec<ProviderSecret>, Option<ModelSelection>) -> Result<()>,
+    ) -> Result<bool> {
+        let _guard = self.provider_sync_guard()?;
+        if !self.provider_sync_pending()? {
+            return Ok(false);
+        }
+        self.push_providers_locked(push)?;
+        Ok(true)
+    }
+
+    /// 调用方须已持 `provider_sync_lock`。
+    fn push_providers_locked(
+        &self,
+        push: impl FnOnce(Vec<Provider>, Vec<ProviderSecret>, Option<ModelSelection>) -> Result<()>,
+    ) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let providers = self.providers()?;
+            let mut secrets = Vec::with_capacity(providers.len());
+            for provider in &providers {
+                secrets.push(ProviderSecret {
+                    provider_id: provider.id.clone(),
+                    api_key: self.provider_api_key(&provider.id)?,
+                });
+            }
+            push(providers, secrets, self.default_model()?)
+        })();
+        match result {
+            Ok(()) => {
+                self.set_provider_sync_pending(false)?;
+                Ok(())
+            }
+            Err(error) => {
+                // 登记待重试，避免 WSL 缓存长期持有已撤销的旧密钥。
+                if let Err(mark_error) = self.set_provider_sync_pending(true) {
+                    return Err(error).context(format!(
+                        "推送提供商快照失败，且登记待重试也失败：{mark_error:#}"
+                    ));
+                }
+                Err(error).context("推送提供商快照到 WSL 失败，已登记待重试")
+            }
+        }
+    }
+
     pub fn providers(&self) -> Result<Vec<Provider>> {
         // 机会式重试待清理凭据（issue #470）：失败不阻断列表——首次撤销
         // 时已向用户报错，登记保留，下次列表/推送继续重试。
@@ -227,6 +296,10 @@ impl Core {
     }
 
     pub fn save_provider(&self, input: ProviderInput) -> Result<Provider> {
+        // 整体纳入密钥锁（issue #470）：写凭据库、落 DB、失败补偿清理
+        // 与设置/撤销/待清理重试串行，避免并发清理误删或覆盖登记。
+        // 调用方（create_preset_provider、桌面命令）均未持该锁。
+        let _guard = self.provider_key_guard()?;
         let (wire, base_url) = validate_provider_fields(
             &input.name,
             &input.base_url,
@@ -275,7 +348,6 @@ impl Core {
             ],
         );
         if let Err(error) = inserted {
-            let _guard = self.provider_key_guard().ok();
             if has_key && keyring::delete_api_key(&id).is_err() {
                 // 清理也失败时登记待清理，避免孤儿条目无记录（issue #470）。
                 let _ = self.record_pending_keyring_deletion(&id);
@@ -412,10 +484,47 @@ impl Core {
             return Ok(());
         }
         set_key(id, key)?;
-        let updated = self.db()?.execute(
+        let updated = match self.db()?.execute(
             "UPDATE providers SET api_key_configured=1, updated_at=?1 WHERE id=?2",
             params![crate::now(), id],
-        )?;
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                // UPDATE 报错时新密钥已写入凭据库（issue #470）：若 DB
+                // 本就标记已配置，新密钥实际已生效，摘掉待清理登记后
+                // 按成功返回，不报假失败；若未标记（此前已清空且登记
+                // 待清理），补偿删除刚写入的条目，免得下次列表清理
+                // 删掉新密钥却无据可查，补偿失败则保留登记待重试。
+                // 复核也失败时按未生效处理，走补偿删除，不掩盖原错误。
+                let configured: Option<i64> = self
+                    .db()
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT api_key_configured FROM providers WHERE id=?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(Into::into)
+                    })
+                    .ok()
+                    .flatten();
+                if configured == Some(1) {
+                    // 摘登记失败也安全：清理入口跳过已配置密钥的提供商。
+                    let _ = self.clear_pending_keyring_deletion(id);
+                    self.changed();
+                    return Ok(());
+                }
+                if delete_key(id).is_err() {
+                    let _ = self.record_pending_keyring_deletion(id);
+                    return Err(error).context(format!(
+                        "设置密钥失败，凭据补偿清理也失败，已登记待清理：{id}"
+                    ));
+                }
+                let _ = self.clear_pending_keyring_deletion(id);
+                return Err(error).context("设置密钥失败，已补偿删除刚写入的凭据");
+            }
+        };
         if updated == 0 {
             // 并发删除后刚写入的凭据必须补偿删除，失败则登记待清理。
             if delete_key(id).is_err() {

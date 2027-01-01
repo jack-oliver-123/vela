@@ -387,6 +387,9 @@ pub struct Core {
     // 串行化提供商密钥的设置/撤销/待清理重试（issue #470），
     // 避免自动清理与重新设置新密钥并发时误删新密钥。
     provider_key_lock: Mutex<()>,
+    // 串行化提供商快照推送（issue #470）：读快照、RPC、待重试标记
+    // 更新全程持锁，避免旧快照在新撤销之后落到 WSL 并误清标记。
+    provider_sync_lock: Mutex<()>,
     verification_batch: Mutex<()>,
     verification_batch_executing: AtomicBool,
     // 合并队列当前正在集成的 (repo_id, branch)，仅用于快照展示与并发互斥。
@@ -487,6 +490,7 @@ impl Core {
             revision: AtomicU64::new(1),
             workspace_lock: Mutex::new(()),
             provider_key_lock: Mutex::new(()),
+            provider_sync_lock: Mutex::new(()),
             verification_batch: Mutex::new(()),
             verification_batch_executing: AtomicBool::new(false),
             merge_merging: Mutex::default(),
