@@ -3026,6 +3026,23 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
     candidates: &[String],
     is_protected: fn(&str) -> bool,
 ) -> Result<BTreeSet<String>> {
+    protected_copy_paths_with_extra_prints(root, run, candidates, is_protected, &[])
+}
+
+/// As `protected_copy_paths`, plus already-fingerprinted sources the
+/// worktree enumeration cannot see — the staged version of a
+/// protected file whose worktree copy has since been rolled back
+/// (issue #489). Without the staged prints, a worktree copy of the
+/// staged secret entered the checkpoint snapshot unchecked, and the
+/// staged-index check then exempted the same content for matching
+/// the snapshot.
+fn protected_copy_paths_with_extra_prints<F: Fn(&[&str]) -> Result<String>>(
+    root: &Path,
+    run: &F,
+    candidates: &[String],
+    is_protected: fn(&str) -> bool,
+    extra_prints: &[SourcePrint],
+) -> Result<BTreeSet<String>> {
     let candidates: Vec<&String> = candidates
         .iter()
         .filter(|path| !is_protected(path))
@@ -3036,7 +3053,9 @@ fn protected_copy_paths<F: Fn(&[&str]) -> Result<String>>(
     let prints = source_prints(root, run, is_protected)?;
     let mut flagged = BTreeSet::new();
     for candidate in candidates {
-        if candidate_file_is_copy(root, &prints, candidate)? {
+        if candidate_file_is_copy(root, &prints, candidate)?
+            || candidate_file_is_copy(root, extra_prints, candidate)?
+        {
             flagged.insert(candidate.clone());
         }
     }
@@ -3339,6 +3358,23 @@ fn run_literal_paths<F: Fn(&[&str]) -> Result<String>>(
 fn index_entries<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
 ) -> Result<Vec<(String, String, String)>> {
+    parse_index_entries(run, false)
+}
+
+/// Index entries including unmerged conflict stages, for fingerprinting
+/// staged protected sources when no staged snapshot can be recorded
+/// (issue #489): each stage is a staged version a worktree copy could
+/// carry into the snapshot.
+fn index_entries_including_unmerged<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+) -> Result<Vec<(String, String, String)>> {
+    parse_index_entries(run, true)
+}
+
+fn parse_index_entries<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    include_unmerged: bool,
+) -> Result<Vec<(String, String, String)>> {
     let listing = run(&["ls-files", "-s", "-z"])?;
     let mut entries = Vec::new();
     for entry in listing.split_terminator('\0') {
@@ -3349,7 +3385,7 @@ fn index_entries<F: Fn(&[&str]) -> Result<String>>(
             fields.next().context("索引清单不完整")?,
             fields.next().context("索引清单不完整")?,
         );
-        ensure!(stage == "0", "存在未合并的索引条目：{path}");
+        ensure!(include_unmerged || stage == "0", "存在未合并的索引条目：{path}");
         entries.push((mode.to_owned(), oid.to_owned(), path.to_owned()));
     }
     Ok(entries)
@@ -3481,6 +3517,35 @@ fn real_index_entries(path: &Path) -> Result<Option<Vec<(String, String, String)
     Ok(Some(index_entries(&run)?))
 }
 
+/// Fingerprints of the protected versions currently staged in the
+/// real index, so checkpoint creation and restore can copy-check
+/// worktree candidates against them as well as the worktree sources
+/// (issue #489). `entries` is the already-captured staged state;
+/// `None` (unmerged index at creation, or restore, which rejects
+/// unmerged up front) reads the real index directly, conflict stages
+/// included. No non-protected candidate means nothing to check, so
+/// an oversized staged protected blob only fails the operation when
+/// a candidate actually needs vetting against it.
+fn staged_protected_prints<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<Vec<u8>>>(
+    path: &Path,
+    run: &F,
+    run_bytes: &G,
+    entries: Option<&[(String, String, String)]>,
+    candidates: &[String],
+) -> Result<Vec<SourcePrint>> {
+    if !candidates.iter().any(|path| !protected_path(path)) {
+        return Ok(Vec::new());
+    }
+    match entries {
+        Some(entries) => source_prints_from_entries(run, run_bytes, entries, protected_path),
+        None => {
+            let real_run = |args: &[&str]| git(path, args);
+            let entries = index_entries_including_unmerged(&real_run)?;
+            source_prints_from_entries(run, run_bytes, &entries, protected_path)
+        }
+    }
+}
+
 /// Build the sanitized staged-index tree for a checkpoint (issue
 /// #363): the safety snapshot only captured worktree content, so a
 /// staged version differing from the worktree (MM) was lost when
@@ -3512,8 +3577,9 @@ fn staged_index_tree<F: Fn(&[&str]) -> Result<String>, G: Fn(&[&str]) -> Result<
         .collect();
     // Only staged blobs that would newly become reachable need the
     // copy check: equal to the snapshot means the worktree route
-    // already vetted that content, equal to HEAD means it is already
-    // in history.
+    // already vetted that content against both the worktree and the
+    // staged protected sources (issue #489), equal to HEAD means it
+    // is already in history.
     let candidates: Vec<(String, String)> = entries
         .iter()
         .filter(|(mode, oid, path)| {
@@ -3860,7 +3926,19 @@ fn checkpoint_inner(
             }
         }
         let detection: Vec<String> = detection.into_iter().collect();
-        let copies = protected_copy_paths(path, &run, &detection, protected_path)?;
+        // A copy of the staged protected version is preserved too
+        // (issue #489): the worktree source may have been rolled
+        // back, so worktree prints alone would let restore delete
+        // or overwrite the copy.
+        let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+        let staged_prints = staged_protected_prints(path, &run, &run_bytes, None, &detection)?;
+        let copies = protected_copy_paths_with_extra_prints(
+            path,
+            &run,
+            &detection,
+            protected_path,
+            &staged_prints,
+        )?;
         // Current protected/copy paths stay untouched on both sides;
         // their ancestors (tracked file replaced by a directory
         // holding one) must leave both sides too.
@@ -3970,7 +4048,26 @@ fn checkpoint_inner(
         // A copy of an untracked/ignored protected file under a
         // harmless name is excluded the same way (issue #270), so
         // its blob is never written into the checkpoint object store.
-        let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
+        // The staged protected versions are fingerprinted too
+        // (issue #489): with `.env` staged at v2 and rolled back to
+        // v1 in the worktree, a worktree copy of v2 matched no
+        // worktree source, entered the snapshot, and the staged
+        // check then exempted it for matching the snapshot.
+        let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
+        let staged_prints = staged_protected_prints(
+            path,
+            &run,
+            &run_bytes,
+            staged_entries.as_deref(),
+            &candidate_paths,
+        )?;
+        let copies = protected_copy_paths_with_extra_prints(
+            path,
+            &run,
+            &candidate_paths,
+            protected_path,
+            &staged_prints,
+        )?;
         let preserved: BTreeSet<String> = candidate_paths
             .iter()
             .filter(|path| protected_path(path) || copies.contains(*path))
@@ -4012,7 +4109,6 @@ fn checkpoint_inner(
         // is staged beyond HEAD (issue #363), so restoring this
         // checkpoint — above all a pre-restore safety snapshot —
         // brings the staged state back instead of dropping it.
-        let run_bytes = |args: &[&str]| git_env_bytes(path, args, Some(&temp));
         let staged_commit = match &staged_entries {
             Some(entries) => match staged_index_tree(path, &run, &run_bytes, entries, &tree)? {
                 Some(index_tree) => Some(run(&[
@@ -6125,6 +6221,112 @@ mod review_diff_tests {
         );
         assert_eq!(fs::read_to_string(dir.path().join("notes.txt"))?, secret);
         assert_eq!(fs::read_to_string(dir.path().join(".env"))?, secret);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_excludes_copy_of_staged_protected_version() -> Result<()> {
+        // issue #489: `.env` staged at v2, rolled back to v1 in the
+        // worktree, and copied to notes.txt. The worktree copy check
+        // only fingerprinted v1, so v2 entered the snapshot tree and
+        // the staged check exempted the same content for matching
+        // the snapshot.
+        let (dir, _base) = repo()?;
+        let staged_secret = "API_TOKEN=fake-489-staged-value\nOTHER=fake-489-other\n";
+        fs::write(dir.path().join(".env"), staged_secret)?;
+        fs::write(dir.path().join("notes.txt"), staged_secret)?;
+        fs::write(dir.path().join("staged.txt"), "staged ordinary\n")?;
+        git(dir.path(), &["add", "-f", ".env", "notes.txt", "staged.txt"])?;
+        let staged_oid = git(dir.path(), &["rev-parse", ":.env"])?;
+        // Worktree `.env` rolls back; the copy and a partial copy
+        // carrying only the credential line stay at v2.
+        fs::write(dir.path().join(".env"), "API_TOKEN=fake-489-worktree-value\n")?;
+        fs::write(
+            dir.path().join("partial.txt"),
+            "API_TOKEN=fake-489-staged-value\npadding\n",
+        )?;
+        fs::write(dir.path().join("ordinary.txt"), "ordinary\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // Neither copy enters the snapshot or the staged parent
+        // tree, and the staged secret blob is not reachable from
+        // the checkpoint at all; ordinary files still snapshot.
+        assert!(git(dir.path(), &["show", &format!("{reference}:notes.txt")]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}:partial.txt")]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}^2:notes.txt")]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}^2:.env")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}^2:staged.txt")])?,
+            "staged ordinary"
+        );
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:ordinary.txt")])?,
+            "ordinary"
+        );
+        let reachable = git(dir.path(), &["rev-list", "--objects", reference, "--not", "HEAD"])?;
+        assert!(
+            !reachable
+                .lines()
+                .any(|line| line.starts_with(staged_oid.as_str())),
+            "staged secret blob reachable from checkpoint: {reachable}"
+        );
+        // Restore preserves the copies and the rolled-back `.env`,
+        // and does not stage the copy back into the real index.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("notes.txt"))?, staged_secret);
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env"))?,
+            "API_TOKEN=fake-489-worktree-value\n"
+        );
+        assert!(git(dir.path(), &["show", ":notes.txt"]).is_err());
+        assert!(git(dir.path(), &["show", ":.env"]).is_err());
+        assert_eq!(git(dir.path(), &["show", ":staged.txt"])?, "staged ordinary");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_excludes_copy_of_unmerged_protected_stage() -> Result<()> {
+        // issue #489, unmerged variant: no staged snapshot is
+        // recorded, but each conflict stage is still a staged
+        // protected version a worktree copy could carry in.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".env"), "API_TOKEN=fake-489-base\n")?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env base"])?;
+        git(dir.path(), &["checkout", "-b", "side"])?;
+        let side_secret = "API_TOKEN=fake-489-side-value\n";
+        fs::write(dir.path().join(".env"), side_secret)?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env side"])?;
+        git(dir.path(), &["checkout", "main"])?;
+        fs::write(dir.path().join(".env"), "API_TOKEN=fake-489-main-value\n")?;
+        git(dir.path(), &["add", "-f", ".env"])?;
+        git(dir.path(), &["commit", "-m", "env main"])?;
+        // The merge conflicts on `.env`; the worktree copy carries
+        // the side stage's content.
+        let _ = git(dir.path(), &["merge", "side"]);
+        fs::write(dir.path().join("notes.txt"), side_secret)?;
+        fs::write(dir.path().join("ordinary.txt"), "ordinary\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        assert!(git(dir.path(), &["show", &format!("{reference}:notes.txt")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:ordinary.txt")])?,
+            "ordinary"
+        );
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:.env")])?,
+            "API_TOKEN=fake-489-main-value"
+        );
         Ok(())
     }
 
