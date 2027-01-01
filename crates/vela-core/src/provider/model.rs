@@ -336,9 +336,7 @@ fn secret_feature_anywhere(text: &str) -> bool {
         for _ in 0..3 {
             let segment_len = tail
                 .bytes()
-                .take_while(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-                })
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
                 .count();
             segments.push(segment_len);
             tail = &tail[segment_len..];
@@ -1368,10 +1366,7 @@ mod tests {
         let err = validate_extra_json(&headers, &empty, &Value::Null)
             .unwrap_err()
             .to_string();
-        assert!(
-            !err.contains("aizaSyD"),
-            "错误信息不应回显密钥：{err}"
-        );
+        assert!(!err.contains("aizaSyD"), "错误信息不应回显密钥：{err}");
     }
 
     #[test]
