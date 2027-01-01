@@ -1116,9 +1116,13 @@ fn retry_pending_provider_push_respects_marker() {
     assert!(!pushed);
 
     // 推送失败登记待重试；重试仍失败保留标记；重试成功清标记。
-    assert!(core.push_providers_to_host(|_, _, _| anyhow::bail!("WSL 不可达")).is_err());
+    assert!(core
+        .push_providers_to_host(|_, _, _| anyhow::bail!("WSL 不可达"))
+        .is_err());
     assert!(core.provider_sync_pending().unwrap());
-    assert!(core.retry_pending_provider_push(|_, _, _| anyhow::bail!("WSL 仍不可达")).is_err());
+    assert!(core
+        .retry_pending_provider_push(|_, _, _| anyhow::bail!("WSL 仍不可达"))
+        .is_err());
     assert!(core.provider_sync_pending().unwrap());
 
     let records: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
