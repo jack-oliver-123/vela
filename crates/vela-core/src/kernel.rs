@@ -2774,6 +2774,7 @@ impl Turn<'_> {
         self.approve_detailed(call, target, timeout, Some(detail), false, true, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approve_detailed(
         &self,
         call: &str,
