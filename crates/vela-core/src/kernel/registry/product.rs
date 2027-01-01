@@ -1433,7 +1433,11 @@ fn decide_detail(pending: &crate::Approval, choice: &str, effect: &str) -> Value
         format!("原因：{}", pending.reason),
         format!(
             "原待审会话授权：{}",
-            if pending.session { "允许" } else { "不允许" }
+            if pending.session {
+                "允许"
+            } else {
+                "不允许"
+            }
         ),
     ];
     match detail {

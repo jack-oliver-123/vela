@@ -442,7 +442,10 @@ fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Res
         .unwrap_err()
         .to_string();
         assert!(error.contains("没有内容详情或内容哈希"), "{error}");
-        assert_eq!(turn.core.pending_approval(&other)?.unwrap().request, request);
+        assert_eq!(
+            turn.core.pending_approval(&other)?.unwrap().request,
+            request
+        );
         approve_call(
             turn,
             "vela_policy_ops",
