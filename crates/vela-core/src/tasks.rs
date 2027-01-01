@@ -380,7 +380,40 @@ impl Core {
         // 前先核对所有权：只有登记表里该路径挂的正是本次分支，
         // 或目录内 `.git` 回指本仓登记时，才删除目录；确认不了
         // 的只报告残留，绝不按路径存在即删。
+        // 分支仍指向 base 也是所有权证据之一，必须在任何破坏性
+        // 删除之前核对（issue #490）：外部以同名分支登记工作树
+        // 并推进分支（或 prepare 期间有人在该目录提交）时，旧
+        // 顺序先 --force 删工作树、后核 oid，未提交文件已丢才
+        // 发现不符。oid 不符、分支不存在或核对失败时整段只报告
+        // 不删工作树（分支删除在下方另行复核）。核对与删除之间
+        // 仍有 TOCTOU 窗口：窗口内推进分支仍可能被删，git 没有
+        // 原子手段条件化 `worktree remove`，此处只能缩小窗口。
+        let worktree_delete_blocked = match workspace::local_branch_refs(root) {
+            Ok(refs) if refs.contains(&reference) => {
+                match git(root, &["rev-parse", "--verify", "--quiet", &reference]) {
+                    Ok(oid) if oid == expected_oid => None,
+                    Ok(oid) => Some(format!(
+                        "分支 {branch} 当前指向 {oid}，与本次创建的 {expected_oid} 不一致，未删除工作树目录"
+                    )),
+                    Err(error) => Some(format!(
+                        "确认新建分支指向失败，未删除工作树目录：{error:#}"
+                    )),
+                }
+            }
+            Ok(_) => Some(format!(
+                "分支 {branch} 不存在，无法确认工作树属于本次创建，未删除工作树目录"
+            )),
+            Err(error) => Some(format!("确认新建分支状态失败，未删除工作树目录：{error:#}")),
+        };
         match Self::registered_worktree_branch(root, path) {
+            Ok(Some(registered))
+                if registered.as_deref() == Some(reference.as_str())
+                    && worktree_delete_blocked.is_some() =>
+            {
+                if let Some(blocked) = &worktree_delete_blocked {
+                    failures.push(blocked.clone());
+                }
+            }
             Ok(Some(registered)) if registered.as_deref() == Some(reference.as_str()) => {
                 // prepare 可能已复制未跟踪文件（如 .env.local），
                 // 普通 `worktree remove` 必被拒绝，必须 --force；
@@ -443,6 +476,18 @@ impl Core {
                 ));
             }
             Ok(None) => match path.symlink_metadata() {
+                // 未登记残留同样先核 oid（issue #490）：`.git`
+                // 回指本仓登记但分支已被推进时，只报告不删。
+                Ok(meta)
+                    if !workspace::linked(&meta)
+                        && meta.is_dir()
+                        && Self::worktree_dir_belongs_to_repo(root, path, &reference)
+                        && worktree_delete_blocked.is_some() =>
+                {
+                    if let Some(blocked) = &worktree_delete_blocked {
+                        failures.push(blocked.clone());
+                    }
+                }
                 // add 部分失败可能留下未登记的残缺目录：`.git`
                 // 回指本仓登记才证明是本次创建的残留，可删。
                 Ok(meta)

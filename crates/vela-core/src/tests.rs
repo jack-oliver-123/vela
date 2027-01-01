@@ -652,6 +652,57 @@ fn failed_create_cleanup_preserves_external_registered_worktree() {
 }
 
 #[test]
+fn failed_create_cleanup_preserves_same_branch_registered_worktree_advanced() {
+    // Issue #490: 外部以同名分支登记工作树并推进分支时，
+    // 清理必须先核 oid 再决定删不删：旧顺序先 --force 删除
+    // 工作树（含未提交文件），之后才发现 oid 不符。工作树、
+    // 未提交文件与分支都必须保留，只报告残留。
+    let home = tempfile::tempdir().unwrap();
+    let repo = repo();
+    let root = repo.path();
+    let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+    let target = home.path().join("wt/deadbeef");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vela/task-deadbeef",
+            &target.to_string_lossy(),
+            &base,
+        ],
+    )
+    .unwrap();
+    fs::write(target.join("committed.txt"), "external\n").unwrap();
+    git(&target, &["add", "committed.txt"]).unwrap();
+    git(&target, &["commit", "-m", "external"]).unwrap();
+    let advanced = git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap();
+    assert_ne!(advanced, base);
+    fs::write(target.join("keep.txt"), "uncommitted\n").unwrap();
+    let failures = Core::cleanup_failed_create(root, &target, "vela/task-deadbeef", &base);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("committed.txt")).unwrap(),
+        "external\n"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/heads/vela/task-deadbeef"]).unwrap(),
+        advanced
+    );
+    let list = git(root, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(
+        list.contains("branch refs/heads/vela/task-deadbeef"),
+        "登记不得被移除：{list}"
+    );
+}
+
+#[test]
 fn failed_create_cleanup_removes_own_registered_worktree_and_branch() {
     // Issue #376 的所有权核对不得挡住正常清理：登记与分支
     // 均属本次创建时，工作树（含未跟踪文件）与分支照常删除。
