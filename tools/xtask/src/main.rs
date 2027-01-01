@@ -16528,16 +16528,12 @@ fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check one parsed `run:` script: clippy must carry a real
-/// `--locked` token (before any `--` separator, comments stripped),
-/// and no command may select a floating toolchain via `+nightly`,
-/// `rustup run nightly`, or a `RUSTUP_TOOLCHAIN=` assignment.
-fn check_run_script(name: &str, script: &str) -> Result<()> {
-    // Join `\` (POSIX) and backtick (PowerShell) line continuations
-    // first: checking physical lines let `cargo \` / `clippy ...`
-    // split the tokens this check looks for across lines (PR #471
-    // review). A comment line never continues, so joining must not
-    // swallow the line after a comment that ends in a backslash.
+/// Join `\` (POSIX) and backtick (PowerShell) line continuations:
+/// checking physical lines let `cargo \` / `clippy ...` split the
+/// tokens the run-script checks look for across lines (PR #471
+/// review). A comment line never continues, so joining must not
+/// swallow the line after a comment that ends in a backslash.
+fn logical_run_lines(script: &str) -> Vec<String> {
     let mut logical_lines: Vec<String> = Vec::new();
     let mut pending = String::new();
     for physical in script.lines() {
@@ -16555,7 +16551,15 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
     if !pending.is_empty() {
         logical_lines.push(pending);
     }
-    for line in &logical_lines {
+    logical_lines
+}
+
+/// Check one parsed `run:` script: clippy must carry a real
+/// `--locked` token (before any `--` separator, comments stripped),
+/// and no command may select a floating toolchain via `+nightly`,
+/// `rustup run nightly`, or a `RUSTUP_TOOLCHAIN=` assignment.
+fn check_run_script(name: &str, script: &str) -> Result<()> {
+    for line in &logical_run_lines(script) {
         let line = strip_shell_comment(line);
         check_rustup_assignment(name, line)?;
         for segment in line.split([';', '|', '&']) {
@@ -16705,16 +16709,147 @@ fn check_pin_values(name: &str, node: &YamlValue, pnpm_versions: &mut Vec<String
     }
 }
 
-/// Structural presence checks (issue #331): validating only the
-/// values that appear let a deleted pin pass silently — a
-/// `dtolnay/rust-toolchain` step without `with.toolchain` falls
-/// back to floating stable, a job without `env.RUSTUP_TOOLCHAIN`
-/// lets the Windows test scripts pull floating nightly, and a
-/// `pnpm/action-setup` step without `with.version` made the pnpm
-/// consistency check pass vacuously. Each such step must carry its
-/// pin, the job env must exist and agree with the toolchain step,
-/// and `actions/setup-node` must pin via exact `node-version` or
+/// Which pinned tool families a `run:` script invokes: the Rust
+/// toolchain (`cargo`/`rustc`/`rustup`/...), the Node runtime
+/// (`node` plus the `npm`/`npx`/`corepack`/`yarn` shims that ship
+/// with it), and `pnpm`. Only families this checker knows how to
+/// pin are tracked; tools with no setup step in the shipped
+/// workflows (`python3`, `git`, `gh`, `docker`, `jq`) come from
+/// the runner image by design and are out of scope here.
+#[derive(Default)]
+struct ToolUsage {
+    rust: bool,
+    node: bool,
+    pnpm: bool,
+}
+
+/// Normalize one shell token to the bare program name it would
+/// invoke, as far as that is statically visible: path prefixes
+/// (`/usr/local/bin/cargo`, `.\tools\node.exe`), Windows
+/// executable suffixes (`pnpm.cmd`), quote/backslash splitting
+/// (`car''go`, `c\argo` via `dequote_token`), assignments
+/// (`exe='cargo'`) and variable spellings (`$CARGO`, `${CARGO}`,
+/// `$env:CARGO`, `%CARGO%`) all reduce to the tool name. A token
+/// that merely contains a tool name as a path component or file
+/// stem (`node_modules/.bin/playwright`, `pnpm-lock.yaml`,
+/// `Cargo.toml`) does not reduce to it.
+fn normalized_tool_token(token: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    // The path-base reading (`.\tools\cargo.exe`) and the
+    // dequoted-whole reading (`c\argo`) disagree on what a
+    // backslash means; accept either, fail closed.
+    for reading in [shell_token_base(token), token] {
+        let reading = reading.rsplit('=').next().unwrap_or(reading);
+        let reading = reading
+            .rsplit(':')
+            .find(|part| !part.is_empty())
+            .unwrap_or(reading);
+        // PowerShell string concatenation (`'car'+'go'`) is the
+        // same program name with the quotes already removed.
+        let dequoted = dequote_token(reading).replace('+', "");
+        let trimmed = dequoted.trim_matches(|ch| {
+            matches!(
+                ch,
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | ','
+                    | ';'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '|'
+                    | '$'
+                    | '%'
+                    | '!'
+                    | '?'
+                    | '*'
+                    | '#'
+            )
+        });
+        let mut lower = trimmed.to_ascii_lowercase();
+        for suffix in [".exe", ".cmd", ".bat", ".com"] {
+            if let Some(stripped) = lower.strip_suffix(suffix) {
+                lower = stripped.to_owned();
+                break;
+            }
+        }
+        if !lower.is_empty() && !candidates.contains(&lower) {
+            candidates.push(lower);
+        }
+    }
+    candidates
+}
+
+fn tool_usage_of_script(script: &str) -> ToolUsage {
+    let mut usage = ToolUsage::default();
+    for line in logical_run_lines(script) {
+        let line = strip_shell_comment(&line);
+        for (_, segment) in split_shell_segments(line) {
+            let tokens: Vec<&str> = segment.split_whitespace().collect();
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            // Quoted text in an echo is not an invocation, unless
+            // command substitution inside it still executes.
+            let is_echo = normalized_tool_token(first).iter().any(|name| {
+                matches!(name.as_str(), "echo" | "printf" | "write-host" | "write-output")
+            });
+            if is_echo && !segment.contains("$(") && !segment.contains('`') {
+                continue;
+            }
+            for token in &tokens {
+                for name in normalized_tool_token(token) {
+                    match name.as_str() {
+                        "cargo" | "rustc" | "rustdoc" | "rustfmt" | "rustup"
+                        | "clippy-driver" => usage.rust = true,
+                        "node" | "nodejs" | "npm" | "npx" | "corepack" | "yarn" => {
+                            usage.node = true;
+                        }
+                        "pnpm" | "pnpx" => usage.pnpm = true,
+                        _ if name.starts_with("cargo-") => usage.rust = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    usage
+}
+
+/// Structural presence checks (issues #331, #479): validating
+/// only the values that appear let a deleted pin pass silently —
+/// a `dtolnay/rust-toolchain` step without `with.toolchain`
+/// falls back to floating stable, a job without
+/// `env.RUSTUP_TOOLCHAIN` lets the Windows test scripts pull
+/// floating nightly, and a `pnpm/action-setup` step without
+/// `with.version` made the pnpm consistency check pass
+/// vacuously. Each such step must carry its pin, the job env
+/// must exist and agree with the toolchain step, and
+/// `actions/setup-node` must pin via exact `node-version` or
 /// `node-version-file: .nvmrc` (the shipped shape).
+///
+/// Presence is judged by tool use, not by step existence
+/// (#479): deleting the whole setup step (and, for Rust, the
+/// job env with it) left nothing to validate while `cargo` /
+/// `node` silently fell back to the runner image's preinstalled
+/// floating versions — the repo has no `rust-toolchain.toml`
+/// to catch that. So a job whose run scripts invoke a tool
+/// family must carry that family's setup step, unconditionally
+/// (an `if:`-guarded or `continue-on-error` setup may never
+/// install anything) and before the first use (a setup step
+/// moved after the build pins only the later steps). Rust
+/// requires both the dtolnay step and the agreeing job env:
+/// the step installs the exact toolchain and components, the
+/// env keeps subprocesses and test scripts on it, and either
+/// alone leaves the other hole open. `pnpm` additionally
+/// requires setup-node, since pnpm and the scripts it runs
+/// execute on Node.
 fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
     let Some(jobs) = yget(doc, "jobs") else {
         return Ok(());
@@ -16733,7 +16868,15 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
         let Some(steps) = steps.as_sequence() else {
             bail!("{name} job `{job_name}` steps must be a sequence");
         };
-        for step in steps {
+        // First unconditional setup step and first use per tool
+        // family, for the presence-by-use check below (#479).
+        let mut rust_setup_at: Option<usize> = None;
+        let mut node_setup_at: Option<usize> = None;
+        let mut pnpm_setup_at: Option<usize> = None;
+        let mut rust_use_at: Option<usize> = None;
+        let mut node_use_at: Option<usize> = None;
+        let mut pnpm_use_at: Option<usize> = None;
+        for (index, step) in steps.iter().enumerate() {
             if let Some(step_toolchain) = yget(step, "env")
                 .and_then(|env| yget(env, "RUSTUP_TOOLCHAIN"))
                 .and_then(yaml_scalar_string)
@@ -16754,6 +16897,47 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
                 with.and_then(|with| yget(with, key))
                     .and_then(yaml_scalar_string)
             };
+            // A setup step only counts toward presence when it
+            // always runs and its failure fails the job: an
+            // `if:` guard can skip it for the events that matter
+            // and `continue-on-error` lets the floating
+            // preinstalled tool carry on after a failed install.
+            let unconditional = yget(step, "if").is_none()
+                && match yget(step, "continue-on-error") {
+                    None => true,
+                    Some(value) => value.as_bool() == Some(false),
+                };
+            if unconditional {
+                let setup_at = match action.as_str() {
+                    "dtolnay/rust-toolchain" => Some(&mut rust_setup_at),
+                    "actions/setup-node" => Some(&mut node_setup_at),
+                    "pnpm/action-setup" => Some(&mut pnpm_setup_at),
+                    _ => None,
+                };
+                if let Some(setup_at) = setup_at {
+                    setup_at.get_or_insert(index);
+                }
+            }
+            // setup-node's pnpm cache shells out to pnpm before
+            // any run step, so it is a pnpm use at this position
+            // even when no script mentions pnpm.
+            if action == "actions/setup-node" && with_value("cache").as_deref() == Some("pnpm") {
+                pnpm_use_at.get_or_insert(index);
+            }
+            if let Some(script) = yget(step, "run").and_then(YamlValue::as_str) {
+                let usage = tool_usage_of_script(script);
+                if usage.rust {
+                    rust_use_at.get_or_insert(index);
+                }
+                // pnpm executes on Node, so a pnpm script use is
+                // also a Node use for setup-node presence.
+                if usage.node || usage.pnpm {
+                    node_use_at.get_or_insert(index);
+                }
+                if usage.pnpm {
+                    pnpm_use_at.get_or_insert(index);
+                }
+            }
             match action.as_str() {
                 "dtolnay/rust-toolchain" => {
                     let Some(toolchain) = with_value("toolchain") else {
@@ -16807,6 +16991,45 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
                     );
                 }
                 _ => {}
+            }
+        }
+        // Presence by use (#479): a deleted setup step must not
+        // turn a pinned tool into the runner image's floating
+        // preinstalled one.
+        if let Some(use_at) = rust_use_at {
+            if rust_setup_at.is_none_or(|setup_at| setup_at >= use_at) {
+                bail!(
+                    "{name} job `{job_name}` runs cargo/rustc but has no \
+                     unconditional dtolnay/rust-toolchain step before its \
+                     first use; without it the Rust toolchain floats with \
+                     the runner image"
+                );
+            }
+            if job_toolchain.is_none() {
+                bail!(
+                    "{name} job `{job_name}` runs cargo/rustc but does not \
+                     pin env.RUSTUP_TOOLCHAIN; without it test scripts \
+                     fall back to floating nightly"
+                );
+            }
+        }
+        if let Some(use_at) = node_use_at {
+            if node_setup_at.is_none_or(|setup_at| setup_at >= use_at) {
+                bail!(
+                    "{name} job `{job_name}` runs node/npm/pnpm but has no \
+                     unconditional actions/setup-node step before its first \
+                     use; without it the Node version floats with the \
+                     runner image"
+                );
+            }
+        }
+        if let Some(use_at) = pnpm_use_at {
+            if pnpm_setup_at.is_none_or(|setup_at| setup_at >= use_at) {
+                bail!(
+                    "{name} job `{job_name}` runs pnpm but has no \
+                     unconditional pnpm/action-setup step before its first \
+                     use; without it the pnpm version is unpinned"
+                );
             }
         }
     }
@@ -20009,6 +20232,213 @@ mod tests {
                 "must reject: {label}"
             );
         }
+    }
+
+    /// Issue #479: presence is judged by tool use, so deleting a
+    /// whole setup step (for Rust, the job env with it) must not
+    /// leave `cargo`/`node`/`pnpm` floating on the runner image
+    /// while every remaining pin validates.
+    #[test]
+    fn workflow_pins_check_rejects_deleted_setup_steps() {
+        // The shipped workflows pass, and a job that invokes no
+        // pinned tool needs no setup step at all.
+        for (label, text) in [
+            ("ci.yml", REAL_CI_YML),
+            ("release.yml", REAL_RELEASE_YML),
+            ("windows-worktree-acceptance.yml", REAL_ACCEPTANCE_YML),
+        ] {
+            assert!(
+                check_workflow_pins_text(label, text).is_ok(),
+                "shipped {label} must pass pin checks"
+            );
+        }
+        let no_tools = "jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      \
+                        - run: echo cargo node pnpm # cargo\n      \
+                        - run: ls Cargo.toml pnpm-lock.yaml node_modules\n";
+        assert!(check_workflow_pins_text("ci.yml", no_tools).is_ok());
+
+        // A base job that uses every pinned family.
+        let all_tools = WORKFLOW_PINS_OK.replace(
+            "- run: cargo clippy --release --locked --workspace -- -D warnings\n",
+            "- run: cargo build --locked; pnpm --dir apps/web build; \
+             node --test x.cjs; npm ci --ignore-scripts\n",
+        );
+        assert_ne!(all_tools, WORKFLOW_PINS_OK);
+        assert!(check_workflow_pins_text("ci.yml", &all_tools).is_ok());
+
+        let dtolnay_step = "      - uses: \
+            dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        \
+            with:\n          toolchain: nightly-2026-12-23\n          \
+            components: rustfmt, clippy\n";
+        let pnpm_step = "      - uses: \
+            pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n        \
+            with:\n          version: 11.29.1\n";
+        let node_step = "      - uses: \
+            actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n        \
+            with:\n          node-version-file: .nvmrc\n";
+        let job_env = "    env:\n      RUSTUP_TOOLCHAIN: nightly-2026-12-23\n";
+        for (label, bad) in [
+            // The issue's exact variant: setup step and env gone.
+            (
+                "deleted dtolnay step and job env",
+                all_tools.replace(dtolnay_step, "").replace(job_env, ""),
+            ),
+            (
+                "deleted dtolnay step, env kept",
+                all_tools.replace(dtolnay_step, ""),
+            ),
+            (
+                "deleted setup-node step",
+                all_tools.replace(node_step, ""),
+            ),
+            ("deleted pnpm step", all_tools.replace(pnpm_step, "")),
+            // Setup moved after the first use pins only later
+            // steps; the build itself floats.
+            (
+                "dtolnay step after cargo use",
+                format!("{}{dtolnay_step}", all_tools.replace(dtolnay_step, "")),
+            ),
+            (
+                "setup-node step after node use",
+                format!("{}{node_step}", all_tools.replace(node_step, "")),
+            ),
+            (
+                "pnpm step after pnpm use",
+                format!("{}{pnpm_step}", all_tools.replace(pnpm_step, "")),
+            ),
+            // A conditional or failure-swallowing setup may never
+            // install anything, so it does not count as presence.
+            (
+                "dtolnay step guarded by if",
+                all_tools.replace(
+                    "      - uses: dtolnay/rust-toolchain@",
+                    "      - if: false\n        uses: dtolnay/rust-toolchain@",
+                ),
+            ),
+            (
+                "setup-node step guarded by if",
+                all_tools.replace(
+                    "      - uses: actions/setup-node@",
+                    "      - if: ${{ false }}\n        uses: actions/setup-node@",
+                ),
+            ),
+            (
+                "pnpm step with continue-on-error",
+                all_tools.replace(
+                    "      - uses: pnpm/action-setup@",
+                    "      - continue-on-error: true\n        uses: pnpm/action-setup@",
+                ),
+            ),
+            // pnpm alone still needs Node; npm alone still needs
+            // setup-node (npm ships with the pinned Node).
+            (
+                "pnpm use without setup-node",
+                all_tools
+                    .replace(node_step, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "pnpm --dir apps/web build",
+                    ),
+            ),
+            (
+                "npm use without setup-node",
+                all_tools.replace(node_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "npm ci --ignore-scripts",
+                ),
+            ),
+            // Tool use in its other spellings still counts:
+            // path prefixes, Windows suffixes, variables,
+            // quote-splitting, and the rustc/rustup entry points.
+            (
+                "path-prefixed cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace("cargo build --locked", "/usr/local/bin/cargo build --locked"),
+            ),
+            (
+                "rustc without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace("cargo build --locked", "rustc --version"),
+            ),
+            (
+                "variable-held cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace("cargo build --locked", "${CARGO} build --locked"),
+            ),
+            (
+                "quote-split cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace("cargo build --locked", "car''go build --locked"),
+            ),
+            (
+                "node.exe path without setup-node",
+                all_tools
+                    .replace(node_step, "")
+                    .replace("node --test x.cjs", ".\\tools\\node.exe --test x.cjs"),
+            ),
+            (
+                "pnpm.cmd without pnpm step",
+                all_tools
+                    .replace(pnpm_step, "")
+                    .replace("pnpm --dir apps/web build", "pnpm.cmd --dir apps/web build"),
+            ),
+            // setup-node's pnpm cache is a pnpm use even when no
+            // script mentions pnpm.
+            (
+                "setup-node pnpm cache without pnpm step",
+                all_tools
+                    .replace(pnpm_step, "")
+                    .replace(
+                        "node-version-file: .nvmrc\n",
+                        "node-version-file: .nvmrc\n          cache: pnpm\n",
+                    )
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "node --test x.cjs",
+                    ),
+            ),
+        ] {
+            assert_ne!(bad, all_tools, "mutation did not apply: {label}");
+            assert!(
+                check_workflow_pins_text("ci.yml", &bad).is_err(),
+                "must reject: {label}"
+            );
+        }
+
+        // The issue's variant against the real ci.yml: repo-checks
+        // loses its dtolnay step and job env, ade-headless loses
+        // setup-node; both must fail the pin checker.
+        let repo_checks_unpinned = REAL_CI_YML
+            .replacen(
+                "    env:\n      RUSTUP_TOOLCHAIN: 1.100.1\n",
+                "",
+                1,
+            )
+            .replacen(
+                "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n        with:\n          toolchain: 1.100.1\n",
+                "",
+                1,
+            );
+        assert_ne!(repo_checks_unpinned, REAL_CI_YML);
+        assert!(check_workflow_pins_text("ci.yml", &repo_checks_unpinned).is_err());
+        let ade_node_unpinned = REAL_CI_YML.replacen(
+            "      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n        with:\n          node-version-file: .nvmrc\n          cache: pnpm\n          cache-dependency-path: apps/web/pnpm-lock.yaml\n",
+            "",
+            1,
+        );
+        assert_ne!(ade_node_unpinned, REAL_CI_YML);
+        assert!(check_workflow_pins_text("ci.yml", &ade_node_unpinned).is_err());
     }
 
     #[test]
