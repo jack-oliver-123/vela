@@ -16798,7 +16798,10 @@ fn tool_usage_of_script(script: &str) -> ToolUsage {
             // Quoted text in an echo is not an invocation, unless
             // command substitution inside it still executes.
             let is_echo = normalized_tool_token(first).iter().any(|name| {
-                matches!(name.as_str(), "echo" | "printf" | "write-host" | "write-output")
+                matches!(
+                    name.as_str(),
+                    "echo" | "printf" | "write-host" | "write-output"
+                )
             });
             if is_echo && !segment.contains("$(") && !segment.contains('`') {
                 continue;
@@ -16806,8 +16809,9 @@ fn tool_usage_of_script(script: &str) -> ToolUsage {
             for token in &tokens {
                 for name in normalized_tool_token(token) {
                     match name.as_str() {
-                        "cargo" | "rustc" | "rustdoc" | "rustfmt" | "rustup"
-                        | "clippy-driver" => usage.rust = true,
+                        "cargo" | "rustc" | "rustdoc" | "rustfmt" | "rustup" | "clippy-driver" => {
+                            usage.rust = true
+                        }
                         "node" | "nodejs" | "npm" | "npx" | "corepack" | "yarn" => {
                             usage.node = true;
                         }
@@ -20287,10 +20291,7 @@ mod tests {
                 "deleted dtolnay step, env kept",
                 all_tools.replace(dtolnay_step, ""),
             ),
-            (
-                "deleted setup-node step",
-                all_tools.replace(node_step, ""),
-            ),
+            ("deleted setup-node step", all_tools.replace(node_step, "")),
             ("deleted pnpm step", all_tools.replace(pnpm_step, "")),
             // Setup moved after the first use pins only later
             // steps; the build itself floats.
@@ -20333,13 +20334,11 @@ mod tests {
             // setup-node (npm ships with the pinned Node).
             (
                 "pnpm use without setup-node",
-                all_tools
-                    .replace(node_step, "")
-                    .replace(
-                        "cargo build --locked; pnpm --dir apps/web build; \
-                         node --test x.cjs; npm ci --ignore-scripts",
-                        "pnpm --dir apps/web build",
-                    ),
+                all_tools.replace(node_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "pnpm --dir apps/web build",
+                ),
             ),
             (
                 "npm use without setup-node",
@@ -20357,7 +20356,10 @@ mod tests {
                 all_tools
                     .replace(dtolnay_step, "")
                     .replace(job_env, "")
-                    .replace("cargo build --locked", "/usr/local/bin/cargo build --locked"),
+                    .replace(
+                        "cargo build --locked",
+                        "/usr/local/bin/cargo build --locked",
+                    ),
             ),
             (
                 "rustc without dtolnay or env",
