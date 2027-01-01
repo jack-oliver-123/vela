@@ -22179,9 +22179,8 @@ mod tests {
         // (`CARGO_BUILD_RUNNER=true` makes `cargo test` report
         // success without running a test). The shipped config
         // declares no `isolation` section at all.
-        let isolation_env = format!(
-            "{REAL_VELA_YAML}\nisolation:\n  env:\n    CARGO_BUILD_RUNNER: \"true\"\n"
-        );
+        let isolation_env =
+            format!("{REAL_VELA_YAML}\nisolation:\n  env:\n    CARGO_BUILD_RUNNER: \"true\"\n");
         let error = check_verify_config_text(&isolation_env).unwrap_err();
         assert!(
             error.to_string().contains("isolation"),
