@@ -358,6 +358,159 @@ fn policy_decide_cannot_decide_current_task_and_audits_agent_decisions() -> Resu
 }
 
 #[test]
+fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Result<()> {
+    with_active_turn(|turn| {
+        let other = turn
+            .core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+        let other_turn = insert_active(turn.core, &other);
+        const SENTINEL: &str = "SENTINEL_PENDING_CONTENT_467";
+
+        // 带内容详情的待审：pending_approval 回元数据（哈希/大小，
+        // 不含预览，防未批准内容进 tool.result 落库预览），decide
+        // 卡转发原预览与哈希，用户核对后 allow_session 绑定该哈希。
+        let detail = crate::content_approval_detail("write_file", SENTINEL, false);
+        let sha = detail["sha256"].as_str().unwrap().to_owned();
+        let request = format!("kernel-detail-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:write_file:other.rs",
+            None,
+            Some(detail),
+            true,
+            false,
+        )?;
+        let result = approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"pending_approval","task":other}),
+            |_| Ok(()),
+        )?;
+        assert_eq!(result["approval"]["detail"]["kind"], "write_file");
+        assert_eq!(result["approval"]["detail"]["sha256"], sha);
+        assert!(result["approval"]["detail"].get("preview").is_none());
+        assert_eq!(result["approval"]["detailPreviewAvailable"], true);
+        assert_eq!(result["approval"]["allowSessionViaDecide"], true);
+        let result = approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"allow_session"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains(SENTINEL), "decide 卡缺少原待审预览");
+                ensure!(preview.contains(&sha), "decide 卡缺少原待审哈希");
+                ensure!(
+                    data["detail"]["sha256"] == sha,
+                    "decide 卡哈希应为原待审内容哈希"
+                );
+                ensure!(
+                    data["detail"]["approval"]["detail"]
+                        .get("preview")
+                        .is_none(),
+                    "嵌套摘要不得带预览"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(result["choice"], "allow_session");
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_session"));
+
+        // detail 缺失：经 decide 禁用 allow_session 并明示（无哈希
+        // 可绑定），不出卡、待审保留；deny 卡明示无内容详情。
+        let request = format!("kernel-nodetail-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:terminal:echo hi",
+            None,
+            None,
+            true,
+            false,
+        )?;
+        let error = call_now(
+            turn,
+            "vela_policy_ops",
+            &json!({"action":"decide","request":request,"choice":"allow_session"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("没有内容详情或内容哈希"), "{error}");
+        assert_eq!(turn.core.pending_approval(&other)?.unwrap().request, request);
+        approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"deny"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("没有内容详情"), "deny 卡未明示无详情");
+                Ok(())
+            },
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+        // 预览截断：allow 出卡前预检拒绝（只能拒绝），deny 卡正文
+        // 明示截断且可批准执行拒绝，不被 #413 门控堵死。
+        let detail = crate::content_approval_detail("write_file", &"x".repeat(2001), false);
+        let request = format!("kernel-truncated-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:write_file:long.rs",
+            None,
+            Some(detail),
+            true,
+            false,
+        )?;
+        let error = call_now(
+            turn,
+            "vela_policy_ops",
+            &json!({"action":"decide","request":request,"choice":"allow_once"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("只能拒绝"), "{error}");
+        approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"deny"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("预览已截断"), "deny 卡未明示截断");
+                ensure!(
+                    data["detail"]["previewTruncated"] == false,
+                    "decide 卡自身不得标记截断堵死批准拒绝"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+        // 原待审预览只上卡、不落库：两任务事件（含 permission
+        // .request 与 tool.result outputPreview）均不得含哨兵。
+        for task in [turn.task, other.as_str()] {
+            for event in turn.core.events(task, 0)? {
+                assert!(
+                    !event.data.to_string().contains(SENTINEL),
+                    "未批准内容不得进入事件库：{} {}",
+                    event.kind,
+                    event.data
+                );
+            }
+        }
+        turn.core.active()?.remove(&other);
+        Ok(())
+    })
+}
+
+#[test]
 fn workspace_policy_and_memory_tools_work_end_to_end() -> Result<()> {
     with_active_turn(|turn| {
         let core = turn.core.clone();
