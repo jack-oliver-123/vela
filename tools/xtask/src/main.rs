@@ -16614,11 +16614,15 @@ fn logical_run_lines(script: &str) -> Vec<String> {
 /// recognition that survives path prefixes, Windows suffixes,
 /// quote splitting and glued redirections (`echo>log`).
 fn segment_first_token_names(segment: &str) -> Vec<String> {
-    segment
-        .split_whitespace()
-        .next()
-        .map(normalized_tool_token)
-        .unwrap_or_default()
+    // Whole-token names only: an interior segment spelling
+    // (`foo(echo)`) is not the echo command, and classifying it
+    // as one would exempt the tools it actually runs. A leading
+    // `name=value` is an environment assignment, not a command
+    // either (`x=echo cargo build` runs cargo).
+    match segment.split_whitespace().next() {
+        Some(first) if !first.contains('=') => normalized_whole_token(first),
+        _ => Vec::new(),
+    }
 }
 
 fn is_echo_segment(segment: &str) -> bool {
@@ -16925,11 +16929,52 @@ struct ToolUsage {
 /// (`exe='cargo'`), variable spellings (`$CARGO`, `${CARGO}`,
 /// `$env:CARGO`, `%CARGO%`) and glued redirections
 /// (`cargo>build.log`, `node>out.log`, `cargo>&2`) all reduce
-/// to the tool name (PR #560 review). A token that merely
-/// contains a tool name as a path component or file stem
+/// to the tool name (PR #560 review). Interior segments count
+/// too (review round 3): a tool name glued to shell or
+/// language punctuation still executes, whether as a variable
+/// default (`${CARGO:-cargo}`) or inside an inline interpreter
+/// or scriptblock literal (`subprocess.run(['cargo', ...])`,
+/// `execSync('cargo build')`, `system("cargo build")`,
+/// `[scriptblock]::Create('cargo build')`,
+/// `(Get-Command cargo).Source`), so the token is also split
+/// on every character that cannot be part of a program name
+/// and each segment is matched on its own. Segment characters
+/// include `.`, `-` and `_`, so a token that merely contains
+/// a tool name as a file stem or directory component
 /// (`node_modules/.bin/playwright`, `pnpm-lock.yaml`,
-/// `Cargo.toml`) does not reduce to it.
+/// `Cargo.toml`) still does not reduce to it; only segment
+/// edges are trimmed (`-cargo` from the default spelling,
+/// `.cargo`, `cargo.`).
 fn normalized_tool_token(token: &str) -> Vec<String> {
+    normalized_tool_token_inner(token, true)
+}
+
+/// Whole-token names only, without the interior segments: for
+/// recognizing the command a segment starts with, where a
+/// glued segment spelling must not turn a real command into
+/// an echo mention.
+fn normalized_whole_token(token: &str) -> Vec<String> {
+    normalized_tool_token_inner(token, false)
+}
+
+fn push_tool_candidate(candidates: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !candidates.contains(&name) {
+        candidates.push(name);
+    }
+}
+
+fn strip_executable_suffix(name: &str) -> String {
+    let mut lower = name.to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            lower = stripped.to_owned();
+            break;
+        }
+    }
+    lower
+}
+
+fn normalized_tool_token_inner(token: &str, include_segments: bool) -> Vec<String> {
     let mut candidates = Vec::new();
     // The path-base reading (`.\tools\cargo.exe`) and the
     // dequoted-whole reading (`c\argo`) disagree on what a
@@ -16982,15 +17027,49 @@ fn normalized_tool_token(token: &str) -> Vec<String> {
                     | '@'
             )
         });
-        let mut lower = trimmed.to_ascii_lowercase();
-        for suffix in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
-            if let Some(stripped) = lower.strip_suffix(suffix) {
-                lower = stripped.to_owned();
-                break;
+        push_tool_candidate(&mut candidates, strip_executable_suffix(trimmed));
+    }
+    if include_segments {
+        // Maximal runs of program-name characters. A run
+        // flanked by path separators on both sides is a
+        // directory component (`~/.cargo/bin`,
+        // `node_modules/.bin/playwright`), not an invocation;
+        // the final component still counts via the whole-token
+        // readings above (`/usr/local/bin/cargo`).
+        let bytes = token.as_bytes();
+        let mut start = None;
+        for index in 0..=bytes.len() {
+            let in_segment = index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || matches!(bytes[index], b'_' | b'.' | b'-'));
+            match (start, in_segment) {
+                (None, true) => start = Some(index),
+                (Some(begin), false) => {
+                    let segment = &token[begin..index];
+                    let before = begin.checked_sub(1).map(|at| bytes[at]);
+                    let after = bytes.get(index).copied();
+                    let path_component = matches!(before, Some(b'/' | b'\\'))
+                        && matches!(after, Some(b'/' | b'\\'));
+                    if !path_component {
+                        // Keep the raw segment (`--locked` is
+                        // matched as a whole) and its
+                        // edge-trimmed form (`-cargo` from
+                        // `${CARGO:-cargo}`, `.cargo`, `cargo.`).
+                        push_tool_candidate(
+                            &mut candidates,
+                            strip_executable_suffix(segment),
+                        );
+                        push_tool_candidate(
+                            &mut candidates,
+                            strip_executable_suffix(
+                                segment.trim_matches(['.', '-']),
+                            ),
+                        );
+                    }
+                    start = None;
+                }
+                _ => {}
             }
-        }
-        if !lower.is_empty() && !candidates.contains(&lower) {
-            candidates.push(lower);
         }
     }
     candidates
@@ -20852,6 +20931,109 @@ mod tests {
                         "$out = @(cargo build --locked)",
                     ),
             ),
+            // PR #560 review round 3: variable-default spellings
+            // and tool names glued to inline-interpreter or
+            // scriptblock punctuation still execute the tool.
+            // Detection splits tokens on interior punctuation
+            // and matches each segment, instead of enumerating
+            // spellings.
+            (
+                "default-value cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "${CARGO:-cargo} build --locked",
+                    ),
+            ),
+            (
+                "default-value node without setup-node",
+                all_tools.replace(node_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "${NODE:-node} --test x.cjs",
+                ),
+            ),
+            (
+                "default-value pnpm without pnpm step",
+                all_tools.replace(pnpm_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "${PNPM:-pnpm} --dir apps/web build",
+                ),
+            ),
+            (
+                "python subprocess cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          python3 -c \"import subprocess; \
+                         subprocess.run(['cargo','build','--locked'])\"\n",
+                    ),
+            ),
+            (
+                "node execSync cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          node -e \
+                         \"require('child_process').execSync('cargo build --locked')\"\n",
+                    ),
+            ),
+            (
+                "awk system cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          awk 'BEGIN{system(\"cargo build --locked\")}'\n",
+                    ),
+            ),
+            (
+                "scriptblock cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          [scriptblock]::Create('cargo build --locked').Invoke()\n",
+                    ),
+            ),
+            (
+                "Get-Command cargo Source without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "& (Get-Command cargo).Source build --locked",
+                    ),
+            ),
+            // A leading assignment is not the echo command, so
+            // the cargo after it is an invocation, not a mention.
+            (
+                "assignment-prefixed cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "x=echo cargo build --locked",
+                    ),
+            ),
             // setup-node cache values are trimmed/case-folded by
             // getInput, and expressions may resolve to pnpm.
             (
@@ -20911,7 +21093,9 @@ mod tests {
         let echo_mentions = "jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      \
                              - run: echo cargo build | grep build\n      \
                              - run: echo \"(cargo)\" | tee mentions.txt\n      \
-                             - run: printf '%s' cargo | sha256sum\n";
+                             - run: printf '%s' cargo | sha256sum\n      \
+                             - run: echo \"['cargo','node','pnpm']\"\n      \
+                             - run: ls ~/.cargo/bin node_modules/.bin/playwright\n";
         assert!(check_workflow_pins_text("ci.yml", echo_mentions).is_ok());
         let pipe_mention = "jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      \
                              - run: |\n          echo cargo build |\n            grep build\n";
