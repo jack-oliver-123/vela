@@ -16533,6 +16533,13 @@ fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
 /// tokens the run-script checks look for across lines (PR #471
 /// review). A comment line never continues, so joining must not
 /// swallow the line after a comment that ends in a backslash.
+/// The join inserts nothing (PR #560 review): in both shells a
+/// continuation deletes the marker and the newline, so
+/// `car\<newline>go` is the single token `cargo`, and inserting
+/// a space split it back into two unrecognized halves. Token
+/// separation across a continuation comes from whitespace the
+/// script itself carries (before the marker or indenting the
+/// next line), exactly as the shell sees it.
 fn logical_run_lines(script: &str) -> Vec<String> {
     let mut logical_lines: Vec<String> = Vec::new();
     let mut pending = String::new();
@@ -16542,7 +16549,6 @@ fn logical_run_lines(script: &str) -> Vec<String> {
             && (trimmed_end.ends_with('\\') || trimmed_end.ends_with('`'));
         if continues {
             pending.push_str(&trimmed_end[..trimmed_end.len() - 1]);
-            pending.push(' ');
         } else {
             pending.push_str(physical);
             logical_lines.push(std::mem::take(&mut pending));
@@ -16554,6 +16560,122 @@ fn logical_run_lines(script: &str) -> Vec<String> {
     logical_lines
 }
 
+/// Normalized names of a segment's first token, for command
+/// recognition that survives path prefixes, Windows suffixes,
+/// quote splitting and glued redirections (`echo>log`).
+fn segment_first_token_names(segment: &str) -> Vec<String> {
+    segment
+        .split_whitespace()
+        .next()
+        .map(normalized_tool_token)
+        .unwrap_or_default()
+}
+
+fn is_echo_segment(segment: &str) -> bool {
+    segment_first_token_names(segment).iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "echo" | "printf" | "write-host" | "write-output"
+        )
+    })
+}
+
+/// An unquoted `(` in an echo segment is a PowerShell
+/// subexpression (`Write-Host (cargo build)`), a process
+/// substitution (`echo <(cargo build)`) or an array/sub-shell
+/// form: the text inside executes, it is not printed. A quoted
+/// parenthesis (`echo "(cargo)"`) is literal text.
+fn segment_has_unquoted_paren(segment: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in segment.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '(' if !in_single && !in_double => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a pipeline stage executes its stdin as commands: a
+/// shell, `Invoke-Expression`, an interpreter reading a program
+/// from stdin, or a launcher that turns input lines into
+/// commands (`xargs`, `parallel`). Any token counts, not just
+/// the first, so `xargs sh -c ...` and `tee >(sh)` qualify.
+fn segment_invokes_executor(segment: &str) -> bool {
+    segment.split_whitespace().any(|token| {
+        normalized_tool_token(token).iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ash"
+                    | "ksh"
+                    | "mksh"
+                    | "pwsh"
+                    | "powershell"
+                    | "cmd"
+                    | "iex"
+                    | "invoke-expression"
+                    | "eval"
+                    | "source"
+                    | "."
+                    | "xargs"
+                    | "parallel"
+                    | "python"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
+                    | "php"
+                    | "node"
+                    | "nodejs"
+                    | "deno"
+                    | "bun"
+            )
+        })
+    })
+}
+
+/// Whether an echo segment merely mentions the tools it names
+/// (PR #560 review). It does not when substitution inside it
+/// still executes (`$(...)`, backticks, process substitution,
+/// a PowerShell subexpression) or when its output is piped
+/// into an executor later in the same pipeline
+/// (`echo cargo build | sh`, `printf 'cargo build' | bash`,
+/// `Write-Output cargo build | Invoke-Expression`, including
+/// through intermediate stages such as `tee`). Piping to a
+/// non-executor (`echo cargo build | grep build`) stays a
+/// mention.
+fn echo_segment_is_mention(segments: &[(&str, &str)], index: usize) -> bool {
+    let segment = segments[index].1;
+    if segment.contains("$(")
+        || segment.contains('`')
+        || segment.contains("<(")
+        || segment.contains(">(")
+        || segment_has_unquoted_paren(segment)
+    {
+        return false;
+    }
+    for (operator, next) in &segments[index + 1..] {
+        if *operator != "|" {
+            break;
+        }
+        if segment_invokes_executor(next) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Check one parsed `run:` script: clippy must carry a real
 /// `--locked` token (before any `--` separator, comments stripped),
 /// and no command may select a floating toolchain via `+nightly`,
@@ -16562,7 +16684,8 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
     for line in &logical_run_lines(script) {
         let line = strip_shell_comment(line);
         check_rustup_assignment(name, line)?;
-        for segment in line.split([';', '|', '&']) {
+        let segments = split_shell_segments(line);
+        for (index, (_, segment)) in segments.iter().enumerate() {
             let tokens: Vec<&str> = segment
                 .split_whitespace()
                 .map(|token| {
@@ -16570,24 +16693,22 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
                 })
                 .filter(|token| !token.is_empty())
                 .collect();
-            let Some(first) = tokens.first() else {
+            if tokens.is_empty() {
                 continue;
-            };
-            // Quoted text in an echo is not a command invocation.
-            if matches!(
-                shell_token_base(first).to_ascii_lowercase().as_str(),
-                "echo" | "printf" | "write-host" | "write-output"
-            ) {
+            }
+            // Quoted text in an echo is not a command invocation,
+            // unless substitution executes it or the echo output
+            // is piped into a shell/interpreter.
+            if is_echo_segment(segment) && echo_segment_is_mention(&segments, index) {
                 continue;
             }
             // A bare `+<digits>` is only a toolchain selector next
             // to cargo/rustup; elsewhere it is `tail -n +2` or
             // arithmetic and must not be rejected.
             let toolchain_context = tokens.iter().any(|token| {
-                matches!(
-                    shell_token_base(token).to_ascii_lowercase().as_str(),
-                    "cargo" | "cargo.exe" | "rustup" | "rustup.exe"
-                )
+                normalized_tool_token(token)
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "cargo" | "rustup"))
             });
             for token in &tokens {
                 if let Some(toolchain) = token.strip_prefix('+') {
@@ -16604,8 +16725,9 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
                 }
             }
             if tokens.iter().any(|token| {
-                let base = shell_token_base(token);
-                base.eq_ignore_ascii_case("rustup") || base.eq_ignore_ascii_case("rustup.exe")
+                normalized_tool_token(token)
+                    .iter()
+                    .any(|name| name == "rustup")
             }) && tokens.iter().any(|token| is_floating_toolchain(token))
             {
                 bail!(
@@ -16614,14 +16736,25 @@ fn check_run_script(name: &str, script: &str) -> Result<()> {
                 );
             }
             let runs_cargo = tokens.iter().any(|token| {
-                let base = shell_token_base(token);
-                base.eq_ignore_ascii_case("cargo") || base.eq_ignore_ascii_case("cargo.exe")
+                normalized_tool_token(token)
+                    .iter()
+                    .any(|name| name == "cargo")
             });
-            if runs_cargo && tokens.contains(&"clippy") {
+            let runs_clippy = tokens.iter().any(|token| {
+                normalized_tool_token(token)
+                    .iter()
+                    .any(|name| name == "clippy")
+            });
+            if runs_cargo && runs_clippy {
                 let locked = tokens
                     .iter()
                     .take_while(|token| **token != "--")
-                    .any(|token| *token == "--locked");
+                    .any(|token| {
+                        *token == "--locked"
+                            || normalized_tool_token(token)
+                                .iter()
+                                .any(|name| name == "--locked")
+                    });
                 if !locked {
                     bail!(
                         "{name} clippy must run with --locked so it checks \
@@ -16726,12 +16859,15 @@ struct ToolUsage {
 /// Normalize one shell token to the bare program name it would
 /// invoke, as far as that is statically visible: path prefixes
 /// (`/usr/local/bin/cargo`, `.\tools\node.exe`), Windows
-/// executable suffixes (`pnpm.cmd`), quote/backslash splitting
+/// executable suffixes (`pnpm.cmd`, and the `npm.ps1`/`npx.ps1`
+/// shims Node ships on Windows), quote/backslash splitting
 /// (`car''go`, `c\argo` via `dequote_token`), assignments
-/// (`exe='cargo'`) and variable spellings (`$CARGO`, `${CARGO}`,
-/// `$env:CARGO`, `%CARGO%`) all reduce to the tool name. A token
-/// that merely contains a tool name as a path component or file
-/// stem (`node_modules/.bin/playwright`, `pnpm-lock.yaml`,
+/// (`exe='cargo'`), variable spellings (`$CARGO`, `${CARGO}`,
+/// `$env:CARGO`, `%CARGO%`) and glued redirections
+/// (`cargo>build.log`, `node>out.log`, `cargo>&2`) all reduce
+/// to the tool name (PR #560 review). A token that merely
+/// contains a tool name as a path component or file stem
+/// (`node_modules/.bin/playwright`, `pnpm-lock.yaml`,
 /// `Cargo.toml`) does not reduce to it.
 fn normalized_tool_token(token: &str) -> Vec<String> {
     let mut candidates = Vec::new();
@@ -16739,6 +16875,15 @@ fn normalized_tool_token(token: &str) -> Vec<String> {
     // dequoted-whole reading (`c\argo`) disagree on what a
     // backslash means; accept either, fail closed.
     for reading in [shell_token_base(token), token] {
+        // A glued redirection ends the program name:
+        // `cargo>build.log` invokes cargo, `cargo<in` likewise.
+        // A leading `<`/`>` is not truncated, so process
+        // substitution (`<(cargo`) still reduces via the trim
+        // below instead of to the empty string.
+        let reading = match reading.find(['>', '<']) {
+            Some(index) if index > 0 => &reading[..index],
+            _ => reading,
+        };
         let reading = reading.rsplit('=').next().unwrap_or(reading);
         let reading = reading
             .rsplit(':')
@@ -16773,7 +16918,7 @@ fn normalized_tool_token(token: &str) -> Vec<String> {
             )
         });
         let mut lower = trimmed.to_ascii_lowercase();
-        for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        for suffix in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
             if let Some(stripped) = lower.strip_suffix(suffix) {
                 lower = stripped.to_owned();
                 break;
@@ -16790,20 +16935,16 @@ fn tool_usage_of_script(script: &str) -> ToolUsage {
     let mut usage = ToolUsage::default();
     for line in logical_run_lines(script) {
         let line = strip_shell_comment(&line);
-        for (_, segment) in split_shell_segments(line) {
+        let segments = split_shell_segments(line);
+        for (index, (_, segment)) in segments.iter().enumerate() {
             let tokens: Vec<&str> = segment.split_whitespace().collect();
-            let Some(first) = tokens.first() else {
+            if tokens.is_empty() {
                 continue;
-            };
+            }
             // Quoted text in an echo is not an invocation, unless
-            // command substitution inside it still executes.
-            let is_echo = normalized_tool_token(first).iter().any(|name| {
-                matches!(
-                    name.as_str(),
-                    "echo" | "printf" | "write-host" | "write-output"
-                )
-            });
-            if is_echo && !segment.contains("$(") && !segment.contains('`') {
+            // substitution inside it still executes or its output
+            // is piped into a shell/interpreter (PR #560 review).
+            if is_echo_segment(segment) && echo_segment_is_mention(&segments, index) {
                 continue;
             }
             for token in &tokens {
@@ -16924,9 +17065,30 @@ fn check_job_pins(name: &str, doc: &YamlValue) -> Result<()> {
             }
             // setup-node's pnpm cache shells out to pnpm before
             // any run step, so it is a pnpm use at this position
-            // even when no script mentions pnpm.
-            if action == "actions/setup-node" && with_value("cache").as_deref() == Some("pnpm") {
-                pnpm_use_at.get_or_insert(index);
+            // even when no script mentions pnpm. The value is
+            // normalized the way getInput reads it (trimmed,
+            // case-insensitive), and a non-literal value — an
+            // expression such as `${{ 'pnpm' }}` or
+            // `${{ vars.cache }}`, or a non-scalar — fails
+            // closed as a pnpm use, since it may resolve to
+            // pnpm at runtime (PR #560 review). A literal
+            // `npm`/`yarn`/empty cache is not a pnpm use.
+            if action == "actions/setup-node" {
+                if let Some(cache) = with.and_then(|with| yget(with, "cache")) {
+                    let cache_may_be_pnpm = match yaml_scalar_string(cache) {
+                        Some(text) => {
+                            let normalized = text.trim().to_ascii_lowercase();
+                            normalized.contains("${{")
+                                || normalized
+                                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                                    .any(|part| part == "pnpm")
+                        }
+                        None => true,
+                    };
+                    if cache_may_be_pnpm {
+                        pnpm_use_at.get_or_insert(index);
+                    }
+                }
             }
             if let Some(script) = yget(step, "run").and_then(YamlValue::as_str) {
                 let usage = tool_usage_of_script(script);
@@ -20410,6 +20572,163 @@ mod tests {
                         "node --test x.cjs",
                     ),
             ),
+            // PR #560 review, same class: tool-use detection must
+            // follow shell semantics, not just token spellings.
+            // A continuation deletes the marker and newline, so
+            // `car\` + `go` is one `cargo` token (bash and
+            // PowerShell spellings).
+            (
+                "continuation-split cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          car\\\n          go build --locked\n",
+                    ),
+            ),
+            (
+                "backtick-continuation-split cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          car`\n          go build --locked\n",
+                    ),
+            ),
+            // Glued redirections end the program name.
+            (
+                "cargo with glued redirection without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked",
+                        "cargo>build.log build --locked",
+                    ),
+            ),
+            (
+                "node with glued redirection without setup-node",
+                all_tools.replace(node_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "node>out.log app.js",
+                ),
+            ),
+            // Node's Windows shims include .ps1 spellings.
+            (
+                "npm.ps1 without setup-node",
+                all_tools.replace(node_step, "").replace(
+                    "cargo build --locked; pnpm --dir apps/web build; \
+                     node --test x.cjs; npm ci --ignore-scripts",
+                    "npm.ps1 ci --ignore-scripts",
+                ),
+            ),
+            // Echo output piped into a shell/interpreter, and
+            // substitution inside an echo, execute the named
+            // tool; they are not mentions.
+            (
+                "echo cargo piped to sh without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked | sh",
+                    ),
+            ),
+            (
+                "printf cargo piped to bash without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "printf 'cargo build --locked' | bash",
+                    ),
+            ),
+            (
+                "Write-Output cargo piped to Invoke-Expression",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "Write-Output cargo build --locked | Invoke-Expression",
+                    ),
+            ),
+            (
+                "echo process substitution cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo <(cargo build --locked)",
+                    ),
+            ),
+            (
+                "Write-Host subexpression cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "Write-Host (cargo build --locked)",
+                    ),
+            ),
+            // setup-node cache values are trimmed/case-folded by
+            // getInput, and expressions may resolve to pnpm.
+            (
+                "setup-node cache expression pnpm without pnpm step",
+                all_tools
+                    .replace(pnpm_step, "")
+                    .replace(
+                        "node-version-file: .nvmrc\n",
+                        "node-version-file: .nvmrc\n          cache: ${{ 'pnpm' }}\n",
+                    )
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "node --test x.cjs",
+                    ),
+            ),
+            (
+                "setup-node cache quoted pnpm without pnpm step",
+                all_tools
+                    .replace(pnpm_step, "")
+                    .replace(
+                        "node-version-file: .nvmrc\n",
+                        "node-version-file: .nvmrc\n          cache: \" pnpm \"\n",
+                    )
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "node --test x.cjs",
+                    ),
+            ),
+            (
+                "setup-node cache variable without pnpm step",
+                all_tools
+                    .replace(pnpm_step, "")
+                    .replace(
+                        "node-version-file: .nvmrc\n",
+                        "node-version-file: .nvmrc\n          cache: ${{ vars.cache }}\n",
+                    )
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "node --test x.cjs",
+                    ),
+            ),
         ] {
             assert_ne!(bad, all_tools, "mutation did not apply: {label}");
             assert!(
@@ -20417,6 +20736,36 @@ mod tests {
                 "must reject: {label}"
             );
         }
+
+        // Mentions stay mentions: echo piped to a non-executor,
+        // a quoted parenthesis, and printf into a checksum need
+        // no setup step; a literal npm cache is not a pnpm use;
+        // and a continuation-split cargo in a pinned job passes.
+        let echo_mentions = "jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      \
+                             - run: echo cargo build | grep build\n      \
+                             - run: echo \"(cargo)\" | tee mentions.txt\n      \
+                             - run: printf '%s' cargo | sha256sum\n";
+        assert!(check_workflow_pins_text("ci.yml", echo_mentions).is_ok());
+        let npm_cache = all_tools
+            .replace(pnpm_step, "")
+            .replace(
+                "node-version-file: .nvmrc\n",
+                "node-version-file: .nvmrc\n          cache: npm\n",
+            )
+            .replace(
+                "cargo build --locked; pnpm --dir apps/web build; \
+                 node --test x.cjs; npm ci --ignore-scripts",
+                "node --test x.cjs",
+            );
+        assert_ne!(npm_cache, all_tools);
+        assert!(check_workflow_pins_text("ci.yml", &npm_cache).is_ok());
+        let continuation_pinned = all_tools.replace(
+            "- run: cargo build --locked; pnpm --dir apps/web build; \
+             node --test x.cjs; npm ci --ignore-scripts\n",
+            "- run: |\n          car\\\n          go build --locked\n",
+        );
+        assert_ne!(continuation_pinned, all_tools);
+        assert!(check_workflow_pins_text("ci.yml", &continuation_pinned).is_ok());
 
         // The issue's variant against the real ci.yml: repo-checks
         // loses its dtolnay step and job env, ade-headless loses
