@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, PROVIDERS_CHANGED_EVENT } from '../lib/api';
+import {
+  failEffortSave,
+  isCurrentEffortSave,
+  startEffortSave,
+  type EffortSaveRequest,
+} from '../lib/reasoningEffortSave';
 import type { ModelSelection, Provider } from '../lib/types';
 
 interface Props {
@@ -13,10 +19,16 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selection, setSelection] = useState<ModelSelection | null>(null);
   const [effort, setEffort] = useState('');
+  const [effortError, setEffortError] = useState('');
+  const saveSeqRef = useRef(0);
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
   useEffect(() => {
+    // 切换任务或卸载时作废上一任务尚未返回的思考强度保存。
+    saveSeqRef.current += 1;
     let active = true;
     const load = () => {
       void Promise.all([
@@ -29,6 +41,7 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
           setProviders(list);
           setSelection(current);
           setEffort(savedEffort ?? '');
+          setEffortError('');
         })
         .catch((error) => {
           if (active) onErrorRef.current?.(String(error));
@@ -39,6 +52,7 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
     window.addEventListener(PROVIDERS_CHANGED_EVENT, onProvidersChanged);
     return () => {
       active = false;
+      saveSeqRef.current += 1;
       window.removeEventListener(PROVIDERS_CHANGED_EVENT, onProvidersChanged);
     };
   }, [taskId]);
@@ -71,6 +85,7 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
   };
 
   return (
+    <div className="flex flex-col gap-1">
     <div className="flex items-center gap-1.5">
       <select
         aria-label="选择模型"
@@ -96,11 +111,25 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
           disabled={disabled}
           title="思考强度随下一次对话生效"
           onChange={(event) => {
+            // 同步捕获选择值：React 合成事件的 currentTarget 在异步回调中已被清空。
             const next = event.target.value;
-            setEffort(next);
-            void api
-              .setTaskReasoningEffort(taskId, next || null)
-              .catch((error) => onErrorRef.current?.(String(error)));
+            const previousEffort = effort;
+            if (next === previousEffort) return;
+            const request: EffortSaveRequest = {
+              seq: ++saveSeqRef.current,
+              taskId,
+              previousEffort,
+            };
+            const optimistic = startEffortSave(next);
+            setEffort(optimistic.effort);
+            setEffortError(optimistic.error);
+            void api.setTaskReasoningEffort(taskId, next || null).catch((error) => {
+              if (!isCurrentEffortSave(request, { seq: saveSeqRef.current, taskId: taskIdRef.current })) return;
+              const rolledBack = failEffortSave(request);
+              setEffort(rolledBack.effort);
+              setEffortError(rolledBack.error);
+              onErrorRef.current?.(String(error));
+            });
           }}
         >
           <option value="">思考：自动</option>
@@ -109,6 +138,8 @@ export function ModelPicker({ taskId, disabled, onChanged, onError }: Props) {
           <option value="high">思考：高</option>
         </select>
       )}
+    </div>
+    {effortError && <span role="alert" className="text-[11px] text-danger">{effortError}</span>}
     </div>
   );
 }
