@@ -158,6 +158,72 @@ impl Core {
         Ok(entry.steering.clone())
     }
 
+    /// 落库并确认插话（issue #472）：内核把插话以 User 项写入历史的
+    /// 同一临界区内立即结算，发 `prompt.steered` 并从待结算列表
+    /// 移除。此后即使本轮被 loop_guard / 预算 / 模型错误 / 取消
+    /// 中断，teardown 也不会再对已落库插话发
+    /// `prompt.steer_rejected`，与下一轮从库中读到的历史保持一致。
+    ///
+    /// `items` 末尾 `steers.len()` 项须为这些插话的 User 项。
+    /// append 与 confirm 全程持有 active 锁（锁序 active→db，与
+    /// interrupt_bookkeeping / steer / agent_update 一致），与
+    /// teardown 结算互斥：内核先拿到锁时插话落库并确认，teardown
+    /// 随后看到的待结算列表已无此编号；teardown 先完成时
+    /// （`teardown == true`，或占位已移除 / 轮次已换）插话已被
+    /// `prompt.steer_rejected` 结算，此时只落库非插话前缀、跳过
+    /// 插话项与确认，避免 rejected+steered 双重结算，也避免已
+    /// 拒绝插话仍进历史。预取消（`cancelled && !teardown`）时
+    /// teardown 尚未结算，仍落库并确认。未在待结算列表中的编号
+    /// 跳过确认，避免重复确认。
+    ///
+    /// 返回 `false` 表示 teardown 已抢先结算，调用方应结束本轮。
+    pub(crate) fn append_and_confirm_steers(
+        &self,
+        task: &str,
+        turn: &str,
+        items: &[kernel::history::KernelItem],
+        steers: &[(String, String)],
+    ) -> Result<bool> {
+        if steers.is_empty() {
+            kernel::history::append_items(self, task, items)?;
+            return Ok(true);
+        }
+        let mut active = self.active()?;
+        let Some(entry) = active
+            .get_mut(task)
+            .filter(|entry| entry.turn == turn && !entry.teardown)
+        else {
+            drop(active);
+            let prefix = items.len().saturating_sub(steers.len());
+            kernel::history::append_items(self, task, &items[..prefix])?;
+            return Ok(false);
+        };
+        kernel::history::append_items(self, task, items)?;
+        if let Some(chunk) = entry
+            .coalescer
+            .as_mut()
+            .and_then(kernel::ChunkCoalescer::take)
+        {
+            self.event(
+                task,
+                "message.delta",
+                json!({"role":"agent","chunk":chunk,"turnId":turn}),
+            )?;
+        }
+        for (request, _) in steers {
+            if let Some(index) = entry.steering.iter().position(|(id, _)| id == request) {
+                let text = &entry.steering[index].1;
+                self.event(
+                    task,
+                    "prompt.steered",
+                    json!({"turnId":turn,"steerId":request,"text":text}),
+                )?;
+                entry.steering.remove(index);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn agent_update(&self, task: &str, turn: &str, message: &Value) -> Result<()> {
         let mut active = self.active()?;
         let entry = active.get_mut(task).context("任务已停止")?;
