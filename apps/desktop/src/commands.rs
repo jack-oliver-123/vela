@@ -1,12 +1,10 @@
 use super::{github_checks, AppState};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::{borrow::Borrow, path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
-use vela_core::provider::{
-    ModelSelection, Provider, ProviderInput, ProviderSecret, ProviderTestResult,
-};
+use vela_core::provider::{ModelSelection, Provider, ProviderInput, ProviderTestResult};
 use vela_core::{
     bridge::Endpoint, Bot, BotTask, Engine, McpServer, McpTemplate, Repository, Task, TaskActivity,
 };
@@ -304,24 +302,65 @@ where
         .map_err(|error| format!("{error:#}"))
 }
 
+/// 全部推送入口（保存/删除/清空/设密钥/预设/默认模型/任务模型/手动
+/// 同步/列表重试）都经此或 `retry_pending_provider_push` 进入 Core 的
+/// 串行化推送：读快照、RPC、待重试标记更新全程同一把锁（issue #470），
+/// 旧快照不会在新撤销之后落到 WSL 并误清标记。
 fn push_providers_to(endpoint: &Endpoint, local: &vela_core::Core) -> Result<()> {
+    if !endpoint.is_wsl() {
+        // 非 WSL 时不清除待重试标记：WSL 缓存仍是旧快照，
+        // 切回 WSL 后列提供商时会重试推送（issue #470）。
+        return Ok(());
+    }
+    local.push_providers_to_host(|providers, secrets, default_model| {
+        endpoint.sync_providers_from_host(providers, secrets, default_model)
+    })
+}
+
+fn retry_pending_provider_push(endpoint: &Endpoint, local: &vela_core::Core) -> Result<()> {
     if !endpoint.is_wsl() {
         return Ok(());
     }
-    let providers = local.providers()?;
-    let mut secrets = Vec::with_capacity(providers.len());
-    for provider in &providers {
-        secrets.push(ProviderSecret {
-            provider_id: provider.id.clone(),
-            api_key: local.provider_api_key(&provider.id)?,
-        });
+    local
+        .retry_pending_provider_push(|providers, secrets, default_model| {
+            endpoint.sync_providers_from_host(providers, secrets, default_model)
+        })
+        .map(|_| ())
+}
+
+/// 撤销类操作（删除/清空密钥）即使本地部分失败也必须推送快照：
+/// 本地 DB 已落撤销时，WSL 侧要同步去掉 provider/旧密钥（issue #470）。
+fn revoke_then_push(
+    endpoint: &Endpoint,
+    local: &vela_core::Core,
+    local_result: Result<()>,
+) -> Result<()> {
+    let push_result = push_providers_to(endpoint, local);
+    match (local_result, push_result) {
+        (Ok(()), push) => push,
+        (Err(local_error), Ok(())) => Err(local_error),
+        (Err(local_error), Err(push_error)) => Err(local_error).context(format!(
+            "本地撤销未完全成功，且推送 WSL 快照也失败（已登记待重试）：{push_error:#}"
+        )),
     }
-    endpoint.sync_providers_from_host(providers, secrets, local.default_model()?)
 }
 
 #[tauri::command]
 async fn vela_providers(app: AppHandle) -> std::result::Result<Vec<Provider>, String> {
-    run_local(&app, |core| core.providers()).await
+    let endpoint = app.state::<AppState>().endpoint();
+    let local = app.state::<AppState>().local.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Provider>> {
+        // 上次推送失败时借列表机会重试（issue #470）；标记检查与推送
+        // 同在串行化锁内。仍失败则保留待重试标记且不阻断列表，首次
+        // 失败已向用户报错，这里留一条日志便于排查持续失败。
+        if let Err(error) = retry_pending_provider_push(&endpoint, &local) {
+            eprintln!("重试推送提供商快照到 WSL 仍失败，已保留待重试标记：{error:#}");
+        }
+        local.providers()
+    })
+    .await
+    .map_err(|error| format!("后台任务失败：{error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -346,8 +385,8 @@ async fn vela_delete_provider(app: AppHandle, id: String) -> std::result::Result
     let endpoint = app.state::<AppState>().endpoint();
     let local = app.state::<AppState>().local.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<()> {
-        local.delete_provider(&id)?;
-        push_providers_to(&endpoint, &local)
+        let local_result = local.delete_provider(&id);
+        revoke_then_push(&endpoint, &local, local_result)
     })
     .await
     .map_err(|error| format!("后台任务失败：{error}"))?
@@ -363,8 +402,8 @@ async fn vela_set_provider_api_key(
     let endpoint = app.state::<AppState>().endpoint();
     let local = app.state::<AppState>().local.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<()> {
-        local.set_provider_api_key(&id, &api_key)?;
-        push_providers_to(&endpoint, &local)
+        let local_result = local.set_provider_api_key(&id, &api_key);
+        revoke_then_push(&endpoint, &local, local_result)
     })
     .await
     .map_err(|error| format!("后台任务失败：{error}"))?
