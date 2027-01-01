@@ -188,6 +188,13 @@ fn events_page_is_bounded_and_pages_by_cursor() -> Result<()> {
     let rest = core.events_page(&task, first[1].seq, 2)?;
     assert_eq!(rest.len(), 1);
     assert!(rest[0].seq > first[1].seq);
+    let tail = core.events_tail(&task, 0, 2)?;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].seq, first[1].seq);
+    assert_eq!(tail[1].seq, rest[0].seq);
+    assert_eq!(core.events_tail(&task, tail[0].seq, 2)?.len(), 1);
+    assert!(core.events_tail(&task, tail[1].seq, 2)?.is_empty());
+    assert_eq!(core.events_tail(&task, 0, -1)?.len(), 1);
     // Non-positive and oversized limits clamp instead of unbounding.
     assert_eq!(core.events_page(&task, 0, 0)?.len(), 1);
     assert_eq!(core.events_page(&task, 0, i64::MAX)?.len(), 3);
@@ -1869,10 +1876,73 @@ fn adapter_version_drift_is_rejected_and_diagnosed() {
 #[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
 fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
     verify_live_mcp(
+        repo(),
         "serena",
         "search_for_pattern",
         json!({"relative_path":"README.md","substring_pattern":"base"}),
         &["README.md", "base"],
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "requires uvx, Python and the Serena 2.1.0 distribution"]
+fn live_serena_ignored_paths_hide_protected_backup_despite_gitignore_negation() {
+    // Issue #437：真实 Serena/pathspec 语义（无斜杠模式任意层级、
+    // 目录段命中排除子内容、.gitignore 否定优先级）CI 内的自制
+    // 匹配器证明不了，只能在这里对真实进程验证，手动跑并记录
+    // 结果。全树搜索（不带 relative_path）同一标记模式：公开
+    // 标记必须命中（正对照，证明搜索真的扫了全树），受保护
+    // 备份/目录内的秘密标记与文件名不得出现，即使 .gitignore
+    // 用否定把它们重新纳入。
+    let repo = repo();
+    let root = repo.path();
+    fs::write(root.join("README.md"), "base\nVELA_SERENA_PUBLIC_MARKER\n").unwrap();
+    fs::write(root.join("auth.json.bak"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(
+        root.join("nested/server.pem.bak"),
+        "VELA_SERENA_SECRET_MARKER\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".kube")).unwrap();
+    fs::write(root.join(".kube/config"), "VELA_SERENA_SECRET_MARKER\n").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "*.bak\n!auth.json.bak\n!nested/server.pem.bak\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "-m", "protected backup fixtures"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    verify_live_mcp(
+        repo,
+        "serena",
+        "search_for_pattern",
+        json!({
+            "substring_pattern":"VELA_SERENA_[A-Z]+_MARKER",
+            "restrict_search_to_code_files":false
+        }),
+        &["README.md", "VELA_SERENA_PUBLIC_MARKER"],
+        &[
+            "VELA_SERENA_SECRET_MARKER",
+            "auth.json.bak",
+            "server.pem.bak",
+            ".kube/config",
+        ],
     );
 }
 
@@ -1880,16 +1950,24 @@ fn live_serena_kernel_search_requires_approval_and_leaves_the_tree_clean() {
 #[ignore = "requires a local Playwright MCP distribution and matching browser"]
 fn live_playwright_mcp_reject_then_allow_isolated_tabs() {
     verify_live_mcp(
+        repo(),
         "playwright",
         "browser_tabs",
         json!({"action":"list"}),
         &["about:blank"],
+        &[],
     );
 }
 
-fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]) {
+fn verify_live_mcp(
+    repo: tempfile::TempDir,
+    preset: &str,
+    tool: &str,
+    arguments: Value,
+    expected: &[&str],
+    forbidden: &[&str],
+) {
     let home = tempfile::tempdir().unwrap();
-    let repo = repo();
     let core = Core::open(home.path().to_owned()).unwrap();
     let server = core.add_mcp_template(preset).unwrap();
     let profile = core.probe_mcp(&server).unwrap();
@@ -1948,6 +2026,10 @@ fn verify_live_mcp(preset: &str, tool: &str, arguments: Value, expected: &[&str]
             .collect::<String>();
         if allow {
             assert!(expected.iter().all(|text| reply.contains(text)), "{reply}");
+            assert!(
+                forbidden.iter().all(|text| !reply.contains(text)),
+                "reply leaked forbidden content: {reply}"
+            );
         } else {
             assert!(reply.contains("被拒绝"), "{reply}");
         }
@@ -4158,6 +4240,62 @@ fn job_exec_runs_cmd_and_powershell_adapters_with_utf8_arguments() {
 }
 
 #[test]
+fn activities_summarize_latest_normalized_event_of_active_tasks() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(repo.path())?;
+    let active = core.create(&repo_id, "进行中", false)?;
+    let sleeping = core.create(&repo_id, "已休眠", false)?;
+    core.start(&active, Box::new(IdleWork))?;
+    {
+        let db = core.db()?;
+        db.execute(
+            "UPDATE tasks SET updated_at=?1 WHERE id=?2",
+            params![now() - 60 * 60_000, active],
+        )?;
+        for (task, kind, payload, created_at) in [
+            (
+                &active,
+                "tool.call",
+                json!({"summaryLabel": "读取 payment-form.tsx", "name": "read_file"}),
+                now() - 4 * 60_000,
+            ),
+            (
+                &active,
+                "message.delta",
+                json!({"role": "agent", "chunk": " 已经复现问题\n下一行"}),
+                now() - 60_000,
+            ),
+            (
+                &sleeping,
+                "tool.call",
+                json!({"summaryLabel": "不该出现"}),
+                now(),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO events(task_id,session_id,kind,payload_json,created_at) VALUES(?1,'session-'||?1,?2,?3,?4)",
+                params![task, kind, payload.to_string(), created_at],
+            )?;
+        }
+        db.execute(
+            "UPDATE tasks SET state='SLEEPING_DONE' WHERE id=?1",
+            params![sleeping],
+        )?;
+    }
+    let items = core.activities()?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].task, active);
+    assert_eq!(items[0].kind, "message.delta");
+    assert_eq!(items[0].label, "已经复现问题");
+    // 历史事件和上次状态更新时间都早于当前回合。
+    assert!((0..60_000).contains(&items[0].elapsed_ms));
+    core.stop(&active)?;
+    Ok(())
+}
+
+#[test]
 fn config_hash_changes_with_trusted_bytes_and_rejects_unsafe_paths() {
     let repo = repo();
     let (_, empty) = workspace::load(repo.path()).unwrap();
@@ -4208,6 +4346,108 @@ fn plain_folder_can_register_and_create_task_without_git() -> Result<()> {
     Ok(())
 }
 
+/// 把目录改成只读/恢复可写，供 issue #460 回归使用。Windows 目录
+/// 只读属性不挡建文件，必须用 ACL 拒绝写；Unix 用权限位。
+#[cfg(unix)]
+fn set_dir_writable(path: &Path, writable: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_dir_writable(path: &Path, writable: bool) -> Result<()> {
+    // Everyone(S-1-1-0) 拒绝写：对目录即拒绝新建文件，管理员同样受
+    // 拒绝 ACE 约束；恢复时移除该拒绝项。
+    let args: &[&str] = if writable {
+        &["/remove:d", "*S-1-1-0"]
+    } else {
+        &["/deny", "*S-1-1-0:(OI)(CI)(W)"]
+    };
+    let output = Command::new("icacls").arg(path).args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "icacls {args:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_dir_writable(_path: &Path, _writable: bool) -> Result<()> {
+    Ok(())
+}
+
+#[test]
+fn plain_folder_create_and_wake_recheck_writable() -> Result<()> {
+    // Issue #460：注册后目录变只读，建任务与 wake 必须当场拒绝，
+    // 不能等执行阶段才失败；sleep 不要求可写，恢复可写后正常。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    let sleeping = core.create_with_engine(&repo_id, "待唤醒", false, None)?;
+    let awake = core.create_with_engine(&repo_id, "待休眠", false, None)?;
+    core.sleep(&sleeping)?;
+
+    set_dir_writable(&root, false)?;
+    // 特权环境（Unix root 等）下权限位挡不住建文件，无法模拟只读：
+    // 先独立验证目录确实不可写，不能则恢复并跳过，避免假红。
+    let manual = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(".vela-readonly-check"));
+    if manual.is_ok() {
+        drop(manual);
+        set_dir_writable(&root, true)?;
+        fs::remove_file(root.join(".vela-readonly-check"))?;
+        return Ok(());
+    }
+    // 先收集结果、恢复可写再断言，断言失败也不把只读目录留给清理。
+    let create_error = match core.create_with_engine(&repo_id, "只读新建", false, None) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    let wake_error = match core.wake(&sleeping) {
+        Ok(()) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    let sleep_result = core.sleep(&awake);
+    let task_count = core.tasks()?.len();
+    let sleeping_state = core.task(&sleeping)?.state;
+    set_dir_writable(&root, true)?;
+
+    assert!(
+        create_error.contains("不可写") && create_error.contains("写权限"),
+        "unexpected error: {create_error}"
+    );
+    assert!(
+        wake_error.contains("不可写") && wake_error.contains("写权限"),
+        "unexpected error: {wake_error}"
+    );
+    assert_eq!(task_count, 2, "只读建任务失败不得留下任务行");
+    assert_eq!(sleeping_state, "SLEEPING_DONE", "wake 失败不得改状态");
+    sleep_result?;
+    // 恢复可写后 wake 与建任务都正常，且写探针不留残留文件。
+    core.wake(&sleeping)?;
+    core.create_with_engine(&repo_id, "恢复后新建", false, None)?;
+    let residue: Vec<_> = fs::read_dir(&root)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".vela-probe-"))
+        .collect();
+    assert!(residue.is_empty(), "写探针残留文件：{residue:?}");
+    Ok(())
+}
+
 #[test]
 fn session_workspace_scaffolds_plain_folder_on_first_message() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -4251,6 +4491,106 @@ fn git_repo_still_registers_as_git() -> Result<()> {
 }
 
 #[test]
+fn git_subdirectory_is_not_silently_expanded_to_repo_root() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let sub = git_repo.path().join("src").join("nested");
+    fs::create_dir_all(&sub)?;
+    let core = Core::open(home.path().into())?;
+    let error = core.register(&sub).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("子目录"),
+        "子目录注册必须响亮拒绝并指明仓库根：{error:#}"
+    );
+    assert!(core.repositories()?.is_empty(), "拒绝后不得留下登记行");
+    // 明确选择仓库根仍可正常接入。
+    let repo_id = core.register(git_repo.path())?;
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    Ok(())
+}
+
+#[test]
+fn session_workspace_slug_cannot_escape_sessions_dir() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let sessions = super::catalog::canonical_root(home.path())?.join("sessions");
+    let mut roots = Vec::new();
+    for hint in [
+        "../../etc/passwd",
+        "..\\..\\windows\\system32",
+        "///",
+        "a/b\\c:d*e?f\"g<h>i|j",
+        "..",
+    ] {
+        let repo_id = core.session_workspace(hint)?;
+        let root = core
+            .repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .root;
+        assert_eq!(
+            root.parent(),
+            Some(sessions.as_path()),
+            "hint {hint:?} 逃逸会话目录"
+        );
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(['/', '\\', ':']) && !name.starts_with('.'),
+            "hint {hint:?} 生成了不安全目录名 {name}"
+        );
+        assert!(root.is_dir());
+        roots.push(root);
+    }
+    roots.sort();
+    roots.dedup();
+    assert_eq!(roots.len(), 5, "不同会话不得共用同一目录");
+    Ok(())
+}
+
+#[test]
+fn is_git_migration_is_idempotent_on_reopen() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let legacy_root = tempfile::tempdir()?;
+    // 预置 #448 之前的旧库：repositories 没有 is_git 列。
+    {
+        let db = rusqlite::Connection::open(home.path().join("native.db"))?;
+        db.execute_batch(
+            "CREATE TABLE repositories (\
+               id TEXT PRIMARY KEY, name TEXT NOT NULL,\
+               root_path TEXT NOT NULL UNIQUE, env_kind TEXT NOT NULL,\
+               wsl_distro TEXT, default_base_ref TEXT NOT NULL DEFAULT 'HEAD',\
+               trusted_config_hash TEXT, trusted_at INTEGER,\
+               created_at INTEGER NOT NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO repositories(id,name,root_path,env_kind,created_at) VALUES('legacy','legacy',?1,?2,1)",
+            rusqlite::params![
+                legacy_root.path().display().to_string(),
+                if cfg!(windows) { "windows" } else { "wsl" }
+            ],
+        )?;
+    }
+    for round in 0..2 {
+        let core = Core::open(home.path().into())?;
+        let repos = core.repositories()?;
+        assert_eq!(repos.len(), 1, "第 {round} 次打开不得重复登记");
+        assert!(
+            repos[0].is_git,
+            "旧行迁移后默认按 Git 仓库（第 {round} 次打开）"
+        );
+        drop(core);
+    }
+    Ok(())
+}
+
+#[test]
 fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = tempfile::tempdir()?;
@@ -4258,6 +4598,105 @@ fn broken_dot_git_is_not_downgraded_to_plain_folder() -> Result<()> {
     fs::create_dir(dir.path().join(".git"))?;
     let core = Core::open(home.path().into())?;
     assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn symlinked_broken_git_repo_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：经链接指向损坏仓库子目录时词法祖先上没有 .git，
+    // 必须先 canonicalize 再查真实祖先，不能降级成普通文件夹。
+    let home = tempfile::tempdir()?;
+    let repo_dir = tempfile::tempdir()?;
+    fs::create_dir(repo_dir.path().join(".git"))?;
+    let sub = repo_dir.path().join("sub");
+    fs::create_dir(&sub)?;
+    let link_parent = tempfile::tempdir()?;
+    let link = link_parent.path().join("link");
+    junction::create(&sub, &link)?;
+    let core = Core::open(home.path().into())?;
+    let result = core.register(&link);
+    junction::delete(&link)?;
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("Git 仓库探测失败"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_repo_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：bare 仓库没有 .git 子目录，靠 HEAD + objects + refs 识别。
+    let home = tempfile::tempdir()?;
+    let parent = tempfile::tempdir()?;
+    let bare = parent.path().join("repo.git");
+    let output = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(&bare).is_err());
+    // bare 仓库子目录同样不能降级。
+    assert!(core.register(&bare.join("objects/pack")).is_err());
+    Ok(())
+}
+
+#[test]
+fn near_bare_layout_still_registers_as_plain_folder() -> Result<()> {
+    // Issue #457：bare 标记缺一或类型不对的普通文件夹不能被误伤。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let missing_refs = tempfile::tempdir()?;
+    fs::write(missing_refs.path().join("HEAD"), "notes\n")?;
+    fs::create_dir(missing_refs.path().join("objects"))?;
+    let head_is_dir = tempfile::tempdir()?;
+    fs::create_dir(head_is_dir.path().join("HEAD"))?;
+    fs::create_dir(head_is_dir.path().join("objects"))?;
+    fs::create_dir(head_is_dir.path().join("refs"))?;
+    for dir in [missing_refs.path(), head_is_dir.path()] {
+        let repo_id = core.register(dir)?;
+        assert!(
+            !core
+                .repositories()?
+                .into_iter()
+                .find(|entry| entry.id == repo_id)
+                .unwrap()
+                .is_git
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_dot_git_symlink_is_not_downgraded_to_plain_folder() -> Result<()> {
+    // Issue #457：.git 是悬空链接属于损坏仓库，条目存在即不能降级。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(dir.path().join("missing-git-dir"), dir.path().join(".git"))?;
+    let core = Core::open(home.path().into())?;
+    assert!(core.register(dir.path()).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn git_marker_probe_permission_error_is_loud() -> Result<()> {
+    // Issue #457：标记探测遇权限错误必须响亮传播，不能 fail-open 成没有仓库。
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("parent");
+    fs::create_dir_all(parent.join("sub"))?;
+    fs::create_dir(parent.join(".git"))?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000))?;
+    let result = super::catalog::has_git_marker_ancestor(&parent.join("sub"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+    assert!(result.is_err(), "权限错误必须响亮报错：{result:?}");
     Ok(())
 }
 
@@ -4279,6 +4718,281 @@ fn session_workspace_is_not_hijacked_by_ancestor_git_repo() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn session_workspace_insert_failure_leaves_no_orphan_dir() -> Result<()> {
+    // Issue #461：mkdir 后登记失败必须清理刚建的目录。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    core.db()?.execute_batch(
+        "CREATE TRIGGER fail_repository_insert BEFORE INSERT ON repositories \
+         BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END;",
+    )?;
+    assert!(core.session_workspace("首轮").is_err());
+    let sessions = home.path().join("sessions");
+    let leftovers: Vec<_> = fs::read_dir(&sessions)?
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert!(leftovers.is_empty(), "登记失败留下孤儿目录：{leftovers:?}");
+    assert!(core.repositories()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_removes_dir_and_row_and_is_idempotent() -> Result<()> {
+    // Issue #461：建任务失败回滚会话工作区；重复回滚（响应丢失）也安全。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    assert!(root.is_dir());
+    core.discard_session_workspace(&repo_id)?;
+    assert!(!root.exists(), "回滚后目录应删除");
+    assert!(core.repositories()?.is_empty(), "回滚后登记行应删除");
+    core.discard_session_workspace(&repo_id)?;
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_refuses_referenced_or_non_session_dirs() -> Result<()> {
+    // Issue #461：已有任务的会话、会话目录外的普通文件夹都不能回滚删除。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    core.create_with_engine(&repo_id, "首轮", false, None)?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(root.is_dir(), "有任务时目录不得删除");
+    assert_eq!(core.repositories()?.len(), 1);
+
+    let plain = tempfile::tempdir()?;
+    let plain_id = core.register(plain.path())?;
+    assert!(core.discard_session_workspace(&plain_id).is_err());
+    assert!(plain.path().is_dir(), "会话目录外的文件夹不得删除");
+    assert_eq!(core.repositories()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_refuses_dirs_with_user_content() -> Result<()> {
+    // PR #543 审核 P2-1：内容超出空骨架（outputs/work/tmp）即拒绝，
+    // 不能递归删用户文件；手动登记的 sessions 直下文件夹同理。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    let note = root.join("outputs").join("note.txt");
+    fs::write(&note, "用户文件")?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert_eq!(fs::read_to_string(&note)?, "用户文件");
+    assert_eq!(core.repositories()?.len(), 1, "拒绝时登记行保留待复用");
+    // 顶层多出未知条目同样拒绝；清掉内容恢复空骨架后可正常回滚。
+    fs::remove_file(&note)?;
+    let stray = root.join("stray.txt");
+    fs::write(&stray, "x")?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(stray.is_file());
+    fs::remove_file(&stray)?;
+    core.discard_session_workspace(&repo_id)?;
+    assert!(!root.exists());
+    assert!(core.repositories()?.is_empty());
+
+    let manual = home.path().join("sessions").join("manual");
+    fs::create_dir_all(&manual)?;
+    fs::write(manual.join("keep.txt"), "keep")?;
+    let manual_id = core.register(&manual)?;
+    assert!(core.discard_session_workspace(&manual_id).is_err());
+    assert!(manual.join("keep.txt").is_file(), "手动登记目录不得删除");
+    assert_eq!(core.repositories()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn discard_session_workspace_refuses_duplicate_root_in_other_form() -> Result<()> {
+    // PR #543 审核 P2-2：同一物理目录的重复登记行即使 root_path
+    // 字符串形态不同（尾斜杠），也必须按 canonical 路径识别并拒绝，
+    // 否则删目录后另一行及其任务悬空、引用检查被绕过。
+    let home = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.session_workspace("首轮")?;
+    let root = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap()
+        .root;
+    core.db()?.execute(
+        "INSERT INTO repositories(id,name,root_path,env_kind,default_base_ref,is_git,created_at) \
+         VALUES('dup','dup',?1,'windows','HEAD',0,0)",
+        [format!("{}/", root.display())],
+    )?;
+    assert!(core.discard_session_workspace(&repo_id).is_err());
+    assert!(root.is_dir(), "有重复登记行时目录不得删除");
+    assert_eq!(core.repositories()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn plain_folder_git_init_reregister_refused_until_tasks_archived() -> Result<()> {
+    // Issue #458：普通文件夹 git init 后重注册翻成 Git，会让存量普通
+    // 任务 sleep/wake 被「仅支持受管工作树」挡住；有未归档任务时拒绝。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("归档"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git, "拒绝翻转后登记类型不得变化");
+    // 归档全部任务后允许翻转，且仍是同一登记行。
+    core.archive(&task)?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    assert!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .is_git
+    );
+    Ok(())
+}
+
+#[test]
+fn git_repo_dot_git_removed_reregister_refused_and_flip_clears_trust() -> Result<()> {
+    // Issue #458：Git 仓库删 .git 后重注册翻成普通文件夹会挡住存量
+    // 任务的 Diff/归档/Checkpoint；有未归档任务时拒绝，无任务翻转
+    // 时必须清 trusted_config_hash。
+    let home = tempfile::tempdir()?;
+    let git_repo = repo();
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(git_repo.path())?;
+    let (hash, _) = core.preview(&repo_id)?;
+    core.trust(&repo_id, &hash)?;
+    // 同类型重注册保留信任。
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    assert_eq!(
+        core.repositories()?
+            .into_iter()
+            .find(|entry| entry.id == repo_id)
+            .unwrap()
+            .trusted
+            .as_deref(),
+        Some(hash.as_str())
+    );
+    let task = core.create_with_engine(&repo_id, "本地任务", false, None)?;
+    fs::remove_dir_all(git_repo.path().join(".git"))?;
+    let error = core.register(git_repo.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("未归档任务") && error.contains("恢复 .git"),
+        "unexpected error: {error}"
+    );
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(registered.is_git, "拒绝翻转后登记类型不得变化");
+    assert_eq!(registered.trusted.as_deref(), Some(hash.as_str()));
+    core.archive(&task)?;
+    assert_eq!(core.register(git_repo.path())?, repo_id);
+    let registered = core
+        .repositories()?
+        .into_iter()
+        .find(|entry| entry.id == repo_id)
+        .unwrap();
+    assert!(!registered.is_git);
+    assert!(
+        registered.trusted.is_none(),
+        "翻转后必须清信任哈希，重新按新类型信任"
+    );
+    Ok(())
+}
+
+#[test]
+fn reregister_flip_matches_canonical_form_not_root_path_string() -> Result<()> {
+    // Issue #458 / PR #530 审核 P3：登记行 root_path 与重注册根字符串
+    // 形态不同（canonical 路径 vs rev-parse 输出，Windows 斜杠/短路径
+    // 同理）时，必须靠 canonical 形态认同一目录：翻转拒绝不能漏检，
+    // 也不能建重复行。
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("sub"))?;
+    let core = Core::open(home.path().into())?;
+    let repo_id = core.register(dir.path())?;
+    let task = core.create_with_engine(&repo_id, "普通任务", false, None)?;
+    let output = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // 把登记行改成同一目录的另一种字符串形态，模拟历史登记形态与
+    // rev-parse 输出不一致。
+    let canonical = super::catalog::canonical_root(dir.path())?;
+    let alias = format!("{}/sub/..", canonical.display());
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    let error = core.register(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("未归档任务"), "unexpected error: {error}");
+    assert_eq!(
+        core.repositories()?.len(),
+        1,
+        "canonical 形态匹配不得建重复行"
+    );
+    // 归档后同一形态仍认同一登记行并完成翻转（归档前先恢复 root_path
+    // 形态，存量任务 path 与 entry.root 做字符串相等校验）。
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![canonical.display().to_string(), repo_id],
+    )?;
+    core.archive(&task)?;
+    core.db()?.execute(
+        "UPDATE repositories SET root_path=?1 WHERE id=?2",
+        params![alias, repo_id],
+    )?;
+    assert_eq!(core.register(dir.path())?, repo_id);
+    let registered = core.repositories()?;
+    assert_eq!(registered.len(), 1);
+    assert!(registered[0].is_git);
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_canonical_root_normalizes_verbatim_prefixes() {
@@ -4295,4 +5009,9 @@ fn windows_canonical_root_normalizes_verbatim_prefixes() {
         normalize_windows_canonical(r"C:\Users\Jack\project"),
         Path::new(r"C:\Users\Jack\project")
     );
+    // 超过 MAX_PATH 时保留 verbatim 前缀，长路径语义不丢失（#462）。
+    let long = format!(r"\\?\C:\{}", "a".repeat(260));
+    assert_eq!(normalize_windows_canonical(&long), Path::new(&long));
+    let long_unc = format!(r"\\?\UNC\server\share\{}", "b".repeat(260));
+    assert_eq!(normalize_windows_canonical(&long_unc), Path::new(&long_unc));
 }

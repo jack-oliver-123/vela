@@ -14,9 +14,12 @@ import {
 import './HomeView.css';
 import { api } from '../lib/api';
 import {
+  branchListStatus,
   canOfferSessionLaunch,
   composerBlockReason,
+  effectiveManagedMode,
   homepageShowsAddRepoCard,
+  isolationAvailable,
 } from '../lib/sessionLaunch';
 import { buildTaskPlanPrompt, type TaskPlan } from '../lib/taskPlan';
 import type { Engine, Repository } from '../lib/types';
@@ -93,7 +96,8 @@ export function HomeView({
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? null;
   // 普通文件夹没有仓库配置与钩子，不需要信任预览；Git 仓库沿用原信任门禁。
   const trusted = !!selectedRepo && (selectedRepo.isGit === false || (!!preview && selectedRepo.trusted === preview.hash));
-  const effectiveManaged = managed && selectedRepo?.isGit !== false;
+  // 未绑定仓库或普通文件夹时隔离不可用，UI 一律按生效模式显示（#462）。
+  const effectiveManaged = effectiveManagedMode(managed, selectedRepo);
 
   useEffect(() => {
     if (!effectiveManaged || !trusted || !selectedRepoId || selectedRepo?.isGit === false) return;
@@ -119,14 +123,11 @@ export function HomeView({
       ? baseRef.slice('refs/heads/'.length)
       : baseRef
     : 'HEAD';
-  const branchStatus: 'loading' | 'error' | 'ready' | 'unavailable' =
-    !effectiveManaged || !trusted
-      ? 'unavailable'
-      : localBranches
-        ? localBranches.error
-          ? 'error'
-          : 'ready'
-        : 'loading';
+  const branchStatus = branchListStatus({
+    effectiveManaged,
+    trusted,
+    loaded: localBranches,
+  });
   const branchLabel =
     branchStatus === 'ready'
       ? branchShort
@@ -356,7 +357,7 @@ export function HomeView({
                       }}
                       repos={repos}
                       selectedRepoId={selectedRepoId}
-                      selectedIsGit={selectedRepo?.isGit !== false}
+                      selectedIsGit={isolationAvailable(selectedRepo)}
                       onSelectRepo={(id) => {
                         if (id === selectedRepoId) return;
                         setBranch('');

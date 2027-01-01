@@ -177,15 +177,38 @@ fn read_task<'a>(
     call: &str,
     timeout: Duration,
 ) -> Result<&'a str> {
+    read_task_bound(turn, task, action, call, timeout, json!({}))
+}
+
+/// 跨任务读取审批：决定披露对象的参数（evidence 的 run/step/name、
+/// memory 的 project、preview_skill_install 的 name/target 等）必须
+/// 并入 summary（issue #468）。summary 经 meta_detail 进入审批预览供
+/// 用户核对，其 sha256 同时绑定会话授权键，同 task 同 action 换参数
+/// 不再复用「会话允许」；预览落库时被剔除（approvals::strip_preview_fields），
+/// 事件库只留哈希，参数原文不落库。无额外参数的动作走 read_task。
+fn read_task_bound<'a>(
+    turn: &Turn<'_>,
+    task: &'a str,
+    action: &str,
+    call: &str,
+    timeout: Duration,
+    params: Value,
+) -> Result<&'a str> {
     foreign_task(turn, task)?;
     if task != turn.task {
+        let mut summary = json!({"task":task});
+        if let (Some(summary), Some(params)) = (summary.as_object_mut(), params.as_object()) {
+            for (key, value) in params {
+                summary.insert(key.clone(), value.clone());
+            }
+        }
         approve_read(
             turn,
             call,
             &format!("kernel:{action}:task:{task}"),
             timeout,
             action,
-            json!({"task":task}),
+            summary,
         )?;
     }
     Ok(task)
@@ -344,19 +367,39 @@ fn mcp_template_detail(turn: &Turn<'_>, preset: &str) -> Result<Value> {
     Ok(detail)
 }
 
-fn verify_steps_detail(turn: &Turn<'_>, task: &str) -> Result<Vec<Value>> {
-    let repo = turn.core.task(task)?.repo;
-    let config = turn.core.trusted_config(&repo)?;
-    Ok(config
-        .verify
-        .get("fast")
-        .map(|steps| {
-            steps
-                .iter()
-                .map(|step| json!({"name":step.name,"run":step.run}))
-                .collect()
+/// Expanded commands one verification run will execute for `task` at
+/// `tier`: configured steps with Pre/PostTaskExec hooks spliced in (the
+/// same expansion execution uses), each with its cwd and the environment
+/// variable names applied to it. Values are never shown. Approval cards
+/// built from anything narrower would let hooks, cwd, and env ride along
+/// unseen (issue #466).
+fn verify_steps_detail(turn: &Turn<'_>, task: &str, tier: &str) -> Result<Vec<Value>> {
+    let task_info = turn.core.task(task)?;
+    let config = turn.core.trusted_config(&task_info.repo)?;
+    let mut env_keys: Vec<String> = config.environment(&task_info).into_keys().collect();
+    for key in ["VELA_ARTIFACTS_DIR", "VELA_VERIFY_STATUS"] {
+        if !env_keys.iter().any(|existing| existing == key) {
+            env_keys.push(key.to_owned());
+        }
+    }
+    env_keys.sort();
+    Ok(crate::jobs::expanded_verify_steps(&config, tier)
+        .unwrap_or_default()
+        .iter()
+        .map(|expanded| {
+            let step = &expanded.step;
+            json!({
+                "name": step.name,
+                "run": step.run,
+                "hook": expanded.hook,
+                "cwd": step.cwd.as_deref().unwrap_or("."),
+                "envKeys": env_keys,
+                "when": step.when,
+                "optional": step.optional,
+                "timeoutSec": step.timeout_sec.unwrap_or(120),
+            })
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 fn batch_start_detail(
@@ -366,7 +409,7 @@ fn batch_start_detail(
 ) -> Result<Value> {
     let mut sections = Vec::new();
     for node in nodes {
-        let commands = verify_steps_detail(turn, &node.id)?;
+        let commands = verify_steps_detail(turn, &node.id, "fast")?;
         sections.push(format!("任务 {} 验收命令：{}", node.id, json!(commands)));
     }
     let mut detail = content_detail(
@@ -379,17 +422,29 @@ fn batch_start_detail(
 }
 
 fn batch_retry_detail(turn: &Turn<'_>, run: &str, revision: u64, node: &str) -> Result<Value> {
-    let commands = verify_steps_detail(turn, node)?;
+    // Retry re-dispatches more than the named node: every pending node
+    // reachable after it succeeds runs too, so the card lists all of
+    // them with their expanded commands (issue #466).
+    let nodes = turn
+        .core
+        .verification_batch_retry_nodes(run, revision, node)?;
+    let mut sections = Vec::new();
+    for dispatchable in &nodes {
+        other_task(turn, dispatchable, "batch_action(retry)")?;
+        let commands = verify_steps_detail(turn, dispatchable, "fast")?;
+        sections.push(format!("任务 {dispatchable} 验收命令：{}", json!(commands)));
+    }
     let mut detail = content_detail(
         "batch_retry",
         &format!(
-            "批次 {run} 修订 {revision} 重跑任务 {node}\n验收命令：{}",
-            json!(commands)
+            "批次 {run} 修订 {revision} 重跑任务 {node}（成功后以下任务将继续验收）\n{}",
+            sections.join("\n")
         ),
     );
     detail["run"] = json!(run);
     detail["revision"] = json!(revision);
     detail["node"] = json!(node);
+    detail["nodes"] = json!(nodes);
     Ok(detail)
 }
 
@@ -619,12 +674,13 @@ fn workspace_ops(
                 step: u64,
             }
             let input: Input = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &input.task,
                 "vela_workspace_ops.evidence_index",
                 call,
                 timeout,
+                json!({"run":input.run,"step":input.step}),
             )?;
             return Ok(json!({
                 "entries":turn.core.evidence_index(task, &input.run, input.step)?,
@@ -640,12 +696,13 @@ fn workspace_ops(
                 name: String,
             }
             let input: Input = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &input.task,
                 "vela_workspace_ops.evidence",
                 call,
                 timeout,
+                json!({"run":input.run,"step":input.step,"name":input.name}),
             )?;
             let data = turn
                 .core
@@ -779,7 +836,7 @@ fn workspace_ops(
             let config = turn
                 .core
                 .trusted_config(&turn.core.task(&input.task)?.repo)?;
-            let steps = config
+            config
                 .verify
                 .get(&input.tier)
                 .filter(|steps| !steps.is_empty())
@@ -794,19 +851,21 @@ fn workspace_ops(
                 "目标任务正在运行，请先停止后再验收"
             );
             let target = format!("kernel:vela_workspace_ops.verify:{}", input.task);
-            let commands: Vec<Value> = steps
-                .iter()
-                .map(|step| json!({"name":step.name,"run":step.run}))
-                .collect();
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail(
-                    "verify",
-                    json!({"task":input.task,"tier":input.tier,"steps":commands}),
+            let commands = verify_steps_detail(turn, &input.task, &input.tier)?;
+            let mut detail = content_detail(
+                "verify",
+                &format!(
+                    "任务 {} 验收级别 {} 将执行：{}",
+                    input.task,
+                    input.tier,
+                    json!(commands)
                 ),
-            )?;
+            );
+            detail["task"] = json!(input.task);
+            detail["tier"] = json!(input.tier);
+            // 命令原文（含 hooks）只进不落库的 preview；detail 其余字段会
+            // 原样写入 permission.request 事件，不得再放 steps（#466 审核 P2）。
+            turn.approve_force(call, &target, timeout, detail)?;
             let core = turn.core.clone();
             let task = input.task.clone();
             let tier = input.tier.clone();
@@ -1233,14 +1292,7 @@ fn policy_ops(
             )?;
             if let Some(pending) = turn.core.pending_approval(&p.task)? {
                 Ok(json!({
-                    "approval":{
-                        "task":pending.task,
-                        "request":pending.request,
-                        "target":pending.target,
-                        "rule":pending.rule,
-                        "reason":pending.reason,
-                        "session":pending.session,
-                    },
+                    "approval":pending_summary(&pending),
                     "truncated":false,
                 }))
             } else {
@@ -1335,8 +1387,8 @@ fn policy_ops(
                 "拒绝" => "deny",
                 _ => bail!("无效审批指令，仅支持：允许这一次 / 会话允许 / 拒绝"),
             };
-            let (found_task, _) = find_pending(turn, &p.request)?;
-            ensure!(found_task == p.task, "审批不属于指定任务");
+            let found = find_pending(turn, &p.request)?;
+            ensure!(found.task == p.task, "审批不属于指定任务");
             decide_request(turn, &p.request, choice, call, timeout)?;
             Ok(receipt(action, &p.request, json!({"choice":choice})))
         }
@@ -1344,26 +1396,138 @@ fn policy_ops(
     }
 }
 
-fn find_pending(turn: &Turn<'_>, request: &str) -> Result<(String, Value)> {
+fn find_pending(turn: &Turn<'_>, request: &str) -> Result<crate::Approval> {
     let tasks = turn.core.tasks()?;
     for task in tasks {
         if let Some(pending) = turn.core.pending_approval(&task.id)? {
             if pending.request == request {
-                return Ok((
-                    task.id,
-                    json!({
-                        "task":pending.task,
-                        "request":pending.request,
-                        "target":pending.target,
-                        "rule":pending.rule,
-                        "reason":pending.reason,
-                        "session":pending.session,
-                    }),
-                ));
+                return Ok(pending);
             }
         }
     }
     bail!("审批不存在或已处理：{request}")
+}
+
+/// 待审摘要：含原待审 detail 的元数据（kind/哈希/大小/截断与敏感
+/// 标记，issue #467），但不含内容预览——工具结果会进 tool.result
+/// 的落库 outputPreview，未批准内容不得由此进事件库（#95）；预览
+/// 只在 decide 审批卡上给用户核对。detail 缺失时明示 null，
+/// allowSessionViaDecide 明示经 decide 能否会话放行（须原待审
+/// 允许会话授权、detail 带内容哈希且预览可完整核对）。
+fn pending_summary(pending: &crate::Approval) -> Value {
+    let detail = pending.detail.as_ref().map(|detail| {
+        let mut meta = detail.clone();
+        crate::approvals::strip_preview_fields(&mut meta);
+        meta
+    });
+    let sha256 = pending
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["sha256"].as_str());
+    json!({
+        "task":pending.task,
+        "request":pending.request,
+        "target":pending.target,
+        "rule":pending.rule,
+        "reason":pending.reason,
+        "session":pending.session,
+        "detail":detail,
+        "detailPreviewAvailable":pending.detail.as_ref()
+            .is_some_and(|detail| detail["preview"].is_string()),
+        "allowSessionViaDecide":pending.session
+            && sha256.is_some()
+            && !crate::approvals::approval_allow_blocked(pending.detail.as_ref()),
+    })
+}
+
+/// decide 审批卡详情：把原待审的预览/哈希/大小/标记转发进卡面
+/// （issue #467），用户核对的正是将被裁决的那份内容，而不是只看
+/// target 盲批。预览只驻内存经卡展示，落库时递归剔除（#95）。
+/// 卡面 previewTruncated 等门控标记按 decide 卡自身口径：allow 类
+/// 选择在出卡前已预检原待审可完整核对；deny 时原预览截断/不可
+/// 核对在正文里明示，但不堵住用户批准「拒绝」这一选择。
+fn decide_detail(pending: &crate::Approval, choice: &str, effect: &str) -> Value {
+    let detail = pending.detail.as_ref();
+    let mut lines = vec![
+        "裁决其他任务的待审请求".to_owned(),
+        format!("选择：{choice}（{effect}）"),
+        format!("目标任务：{}", pending.task),
+        format!("请求编号：{}", pending.request),
+        format!("审批目标：{}", pending.target),
+        format!("规则：{}", pending.rule),
+        format!("原因：{}", pending.reason),
+        format!(
+            "原待审会话授权：{}",
+            if pending.session {
+                "允许"
+            } else {
+                "不允许"
+            }
+        ),
+    ];
+    match detail {
+        None => lines.push(
+            "原待审没有内容详情：只能按上面的审批目标核对；经 decide 会话放行已禁用（无内容哈希可绑定），需要会话授权请在目标任务的审批卡上操作。"
+                .into(),
+        ),
+        Some(detail) => {
+            let mut meta = format!(
+                "原待审内容详情：{}",
+                detail["kind"].as_str().unwrap_or("未知类型")
+            );
+            if let Some(bytes) = detail["bytes"].as_u64() {
+                meta.push_str(&format!("，{bytes} 字节"));
+            }
+            if let Some(sha256) = detail["sha256"].as_str() {
+                meta.push_str(&format!("，SHA-256 {sha256}"));
+            }
+            if detail["sensitive"] == true {
+                meta.push_str("，敏感操作");
+            }
+            lines.push(meta);
+            if detail["previewTruncated"] == true {
+                lines.push("原待审预览已截断，尾部无法核对：只能拒绝，不能允许。".into());
+            }
+            if detail["unknownSemantics"] == true {
+                lines.push("原待审含无法核对的未知字段：只能拒绝，不能允许。".into());
+            }
+            if detail["previewUnavailable"] == true {
+                lines.push("原待审没有可核对的内容预览：只能拒绝，不能允许。".into());
+            }
+            match detail["preview"].as_str() {
+                Some(preview) => {
+                    lines.push("--- 原待审内容预览 ---".into());
+                    lines.push(preview.to_owned());
+                    lines.push("--- 预览结束 ---".into());
+                }
+                None if detail["previewUnavailable"] != true => lines.push(
+                    "原待审预览按设计不上卡（受保护文件按路径与哈希核对）。".into(),
+                ),
+                None => {}
+            }
+        }
+    }
+    let text = lines.join("\n");
+    let sensitive = detail.is_none_or(|detail| detail["sensitive"] == true);
+    let mut card = crate::content_approval_detail("decide", &text, sensitive);
+    // 卡面正文 = 说明行 + 原待审已封顶（2000 字符）的预览，完整
+    // 展示不截断：按 2000 字符截断会藏住尾部并按 #413 堵死一切
+    // allow，连批准 deny 都做不到。哈希/大小改记原待审的，用户
+    // 看到的正是会话授权将绑定的那份内容。
+    card["preview"] = json!(text);
+    card["previewTruncated"] = json!(false);
+    if let Some(detail) = detail {
+        if detail["bytes"].is_u64() {
+            card["bytes"] = detail["bytes"].clone();
+        }
+        if detail["sha256"].is_string() {
+            card["sha256"] = detail["sha256"].clone();
+        }
+    }
+    card["choice"] = json!(choice);
+    card["effect"] = json!(effect);
+    card["approval"] = pending_summary(pending);
+    card
 }
 
 fn decide_request(
@@ -1377,14 +1541,36 @@ fn decide_request(
         matches!(choice, "allow_once" | "allow_session" | "deny"),
         "无效审批选项，仅支持 allow_once / allow_session / deny"
     );
-    let (task_id, summary) = find_pending(turn, request)?;
+    let pending = find_pending(turn, request)?;
+    let task_id = pending.task.clone();
     ensure!(
         task_id != turn.task,
         "不能通过工具裁决当前任务自身的审批，请用户在审批卡中操作"
     );
+    // 出卡前预检（issue #467）：不可执行的 allow 不让用户先盲批
+    // 一张 decide 卡再报错。原待审预览截断/不可核对/含未知字段
+    // 时只能拒绝（与 decide_from 同口径，#410/#411/#413）。
+    if choice != "deny" && crate::approvals::approval_allow_blocked(pending.detail.as_ref()) {
+        bail!("原待审没有完整可核对的内容预览，只能拒绝，不能允许");
+    }
+    if choice == "allow_session" {
+        ensure!(pending.session, "此操作不允许会话授权");
+        // detail 缺失/无哈希时会话授权只能绑裸 target，用户在
+        // decide 卡上无从核对被绑定的内容（issue #467）：禁用，
+        // 明示改用 allow_once 或去目标任务审批卡会话放行。
+        ensure!(
+            pending
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail["sha256"].is_string()),
+            "原待审没有内容详情或内容哈希，经 decide 不能会话放行；请改用 allow_once，或在目标任务的审批卡上会话放行"
+        );
+    }
     let target = format!("kernel:vela_policy_ops.decide:{task_id}");
     let effect = match choice {
-        "allow_session" => format!("会话放行：仅对目标任务 {task_id} 的同一审批目标生效"),
+        "allow_session" => {
+            format!("会话放行：仅对目标任务 {task_id} 的同一审批目标与同一份内容（哈希见下）生效")
+        }
         "allow_once" => "仅放行当前这一笔待审请求".into(),
         _ => "拒绝当前这一笔待审请求".into(),
     };
@@ -1392,11 +1578,21 @@ fn decide_request(
         call,
         &target,
         timeout,
-        meta_detail(
-            "decide",
-            json!({"choice":choice,"approval":summary,"effect":effect}),
-        ),
+        decide_detail(&pending, choice, &effect),
     )?;
+    // 卡面核对的必须是实际被裁决的那一笔：等卡期间原待审可能已
+    // 被处理、且同 request 编号被新内容复用（kernel-{call} 跨轮
+    // 重复），变更即失效，不拿旧卡面批准新内容（issue #467）。
+    let current = find_pending(turn, request)?;
+    ensure!(
+        current.task == pending.task
+            && current.target == pending.target
+            && current.rule == pending.rule
+            && current.reason == pending.reason
+            && current.session == pending.session
+            && current.detail == pending.detail,
+        "审批已变更，请重新核对后再裁决"
+    );
     turn.core.decide_for_agent(request, choice)
 }
 
@@ -1453,12 +1649,13 @@ fn memory_skills(
                 project: bool,
             }
             let p: P = parse(args)?;
-            read_task(
+            read_task_bound(
                 turn,
                 &p.task,
                 "vela_memory_skills.memory_status",
                 call,
                 timeout,
+                json!({"project":p.project}),
             )?;
             Ok(serde_json::to_value(
                 turn.core.memory_status(&p.task, p.project)?,
@@ -1472,7 +1669,14 @@ fn memory_skills(
                 project: bool,
             }
             let p: P = parse(args)?;
-            read_task(turn, &p.task, "vela_memory_skills.memory", call, timeout)?;
+            read_task_bound(
+                turn,
+                &p.task,
+                "vela_memory_skills.memory",
+                call,
+                timeout,
+                json!({"project":p.project}),
+            )?;
             Ok(cap_string(turn.core.memory(&p.task, p.project)?))
         }
         "skills" => {
@@ -1515,12 +1719,13 @@ fn memory_skills(
                 target: String,
             }
             let p: P = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &p.task,
                 "vela_memory_skills.preview_skill_install",
                 call,
                 timeout,
+                json!({"name":p.name,"target":p.target}),
             )?;
             Ok(cap_value(serde_json::to_value(
                 turn.core.preview_skill_install(task, &p.name, &p.target)?,

@@ -5,6 +5,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
+    num::NonZeroU16,
     os::windows::process::CommandExt,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -145,12 +146,16 @@ pub struct Terminal {
     resize_lock: Mutex<()>,
 }
 
+fn terminal_dimension(value: u16) -> Result<NonZeroU16> {
+    NonZeroU16::new(value)
+        .filter(|dimension| (2..=500).contains(&dimension.get()))
+        .context("终端尺寸无效")
+}
+
 impl Terminal {
     pub fn open(core: &Arc<Core>, task: &crate::Task, rows: u16, cols: u16) -> Result<Self> {
-        ensure!(
-            (2..=500).contains(&rows) && (2..=500).contains(&cols),
-            "终端尺寸无效"
-        );
+        let rows = terminal_dimension(rows)?;
+        let cols = terminal_dimension(cols)?;
         let config = if task.managed {
             core.trusted_config(&task.repo)?
         } else {
@@ -272,10 +277,8 @@ impl Terminal {
     }
 
     fn resize_with_timeout(&self, rows: u16, cols: u16, timeout: Duration) -> Result<()> {
-        ensure!(
-            (2..=500).contains(&rows) && (2..=500).contains(&cols),
-            "终端尺寸无效"
-        );
+        let rows = terminal_dimension(rows)?;
+        let cols = terminal_dimension(cols)?;
         self.ensure_alive()?;
         let _resize = self
             .resize_lock
@@ -354,7 +357,8 @@ impl Terminal {
             .parser
             .lock()
             .map_err(|_| anyhow::anyhow!("终端解析锁异常"))?;
-        Ok((parser.screen().size().0, parser.screen().size().1))
+        let (rows, cols) = parser.screen().size();
+        Ok((rows.get(), cols.get()))
     }
 
     /// 标记已结束并回收 helper（确认超时等无法对齐状态时）。
@@ -544,7 +548,11 @@ mod tests {
         Terminal {
             pid,
             stdin: Mutex::new(Some(stdin)),
-            parser: Arc::new(Mutex::new(Parser::new(20, 80, 2000))),
+            parser: Arc::new(Mutex::new(Parser::new(
+                terminal_dimension(20).unwrap(),
+                terminal_dimension(80).unwrap(),
+                2000,
+            ))),
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(thread::spawn(move || drain(stdout)))),
             errors: Mutex::new(Some(thread::spawn(move || {
@@ -556,7 +564,8 @@ mod tests {
     }
 
     fn parser_size(terminal: &Terminal) -> (u16, u16) {
-        terminal.parser.lock().unwrap().screen().size()
+        let (rows, cols) = terminal.parser.lock().unwrap().screen().size();
+        (rows.get(), cols.get())
     }
 
     /// 在 resize 线程注册待确认项后注入确认帧（首个序号为 1）。
@@ -575,6 +584,19 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "resize 未注册待确认项");
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn terminal_dimension_preserves_the_supported_range() {
+        for value in [0, 1, 501, u16::MAX] {
+            assert_eq!(
+                terminal_dimension(value).unwrap_err().to_string(),
+                "终端尺寸无效"
+            );
+        }
+        for value in [2, 500] {
+            assert_eq!(terminal_dimension(value).unwrap().get(), value);
         }
     }
 

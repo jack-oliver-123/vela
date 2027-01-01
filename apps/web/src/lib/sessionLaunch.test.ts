@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   canLaunchSession,
+  branchListStatus,
   canOfferSessionLaunch,
+  effectiveManagedMode,
+  isolationAvailable,
   composerBlockReason,
   homepageShowsAddRepoCard,
   launchSession,
   NEED_REPO_TO_START,
+  reusablePendingSessionWorkspace,
+  rollbackSessionWorkspace,
   previewForRepository,
 } from './sessionLaunch';
 
@@ -24,6 +29,30 @@ describe('会话启动', () => {
     expect(canLaunchSession('修复回归', true, 'failed', false)).toBe(false);
     expect(canLaunchSession('修复回归', true, undefined, false)).toBe(false);
     expect(canLaunchSession('修复回归', true, 'verified', true)).toBe(false);
+  });
+
+  it('未绑定仓库或普通文件夹时隔离不可用，开关不显示为选中（#462）', () => {
+    expect(isolationAvailable(null)).toBe(false);
+    expect(isolationAvailable({ isGit: false })).toBe(false);
+    expect(isolationAvailable({ isGit: true })).toBe(true);
+    expect(effectiveManagedMode(true, null)).toBe(false);
+    expect(effectiveManagedMode(true, { isGit: false })).toBe(false);
+    expect(effectiveManagedMode(true, { isGit: true })).toBe(true);
+    expect(effectiveManagedMode(false, { isGit: true })).toBe(false);
+  });
+
+  it('普通文件夹残留 managed=true 时分支状态为 unavailable，不永久 loading（#462）', () => {
+    const effectiveManaged = effectiveManagedMode(true, { isGit: false });
+    expect(branchListStatus({ effectiveManaged, trusted: true, loaded: null }))
+      .toBe('unavailable');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: null }))
+      .toBe('loading');
+    expect(branchListStatus({ effectiveManaged: true, trusted: false, loaded: null }))
+      .toBe('unavailable');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: { error: true } }))
+      .toBe('error');
+    expect(branchListStatus({ effectiveManaged: true, trusted: true, loaded: { error: false } }))
+      .toBe('ready');
   });
 
   it('没有仓库时首页仍显示任务输入，添加仓库卡只在主动打开时出现', () => {
@@ -54,6 +83,24 @@ describe('会话启动', () => {
     await expect(launchSession(() => Promise.reject(new Error('创建失败')), send))
       .rejects.toThrow('创建失败');
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('回滚失败留下的会话工作区只在同一环境复用（#461）', () => {
+    const pending = { scope: 'windows\0C:\\home', repoId: 'repo-1' };
+    expect(reusablePendingSessionWorkspace(pending, 'windows\0C:\\home')).toBe('repo-1');
+    expect(reusablePendingSessionWorkspace(pending, 'wsl\0/home')).toBeNull();
+    expect(reusablePendingSessionWorkspace(pending, null)).toBeNull();
+    expect(reusablePendingSessionWorkspace(null, 'windows\0C:\\home')).toBeNull();
+  });
+
+  it('建任务失败回滚会话工作区，回滚失败才留待复用（#461）', async () => {
+    const discard = vi.fn(async () => undefined);
+    await expect(rollbackSessionWorkspace('repo-1', 'scope', discard)).resolves.toBeNull();
+    expect(discard).toHaveBeenCalledWith('repo-1');
+    const failing = vi.fn(async () => { throw new Error('删除失败'); });
+    await expect(rollbackSessionWorkspace('repo-1', 'scope', failing))
+      .resolves.toEqual({ scope: 'scope', repoId: 'repo-1' });
+    await expect(rollbackSessionWorkspace('repo-1', null, failing)).resolves.toBeNull();
   });
 
   it('首条消息失败时保留既有会话 ID，重试不创建新会话', async () => {

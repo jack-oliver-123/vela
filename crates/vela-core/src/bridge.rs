@@ -1,6 +1,6 @@
 use crate::{Core, VERSION};
 use anyhow::{bail, ensure, Context, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
@@ -891,7 +891,9 @@ fn write_reply(writer: &mut ChannelWriter, id: u64, result: Result<Value>) {
         // also covers shutdown itself failing.
         let oversize = serde_json::to_vec(&response).is_ok_and(|data| data.len() > LIMIT);
         if oversize {
-            if let Err(error) = writer.send(&json!({"id": id, "error": "核心消息过大"})) {
+            if let Err(error) =
+                writer.send(&json!({"id": id, "error": "核心消息过大：请缩小读取范围后重试"}))
+            {
                 eprintln!(
                     "WSL 超大回复的错误帧写入失败（id {id}）：{error:#}，连接已断开、未完成操作结果未知，请重新连接后确认状态"
                 );
@@ -1795,6 +1797,40 @@ mod tests {
         assert!(call_timeout("doctor") > CALL_TIMEOUT);
         assert_eq!(call_timeout("revision"), CALL_TIMEOUT);
         assert_eq!(call_timeout("tasks"), CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn oversized_reply_is_recoverable_and_keeps_the_channel_open() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || accept_client(listener, [7; 32]));
+        let mut client = Channel::new(TcpStream::connect(address)?, [7; 32])?;
+        assert_eq!(client.read()?, json!(["hello", VERSION, PROTOCOL]));
+        client.send(&json!(["connect", VERSION, PROTOCOL]))?;
+        let mut server = worker.join().unwrap()?;
+        server.send(&json!("connected"))?;
+        assert_eq!(client.read()?, "connected");
+
+        let (mut writer, mut reader) = server.split()?;
+        let oversized = "x".repeat(LIMIT + 1);
+        write_reply(&mut writer, 1, Ok(json!(oversized)));
+        let response = client.read()?;
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["error"], "核心消息过大：请缩小读取范围后重试");
+
+        write_reply(&mut writer, 2, Ok(json!({"ok": true})));
+        let response = client.read()?;
+        assert_eq!(response["id"], 2);
+        assert_eq!(response["result"], json!({"ok": true}));
+
+        // Round-trip a normal request through the reader side too.
+        client.send(&json!([3, "revision", []]))?;
+        let request = reader.read()?;
+        assert_eq!(request, json!([3, "revision", []]));
+        write_reply(&mut writer, 3, Ok(json!(0)));
+        assert_eq!(client.read()?, json!({"id": 3, "result": 0}));
+        Ok(())
     }
 
     #[cfg(not(windows))]

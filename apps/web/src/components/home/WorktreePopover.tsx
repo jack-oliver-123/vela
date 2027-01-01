@@ -77,11 +77,12 @@ export function WorktreePopover({
         <button
           type="button"
           role="tab"
+          disabled={!selectedRepoId}
           aria-selected={!managed}
           aria-label="项目目录"
           onClick={() => onChangeManaged(false)}
           className={cn(
-            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150',
+            'relative z-10 inline-flex h-[26px] items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-150 disabled:opacity-40',
             !managed ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
         >
@@ -92,7 +93,9 @@ export function WorktreePopover({
 
       {!selectedIsGit && (
         <p className="mb-1.5 px-1 text-[11px] leading-relaxed text-muted-foreground">
-          普通文件夹不支持隔离工作树与分支。
+          {selectedRepoId
+            ? '普通文件夹不支持隔离工作树与分支。'
+            : '先选择或添加仓库，才能使用隔离工作树。'}
         </p>
       )}
 
@@ -192,7 +195,9 @@ export function WorktreePopover({
       <div className="mt-1 border-t border-border px-2.5 pt-1.5 text-[11px] leading-relaxed text-faint">
         {managed
           ? '隔离工作树：从基准分支新建，不改动当前检出。'
-          : '项目目录：直接在当前检出修改。'}
+          : selectedRepoId
+            ? '项目目录：直接在当前检出修改。'
+            : '未绑定仓库时，将新建会话工作区开始。'}
       </div>
     </PopoverPanel>
   );

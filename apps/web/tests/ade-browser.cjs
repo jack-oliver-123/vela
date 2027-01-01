@@ -181,7 +181,11 @@ async function main() {
     const personal = personalFixture();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    let liveTasks = [...tasks];
+    const overviewRows = Array.from({length: 1000}, (_, i) => ({task:'overview-0', seq:i+1, kind:'tool.call', data:{}}));
+    overviewRows.push({task:'overview-0', seq:1010, kind:'kernel.usage', data:{input:123, output:0}});
+    const firstOverview = Promise.withResolvers();
+    let holdOverview = true;
+    let liveTasks = Array.from({length: 13}, (_, i) => task('overview-'+i, 'a', 'WORKING', 'main', '概览测试 '+i));
     let checkpointFixture = null;
     const integrationPreflightReplies = [];
     let lifecycleReply = null;
@@ -264,6 +268,12 @@ async function main() {
     const event = (task, seq, chunk) => ({task, seq, kind: 'message.delta', data: {role: 'agent', chunk}});
     await page.exposeFunction('fixtureInvoke', (cmd, args) => {
       calls.push([cmd, args]);
+      if ((cmd === 'vela_events' || cmd === 'vela_events_tail') && args.task.startsWith('overview-')) {
+        if (args.task !== 'overview-0') return [];
+        const rows = overviewRows.filter(row => row.seq > args.cursor);
+        const page = cmd === 'vela_events' ? rows.slice(0, args.limit) : rows.slice(-args.limit);
+        return holdOverview ? firstOverview.promise.then(() => page) : page;
+      }
       if (Object.hasOwn(personal.ipc,cmd)) return personal.invoke(cmd,args);
       switch (cmd) {
         case 'vela_environment': return { home: environmentHome, environment: activeEnvironment, generation: 0, distros: [], disconnected: environmentDisconnected, version: 'fixture' };
@@ -351,6 +361,22 @@ async function main() {
           return liveEngines[index];
         }
         case 'vela_policies': return [];
+        case 'vela_merge_queue': return {
+          repo: args.repo, target: 'main', targetHead: '1234567', merging: null,
+          targetCommits: [{sha:'1111111',subject:'init'},{sha:'1234567',subject:'base'}],
+          entries: [
+            {task:'t1',title:'修复登录 Alpha',active:true,branch:'auth/alpha',head:'a'.repeat(40),
+             base:'1234567',baseIndex:1,commits:[{sha:'aaaaaaa',subject:'修复登录'}],
+             commitCount:1,additions:12,deletions:3,status:'queued',conflictFiles:[],position:1,lane:1},
+            {task:null,title:null,active:false,branch:'auth/archive',head:'b'.repeat(40),
+             base:'1111111',baseIndex:0,commits:[{sha:'bbbbbbb',subject:'归档提交'}],
+             commitCount:1,additions:4,deletions:1,status:'merged',conflictFiles:[],position:null,lane:2},
+          ],
+          message: null,
+        };
+        case 'vela_merge_queue_enqueue':
+        case 'vela_merge_queue_dequeue':
+        case 'vela_merge_queue_run': return null;
         case 'vela_preview': return ['hash-' + args.repo, '{}'];
         case 'vela_local_branch_refs': return ['refs/heads/main','refs/heads/release'];
         case 'vela_preview_task_graph':
@@ -659,6 +685,32 @@ async function main() {
     const opener = page.locator('header').first().getByRole('button', { name: '快速切换', exact: true });
     const palette = page.getByRole('dialog', { name: '快速切换' });
     const quick = palette.getByRole('combobox', { name: '查找会话或操作' });
+
+    await sidebar.getByText('概览测试 0', {exact:true}).waitFor();
+    await page.getByRole('button', {name:'运行概览', exact:true}).click({force:true});
+    const overview = page.getByRole('complementary', {name:'运行概览'});
+    const overviewCursors = () => calls.filter(([,args]) => args?.task === 'overview-0').map(([,args]) => args.cursor);
+    for (let i = 0; i < 5; i++) {
+      await page.evaluate(() => window.velaRefreshFixture());
+      await delay(50);
+    }
+    const pendingCursors = overviewCursors();
+    holdOverview = false;
+    firstOverview.resolve();
+    await overview.getByText('载入中…').waitFor({state:'hidden'});
+    assert.deepEqual({pendingCursors, latest: (await overview.innerText()).includes('123 token')},
+      {pendingCursors:[0], latest:true});
+    await overview.getByText('已统计 12 / 13 个会话').waitFor();
+    await overview.getByText(/仅统计最近 1000 条记录/).waitFor();
+    overviewRows.push({task:'overview-0', seq:1020, kind:'kernel.usage', data:{input:1, output:0}});
+    await page.evaluate(() => window.velaRefreshFixture());
+    await overview.getByText('124 token', {exact:true}).first().waitFor();
+    assert(overviewCursors().slice(1).every(cursor => cursor >= 1010));
+    await page.keyboard.press('Escape');
+    await overview.waitFor({state:'hidden'});
+    liveTasks = [...tasks];
+    await page.evaluate(() => window.velaRefreshFixture());
+    console.log('PASS overview shows latest usage, discloses sampling and coalesces refreshes');
 
     await clickSession(/^修复登录 Alpha/);
     await page.getByText('alpha-transcript', {exact: true}).waitFor();

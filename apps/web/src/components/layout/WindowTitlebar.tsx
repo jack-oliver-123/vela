@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
+import { Activity, GitMerge, ListTodo, Moon, PanelLeftClose, PanelLeftOpen, PanelRight, Plus, Search, Sun } from 'lucide-react';
 import type { EnvironmentInfo, Repository, Task } from '../../lib/types';
 import { cn } from '../../lib/utils';
 import { IconTooltip } from '../ui/tooltip';
@@ -11,12 +11,19 @@ interface WindowTitlebarProps {
   selectedTask: Task | null;
   sidebarCollapsed: boolean;
   reviewOpen: boolean;
+  mergeQueueOpen: boolean;
+  observabilityOpen: boolean;
   isDark: boolean;
   onToggleSidebar: () => void;
   onOpenQuickSwitch: () => void;
   onNewSession: () => void;
   onToggleReview: () => void;
+  onToggleMergeQueue: () => void;
+  onToggleObservability: () => void;
   onToggleTheme: () => void;
+  taskLogOpen: boolean;
+  runningCount: number;
+  onToggleTaskLog: () => void;
 }
 
 function getSafeTauriWindow() {
@@ -46,12 +53,19 @@ export function WindowTitlebar({
   selectedTask,
   sidebarCollapsed,
   reviewOpen,
+  mergeQueueOpen,
+  observabilityOpen,
   isDark,
   onToggleSidebar,
   onOpenQuickSwitch,
   onNewSession,
   onToggleReview,
+  onToggleMergeQueue,
+  onToggleObservability,
   onToggleTheme,
+  taskLogOpen,
+  runningCount,
+  onToggleTaskLog,
 }: WindowTitlebarProps) {
   const repo = selectedTask ? repos.find((item) => item.id === selectedTask.repo) : null;
   const showEnvBadge = Boolean(env?.environment || env?.disconnected);
@@ -191,6 +205,57 @@ export function WindowTitlebar({
               </button>
             </IconTooltip>
           )}
+
+          <IconTooltip label="任务日志">
+            <button
+              type="button"
+              onClick={onToggleTaskLog}
+              aria-label="任务日志"
+              aria-expanded={taskLogOpen}
+              aria-controls={taskLogOpen ? 'agent-task-log' : undefined}
+              className={cn(
+                'hover-surface-strong relative inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                taskLogOpen && 'bg-active text-foreground',
+              )}
+            >
+              <ListTodo size={15} />
+              {runningCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-info px-0.5 text-[9px] leading-none font-semibold text-white tabular-nums">
+                  {runningCount}
+                </span>
+              )}
+            </button>
+          </IconTooltip>
+
+          <IconTooltip label="合并队列">
+            <button
+              type="button"
+              onClick={onToggleMergeQueue}
+              aria-label="合并队列"
+              aria-pressed={mergeQueueOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                mergeQueueOpen && 'bg-active text-foreground',
+              )}
+            >
+              <GitMerge size={15} />
+            </button>
+          </IconTooltip>
+
+          <IconTooltip label="运行概览">
+            <button
+              type="button"
+              onClick={onToggleObservability}
+              aria-label="运行概览"
+              aria-expanded={observabilityOpen}
+              className={cn(
+                'hover-surface-strong inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted-foreground hover:text-foreground',
+                observabilityOpen && 'bg-active text-foreground',
+              )}
+            >
+              <Activity size={15} />
+            </button>
+          </IconTooltip>
 
           <IconTooltip label={isDark ? '浅色外观' : '深色外观'}>
             <button

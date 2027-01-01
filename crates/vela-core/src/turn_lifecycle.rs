@@ -58,6 +58,7 @@ pub(crate) struct Active {
     pub(crate) idle_state: Option<String>,
     pub(crate) retry: Option<String>,
     pub(crate) turn: String,
+    pub(crate) started_at: Option<i64>,
     pub(crate) mcp: Option<Arc<Mutex<std::process::Child>>>,
     pub(crate) steering: Vec<(String, String)>,
     pub(crate) step_steering: bool,
@@ -78,6 +79,7 @@ impl Active {
     pub(crate) fn running(turn: String, work: Box<dyn jobs::Work>, batch_chunks: bool) -> Self {
         Self {
             turn,
+            started_at: Some(super::now()),
             work: Some(work),
             coalescer: batch_chunks.then(kernel::ChunkCoalescer::default),
             ..Default::default()
@@ -93,6 +95,7 @@ impl Active {
     ) -> Self {
         Self {
             turn: request,
+            started_at: Some(super::now()),
             idle_state: Some(idle_state),
             pending: Some(pending),
             ..Default::default()
@@ -510,6 +513,10 @@ impl Core {
             )?;
         }
         entry.queued.settle(&tx, task, reason)?;
+        // Reconcile delivered-but-unconfirmed prompts right away, not only on
+        // restart: a running core must not leave them unresolved after settle
+        // (issue #207).
+        queue::reconcile_unconfirmed(&tx)?;
         if engine == kernel::ENGINE_ID {
             append(
                 &tx,

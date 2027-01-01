@@ -60,3 +60,68 @@ export async function launchSession(
     return { id, failure: { cause } };
   }
 }
+
+/** 建任务失败后没能回滚掉的会话工作区，绑环境以防跨环境串用（issue #461）。 */
+export interface PendingSessionWorkspace {
+  scope: string;
+  repoId: string;
+}
+
+/** 只有同一环境留下的待复用会话工作区才能复用，其余一律新建。 */
+export function reusablePendingSessionWorkspace(
+  pending: PendingSessionWorkspace | null,
+  scope: string | null,
+): string | null {
+  return pending && scope && pending.scope === scope ? pending.repoId : null;
+}
+
+/**
+ * 建任务失败后回滚本次会话工作区：回滚成功返回 null（下次新建）；
+ * 回滚失败保留待复用记录，下次重试复用同一工作区，不再堆孤儿。
+ */
+export async function rollbackSessionWorkspace(
+  repoId: string,
+  scope: string | null,
+  discard: (repoId: string) => Promise<void>,
+): Promise<PendingSessionWorkspace | null> {
+  try {
+    await discard(repoId);
+    return null;
+  } catch {
+    return scope ? { scope, repoId } : null;
+  }
+}
+
+/**
+ * 隔离工作树只对已选中的 Git 仓库可用：未绑定仓库或普通文件夹时
+ * 开关不得显示为可用/选中（issue #462 第 1 条）。
+ */
+export function isolationAvailable(
+  selectedRepo: { isGit?: boolean } | null,
+): boolean {
+  return !!selectedRepo && selectedRepo.isGit !== false;
+}
+
+export function effectiveManagedMode(
+  managed: boolean,
+  selectedRepo: { isGit?: boolean } | null,
+): boolean {
+  return managed && isolationAvailable(selectedRepo);
+}
+
+export type BranchListStatus = 'loading' | 'error' | 'ready' | 'unavailable';
+
+/**
+ * 分支弹层状态必须按生效的隔离模式判断：普通文件夹即使开关状态
+ * 残留 managed=true，也不会去读分支，状态只能是 unavailable，
+ * 不能永久停在 loading（issue #462 第 2 条）。
+ */
+export function branchListStatus(input: {
+  effectiveManaged: boolean;
+  trusted: boolean;
+  loaded: { error: boolean } | null;
+}): BranchListStatus {
+  if (!input.effectiveManaged || !input.trusted) return 'unavailable';
+  if (!input.loaded) return 'loading';
+  return input.loaded.error ? 'error' : 'ready';
+}

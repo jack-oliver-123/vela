@@ -416,7 +416,7 @@ struct Port {
 /// 本仓配置最大 900s，1 小时留有充足余量。
 pub(crate) const MAX_STEP_TIMEOUT_SEC: u64 = 3600;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub name: String,
@@ -809,11 +809,21 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         let relative = format!(".vela/hooks/{event}");
         let path = safe_path(root, &relative)?;
         if path.try_exists()? {
-            ensure!(
-                path.is_file() && path.metadata()?.len() <= 8192,
-                "钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"
-            );
-            let text = fs::read_to_string(path)?;
+            // 与 .vela.yaml 同口径的有界普通文件读取（issue #442）：
+            // safe_path 的链接检查与按路径 read_to_string 之间有
+            // TOCTOU 窗口，并发写者可把钩子换成 FIFO（永久阻塞）、
+            // 指向工作区外的链接（外部文件首行成为钩子命令）或
+            // 大文件（8192 上限查的是换之前的 inode，读取无界）。
+            // read_regular_bytes 逐级钉住句柄拒绝链接/非普通文件，
+            // 读取本身封顶 8192 字节。
+            let bytes = crate::kernel::read_regular_bytes(
+                root,
+                &path,
+                8192,
+                &format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"),
+            )?;
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("钩子必须是 8 KiB 以内的 UTF-8 命令：{relative}"))?;
             let command = text.trim();
             ensure!(
                 !command.is_empty() && !command.contains(['\r', '\n', '\0']),
@@ -875,7 +885,7 @@ pub fn load(root: &Path) -> Result<(Config, String)> {
         });
         ensure!(!blocked, "禁止复制受保护文件：{path}");
     }
-    Ok((config, format!("{:x}", hash.finalize())))
+    Ok((config, hex::encode(hash.finalize())))
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -1128,7 +1138,8 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
     // because Windows PowerShell does not reconstruct one when the
     // variable is absent and core-module autoload (ConvertTo-Json,
     // Get-Location, …) then fails; Build/Trusted keep the inherited
-    // value via the build list below.
+    // value via the build list below and only fall back to the
+    // synthesized default when the parent has none (issue #436).
     "SystemDrive",
     "ALLUSERSPROFILE",
     "PUBLIC",
@@ -1194,7 +1205,9 @@ const CHILD_ENV_WHITELIST: &[&str] = &[
 /// untrusted repositories) and legitimately use the user's PowerShell
 /// modules; changing it also invalidates PowerShell's module-analysis
 /// cache and stalls script startup. Restricted children instead get
-/// the synthesized system-default value (see
+/// the synthesized system-default value, and Build/Trusted children
+/// fall back to it only when the parent environment has no usable
+/// inherited value (issues #274/#436; see
 /// `sanitize_child_env_with_tier`).
 const CHILD_ENV_BUILD_WHITELIST: &[&str] = &[
     "PSModulePath",
@@ -1261,16 +1274,43 @@ pub(crate) fn sanitize_child_env_with_tier(command: &mut Command, tier: ChildEnv
     // absent, so Restricted children get the synthesized system-default
     // module paths instead of the inherited value (which may name
     // user/custom directories — an auto-load execution surface).
-    // Build/Trusted children keep the inherited value above.
+    // Build/Trusted children keep the inherited value above when the
+    // parent has one; when it is missing or empty (desktop launched
+    // from a service/script without it) they get the same synthesized
+    // default, or core-module autoload fails in verify scripts and
+    // the terminal just as it did for Restricted children (#436).
     #[cfg(windows)]
-    if tier == ChildEnvTier::Restricted {
-        if let Some(path) = default_ps_module_path(
+    {
+        let inherited = std::env::var_os("PSModulePath");
+        if let Some(path) = ps_module_path_override(
+            tier,
+            inherited.as_deref(),
             std::env::var_os("ProgramFiles").as_deref(),
             std::env::var_os("SystemRoot").as_deref(),
         ) {
             command.env("PSModulePath", path);
         }
     }
+}
+
+/// The `PSModulePath` value to force on a child, if any: Restricted
+/// children always get the synthesized system default (never the
+/// inherited auto-load surface); Build/Trusted children keep a
+/// non-empty inherited value untouched (changing it invalidates
+/// PowerShell's module-analysis cache) and only fall back to the
+/// synthesized default when the parent has none. `None` means leave
+/// whatever the whitelist pass kept.
+#[cfg(any(windows, test))]
+fn ps_module_path_override(
+    tier: ChildEnvTier,
+    inherited: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    if tier != ChildEnvTier::Restricted && inherited.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    default_ps_module_path(program_files, system_root)
 }
 
 /// Whether `dir` may anchor a synthesized module path: it must be
@@ -1458,8 +1498,25 @@ fn batch_arg(value: &str) -> Result<String> {
     }
 }
 
+/// Temporary object directory: every object a command writes lands
+/// there and is discarded with it. The real object directory is
+/// exposed read-only through the temporary directory's
+/// `info/alternates` file (not the `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// environment variable, whose `;`/`:` separator would split a
+/// repository path containing that character, PR #423 review).
+type ObjectDirs<'a> = Option<&'a Path>;
+
 fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    git_impl(path, args, index, false)
+    git_impl(path, args, index, false, None)
+}
+
+fn git_env_objects(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    objects: ObjectDirs<'_>,
+) -> Result<String> {
+    git_impl(path, args, index, false, objects)
 }
 
 /// Byte-returning variant for blob content: a committed copy in a
@@ -1467,11 +1524,11 @@ fn git_env(path: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
 /// still be comparable, so `cat-file -p` cannot go through the UTF-8
 /// runner (PR #421 review).
 fn git_env_bytes(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
-    git_impl_bytes(path, args, index, false)
+    git_impl_bytes(path, args, index, false, None)
 }
 
 pub(crate) fn git_local_readonly(path: &Path, args: &[&str]) -> Result<String> {
-    git_impl(path, args, None, true)
+    git_impl(path, args, None, true, None)
 }
 
 /// Neutralizing `-c` value for a repository-local config key that names a
@@ -1678,9 +1735,15 @@ fn worktree_config_exists(path: &Path) -> Result<bool> {
     Ok(path.join(file.trim()).try_exists()?)
 }
 
-fn git_impl(path: &Path, args: &[&str], index: Option<&Path>, readonly: bool) -> Result<String> {
+fn git_impl(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    objects: ObjectDirs<'_>,
+) -> Result<String> {
     Ok(
-        String::from_utf8(git_impl_bytes(path, args, index, readonly)?)?
+        String::from_utf8(git_impl_bytes(path, args, index, readonly, objects)?)?
             .trim_end_matches(['\n', '\r'])
             .to_string(),
     )
@@ -1691,18 +1754,29 @@ fn git_impl_bytes(
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
+    objects: ObjectDirs<'_>,
 ) -> Result<Vec<u8>> {
-    // `config` only reads/writes config values and `init` may run before a
-    // repository exists; neither executes configured commands. Every other
-    // command first neutralizes the repository-local execution surface so
-    // status/add/checkout/rebase/push cannot run repository commands
-    // before the user approves anything.
-    let neutralizers = if matches!(args.first(), Some(&"config" | &"init")) {
-        Vec::new()
+    git_raw_bytes(
+        path,
+        args,
+        index,
+        readonly,
+        &git_neutralizers(path, args)?,
+        objects,
+    )
+}
+
+/// `config` only reads/writes config values and `init` may run before a
+/// repository exists; neither executes configured commands. Every other
+/// command first neutralizes the repository-local execution surface so
+/// status/add/checkout/rebase/push cannot run repository commands
+/// before the user approves anything.
+fn git_neutralizers(path: &Path, args: &[&str]) -> Result<Vec<String>> {
+    if matches!(args.first(), Some(&"config" | &"init")) {
+        Ok(Vec::new())
     } else {
-        local_config_neutralizers(path)?
-    };
-    git_raw_bytes(path, args, index, readonly, &neutralizers)
+        local_config_neutralizers(path)
+    }
 }
 
 fn git_raw(
@@ -1712,20 +1786,26 @@ fn git_raw(
     readonly: bool,
     neutralizers: &[String],
 ) -> Result<String> {
-    Ok(
-        String::from_utf8(git_raw_bytes(path, args, index, readonly, neutralizers)?)?
-            .trim_end_matches(['\n', '\r'])
-            .to_string(),
-    )
+    Ok(String::from_utf8(git_raw_bytes(
+        path,
+        args,
+        index,
+        readonly,
+        neutralizers,
+        None,
+    )?)?
+    .trim_end_matches(['\n', '\r'])
+    .to_string())
 }
 
-fn git_raw_bytes(
+fn git_command(
     path: &Path,
     args: &[&str],
     index: Option<&Path>,
     readonly: bool,
     neutralizers: &[String],
-) -> Result<Vec<u8>> {
+    objects: ObjectDirs<'_>,
+) -> Result<Command> {
     // Vela's own git: Trusted so SSH remotes can reach ssh-agent and
     // credential helpers find their config; the execution-surface
     // variables below are still removed explicitly.
@@ -1814,10 +1894,17 @@ fn git_raw_bytes(
             .env("GIT_COMMITTER_NAME", "Vela")
             .env("GIT_COMMITTER_EMAIL", "vela@localhost");
     }
-    // Bounded run: a hung git (network push, credential helper) or an
-    // unbounded diff must not hold `workspace_lock` — and thereby starve
-    // stop — forever, nor buffer output without limit. Network
-    // subcommands get a longer deadline than local ones.
+    if let Some(temp_objects) = objects {
+        child.env("GIT_OBJECT_DIRECTORY", temp_objects);
+    }
+    Ok(child)
+}
+
+/// Bounded run: a hung git (network push, credential helper) or an
+/// unbounded diff must not hold `workspace_lock` — and thereby starve
+/// stop — forever, nor buffer output without limit. Network
+/// subcommands get a longer deadline than local ones.
+fn git_bounded(command: &mut Command, args: &[&str]) -> Result<BoundedOutput> {
     let timeout = if matches!(
         args.first(),
         Some(&"push" | &"fetch" | &"pull" | &"clone" | &"ls-remote")
@@ -1826,8 +1913,20 @@ fn git_raw_bytes(
     } else {
         Duration::from_secs(180)
     };
-    let output = run_bounded(&mut child, timeout, 64 * 1024 * 1024, 1024 * 1024)
-        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))?;
+    run_bounded(command, timeout, 64 * 1024 * 1024, 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("Git {}：{error:#}", args[0]))
+}
+
+fn git_raw_bytes(
+    path: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    readonly: bool,
+    neutralizers: &[String],
+    objects: ObjectDirs<'_>,
+) -> Result<Vec<u8>> {
+    let mut child = git_command(path, args, index, readonly, neutralizers, objects)?;
+    let output = git_bounded(&mut child, args)?;
     if !output.status.success() {
         bail!(
             "Git {}：{}",
@@ -1836,6 +1935,22 @@ fn git_raw_bytes(
         );
     }
     Ok(output.stdout)
+}
+
+/// Variant for Git commands whose non-zero exit carries meaningful stdout
+/// (e.g. `merge-tree --write-tree --name-only` exits 1 and prints conflicted
+/// paths). Uses the same command construction, config neutralizers and bounded
+/// run as `git`, but lets the caller inspect the exit status; timeouts and
+/// output overflow remain loud errors.
+pub(crate) fn git_raw_output(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let neutralizers = git_neutralizers(path, args)?;
+    let mut child = git_command(path, args, None, false, &neutralizers, None)?;
+    let output = git_bounded(&mut child, args)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -1930,14 +2045,15 @@ fn hidden_path(path: &str) -> bool {
     path.split('/').any(crate::kernel::hidden_from_model)
 }
 
-/// Pathspecs approximating the protected/hidden segment names so git
-/// itself filters the (potentially huge) ignored tree down to possible
-/// secret sources; every hit is re-checked with the exact predicate.
-/// The `.git` segment is deliberately absent: repository internals are
-/// not worktree content a copy could be compared against.
-const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
+/// Base pathspecs approximating the protected/hidden segment names so
+/// git itself filters the (potentially huge) ignored tree down to
+/// possible secret sources; every hit is re-checked with the exact
+/// predicate. The `.git` segment is deliberately absent: repository
+/// internals are not worktree content a copy could be compared against.
+/// Only the file form of each name is listed here; the directory-segment
+/// form is derived for every entry (see `protected_source_pathspecs`).
+const PROTECTED_SOURCE_PATHSPEC_BASES: &[&str] = &[
     ":(glob,icase)**/.env*",
-    ":(glob,icase)**/.env*/**",
     ":(glob,icase)**/*.key",
     ":(glob,icase)**/*.key.*",
     ":(glob,icase)**/*.key~",
@@ -1959,9 +2075,7 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/*.keystore~",
     ":(glob,icase)**/*.keystore:*",
     ":(glob,icase)**/credential*",
-    ":(glob,icase)**/credential*/**",
     ":(glob,icase)**/credentials*",
-    ":(glob,icase)**/credentials*/**",
     ":(glob,icase)**/id_rsa*",
     ":(glob,icase)**/id_ed25519*",
     ":(glob,icase)**/id_ecdsa*",
@@ -1973,27 +2087,17 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/.pypirc*",
     ":(glob,icase)**/.pgpass*",
     ":(glob,icase)**/.vela*",
-    ":(glob,icase)**/.vela*/**",
     // Directory names with backup suffixes (`.ssh.bak/config`) strip to
     // the protected directory in the exact predicate, so the glob must
-    // allow a suffix on the directory segment itself; `*` does not
-    // cross `/`, hence the separate `/**` forms.
+    // allow a suffix on the directory segment itself.
     ":(glob,icase)**/.ssh*",
-    ":(glob,icase)**/.ssh*/**",
     ":(glob,icase)**/.aws*",
-    ":(glob,icase)**/.aws*/**",
     ":(glob,icase)**/.codex*",
-    ":(glob,icase)**/.codex*/**",
     ":(glob,icase)**/.kube*",
-    ":(glob,icase)**/.kube*/**",
     ":(glob,icase)**/.gnupg*",
-    ":(glob,icase)**/.gnupg*/**",
     ":(glob,icase)**/.docker*",
-    ":(glob,icase)**/.docker*/**",
     ":(glob,icase)**/.azure*",
-    ":(glob,icase)**/.azure*/**",
     ":(glob,icase)**/.claude*",
-    ":(glob,icase)**/.claude*/**",
     // Standard credential names/extensions (issue #291); the exact
     // predicate re-checks every hit, so `*` suffix over-approximation
     // here only costs enumeration, never a false fingerprint.
@@ -2008,13 +2112,10 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     ":(glob,icase)**/service-account*",
     ":(glob,icase)**/service_account*",
     ":(glob,icase)**/kubeconfig*",
-    ":(glob,icase)**/kubeconfig*/**",
     ":(glob,icase)**/.kubeconfig*",
-    ":(glob,icase)**/.kubeconfig*/**",
     ":(glob,icase)**/secrets.yaml*",
     ":(glob,icase)**/secrets.yml*",
     ":(glob,icase)**/.secrets*",
-    ":(glob,icase)**/.secrets*/**",
     // Editor/OS copy variants (issue #291): Emacs autosave/lock,
     // `copy of ` and space copies, Vim swap files, and the leading
     // dot swap form of stem/exact names (`.credentials.json.swp`).
@@ -2022,15 +2123,13 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // `-2024`, ` (1)`) are already covered by the `name*` forms
     // above; extension files need the date/space suffix forms.
     ":(glob,icase)**/#*#*",
-    ":(glob,icase)**/#*#*/**",
     ":(glob,icase)**/.#*",
-    ":(glob,icase)**/.#*/**",
     ":(glob,icase)**/copy of *",
-    ":(glob,icase)**/copy of */**",
     ":(glob,icase)**/* copy*",
-    ":(glob,icase)**/* copy*/**",
+    // Chinese Windows Explorer copy names (issue #445), same
+    // over-approximation as `* copy*` above.
+    ":(glob,icase)**/* 副本*",
     ":(glob,icase)**/* (*)*",
-    ":(glob,icase)**/* (*)*/**",
     // Vim swap numbering (`.swp`/`.swo`/`.swn`/...): `?` is the
     // wildmatch single-character wildcard in git glob pathspecs;
     // the explicit `.swp`/`.swo` forms stay as belt and braces.
@@ -2044,37 +2143,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // leading dots unconditionally (`..npmrc`, `..vela.yaml`,
     // `..ssh/config`, `.service-account.json`), so the pre-filter
     // needs the one-extra-dot form of dot names and the dotted form
-    // of plain names; directory names get the `/**` form as above.
+    // of plain names.
     ":(glob,icase)**/..env*",
-    ":(glob,icase)**/..env*/**",
     ":(glob,icase)**/..npmrc*",
     ":(glob,icase)**/..netrc*",
     ":(glob,icase)**/..git-credentials*",
     ":(glob,icase)**/..pypirc*",
     ":(glob,icase)**/..pgpass*",
     ":(glob,icase)**/..vela*",
-    ":(glob,icase)**/..vela*/**",
     ":(glob,icase)**/..ssh*",
-    ":(glob,icase)**/..ssh*/**",
     ":(glob,icase)**/..aws*",
-    ":(glob,icase)**/..aws*/**",
     ":(glob,icase)**/..codex*",
-    ":(glob,icase)**/..codex*/**",
     ":(glob,icase)**/..kube*",
-    ":(glob,icase)**/..kube*/**",
     ":(glob,icase)**/..gnupg*",
-    ":(glob,icase)**/..gnupg*/**",
     ":(glob,icase)**/..docker*",
-    ":(glob,icase)**/..docker*/**",
     ":(glob,icase)**/..azure*",
-    ":(glob,icase)**/..azure*/**",
     ":(glob,icase)**/..claude*",
-    ":(glob,icase)**/..claude*/**",
     ":(glob,icase)**/..secrets*",
-    ":(glob,icase)**/..secrets*/**",
-    ":(glob,icase)**/.credential*/**",
     ":(glob,icase)**/..credential*",
-    ":(glob,icase)**/..credential*/**",
     ":(glob,icase)**/..id_*",
     ":(glob,icase)**/..auth.json*",
     ":(glob,icase)**/.application_default_credentials*",
@@ -2107,12 +2193,24 @@ const PROTECTED_SOURCE_PATHSPECS: &[&str] = &[
     // predicate re-checks every hit, so this only costs
     // enumeration of dot-prefixed names.
     ":(glob,icase)**/..*",
-    ":(glob,icase)**/..*/**",
     ":(glob,icase)**/.copy of *",
-    ":(glob,icase)**/.copy of */**",
     ":(glob,icase)**/.copy (*) of *",
-    ":(glob,icase)**/.copy (*) of */**",
 ];
+
+/// Every base pathspec plus its `/**` directory-segment form. The exact
+/// predicate matches any path segment, so a secret source can also sit
+/// under a directory named like a credential file (`prod.env/x.txt`,
+/// `service-account.json/x.txt`); git glob `*` does not cross `/`, so
+/// the file form alone never enumerates those (issue #441). Deriving
+/// both forms from the one base list keeps a future entry from being
+/// added in file form only. Over-approximation only costs enumeration:
+/// every hit is re-checked with the exact predicate.
+fn protected_source_pathspecs() -> Vec<String> {
+    PROTECTED_SOURCE_PATHSPEC_BASES
+        .iter()
+        .flat_map(|base| [(*base).to_owned(), format!("{base}/**")])
+        .collect()
+}
 
 /// Bounds for copy detection (issue #270): at most this many secret
 /// sources are fingerprinted and their significant lines are capped in
@@ -2342,11 +2440,10 @@ fn normalize_significant_line(line: &str, commented: bool) -> Option<String> {
 /// credential line — an identical over-long line in a protected
 /// source and a candidate is a copy, not a coincidence.
 fn long_line_token(digest: &[u8], trimmed_len: usize) -> String {
-    format!("\u{1}long-line-sha256:{}:{trimmed_len}", hex(digest))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    format!(
+        "\u{1}long-line-sha256:{}:{trimmed_len}",
+        hex::encode(digest)
+    )
 }
 
 /// Merge one physical line into a content map keyed by canonical
@@ -2706,7 +2803,7 @@ fn file_sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// One fingerprinted protected source: size for exact-copy hashing and
@@ -2737,6 +2834,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     is_protected: fn(&str) -> bool,
 ) -> Result<Vec<SourcePrint>> {
+    let pathspecs = protected_source_pathspecs();
     let mut sources: BTreeSet<String> = BTreeSet::new();
     for mode in [
         &["ls-files", "--cached", "-z", "--"][..],
@@ -2751,7 +2849,7 @@ fn source_prints<F: Fn(&[&str]) -> Result<String>>(
         ][..],
     ] {
         let mut args: Vec<&str> = mode.to_vec();
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run(&args)?;
         sources.extend(
             listing
@@ -3061,7 +3159,7 @@ fn source_prints_from_entries<
             path: path.clone(),
             lines,
             oid: Some(oid.clone()),
-            sha256: Some(format!("{:x}", Sha256::digest(&content))),
+            sha256: Some(hex::encode(Sha256::digest(&content))),
         });
     }
     Ok(prints)
@@ -3316,19 +3414,46 @@ fn replace_index_entries<F: Fn(&[&str]) -> Result<String>>(
 }
 
 /// Replace the index's protected entries with exactly `keep`: remove every
-/// protected entry, then re-add the kept ones by oid. Worktree files are
-/// never touched (temp index only, except when syncing the real index
-/// after a restore).
+/// protected entry (and every preserved entry, issue #272), then
+/// re-add the kept ones by oid. Worktree files are never touched (temp
+/// index only, except when syncing the real index after a restore).
+/// `preserved` holds the current protected/copy paths
+/// that must stay untouched: entries under one (a preserved path
+/// replaced by a directory, its inner files entered via add) and
+/// ancestors of one (a tracked file replaced by a directory holding
+/// a protected file or copy) leave with it, or read-tree tries to
+/// replace the directory (PR #423 review).
 fn set_protected_index_entries<F: Fn(&[&str]) -> Result<String>>(
     run: &F,
     keep: &[(String, String, String)],
+    preserved: &BTreeSet<String>,
 ) -> Result<()> {
     let current: Vec<String> = index_entries(run)?
         .into_iter()
         .map(|(_, _, path)| path)
-        .filter(|path| protected_path(path))
+        .filter(|path| {
+            protected_path(path)
+                || preserved.contains(path)
+                || preserved
+                    .iter()
+                    .any(|kept| path.starts_with(&format!("{kept}/")))
+                || preserved
+                    .iter()
+                    .any(|kept| kept.starts_with(&format!("{path}/")))
+        })
         .collect();
-    replace_index_entries(run, &current, keep)
+    // A kept entry that is now an ancestor of a preserved path (the
+    // tracked file became a directory) must not come back either.
+    let keep: Vec<(String, String, String)> = keep
+        .iter()
+        .filter(|(_, _, path)| {
+            !preserved
+                .iter()
+                .any(|kept| kept.starts_with(&format!("{path}/")))
+        })
+        .cloned()
+        .collect();
+    replace_index_entries(run, &current, &keep)
 }
 
 /// Restore resets the real index, which would silently clear merge
@@ -3496,6 +3621,97 @@ pub(crate) fn check_checkpoint_restore(path: &Path, reference: &str) -> Result<(
     Ok(())
 }
 
+/// Copy the objects reachable from a checkpoint commit created in
+/// the temporary object directory into the real one (issue #272).
+/// Only reachable objects move: a protected blob hashed as a side
+/// effect of index refresh or a recursive ancestor add stays in the
+/// temporary directory and is discarded with it. Objects already in
+/// the real directory (reachable from HEAD, or the pinned HEAD
+/// protected entries) are not in the temporary directory and are
+/// skipped. New objects are loose files; each is copied to a
+/// temporary name in its fan-out directory and renamed into place so
+/// a partial copy never appears as a corrupt object.
+fn persist_checkpoint_objects<F: Fn(&[&str]) -> Result<String>>(
+    run: &F,
+    temp_objects: &Path,
+    real_objects: &Path,
+    commit: &str,
+) -> Result<()> {
+    let listing = run(&["rev-list", "--objects", commit, "--not", "HEAD"])?;
+    for line in listing.lines() {
+        let oid = line.split_whitespace().next().unwrap_or_default();
+        ensure!(
+            oid.len() >= 4 && oid.chars().all(|ch| ch.is_ascii_hexdigit()),
+            "检查点对象清单不完整：{line}"
+        );
+        let (fanout, rest) = oid.split_at(2);
+        let source = temp_objects.join(fanout).join(rest);
+        if !source.is_file() {
+            continue;
+        }
+        let target_dir = real_objects.join(fanout);
+        let target = target_dir.join(rest);
+        if target.exists() {
+            continue;
+        }
+        fs::create_dir_all(&target_dir)
+            .with_context(|| format!("无法创建对象目录 {}", target_dir.display()))?;
+        let staging = target_dir.join(format!("tmp_obj_vela_{}_{oid}", std::process::id()));
+        if staging.exists() {
+            make_writable(&staging);
+            fs::remove_file(&staging).ok();
+        }
+        fs::copy(&source, &staging)
+            .with_context(|| format!("无法复制检查点对象 {oid} 到真实对象库"))?;
+        if let Err(error) = fs::rename(&staging, &target) {
+            make_writable(&staging);
+            fs::remove_file(&staging).ok();
+            if !target.exists() {
+                return Err(error)
+                    .with_context(|| format!("无法把检查点对象 {oid} 放入真实对象库"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// The Unix world-writable concern does not apply: the body is
+// Windows-only and the file is about to be deleted.
+#[allow(clippy::permissions_set_readonly_false)]
+fn make_writable(path: &Path) {
+    // Only Windows needs this: a read-only file cannot be deleted
+    // there, while on Unix deletion depends on the directory.
+    #[cfg(windows)]
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).ok();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Remove the temporary index/object directory explicitly and
+/// loudly (PR #423 review): it can hold hashed secret blobs, and
+/// loose objects are read-only, which can make a silent drop leave
+/// them behind under `.git` on Windows.
+fn close_temp_index_dir(dir: tempfile::TempDir) -> Result<()> {
+    fn make_tree_writable(path: &Path) {
+        make_writable(path);
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    }
+    make_tree_writable(dir.path());
+    dir.close().context(
+        "无法删除 Checkpoint 临时目录，其中可能残留受保护文件内容，请手动清理 .git 下的 vela-index-* 目录",
+    )
+}
+
 /// The staged-index tree recorded in a checkpoint's second parent
 /// (issue #363), or `None` for checkpoints created before staged
 /// content was recorded. The marker message ties the parent to this
@@ -3526,8 +3742,61 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         "无效检查点"
     );
     let dir = index_directory(path)?;
+    let result = checkpoint_inner(path, reference, restore, &dir);
+    let cleanup = close_temp_index_dir(dir);
+    match (result, cleanup) {
+        (Ok(()), Err(cleanup)) => {
+            Err(cleanup
+                .context("快照已创建或回退完成，但临时目录清理失败，请按提示手动清理残留文件"))
+        }
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),
+    }
+}
+
+fn checkpoint_inner(
+    path: &Path,
+    reference: &str,
+    restore: bool,
+    dir: &tempfile::TempDir,
+) -> Result<()> {
     let temp = dir.path().join("index");
-    let run = |args: &[&str]| git_env(path, args, Some(&temp));
+    // Neither restore nor creation may persist a protected blob
+    // (issue #272): even with protected paths excluded from the add
+    // below, git may still hash a tracked protected file while
+    // refreshing the stat-less temp index, verifying it is up to
+    // date, or recursively adding an ancestor directory, writing
+    // its blob as a dangling object. Run every command against a
+    // temporary object directory with the real one as a read-only
+    // alternate, so anything written as a side effect is discarded
+    // with the temp directory. Creation then copies back only the
+    // objects reachable from the checkpoint commit
+    // (`persist_checkpoint_objects`), which by construction excludes
+    // protected paths and their copies.
+    let temp_objects = dir.path().join("objects");
+    fs::create_dir_all(temp_objects.join("info"))?;
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let real_objects = Path::new(&common).join("objects");
+    // Write the raw path bytes instead of `display().to_string()`, which
+    // replaces non-UTF-8 Windows path characters with U+FFFD and would
+    // silently point alternates at a nonexistent directory.
+    let mut alternates = real_objects.as_os_str().as_encoded_bytes().to_vec();
+    if cfg!(windows) {
+        for byte in &mut alternates {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    alternates.push(b'\n');
+    fs::write(temp_objects.join("info").join("alternates"), &alternates)?;
+    let run =
+        |args: &[&str]| git_env_objects(path, args, Some(&temp), Some(temp_objects.as_path()));
+    let run_real = |args: &[&str]| git_env(path, args, Some(&temp));
     run(&["read-tree", "HEAD"])?;
     if restore {
         // Defense in depth: check_checkpoint_restore already rejected
@@ -3538,41 +3807,112 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // second parent (issue #363); resolve it before touching the
         // worktree so a malformed snapshot fails with staging intact.
         let staged_tree = checkpoint_staged_tree(&run, reference)?;
-        run(&["add", "-A"])?;
         // Protected files are not checkpoint-managed (issue #120): build
         // the effective tree from the checkpoint but with the current
         // worktree's protected entries, so restore neither resurrects a
         // deleted secret from an old checkpoint nor deletes/overwrites
-        // the current one.
-        let entries = index_entries(&run)?;
+        // the current one. The current entries are never hashed into the
+        // object store (issue #272): like checkpoint creation, the add
+        // that snapshots the current worktree excludes protected paths
+        // and their copies, so the temp index and the effective tree
+        // only reference oids already in HEAD (tracked files) or omit
+        // the path entirely (untracked files). Matching entries on both
+        // sides leave the worktree file untouched, whatever its current
+        // content; a deleted protected file is absent from both sides
+        // and stays deleted.
         let tree = checked_restore_tree(reference, run)?;
+        let candidates = run(&[
+            "ls-files",
+            "--modified",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        let candidate_paths: Vec<String> = candidates
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
         // Copies of protected files are preserved like the originals
         // (issue #270): they were excluded from the checkpoint, so
         // applying the checkpoint tree must not delete or overwrite
-        // the current copy either. Only entries that differ from the
-        // checkpoint tree need the content check.
-        let tree_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
+        // the current copy either. A copy committed since the
+        // checkpoint is not a modified/untracked candidate, so paths
+        // whose HEAD entry differs from the checkpoint tree are
+        // content-checked as well.
+        let head_entries = tree_entries(&run, "HEAD")?;
+        let head_oids: BTreeMap<&str, &str> = head_entries
+            .iter()
+            .map(|(_, oid, path)| (path.as_str(), oid.as_str()))
+            .collect();
+        let checkpoint_oids: BTreeMap<String, String> = tree_entries(&run, &tree)?
             .into_iter()
             .map(|(_, oid, path)| (path, oid))
             .collect();
-        let changed: Vec<String> = entries
+        let mut detection: BTreeSet<String> = candidate_paths.iter().cloned().collect();
+        for (path, oid) in &checkpoint_oids {
+            if head_oids.get(path.as_str()) != Some(&oid.as_str()) {
+                detection.insert(path.clone());
+            }
+        }
+        for (path, oid) in &head_oids {
+            if checkpoint_oids.get(*path).map(String::as_str) != Some(*oid) {
+                detection.insert((*path).to_owned());
+            }
+        }
+        let detection: Vec<String> = detection.into_iter().collect();
+        let copies = protected_copy_paths(path, &run, &detection, protected_path)?;
+        // Current protected/copy paths stay untouched on both sides;
+        // their ancestors (tracked file replaced by a directory
+        // holding one) must leave both sides too.
+        let preserved: BTreeSet<String> = candidate_paths
             .iter()
-            .filter(|(_, oid, path)| tree_oids.get(path) != Some(oid))
-            .map(|(_, _, path)| path.clone())
+            .filter(|path| protected_path(path) || copies.contains(*path))
+            .cloned()
+            .chain(copies.iter().cloned())
             .collect();
-        let copies = protected_copy_paths(path, &run, &changed, protected_path)?;
-        let current_protected: Vec<_> = entries
+        let specs: Vec<String> = candidate_paths
+            .iter()
+            .filter(|path| protected_path(path) || copies.contains(*path))
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        ensure!(
+            specs.iter().map(String::len).sum::<usize>() <= 12000,
+            "受保护文件过多，拒绝回退 Checkpoint，请先减少受保护文件数量"
+        );
+        // Kept entries reference HEAD oids only. A protected path that
+        // is gone (or replaced by a directory) is not kept, so the
+        // checkpoint's copy is not resurrected over the current state.
+        let keep: Vec<_> = head_entries
             .into_iter()
-            .filter(|(_, _, path)| protected_path(path) || copies.contains(path))
+            .filter(|(mode, _, entry_path)| {
+                if copies.contains(entry_path) {
+                    return true;
+                }
+                if !protected_path(entry_path) {
+                    return false;
+                }
+                fs::symlink_metadata(path.join(entry_path)).is_ok_and(|meta| {
+                    mode == "160000" || meta.file_type().is_file() || meta.file_type().is_symlink()
+                })
+            })
             .collect();
         run(&["read-tree", &tree])?;
-        set_protected_index_entries(&run, &current_protected)?;
+        set_protected_index_entries(&run, &keep, &preserved)?;
         let effective = run(&["write-tree"])?;
         // Reset the temp index to the current worktree so read-tree -m -u
-        // computes the real update; protected entries match on both sides
-        // and stay untouched.
+        // computes the real update; protected and copy entries match on
+        // both sides (HEAD oid or absent) and stay untouched.
         run(&["read-tree", "HEAD"])?;
-        run(&["add", "-A"])?;
+        let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
+        args.extend(specs.iter().map(String::as_str));
+        run(&args)?;
+        // The exclude specs keep HEAD's entry for a protected path
+        // that is gone or replaced by a directory, while the
+        // effective tree omits it; read-tree would then try to
+        // delete the path and fail on the non-empty directory.
+        // Align the temp index's protected/copy entries to keep
+        // exactly, so both sides match and stay untouched.
+        set_protected_index_entries(&run, &keep, &preserved)?;
         run(&["read-tree", "-m", "-u", &effective])?;
         // Sync the real index (issue #162): the restore above only
         // touches the temp index, so anything staged before the
@@ -3596,7 +3936,7 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
                         .into_iter()
                         .filter(|(_, _, path)| protected_path(path))
                         .collect();
-                    set_protected_index_entries(&real_run, &head_protected)
+                    set_protected_index_entries(&real_run, &head_protected, &BTreeSet::new())
                 }
                 None => git(path, &["read-tree", "HEAD"]).map(|_| ()),
             }
@@ -3631,23 +3971,42 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         // harmless name is excluded the same way (issue #270), so
         // its blob is never written into the checkpoint object store.
         let copies = protected_copy_paths(path, &run, &candidate_paths, protected_path)?;
-        let specs: Vec<String> = candidate_paths
+        let preserved: BTreeSet<String> = candidate_paths
             .iter()
             .filter(|path| protected_path(path) || copies.contains(*path))
-            .map(|path| format!(":(exclude,literal){path}"))
+            .cloned()
+            .chain(copies.iter().cloned())
             .collect();
-        ensure!(
-            specs.iter().map(String::len).sum::<usize>() <= 12000,
-            "受保护文件过多，拒绝创建 Checkpoint，请先把它们加入 .gitignore"
-        );
-        let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
-        args.extend(specs.iter().map(String::as_str));
-        run(&args)?;
+        // Add only the non-protected candidates by explicit literal
+        // path, still against the temporary object directory: an
+        // explicit-path add refreshes the stat-less temp index and
+        // on Windows hashes a modified tracked protected file, and
+        // an ancestor candidate (`foo` replaced by a directory)
+        // recursively adds the protected/copy files inside it
+        // (PR #423 review). Both write only into the temporary
+        // directory now; the final alignment below removes those
+        // entries from the index, and only objects reachable from
+        // the checkpoint commit are copied back. The candidate list
+        // is exactly what add -A would stage relative to HEAD
+        // (modified tracked + untracked non-ignored), including
+        // deletions.
+        let add_paths: Vec<String> = candidate_paths
+            .into_iter()
+            .filter(|path| {
+                !protected_path(path)
+                    && !copies.contains(path)
+                    && !copies
+                        .iter()
+                        .any(|copy| path.starts_with(&format!("{copy}/")))
+            })
+            .collect();
+        set_protected_index_entries(&run, &[], &preserved)?;
+        run_literal_paths(&run, &["add", "-A"], &add_paths)?;
         let head_protected: Vec<_> = tree_entries(&run, "HEAD")?
             .into_iter()
             .filter(|(_, _, path)| protected_path(path))
             .collect();
-        set_protected_index_entries(&run, &head_protected)?;
+        set_protected_index_entries(&run, &head_protected, &preserved)?;
         let tree = run(&["write-tree"])?;
         // Record the staged index as a second parent when anything
         // is staged beyond HEAD (issue #363), so restoring this
@@ -3674,12 +4033,16 @@ pub fn checkpoint(path: &Path, reference: &str, restore: bool) -> Result<()> {
         }
         commit_args.extend(["-m", reference]);
         let commit = run(&commit_args)?;
+        // Only objects reachable from the checkpoint (including its
+        // staged parent) are copied back; any protected blob hashed
+        // as a side effect stays in the temp directory and is removed.
+        persist_checkpoint_objects(&run, &temp_objects, &real_objects, &commit)?;
         // Old-value guard (issue #137): an all-zero old value requires the
         // ref to not exist yet, so creating a checkpoint can never
         // silently overwrite an earlier snapshot — e.g. an unregistered
         // orphan left by a failed DB insert.
         let absent = "0".repeat(40);
-        run(&["update-ref", reference, &commit, &absent])
+        run_real(&["update-ref", reference, &commit, &absent])
             .with_context(|| format!("创建检查点引用 {reference} 失败（已存在时拒绝覆盖）"))?;
     }
     Ok(())
@@ -3928,7 +4291,7 @@ pub(crate) fn review_diff(path: &Path, base: &str) -> Result<ReviewDiff> {
         base,
         "--",
     ])?;
-    let sha256 = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    let sha256 = hex::encode(Sha256::digest(diff.as_bytes()));
     Ok(ReviewDiff {
         files,
         diff,
@@ -4355,6 +4718,64 @@ mod config_load_tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join(".vela.yaml"), config)?;
         load(dir.path())
+    }
+
+    #[test]
+    fn hooks_load_only_as_bounded_utf8_regular_files() -> Result<()> {
+        // Issue #442: 钩子读取接入 read_regular_bytes 后，正常钩子
+        // 照常加载；超限、非 UTF-8、目录形态一律拒绝，不再有
+        // 「检查时是小文件、读取时被换掉」的窗口。
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        fs::write(hooks.join("PreTaskExec"), "  echo before  \n")?;
+        let (config, _) = load(dir.path())?;
+        assert_eq!(
+            config.hooks.get("PreTaskExec").map(String::as_str),
+            Some("echo before")
+        );
+
+        fs::write(hooks.join("PreTaskExec"), "x".repeat(8193))?;
+        assert!(load(dir.path()).is_err(), "超过 8192 字节的钩子必须拒绝");
+
+        fs::write(hooks.join("PreTaskExec"), [0xff, 0xfe])?;
+        assert!(load(dir.path()).is_err(), "非 UTF-8 钩子必须拒绝");
+
+        fs::remove_file(hooks.join("PreTaskExec"))?;
+        fs::create_dir(hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err(), "目录形态的钩子必须拒绝");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_reject_symlink_to_outside_file() -> Result<()> {
+        // Issue #442: 钩子是链接时不得读出工作区外文件内容当命令。
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("evil"), "echo outside\n")?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        std::os::unix::fs::symlink(outside.path().join("evil"), hooks.join("PreTaskExec"))?;
+        assert!(load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_reject_fifo_without_blocking() -> Result<()> {
+        // Issue #442: 钩子被换成 FIFO 时必须立即拒绝，不能在
+        // 信任预览/任务启动路径上永久阻塞。
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir()?;
+        let hooks = dir.path().join(".vela/hooks");
+        fs::create_dir_all(&hooks)?;
+        let fifo = hooks.join("PreTaskExec");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: name 是 NUL 结尾的路径字符串，mkfifo 只读它。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(load(dir.path()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -4807,7 +5228,7 @@ mod review_diff_tests {
         assert!(review.diff.contains("+changed"));
         assert_eq!(
             review.sha256,
-            format!("{:x}", Sha256::digest(review.diff.as_bytes()))
+            hex::encode(Sha256::digest(review.diff.as_bytes()))
         );
         Ok(())
     }
@@ -5358,6 +5779,10 @@ mod review_diff_tests {
             "server.pem.rej",
             "server.pem-2024",
             "auth - copy.json",
+            // Issue #445: Chinese Windows copy names enumerate too.
+            "auth - 副本.json",
+            "auth - 副本 (2).json",
+            "secrets - 副本.yaml",
             "application_default_credentials.json",
             "service-account.json",
             "service_account_key.json",
@@ -5397,6 +5822,45 @@ mod review_diff_tests {
             ".copy of auth.json",
             "..copy of auth.json",
             ".copy (2) of auth.json",
+            // Issue #441: directory-segment forms. The exact predicate
+            // matches any segment, so a source under a directory named
+            // like a credential file must enumerate too; git glob `*`
+            // does not cross `/`, so these need the derived `/**`
+            // forms. The `segment/` prefix keeps them from colliding
+            // with the file-form samples above.
+            "segment/prod.env/nested/x.txt",
+            "segment/service-account.json/x.txt",
+            "segment/service_account_key.json/x.txt",
+            "segment/application_default_credentials.json/x.txt",
+            "segment/secrets.yaml/x.txt",
+            "segment/secrets.yml/x.txt",
+            "segment/cert.ppk/x.txt",
+            "segment/keystore.jks/x.txt",
+            "segment/krb5.keytab/x.txt",
+            "segment/vault.kdbx/x.txt",
+            "segment/terraform.tfstate/x.txt",
+            "segment/prod.tfvars/x.txt",
+            "segment/auth.json/x.txt",
+            "segment/foo.key/x.txt",
+            "segment/server.pem/x.txt",
+            "segment/cert.pfx/x.txt",
+            "segment/cert.p12/x.txt",
+            "segment/app.keystore/x.txt",
+            "segment/id_rsa/x.txt",
+            "segment/.npmrc/x.txt",
+            "segment/.netrc/x.txt",
+            "segment/.git-credentials/x.txt",
+            "segment/.pypirc/x.txt",
+            "segment/.pgpass/x.txt",
+            "segment/.credentials.json.swp/x.txt",
+            "segment/.auth.json/x.txt",
+            "segment/.id_rsa/x.txt",
+            "segment/.service-account.json/x.txt",
+            "segment/.application_default_credentials.json/x.txt",
+            "segment/server.pem-2024/x.txt",
+            "segment/secret.key.bak/x.txt",
+            "segment/auth.json (1)/x.txt",
+            "segment/kubeconfig/x.txt",
         ];
         #[cfg(not(windows))]
         samples.push("foo.key:stream");
@@ -5408,8 +5872,9 @@ mod review_diff_tests {
             fs::write(&path, "x")?;
             assert!(hidden_path(sample), "{sample} should be hidden");
         }
+        let pathspecs = protected_source_pathspecs();
         let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-        args.extend(PROTECTED_SOURCE_PATHSPECS);
+        args.extend(pathspecs.iter().map(String::as_str));
         let listing = run_git(&args)?;
         let listed: BTreeSet<&str> = listing.split_terminator('\0').collect();
         for sample in &samples {
@@ -5702,6 +6167,193 @@ mod review_diff_tests {
             fs::read_to_string(dir.path().join("credentials.json"))?,
             "untracked-secret"
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_restore_does_not_write_protected_blobs() -> Result<()> {
+        // issue #272: restore used to `add -A` the current worktree
+        // twice with no exclusions, hashing current protected files
+        // (and their copies) into the object store as dangling blobs
+        // recoverable via fsck/cat-file until gc prune.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=old-272-aaaa\n")?;
+        fs::write(dir.path().join("notes.txt"), "ordinary\n")?;
+        git(dir.path(), &["add", "-f", ".env", "notes.txt"])?;
+        git(dir.path(), &["commit", "-m", "env and notes"])?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        // Creation enumerates candidates with ls-files --modified on
+        // a stat-less temp index; that content check must not hash
+        // the modified tracked secret into the object store either.
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=creation-272-bbbb\n")?;
+        let creation_oid = git(dir.path(), &["hash-object", ".env"])?;
+        assert_ne!(creation_oid, git(dir.path(), &["rev-parse", "HEAD:.env"])?);
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        // The checkpoint pins the tracked protected file to HEAD's blob,
+        // never the current content, and the blob the enumeration hashed
+        // never reaches the real object store (issue #272, PR #423:
+        // `cat-file -e` only proves it when the two oids differ, which the
+        // assert above now guarantees).
+        assert_eq!(
+            git(dir.path(), &["rev-parse", &format!("{reference}:.env")])?,
+            git(dir.path(), &["rev-parse", "HEAD:.env"])?
+        );
+        assert!(git(dir.path(), &["cat-file", "-e", &creation_oid]).is_err());
+        // Current secrets: tracked protected modified, tracked file
+        // turned into its copy (same credential line, different oid
+        // so the blob source is distinguishable), untracked
+        // protected plus its copy.
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        fs::write(dir.path().join(".env"), "FAKE_VALUE=current-272-cccc\n")?;
+        fs::write(
+            dir.path().join("notes.txt"),
+            "FAKE_VALUE=current-272-cccc\nextra line\n",
+        )?;
+        fs::write(dir.path().join("credentials.json"), "untracked-secret-272")?;
+        fs::write(dir.path().join("copy.txt"), "untracked-secret-272")?;
+        // hash-object without -w computes the oid without writing it.
+        let env_oid = git(dir.path(), &["hash-object", ".env"])?;
+        let notes_oid = git(dir.path(), &["hash-object", "notes.txt"])?;
+        let credentials_oid = git(dir.path(), &["hash-object", "credentials.json"])?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env"))?,
+            "FAKE_VALUE=current-272-cccc\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt"))?,
+            "FAKE_VALUE=current-272-cccc\nextra line\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("credentials.json"))?,
+            "untracked-secret-272"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("copy.txt"))?,
+            "untracked-secret-272"
+        );
+        // Neither secret (nor the copies carrying them) entered the
+        // object store during restore.
+        assert!(git(dir.path(), &["cat-file", "-e", &env_oid]).is_err());
+        assert!(git(dir.path(), &["cat-file", "-e", &notes_oid]).is_err());
+        assert!(git(dir.path(), &["cat-file", "-e", &credentials_oid]).is_err());
+        // A deleted tracked protected file stays deleted: the
+        // checkpoint's pinned copy is not resurrected.
+        fs::remove_file(dir.path().join(".env"))?;
+        fs::write(dir.path().join("main.txt"), "later again\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert!(!dir.path().join(".env").exists());
+        // A protected file replaced by a non-empty directory: the
+        // directory stays, ordinary files still revert, and restore
+        // does not fail trying to delete the path.
+        fs::create_dir(dir.path().join(".env"))?;
+        fs::write(dir.path().join(".env").join("inner.txt"), "inner\n")?;
+        fs::write(dir.path().join("main.txt"), "later yet again\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env").join("inner.txt"))?,
+            "inner\n"
+        );
+        // The temporary index/object directory that held the hashed
+        // secret is gone, not silently left under .git.
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".git"))?
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("vela-index-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "vela-index-* residue left behind");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_ancestor_directory_does_not_write_protected_blobs() -> Result<()> {
+        // PR #423 review: a tracked file replaced by a directory
+        // holding a protected file (or its copy) made the explicit
+        // ancestor add recurse into it and hash the secret into the
+        // real object store; a preserved copy replaced by a
+        // directory made restore fail on the ancestor entry.
+        let (dir, _base) = repo()?;
+        fs::write(dir.path().join("foo"), "ordinary\n")?;
+        fs::write(dir.path().join("notes.txt"), "ordinary\n")?;
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-m", "foo and notes"])?;
+        // Creation: foo is now a directory with a secret and an
+        // ordinary file inside.
+        fs::remove_file(dir.path().join("foo"))?;
+        fs::create_dir(dir.path().join("foo"))?;
+        fs::write(
+            dir.path().join("foo").join(".env"),
+            "FAKE_VALUE=ancestor-272-dddd\n",
+        )?;
+        fs::write(dir.path().join("foo").join("bar.txt"), "bar\n")?;
+        fs::write(dir.path().join("main.txt"), "checkpoint\n")?;
+        let secret_oid = git(dir.path(), &["hash-object", "foo/.env"])?;
+        let reference = "refs/vela/checkpoints/test/1";
+        checkpoint(dir.path(), reference, false)?;
+        assert!(git(dir.path(), &["cat-file", "-e", &secret_oid]).is_err());
+        assert!(git(dir.path(), &["show", &format!("{reference}:foo/.env")]).is_err());
+        assert_eq!(
+            git(dir.path(), &["cat-file", "-t", &format!("{reference}:foo")])?,
+            "tree"
+        );
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{reference}:foo/bar.txt")])?,
+            "bar"
+        );
+        // Restore with the tracked notes.txt replaced by a directory
+        // holding a copy of the secret: the directory stays,
+        // ordinary files revert, restore does not fail.
+        fs::remove_file(dir.path().join("notes.txt"))?;
+        fs::create_dir(dir.path().join("notes.txt"))?;
+        fs::write(
+            dir.path().join("notes.txt").join("copy.txt"),
+            "FAKE_VALUE=ancestor-272-dddd\n",
+        )?;
+        fs::write(dir.path().join("main.txt"), "later\n")?;
+        checkpoint(dir.path(), reference, true)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.txt"))?.replace("\r\n", "\n"),
+            "checkpoint\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt").join("copy.txt"))?,
+            "FAKE_VALUE=ancestor-272-dddd\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("foo").join(".env"))?,
+            "FAKE_VALUE=ancestor-272-dddd\n"
+        );
+        // The temporary index/object directory (which held the
+        // hashed secret) is gone, not silently left under .git.
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".git"))?
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("vela-index-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "vela-index-* residue left behind");
         Ok(())
     }
 
@@ -6013,6 +6665,59 @@ mod review_diff_tests {
         // Both entries unjoinable: nothing representable remains.
         assert_eq!(
             default_ps_module_path(Some(os("C:\\Bad\"Quote")), Some(os("C:\\Bad;Semi"))),
+            None
+        );
+    }
+
+    #[test]
+    fn ps_module_path_override_falls_back_only_without_inherited_value() {
+        // Issue #436: Build/Trusted children kept only the inherited
+        // PSModulePath, so a parent without one (service/script launch)
+        // left verify scripts and the terminal with no core-module
+        // autoload. They now fall back to the synthesized system
+        // default when the inherited value is missing or empty, and
+        // keep a real inherited value untouched; Restricted children
+        // always get the synthesized default.
+        let os = std::ffi::OsStr::new;
+        let program_files = Some(os("C:\\Program Files"));
+        let system_root = Some(os("C:\\Windows"));
+        let synthesized =
+            default_ps_module_path(program_files, system_root).expect("system locations present");
+        for tier in [ChildEnvTier::Build, ChildEnvTier::Trusted] {
+            assert_eq!(
+                ps_module_path_override(tier, None, program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} without inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(tier, Some(os("")), program_files, system_root),
+                Some(synthesized.clone()),
+                "{tier:?} with empty inherited value must fall back"
+            );
+            assert_eq!(
+                ps_module_path_override(
+                    tier,
+                    Some(os("C:\\Users\\me\\Modules")),
+                    program_files,
+                    system_root,
+                ),
+                None,
+                "{tier:?} must keep a non-empty inherited value"
+            );
+        }
+        assert_eq!(
+            ps_module_path_override(
+                ChildEnvTier::Restricted,
+                Some(os("C:\\Users\\me\\Modules")),
+                program_files,
+                system_root,
+            ),
+            Some(synthesized),
+            "Restricted must never keep the inherited value"
+        );
+        // No usable OS roots: nothing to fall back to, leave as-is.
+        assert_eq!(
+            ps_module_path_override(ChildEnvTier::Build, None, None, None),
             None
         );
     }

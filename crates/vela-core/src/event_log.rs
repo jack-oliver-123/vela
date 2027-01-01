@@ -31,7 +31,26 @@ pub(crate) fn read_page(
     let mut stmt = db.prepare(
         "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
     )?;
-    let mut rows = stmt.query(params![task, cursor, limit])?;
+    let rows = stmt.query(params![task, cursor, limit])?;
+    read_events(task, rows)
+}
+
+/// 只取游标之后最新的一页，按时间正序交给运行概览。
+pub(crate) fn read_tail(
+    db: &Connection,
+    task: &str,
+    cursor: i64,
+    limit: i64,
+) -> Result<Vec<Event>> {
+    let mut stmt = db.prepare(
+        "SELECT seq,kind,payload_json FROM events WHERE task_id=? AND seq>? ORDER BY seq DESC LIMIT ?",
+    )?;
+    let mut events = read_events(task, stmt.query(params![task, cursor, limit])?)?;
+    events.reverse();
+    Ok(events)
+}
+
+fn read_events(task: &str, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Event>> {
     let mut result = vec![];
     while let Some(row) = rows.next()? {
         result.push(Event {
@@ -42,6 +61,39 @@ pub(crate) fn read_page(
         });
     }
     Ok(result)
+}
+
+// 每个活跃任务只在部分索引中取最后一项，再按主键取一次 payload。
+// 与 001_init.sql 的 idx_events_activity 使用相同的事件类型。
+const ACTIVITY_SQL: &str = "SELECT t.id, t.updated_at, e.seq, e.kind, e.payload_json
+    FROM tasks t JOIN events e ON e.seq = (
+        SELECT seq FROM events INDEXED BY idx_events_activity
+        WHERE task_id = t.id AND kind IN ('tool.call','message.delta','permission.request','prompt.queued','prompt.dispatching')
+        ORDER BY seq DESC LIMIT 1
+    )
+    WHERE t.worktree_path IS NOT NULL AND t.state IN ('WORKING','VERIFYING','NEEDS_YOU')";
+
+pub(crate) struct ActivityRow {
+    pub task: String,
+    /// 无活动回合时以最近一次任务状态更新时间兜底。
+    pub started: i64,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: String,
+}
+
+pub(crate) fn activity_rows(db: &Connection) -> Result<Vec<ActivityRow>> {
+    let mut stmt = db.prepare_cached(ACTIVITY_SQL)?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ActivityRow {
+            task: row.get(0)?,
+            started: row.get(1)?,
+            seq: row.get(2)?,
+            kind: row.get(3)?,
+            payload: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// 某任务某类事件的全部 payload，按 seq 升序。
@@ -93,6 +145,17 @@ pub(crate) fn latest_any(db: &Connection, task: &str) -> Result<Option<Event>> {
                     data: json_column(row, 2)?,
                 })
             },
+        )
+        .optional()?)
+}
+
+/// 某仓库最近一次合并队列运行报告（包括空队列与无可归属任务的失败）。
+pub(crate) fn latest_merge_queue_report(db: &Connection, repo: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT report FROM merge_queue_report WHERE repo_id=?1",
+            [repo],
+            |row| row.get(0),
         )
         .optional()?)
 }
@@ -171,15 +234,32 @@ pub(crate) fn pending_queue(db: &Connection, task: &str) -> Result<Vec<QueuedPro
         "SELECT json_extract(payload_json,'$.queueId') AS queue_id,
                 COALESCE(MAX(json_extract(payload_json,'$.text')), ''), MAX(kind='prompt.dispatching')
          FROM events WHERE task_id=?1 AND kind IN
-            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown')
+            ('prompt.queued','prompt.dispatching','message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed')
             AND json_extract(payload_json,'$.queueId') IS NOT NULL
          GROUP BY queue_id HAVING MAX(kind='prompt.queued')=1
-            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown'))=0
+            AND MAX(kind IN ('message.delta','prompt.cancelled','prompt.delivery_unknown','prompt.delivery_unconfirmed'))=0
          ORDER BY MIN(seq)"
     )?.query_map([task], |row| Ok(QueuedPrompt {
         id: row.get(0)?, text: row.get(1)?, dispatching: row.get(2)?,
     }))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+pub(crate) fn unconfirmed_deliveries(db: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut query = db.prepare(
+        "SELECT task_id,json_extract(payload_json,'$.queueId') AS queue_id,
+                COALESCE(MAX(json_extract(payload_json,'$.text')), '')
+         FROM events WHERE task_id IN (SELECT task_id FROM events WHERE kind='prompt.delivery_unconfirmed')
+            AND kind IN
+            ('prompt.queued','prompt.delivery_unconfirmed','prompt.delivery_unknown','prompt.cancelled','message.delta')
+            AND json_extract(payload_json,'$.queueId') IS NOT NULL
+         GROUP BY task_id,queue_id HAVING MAX(kind='prompt.queued')=1
+            AND MAX(kind='prompt.delivery_unconfirmed')=1
+            AND MAX(kind IN ('message.delta','prompt.delivery_unknown','prompt.cancelled'))=0
+         ORDER BY MIN(seq)",
+    )?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// 对话投影中无 `turnId` 的 `message.delta` 如何处理。两处调用方

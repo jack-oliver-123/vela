@@ -78,6 +78,16 @@ fn approve_call(
     args: Value,
     inspect: impl FnOnce(&Value) -> Result<()> + Send,
 ) -> Result<Value> {
+    approve_call_with_choice(turn, name, args, "allow_once", inspect)
+}
+
+fn approve_call_with_choice(
+    turn: &Turn<'_>,
+    name: &str,
+    args: Value,
+    choice: &str,
+    inspect: impl FnOnce(&Value) -> Result<()> + Send,
+) -> Result<Value> {
     let core = turn.core;
     thread::scope(|scope| -> Result<Value> {
         let worker = scope.spawn(|| turn.tool_with_timeout(name, &args, Duration::from_secs(5)));
@@ -93,7 +103,7 @@ fn approve_call(
                     "detail": pending.detail,
                 }));
                 let choice = if inspect_result.is_ok() {
-                    "allow_once"
+                    choice
                 } else {
                     "deny"
                 };
@@ -352,6 +362,162 @@ fn policy_decide_cannot_decide_current_task_and_audits_agent_decisions() -> Resu
             .unwrap();
         assert_eq!(decision.data["decidedBy"], "agent_tool");
         assert_eq!(decision.data["decision"], "deny");
+        turn.core.active()?.remove(&other);
+        Ok(())
+    })
+}
+
+#[test]
+fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Result<()> {
+    with_active_turn(|turn| {
+        let other = turn
+            .core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+        let other_turn = insert_active(turn.core, &other);
+        const SENTINEL: &str = "SENTINEL_PENDING_CONTENT_467";
+
+        // 带内容详情的待审：pending_approval 回元数据（哈希/大小，
+        // 不含预览，防未批准内容进 tool.result 落库预览），decide
+        // 卡转发原预览与哈希，用户核对后 allow_session 绑定该哈希。
+        let detail = crate::content_approval_detail("write_file", SENTINEL, false);
+        let sha = detail["sha256"].as_str().unwrap().to_owned();
+        let request = format!("kernel-detail-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:write_file:other.rs",
+            None,
+            Some(detail),
+            true,
+            false,
+        )?;
+        let result = approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"pending_approval","task":other}),
+            |_| Ok(()),
+        )?;
+        assert_eq!(result["approval"]["detail"]["kind"], "write_file");
+        assert_eq!(result["approval"]["detail"]["sha256"], sha);
+        assert!(result["approval"]["detail"].get("preview").is_none());
+        assert_eq!(result["approval"]["detailPreviewAvailable"], true);
+        assert_eq!(result["approval"]["allowSessionViaDecide"], true);
+        let result = approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"allow_session"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains(SENTINEL), "decide 卡缺少原待审预览");
+                ensure!(preview.contains(&sha), "decide 卡缺少原待审哈希");
+                ensure!(
+                    data["detail"]["sha256"] == sha,
+                    "decide 卡哈希应为原待审内容哈希"
+                );
+                ensure!(
+                    data["detail"]["approval"]["detail"]
+                        .get("preview")
+                        .is_none(),
+                    "嵌套摘要不得带预览"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(result["choice"], "allow_session");
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_session"));
+
+        // detail 缺失：经 decide 禁用 allow_session 并明示（无哈希
+        // 可绑定），不出卡、待审保留；deny 卡明示无内容详情。
+        let request = format!("kernel-nodetail-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:terminal:echo hi",
+            None,
+            None,
+            true,
+            false,
+        )?;
+        let error = call_now(
+            turn,
+            "vela_policy_ops",
+            &json!({"action":"decide","request":request,"choice":"allow_session"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("没有内容详情或内容哈希"), "{error}");
+        assert_eq!(
+            turn.core.pending_approval(&other)?.unwrap().request,
+            request
+        );
+        approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"deny"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("没有内容详情"), "deny 卡未明示无详情");
+                Ok(())
+            },
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+        // 预览截断：allow 出卡前预检拒绝（只能拒绝），deny 卡正文
+        // 明示截断且可批准执行拒绝，不被 #413 门控堵死。
+        let detail = crate::content_approval_detail("write_file", &"x".repeat(2001), false);
+        let request = format!("kernel-truncated-{}", crate::id());
+        let answer = turn.core.request_approval_inner(
+            &other,
+            Some(&other_turn),
+            &request,
+            "kernel:write_file:long.rs",
+            None,
+            Some(detail),
+            true,
+            false,
+        )?;
+        let error = call_now(
+            turn,
+            "vela_policy_ops",
+            &json!({"action":"decide","request":request,"choice":"allow_once"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("只能拒绝"), "{error}");
+        approve_call(
+            turn,
+            "vela_policy_ops",
+            json!({"action":"decide","request":request,"choice":"deny"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("预览已截断"), "deny 卡未明示截断");
+                ensure!(
+                    data["detail"]["previewTruncated"] == false,
+                    "decide 卡自身不得标记截断堵死批准拒绝"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+        // 原待审预览只上卡、不落库：两任务事件（含 permission
+        // .request 与 tool.result outputPreview）均不得含哨兵。
+        for task in [turn.task, other.as_str()] {
+            for event in turn.core.events(task, 0)? {
+                assert!(
+                    !event.data.to_string().contains(SENTINEL),
+                    "未批准内容不得进入事件库：{} {}",
+                    event.kind,
+                    event.data
+                );
+            }
+        }
         turn.core.active()?.remove(&other);
         Ok(())
     })
@@ -779,6 +945,127 @@ fn sensitive_reads_require_approval_and_force_writes_ignore_allow() -> Result<()
     })
 }
 
+#[test]
+fn cross_task_read_session_grant_binds_parameters() -> Result<()> {
+    with_active_turn(|turn| {
+        let core = turn.core.clone();
+        let other = core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+
+        // 同 task 同 action、决定披露对象的参数不同：先对第一组参数
+        // 选「会话允许」，第二组必须重新弹审批（issue #468）；同参数
+        // 重复调用则命中会话授权、不再弹。审批后核心报错（证据/技能
+        // 不存在）不算绕过，只看审批是否发生。
+        let cases = [
+            (
+                "vela_memory_skills",
+                json!({"action":"memory","task":other,"project":false}),
+                json!({"action":"memory","task":other,"project":true}),
+                "\"project\":false",
+                "\"project\":true",
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"memory_status","task":other,"project":false}),
+                json!({"action":"memory_status","task":other,"project":true}),
+                "\"project\":false",
+                "\"project\":true",
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"evidence_index","task":other,"run":"run-a","step":0}),
+                json!({"action":"evidence_index","task":other,"run":"run-a","step":1}),
+                "\"step\":0",
+                "\"step\":1",
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"evidence","task":other,"run":"run-a","step":0,"name":"SENTINEL_EVIDENCE_A"}),
+                json!({"action":"evidence","task":other,"run":"run-a","step":0,"name":"SENTINEL_EVIDENCE_B"}),
+                "SENTINEL_EVIDENCE_A",
+                "SENTINEL_EVIDENCE_B",
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"preview_skill_install","task":other,"name":"demo","target":"agents"}),
+                json!({"action":"preview_skill_install","task":other,"name":"demo","target":"claude"}),
+                "\"target\":\"agents\"",
+                "\"target\":\"claude\"",
+            ),
+        ];
+        for (name, first, second, first_needle, second_needle) in cases {
+            let action = first["action"].as_str().unwrap().to_owned();
+            let first_action = action.clone();
+            let granted =
+                approve_call_with_choice(turn, name, first.clone(), "allow_session", move |data| {
+                    ensure!(data["session"] == true, "{first_action} 应提供会话授权");
+                    let preview = data["detail"]["preview"].as_str().unwrap_or_default();
+                    ensure!(
+                        preview.contains(first_needle),
+                        "{first_action} 审批预览应含参数 {first_needle}：{preview}"
+                    );
+                    Ok(())
+                });
+            if let Err(error) = &granted {
+                ensure!(
+                    !error.to_string().contains("缺少工具审批"),
+                    "{action} 首次调用应弹审批：{error}"
+                );
+            }
+
+            // 换参数：必须重新弹审批，approve_call 找不到待审项会报错。
+            let second_action = action.clone();
+            let changed = approve_call(turn, name, second, move |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap_or_default();
+                ensure!(
+                    preview.contains(second_needle),
+                    "{second_action} 审批预览应含参数 {second_needle}：{preview}"
+                );
+                Ok(())
+            });
+            if let Err(error) = &changed {
+                let error = error.to_string();
+                ensure!(
+                    !error.contains("缺少工具审批") && !error.contains("审批超时"),
+                    "{action} 换参数应重新弹审批而非复用会话授权：{error}"
+                );
+            }
+
+            // 同参数重复：命中会话授权直接执行（核心报错可以，审批
+            // 超时说明又弹了审批）。
+            if let Err(error) = call_now(turn, name, &first) {
+                ensure!(
+                    !error.to_string().contains("审批超时"),
+                    "{action} 同参数应复用会话授权：{error}"
+                );
+            }
+        }
+
+        // 参数原文只进不落库的预览：落库的 permission.request 只留
+        // 哈希等元数据，不得含证据名原文。
+        let events = core.events(turn.task, 0)?;
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.request")
+            .collect();
+        ensure!(!requests.is_empty(), "缺少 permission.request 事件");
+        for request in requests {
+            let persisted = serde_json::to_string(&request.data)?;
+            for sentinel in ["SENTINEL_EVIDENCE_A", "SENTINEL_EVIDENCE_B"] {
+                ensure!(
+                    !persisted.contains(sentinel),
+                    "参数原文不得进入事件库：{sentinel}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 fn pending_requests_after(turn: &Turn<'_>) -> Result<Vec<(String, serde_json::Value)>> {
     crate::approvals::pending_requests(&*turn.core.db()?, Some(turn.task))
 }
@@ -1114,7 +1401,16 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             .root;
         std::fs::write(
             root.join(".vela.yaml"),
-            "version: 1\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_VERIFY_STEP\n",
+            "version: 1\nisolation:\n  env:\n    SENTINEL_ENV_KEY: SENTINEL_ENV_VALUE\nverify:\n  fast:\n    - name: check\n      run: echo SENTINEL_VERIFY_STEP\n      cwd: sentinel-subdir\n",
+        )?;
+        std::fs::create_dir_all(root.join(".vela/hooks"))?;
+        std::fs::write(
+            root.join(".vela/hooks/PreTaskExec"),
+            "echo SENTINEL_PRE_HOOK\n",
+        )?;
+        std::fs::write(
+            root.join(".vela/hooks/PostTaskExec"),
+            "echo SENTINEL_POST_HOOK\n",
         )?;
         let hash = core.preview(&repo)?.0;
         core.trust(&repo, &hash)?;
@@ -1143,6 +1439,20 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
                 ensure!(preview.contains(&first), "缺少第一个节点任务");
                 ensure!(preview.contains(&second), "缺少第二个节点任务");
                 ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
+                ensure!(
+                    preview.contains("SENTINEL_PRE_HOOK"),
+                    "缺少 PreTaskExec 钩子"
+                );
+                ensure!(
+                    preview.contains("SENTINEL_POST_HOOK"),
+                    "缺少 PostTaskExec 钩子"
+                );
+                ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
+                ensure!(
+                    !preview.contains("SENTINEL_ENV_VALUE"),
+                    "环境变量值不得回显"
+                );
+                ensure!(preview.contains("sentinel-subdir"), "缺少步骤 cwd");
                 bail!("验证详情后拒绝批量验收");
             },
         )
@@ -1152,6 +1462,66 @@ fn remaining_approval_details_show_commands_and_files() -> Result<()> {
             error.contains("验证详情后拒绝批量验收"),
             "批量审批未生效：{error}"
         );
+
+        // verify（单任务）：审批详情同样列出 hooks、env 键名与 cwd。
+        let error = approve_call(
+            turn,
+            "vela_workspace_ops",
+            json!({"action":"verify","task":first,"tier":"fast"}),
+            |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap();
+                ensure!(preview.contains("SENTINEL_VERIFY_STEP"), "缺少验收命令内容");
+                ensure!(
+                    preview.contains("SENTINEL_PRE_HOOK"),
+                    "缺少 PreTaskExec 钩子"
+                );
+                ensure!(
+                    preview.contains("SENTINEL_POST_HOOK"),
+                    "缺少 PostTaskExec 钩子"
+                );
+                ensure!(preview.contains("SENTINEL_ENV_KEY"), "缺少环境变量键名");
+                ensure!(
+                    !preview.contains("SENTINEL_ENV_VALUE"),
+                    "环境变量值不得回显"
+                );
+                ensure!(preview.contains("sentinel-subdir"), "缺少步骤 cwd");
+                bail!("验证详情后拒绝验收");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            error.contains("验证详情后拒绝验收"),
+            "验收审批未生效：{error}"
+        );
+
+        // 落库的 permission.request 不得含 verify/hook 命令原文（#466 审核 P2）：
+        // 命令只在不落库的 preview 里，detail 不得带 steps。
+        let events = turn.core.events(turn.task, 0)?;
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.request")
+            .collect();
+        ensure!(!requests.is_empty(), "缺少 permission.request 事件");
+        for request in requests {
+            ensure!(
+                request.data["detail"].get("steps").is_none(),
+                "落库 detail 不得含 steps：{}",
+                request.data
+            );
+            let persisted = serde_json::to_string(&request.data)?;
+            for sentinel in [
+                "SENTINEL_VERIFY_STEP",
+                "SENTINEL_PRE_HOOK",
+                "SENTINEL_POST_HOOK",
+                "SENTINEL_ENV_VALUE",
+            ] {
+                ensure!(
+                    !persisted.contains(sentinel),
+                    "命令原文不得进入事件库：{sentinel}"
+                );
+            }
+        }
         Ok(())
     })
 }

@@ -26,6 +26,14 @@ export interface Task {
   terminal_open: boolean;
 }
 
+export interface TaskActivity {
+  task: string;
+  seq: number;
+  kind: string;
+  label: string;
+  elapsed_ms: number;
+}
+
 export interface Engine {
   id: string;
   name: string;
@@ -250,6 +258,7 @@ export interface Snapshot {
   environment: EnvironmentInfo;
   repositories: Repository[];
   tasks: Task[];
+  activities?: TaskActivity[];
   engines: Engine[];
   mcpServers: McpServer[];
   mcpTemplates: McpTemplate[];
@@ -295,6 +304,8 @@ export type TranscriptRow =
 export interface TranscriptState {
   task: string | null;
   cursor: number;
+  /** False while event pages are still loading or retrying; gates actionable rows (#314). */
+  complete: boolean;
   diffSeq: number;
   /** Settlement events (state change / checkpoint / commit) refresh the diff immediately; tool results only advance diffSeq and are coalesced (issue #146). */
   diffUrgentSeq: number;
@@ -304,4 +315,37 @@ export interface TranscriptState {
   pendingInterruptReason: string | null;
   pendingManualCompactTurn: string | null;
   memoryWarnings: string[];
+}
+
+export interface MergeQueueCommit {
+  sha: string;
+  subject: string;
+}
+
+export interface MergeQueueEntry {
+  task: string | null;
+  title: string | null;
+  active: boolean;
+  branch: string;
+  head: string;
+  base: string;
+  baseIndex: number;
+  commits: MergeQueueCommit[];
+  commitCount: number;
+  additions: number;
+  deletions: number;
+  status: 'merged' | 'conflicts' | 'missing' | 'merging' | 'queued' | 'ready';
+  conflictFiles: string[];
+  position: number | null;
+  lane: number;
+}
+
+export interface MergeQueueSnapshot {
+  repo: string;
+  target: string;
+  targetHead: string;
+  merging: string | null;
+  targetCommits: MergeQueueCommit[];
+  entries: MergeQueueEntry[];
+  message: string | null;
 }

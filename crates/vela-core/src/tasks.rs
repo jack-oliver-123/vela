@@ -1,8 +1,9 @@
 //! 任务生命周期：投影查询、创建、休眠/唤醒、提交与检查点（issue #240 从 lib.rs 拆出）。
 
 use super::{
-    agent, append, catalog::port_open, id, now, projection, transition, workspace, Core, Event,
-    Task,
+    agent, append,
+    catalog::{ensure_writable_dir, port_open},
+    event_log, id, now, projection, transition, workspace, Core, Event, Task, TaskActivity,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
@@ -106,6 +107,43 @@ impl Core {
     /// unbounded page; callers page with the last returned seq as cursor.
     pub fn events_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
         self.event_page(task, cursor, limit.clamp(1, 5_000))
+    }
+
+    /// 活跃任务各自最近一条可展示的活动，供任务日志消费。
+    /// 只读取归一化事件流：不扫描 ACP 原始报文，也不为长任务拉全量事件页。
+    pub fn activities(&self) -> Result<Vec<TaskActivity>> {
+        let mut rows = event_log::activity_rows(&*self.db()?)?;
+        {
+            let active = self.active()?;
+            for row in &mut rows {
+                if let Some(started) = active.get(&row.task).and_then(|entry| entry.started_at) {
+                    row.started = started;
+                }
+            }
+        }
+        // 数据库锁和运行时锁均已释放，再解析事件、生成文案。
+        let timestamp = now();
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let event = Event {
+                task: row.task,
+                seq: row.seq,
+                kind: row.kind,
+                data: serde_json::from_str(&row.payload)?,
+            };
+            result.push(TaskActivity {
+                label: activity_label(&event),
+                task: event.task,
+                seq: event.seq,
+                kind: event.kind,
+                elapsed_ms: timestamp.saturating_sub(row.started).max(0),
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn events_tail(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
+        crate::event_log::read_tail(&*self.db()?, task, cursor, limit.clamp(1, 5_000))
     }
 
     pub(crate) fn event_page(&self, task: &str, cursor: i64, limit: i64) -> Result<Vec<Event>> {
@@ -246,6 +284,10 @@ impl Core {
                 root.is_dir() && !workspace::linked(&root.symlink_metadata()?),
                 "任务目录已丢失或被替换为链接"
             );
+            // 注册时的写探针只证明当时可写：注册后目录变只读时，
+            // 建任务必须当场拒绝，不能等执行阶段才失败（issue
+            // #460）。仅普通文件夹分支复检，Git 分支不加。
+            ensure_writable_dir(&root)?;
             (root.clone(), String::new(), "vela", "local")
         };
         let result = (|| -> Result<()> {
@@ -688,7 +730,11 @@ impl Core {
     }
 
     /// 休眠/唤醒只校验任务目录本身，普通文件夹不要求 Git 工作树。
-    pub(crate) fn check_task_directory(&self, task: &Task) -> Result<()> {
+    /// `require_writable` 只给 wake：普通文件夹休眠后目录变只读，
+    /// 唤醒必须当场拒绝（issue #460）；sleep 不要求可写，目录变
+    /// 只读也要能休眠，不能把任务卡在无法收尾的状态。Git 分支
+    /// 不做写探针，与建任务口径一致。
+    pub(crate) fn check_task_directory(&self, task: &Task, require_writable: bool) -> Result<()> {
         let entry = self.repo(&task.repo)?;
         if entry.is_git {
             return self.check_worktree(task);
@@ -699,6 +745,9 @@ impl Core {
                 && !workspace::linked(&task.path.symlink_metadata()?),
             "任务目录已丢失或被替换为链接"
         );
+        if require_writable {
+            ensure_writable_dir(&task.path)?;
+        }
         Ok(())
     }
 
@@ -712,7 +761,7 @@ impl Core {
             !task.ports.values().any(port_open),
             "任务端口仍被占用，未休眠"
         );
-        self.check_task_directory(&task)?;
+        self.check_task_directory(&task, false)?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         transition(&tx, key, "SLEEPING_DONE", "已休眠")?;
@@ -733,7 +782,7 @@ impl Core {
             "任务不可唤醒"
         );
         ensure!(!self.active()?.contains_key(key), "任务正在运行");
-        self.check_task_directory(&task)?;
+        self.check_task_directory(&task, true)?;
         let config = self.trusted(&task.repo)?;
         let (slot, ports) = self.allocate(&config)?;
         let mut db = self.db()?;
@@ -875,5 +924,55 @@ impl Core {
             workspace::checkpoint(&task.path, &last, true)?;
         }
         Ok(reference)
+    }
+}
+
+fn activity_label(event: &Event) -> String {
+    let text = |key: &str| {
+        event
+            .data
+            .get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+    };
+    let plain = |value: &str| -> String {
+        let trimmed = value.trim();
+        let mut out: String = trimmed.chars().take(80).collect();
+        if trimmed.chars().count() > 80 {
+            out.push('…');
+        }
+        out
+    };
+    match event.kind.as_str() {
+        "tool.call" => {
+            let label = text("summaryLabel");
+            let name = text("name");
+            let raw = if !label.is_empty() { label } else { name };
+            if raw.is_empty() {
+                "工具调用".into()
+            } else {
+                plain(raw)
+            }
+        }
+        "message.delta" => {
+            if text("role") == "user" {
+                "发送了消息".into()
+            } else {
+                let first = text("chunk")
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("");
+                if first.is_empty() {
+                    "正在回复".into()
+                } else {
+                    plain(first)
+                }
+            }
+        }
+        "permission.request" => "等待批准".into(),
+        "prompt.queued" => "排队中".into(),
+        "prompt.dispatching" => "正在启动".into(),
+        _ => String::new(),
     }
 }

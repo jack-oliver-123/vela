@@ -2437,6 +2437,17 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "server.pem.rej",
         "auth - copy.json",
         "auth copy 2.json",
+        // issue #445：中文 Windows 资源管理器副本命名
+        "auth - 副本.json",
+        "auth - 副本 (2).json",
+        "auth 副本.json",
+        "auth 副本 2.json",
+        "auth.json - 副本",
+        "secrets - 副本.yaml",
+        "credentials - 副本.json",
+        "id_rsa - 副本",
+        "kubeconfig - 副本",
+        ".npmrc - 副本",
         "auth.json.~1~",
         // PR #432 审核：Emacs 组合形态、副本前缀组合、GNOME
         // `(copy)` 形态与前导点形态
@@ -2489,6 +2500,9 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         ".notes.md.swp",
         "notes (1).md",
         "notes (copy).md",
+        // issue #445：普通文件的中文副本名不误伤
+        "notes - 副本.md",
+        "notes 副本.md",
         "copy (2) of notes.md",
         "my.environment",
         "secrets-guide.md",
@@ -2509,6 +2523,7 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "#.vela.yaml#",
         ".#.vela.yaml",
         "copy of .vela.yaml",
+        ".vela - 副本.yaml",
         ".vela.yaml (1)",
         ".vela (1)",
     ] {
@@ -2525,6 +2540,7 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
     assert!(protected("auth (1) (2) (3) (4) (5) (6) (7) (8) copy.json"));
     assert!(protected("prod.env.local"));
     assert!(!protected("auth copycat.json"));
+    assert!(!protected("auth 副本cat.json"));
     assert!(!protected(&"a (1)".repeat(40_000)));
     // PR #432 审核第三轮：交替标记洪泛，一次剥完空格副本后还差
     // 一层其他标记（副本前缀/Emacs/前导点 + 日期后缀）时，深度
@@ -2591,6 +2607,10 @@ fn protected_covers_credential_dirs_files_and_backup_variants() {
         "auth (1) - copy.json",
         "#auth (1) copy.json#",
         "secrets (1) copy.yaml",
+        // issue #445：括号标记后接中文副本词的两层组合
+        "auth (1) 副本.json",
+        "auth (1) - 副本.json",
+        "secrets (1) 副本.yaml",
     ] {
         assert!(protected(name), "{name}");
     }
