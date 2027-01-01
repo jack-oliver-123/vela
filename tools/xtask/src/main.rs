@@ -20605,10 +20605,7 @@ mod tests {
                 all_tools
                     .replace(dtolnay_step, "")
                     .replace(job_env, "")
-                    .replace(
-                        "cargo build --locked",
-                        "cargo>build.log build --locked",
-                    ),
+                    .replace("cargo build --locked", "cargo>build.log build --locked"),
             ),
             (
                 "node with glued redirection without setup-node",
