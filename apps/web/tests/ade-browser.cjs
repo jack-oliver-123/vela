@@ -254,6 +254,7 @@ async function main() {
     let batch = null;
     let createAttempts = 0;
     let failNextCreate = false;
+    let failNextEffort = false;
     const slowOldEvidence = Promise.withResolvers();
     let holdOldEvidence = true;
     const livePr = 'https://github.com/jack-oliver-123/vela/pull/25';
@@ -343,6 +344,8 @@ async function main() {
         case 'vela_set_default_model':
         case 'vela_set_task_model':
         case 'vela_set_task_reasoning_effort':
+          if (failNextEffort) { failNextEffort = false; throw new Error('fixture: effort save failed'); }
+          return null;
         case 'vela_set_provider_api_key':
         case 'vela_save_provider':
         case 'vela_delete_provider':
@@ -744,6 +747,18 @@ async function main() {
     assert.equal(await page.getByText('+discarded-alpha-diff', {exact: true}).count(), 0);
     console.log('PASS fast session switch isolates transcript cursor and late diff');
 
+    await clickSession(/^等待审查/);
+    const effortSelect = page.getByRole('combobox', { name: '思考强度' });
+    await effortSelect.waitFor();
+    assert.equal(await effortSelect.inputValue(), '');
+    failNextEffort = true;
+    await effortSelect.selectOption('high');
+    await page.getByText('思考强度未保存', {exact: true}).waitFor();
+    assert.equal(await effortSelect.inputValue(), '');
+    assert.deepEqual(errors, []);
+    await clickSession(/^修复登录 Beta/);
+    console.log('PASS reasoning effort save failure rolls back visibly without throwing');
+
     await opener.click();
     await palette.waitFor();
     await quick.fill('does-not-exist');
@@ -834,6 +849,16 @@ async function main() {
     await page.reload();
     await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
     console.log('PASS project grouping retains urgent sessions and favorites persist across reload');
+
+    // Agents 模式的「需要你」「收藏」常驻挂载：分组从空变为非空不得改变 hook 数量。
+    await sidebar.getByRole('tab', { name: 'Agents' }).click();
+    await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).click();
+    await sidebar.getByRole('button', {name:'收藏：等待审查', exact:true}).waitFor();
+    await sidebar.getByRole('button', {name:'收藏：等待审查', exact:true}).click();
+    await sidebar.getByRole('button', {name:'取消收藏：等待审查', exact:true}).waitFor();
+    assert.deepEqual(errors, []);
+    await sidebar.getByRole('tab', { name: 'Vela' }).click();
+    console.log('PASS Agents sidebar survives empty-to-nonempty group transitions');
 
     const openInbox = async () => {
       await ensureSidebarOpen();
@@ -943,13 +968,14 @@ async function main() {
     await page.keyboard.press('Control+k');
     await palette.waitFor();
     assert(await quick.evaluate((input) => document.activeElement === input));
+    assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('当前')), true, 'current session is the default selection');
     await quick.fill('auth');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Beta')), true);
     await quick.press('ArrowDown');
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option',{selected:true}).textContent().then(v=>v.includes('Alpha')), true);
     await palette.getByRole('button',{name:'需要你',exact:true}).click();
     assert.equal(await palette.getByRole('listbox',{name:'快速切换结果'}).getByRole('option').count(), 1);
-    await quick.focus();
+    assert(await quick.evaluate((input) => document.activeElement === input), 'state filters keep keyboard focus in the search box');
     await quick.dispatchEvent('keydown',{key:'Enter',bubbles:true,isComposing:true});
     assert(await palette.isVisible());
     await quick.press('Escape');

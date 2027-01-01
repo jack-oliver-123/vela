@@ -385,13 +385,24 @@ function useComposer({
     setDelegateError('');
     closePicker();
     stickRef.current = true;
+    const pending = [...delegations];
+    const unsent: Bot[] = [];
+    const failed: string[] = [];
     try {
-      for (const bot of delegations) {
+      for (const bot of pending) {
         const failure = await onDelegate(bot.id, value).catch(String);
         if (failure) {
-          setDelegateError('委派给 ' + bot.name + ' 失败：' + failure);
-          return;
+          failed.push(bot.name);
+          unsent.push(bot);
+          continue;
         }
+        // 成功的 Bot 立即移出待发列表，重试时不会再重复委派。
+        setDelegations((current) => current.filter((entry) => entry.id !== bot.id));
+      }
+      if (failed.length > 0) {
+        setDelegateError(`委派给 ${failed.join('、')} 失败；仅保留未成功的 Bot，可直接重试。`);
+        setDelegations(unsent);
+        return;
       }
       setDelegations([]);
       if (draft.read().revision === draftRevision) onChangeText('', false);

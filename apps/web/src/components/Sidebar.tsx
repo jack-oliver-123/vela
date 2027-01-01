@@ -20,6 +20,7 @@ import { StatusDot, taskState } from '../lib/taskState';
 import { cn, shortTime } from '../lib/utils';
 import { ModeSegmented, type SidebarMode } from './sidebar/ModeSegmented';
 import { IconTooltip } from './ui/tooltip';
+import './sidebar/sidebar.css';
 
 interface SidebarProps {
   env: EnvironmentInfo | null;
@@ -58,10 +59,11 @@ function SessionRow({
   const showDot = ['WORKING', 'NEEDS_YOU', 'VERIFYING', 'READY_FOR_REVIEW'].includes(task.state);
   return (
     <div
+      data-active={active ? 'true' : undefined}
       className={cn(
-        'group row-press relative mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-[13px] leading-[1.35] transition-colors duration-150 ease-[var(--ease-out)]',
+        'vela-sidebar-row group relative mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-[13px] leading-[1.35] transition-colors duration-150 ease-[var(--ease-out)]',
         active
-          ? 'bg-active font-medium text-foreground'
+          ? 'font-medium text-foreground'
           : 'hover-surface text-foreground',
       )}
     >
@@ -71,7 +73,7 @@ function SessionRow({
         aria-current={active ? true : undefined}
         className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
       >
-        <span className="min-w-0 flex-1 truncate">{task.title}</span>
+        <span className="min-w-0 flex-1 truncate" title={task.title}>{task.title}</span>
         <span className="flex shrink-0 items-center gap-1.5">
           {showDot && <StatusDot state={task.state} />}
           <span
@@ -92,7 +94,7 @@ function SessionRow({
           aria-label={`${starred ? '取消收藏' : '收藏'}：${task.title}`}
           aria-pressed={starred}
           className={cn(
-            'inline-flex size-[18px] shrink-0 items-center justify-center rounded-[5px] text-faint transition-opacity duration-140 hover:bg-[rgb(128_124_116/12%)] hover:text-amber focus-visible:opacity-100',
+            'vela-sidebar-action inline-flex size-[18px] shrink-0 items-center justify-center rounded-[5px] text-faint transition-opacity duration-140 hover:bg-[rgb(128_124_116/12%)] hover:text-amber focus-visible:opacity-100',
             starred ? 'text-amber opacity-100' : 'opacity-0 group-hover:opacity-100',
           )}
         >
@@ -126,9 +128,17 @@ function BotSection({
   onCreateBot: () => void;
   onEditBot: (bot: Bot) => void;
 }) {
-  const botTaskIds = new Set(
-    botTasks.filter((link) => link.repo_id === repoId).map((link) => link.task_id),
+  const contentId = useId();
+  const ownTasks = (botId: string) =>
+    repoId
+      ? botRepoTasks(botId, repoId, botTasks, tasks)
+      : tasks.filter((task) =>
+          botTasks.some((link) => link.bot_id === botId && link.task_id === task.id),
+        );
+  const hasActive = bots.some((bot) =>
+    ownTasks(bot.id).some((task) => task.id === selectedTaskId),
   );
+
   return (
     <div className="mb-2.5" data-sidebar-group="bots">
       <div className="flex items-center gap-1 pr-2">
@@ -136,7 +146,8 @@ function BotSection({
           type="button"
           onClick={onToggle}
           aria-expanded={!closed}
-          className="flex min-w-0 flex-1 items-center gap-1.5 px-3.5 py-1.5 text-left text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground"
+          aria-controls={closed ? undefined : contentId}
+          className="vela-sidebar-section-toggle flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-xs)] px-3.5 py-1.5 text-left text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground"
         >
           <ChevronDown
             size={12}
@@ -148,6 +159,12 @@ function BotSection({
           <span className="truncate">Bots</span>
           {bots.length > 0 && (
             <span className="text-[11px] tabular-nums text-faint">{bots.length}</span>
+          )}
+          {closed && hasActive && (
+            <span className="inline-flex items-center gap-1 text-[10px] text-faint" title="包含当前会话">
+              <span aria-hidden="true" className="status-dot bg-primary" />
+              <span className="sr-only">包含当前会话</span>
+            </span>
           )}
         </button>
         <button
@@ -161,7 +178,7 @@ function BotSection({
         </button>
       </div>
       {!closed && (
-        <div className="space-y-px">
+        <div id={contentId} role="group" aria-label="Bots" className="space-y-px">
           {bots.length === 0 ? (
             <button
               type="button"
@@ -173,16 +190,16 @@ function BotSection({
             </button>
           ) : (
             bots.map((bot) => {
-              const linked = tasks.filter((task) => botTaskIds.has(task.id));
-              const own = botRepoTasks(bot.id, repoId, botTasks, tasks);
-              const { running, unread } = botSidebarStatus(own.length > 0 ? own : linked);
-              const active = linked.some((task) => task.id === selectedTaskId);
+              const own = ownTasks(bot.id);
+              const { running, unread } = botSidebarStatus(own);
+              const active = own.some((task) => task.id === selectedTaskId);
               return (
                 <div
                   key={bot.id}
+                  data-active={active ? 'true' : undefined}
                   className={cn(
-                    'group row-press relative mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-[13px] leading-[1.35] transition-colors duration-150 ease-[var(--ease-out)]',
-                    active ? 'bg-active font-medium text-foreground' : 'hover-surface text-foreground',
+                    'vela-sidebar-row group relative mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-[7px] text-[13px] leading-[1.35] transition-colors duration-150 ease-[var(--ease-out)]',
+                    active ? 'font-medium text-foreground' : 'hover-surface text-foreground',
                   )}
                 >
                   <button
@@ -197,17 +214,17 @@ function BotSection({
                     >
                       {bot.name.slice(0, 1)}
                     </span>
-                    <span className={cn('min-w-0 flex-1 truncate', !bot.enabled && 'text-faint')}>
+                    <span className={cn('min-w-0 flex-1 truncate', !bot.enabled && 'text-faint')} title={bot.name}>
                       {bot.name}
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
                       {!bot.enabled ? (
                         <span className="text-[11px] text-faint">已暂停</span>
                       ) : running ? (
-                        <span className="status-dot bg-info" aria-label="处理中" />
+                        <span className="status-dot bg-info" role="img" aria-label="处理中" title="处理中" />
                       ) : null}
                       {unread > 0 && (
-                        <span className="rounded-full bg-amber-soft px-1.5 py-0.5 text-[10px] leading-none font-semibold text-amber tabular-nums">
+                        <span className="rounded-full bg-amber-soft px-1.5 py-0.5 text-[10px] leading-none font-semibold text-amber-ink ring-1 ring-amber-border tabular-nums">
                           {unread}
                         </span>
                       )}
@@ -218,7 +235,7 @@ function BotSection({
                     onClick={() => onEditBot(bot)}
                     aria-label={'设置 ' + bot.name}
                     title={'设置 ' + bot.name}
-                    className="hover-surface-strong inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] text-faint opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                    className="vela-sidebar-action hover-surface-strong inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] text-faint opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
                   >
                     <Settings size={12} />
                   </button>
@@ -253,14 +270,17 @@ function RepoSection({
   onSelectTask: (id: string) => void;
   onFavorite?: (id: string) => void;
 }) {
+  const contentId = useId();
   if (tasks.length === 0) return null;
+  const hasActive = selectedTaskId !== null && tasks.some((task) => task.id === selectedTaskId);
   return (
     <div className="mb-2.5" data-repo-group={id}>
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={!closed}
-        className="flex w-full items-center gap-1.5 px-3.5 py-1.5 text-left text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground"
+        aria-controls={closed ? undefined : contentId}
+        className="vela-sidebar-section-toggle flex w-full items-center gap-1.5 rounded-[var(--radius-xs)] px-3.5 py-1.5 text-left text-[12px] font-medium text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:text-foreground"
       >
         <ChevronDown
           size={12}
@@ -269,10 +289,17 @@ function RepoSection({
             closed && '-rotate-90',
           )}
         />
-        <span className="truncate">{title}</span>
+        <span className="min-w-0 flex-1 truncate" title={title}>{title}</span>
+        <span className="text-[11px] tabular-nums text-faint">{tasks.length}</span>
+        {closed && hasActive && (
+          <span className="inline-flex items-center gap-1" title="包含当前会话">
+            <span aria-hidden="true" className="status-dot bg-primary" />
+            <span className="sr-only">包含当前会话</span>
+          </span>
+        )}
       </button>
       {!closed && (
-        <div className="space-y-px">
+        <div id={contentId} role="group" aria-label={title} className="space-y-px">
           {tasks.map((task) => (
             <SessionRow
               key={task.id}
@@ -427,6 +454,8 @@ function ScopedSidebar({
   const byStatus = useMemo(() => organizedTasks(navigation, repos, favoriteState.ids, false),
     [navigation, repos, favoriteState.ids]);
   const sleepingCount = useMemo(() => tasks.filter((task) => taskState(task.state).sleeping).length, [tasks]);
+  const panelId = useId();
+  const tabId = (tab: SidebarMode) => `${panelId}-tab-${tab}`;
   const reviewHintId = useId();
   const waiting = reviewBacklog(tasks, !!env && !env.disconnected && inboxCount !== undefined);
   const reviewHint = waiting === null ? null : `有 ${waiting} 个会话待审查，可以先处理已有改动。`;
@@ -447,10 +476,18 @@ function ScopedSidebar({
             mode={mode}
             onChange={setMode}
             pendingCount={inboxCount ?? 0}
+            panelId={panelId}
+            tabId={tabId}
           />
         </div>
 
-        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-2">
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={tabId(mode)}
+          tabIndex={0}
+          className="vela-sidebar-panel scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-2"
+        >
           {mode === 'vela' ? (
             <>
               <BotSection
