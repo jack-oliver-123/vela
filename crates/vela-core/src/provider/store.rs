@@ -10,7 +10,7 @@ use crate::Core;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
-use std::time::Instant;
+use std::{sync::MutexGuard, time::Instant};
 
 fn parse_json_map(raw: &str) -> serde_json::Map<String, Value> {
     serde_json::from_str::<Value>(raw)
@@ -45,8 +45,168 @@ fn row_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
 
 const PROVIDER_COLUMNS: &str = "id,name,base_url,wire_api,preset,api_key_configured,auth_header,extra_headers_json,extra_query_json,extra_body_json,send_reasoning,models_json,status,reason";
 
+/// 密钥撤销的待清理登记（issue #470）：删除提供商/清空密钥时先在 DB 里
+/// 落撤销并登记待清理，再删凭据库条目；凭据库删除失败时登记保留，
+/// 之后每次列提供商都会重试清理，也可再次删除/清空手动重试，
+/// 不会留下无记录的孤儿条目。存 app_settings，无需改表结构。
+const PENDING_KEYRING_DELETIONS_KEY: &str = "pending_provider_keyring_deletions";
+/// 推送 WSL 快照失败的待重试标记（issue #470）：置位后每次列提供商
+/// 都会重试推送，避免 WSL 缓存长期持有已撤销的旧密钥。
+const PROVIDER_SYNC_PENDING_KEY: &str = "provider_sync_pending";
+
+fn pending_keyring_deletions_in(db: &rusqlite::Connection) -> Result<Vec<String>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM app_settings WHERE key=?1",
+            [PENDING_KEYRING_DELETIONS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => {
+            Ok(serde_json::from_str(&raw).with_context(|| "待清理凭据登记损坏，无法解析")?)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn write_pending_keyring_deletions_in(db: &rusqlite::Connection, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        db.execute(
+            "DELETE FROM app_settings WHERE key=?1",
+            [PENDING_KEYRING_DELETIONS_KEY],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![PENDING_KEYRING_DELETIONS_KEY, serde_json::to_string(ids)?],
+        )?;
+    }
+    Ok(())
+}
+
+fn add_pending_keyring_deletion_in(db: &rusqlite::Connection, id: &str) -> Result<()> {
+    let mut ids = pending_keyring_deletions_in(db)?;
+    if !ids.iter().any(|pending| pending == id) {
+        ids.push(id.to_owned());
+        write_pending_keyring_deletions_in(db, &ids)?;
+    }
+    Ok(())
+}
+
+fn remove_pending_keyring_deletion_in(db: &rusqlite::Connection, id: &str) -> Result<()> {
+    let mut ids = pending_keyring_deletions_in(db)?;
+    let before = ids.len();
+    ids.retain(|pending| pending != id);
+    if ids.len() != before {
+        write_pending_keyring_deletions_in(db, &ids)?;
+    }
+    Ok(())
+}
+
 impl Core {
+    fn provider_key_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.provider_key_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("提供商密钥锁异常"))
+    }
+
+    pub fn pending_provider_keyring_deletions(&self) -> Result<Vec<String>> {
+        pending_keyring_deletions_in(&self.db()?)
+    }
+
+    fn record_pending_keyring_deletion(&self, id: &str) -> Result<()> {
+        add_pending_keyring_deletion_in(&self.db()?, id)
+    }
+
+    fn clear_pending_keyring_deletion(&self, id: &str) -> Result<()> {
+        remove_pending_keyring_deletion_in(&self.db()?, id)
+    }
+
+    /// 重试清理全部待清理的凭据库条目（孤儿清理入口，issue #470）。
+    /// 已重新配置密钥的提供商视为登记已失效，只摘登记、不删新密钥。
+    /// 仍有条目删不掉时返回 Err 并保留其登记，等待下次重试。
+    pub fn cleanup_pending_provider_keyring_deletions(&self) -> Result<()> {
+        self.cleanup_pending_provider_keyring_deletions_with(keyring::delete_api_key)
+    }
+
+    pub(crate) fn cleanup_pending_provider_keyring_deletions_with(
+        &self,
+        delete_key: impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.provider_key_guard()?;
+        let pending = self.pending_provider_keyring_deletions()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut remaining = Vec::new();
+        let mut first_error: Option<anyhow::Error> = None;
+        for id in &pending {
+            let configured: Option<i64> = self
+                .db()?
+                .query_row(
+                    "SELECT api_key_configured FROM providers WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if configured == Some(1) {
+                continue;
+            }
+            if let Err(error) = delete_key(id) {
+                remaining.push(id.clone());
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        write_pending_keyring_deletions_in(&self.db()?, &remaining)?;
+        match first_error {
+            Some(error) => Err(error).with_context(|| {
+                format!(
+                    "仍有 {} 个凭据库条目待清理（{}），已保留登记等待重试",
+                    remaining.len(),
+                    remaining.join(", ")
+                )
+            }),
+            None => Ok(()),
+        }
+    }
+
+    pub fn provider_sync_pending(&self) -> Result<bool> {
+        let value: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT value FROM app_settings WHERE key=?1",
+                [PROVIDER_SYNC_PENDING_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some("1"))
+    }
+
+    pub fn set_provider_sync_pending(&self, pending: bool) -> Result<()> {
+        let db = self.db()?;
+        if pending {
+            db.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,'1')
+                 ON CONFLICT(key) DO UPDATE SET value='1'",
+                [PROVIDER_SYNC_PENDING_KEY],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM app_settings WHERE key=?1",
+                [PROVIDER_SYNC_PENDING_KEY],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn providers(&self) -> Result<Vec<Provider>> {
+        // 机会式重试待清理凭据（issue #470）：失败不阻断列表——首次撤销
+        // 时已向用户报错，登记保留，下次列表/推送继续重试。
+        let _ = self.cleanup_pending_provider_keyring_deletions();
         let db = self.db()?;
         let mut stmt = db.prepare(&format!(
             "SELECT {PROVIDER_COLUMNS} FROM providers ORDER BY updated_at DESC"
@@ -115,9 +275,13 @@ impl Core {
             ],
         );
         if let Err(error) = inserted {
-            if has_key {
-                keyring::delete_api_key(&id)
-                    .with_context(|| format!("数据库写入失败后清理凭据失败：{id}"))?;
+            let _guard = self.provider_key_guard().ok();
+            if has_key && keyring::delete_api_key(&id).is_err() {
+                // 清理也失败时登记待清理，避免孤儿条目无记录（issue #470）。
+                let _ = self.record_pending_keyring_deletion(&id);
+                return Err(error).context(format!(
+                    "数据库写入失败，凭据清理也失败，已登记待清理：{id}"
+                ));
             }
             return Err(error.into());
         }
@@ -127,51 +291,141 @@ impl Core {
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
-        let provider = self.provider(id)?;
-        let mut db = self.db()?;
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM providers WHERE id=?", [id])?;
-        tx.execute(
-            "UPDATE sessions SET provider_id=NULL, model_id=NULL WHERE provider_id=?",
-            [id],
-        )?;
-        let default: Option<String> = tx
-            .query_row(
-                "SELECT value FROM app_settings WHERE key='default_model'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = default {
-            if let Ok(selection) = serde_json::from_str::<ModelSelection>(&raw) {
-                if selection.provider_id == id {
-                    tx.execute("DELETE FROM app_settings WHERE key='default_model'", [])?;
+        self.delete_provider_with(id, keyring::delete_api_key)
+    }
+
+    pub(crate) fn delete_provider_with(
+        &self,
+        id: &str,
+        delete_key: impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.provider_key_guard()?;
+        let provider = match self.provider(id) {
+            Ok(provider) => provider,
+            Err(error) => {
+                // 提供商已删但凭据待清理时，再次删除即重试清理（issue #470），
+                // 不再报「提供商不存在」把孤儿条目堵死。
+                if self
+                    .pending_provider_keyring_deletions()?
+                    .iter()
+                    .any(|pending| pending == id)
+                {
+                    delete_key(id).with_context(|| {
+                        format!("提供商已删除，但凭据库条目清理仍失败，已保留待清理登记：{id}")
+                    })?;
+                    self.clear_pending_keyring_deletion(id)?;
+                    self.changed();
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let needs_keyring_cleanup = provider.api_key_configured
+            || self
+                .pending_provider_keyring_deletions()?
+                .iter()
+                .any(|pending| pending == id);
+        {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM providers WHERE id=?", [id])?;
+            tx.execute(
+                "UPDATE sessions SET provider_id=NULL, model_id=NULL WHERE provider_id=?",
+                [id],
+            )?;
+            let default: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='default_model'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = default {
+                if let Ok(selection) = serde_json::from_str::<ModelSelection>(&raw) {
+                    if selection.provider_id == id {
+                        tx.execute("DELETE FROM app_settings WHERE key='default_model'", [])?;
+                    }
                 }
             }
+            // 待清理登记与删除同事务落盘：之后凭据库删除失败也有据可重试。
+            // 从未配置密钥且无待清理登记的提供商不触碰凭据库：
+            // 无凭据后端时删除也应成功。
+            if needs_keyring_cleanup {
+                add_pending_keyring_deletion_in(&tx, id)?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
-        // 事务成功后才删凭据，且失败必须透传，避免密钥残留于凭据库而界面无提示。
-        // 从未配置密钥的提供商不触碰凭据库：无凭据后端时删除也应成功。
-        if provider.api_key_configured {
-            keyring::delete_api_key(id)?;
+        if needs_keyring_cleanup {
+            if let Err(error) = delete_key(id) {
+                self.changed();
+                return Err(error).with_context(|| {
+                    format!("提供商已删除，但凭据库条目清理失败，已登记待清理并会自动重试：{id}")
+                });
+            }
+            self.clear_pending_keyring_deletion(id)?;
         }
         self.changed();
         Ok(())
     }
 
     pub fn set_provider_api_key(&self, id: &str, api_key: &str) -> Result<()> {
+        self.set_provider_api_key_with(id, api_key, keyring::set_api_key, keyring::delete_api_key)
+    }
+
+    pub(crate) fn set_provider_api_key_with(
+        &self,
+        id: &str,
+        api_key: &str,
+        set_key: impl Fn(&str, &str) -> Result<()>,
+        delete_key: impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.provider_key_guard()?;
         let provider = self.provider(id)?;
         let key = api_key.trim();
         validate_plain_http_credentials(&provider.base_url, !key.is_empty())?;
         if key.is_empty() {
-            keyring::delete_api_key(id)?;
-        } else {
-            keyring::set_api_key(id, key)?;
+            // 清空先在 DB 落撤销并登记待清理（同事务），再删凭据库条目：
+            // 凭据库删除失败时宿主与推送快照都已是无密钥状态，
+            // 登记保留供自动/手动重试，不会继续用旧密钥（issue #470）。
+            {
+                let mut db = self.db()?;
+                let tx = db.transaction()?;
+                let updated = tx.execute(
+                    "UPDATE providers SET api_key_configured=0, updated_at=?1 WHERE id=?2",
+                    params![crate::now(), id],
+                )?;
+                // 并发删除后 0 行不能报成功；其凭据由删除流程的待清理登记负责。
+                ensure!(updated > 0, "提供商不存在：{id}");
+                add_pending_keyring_deletion_in(&tx, id)?;
+                tx.commit()?;
+            }
+            if let Err(error) = delete_key(id) {
+                self.changed();
+                return Err(error).with_context(|| {
+                    format!(
+                        "密钥已在本地撤销，但凭据库条目清理失败，已登记待清理并会自动重试：{id}"
+                    )
+                });
+            }
+            self.clear_pending_keyring_deletion(id)?;
+            self.changed();
+            return Ok(());
         }
-        self.db()?.execute(
-            "UPDATE providers SET api_key_configured=?1, updated_at=?2 WHERE id=?3",
-            params![!key.is_empty(), crate::now(), id],
+        set_key(id, key)?;
+        let updated = self.db()?.execute(
+            "UPDATE providers SET api_key_configured=1, updated_at=?1 WHERE id=?2",
+            params![crate::now(), id],
         )?;
+        if updated == 0 {
+            // 并发删除后刚写入的凭据必须补偿删除，失败则登记待清理。
+            if delete_key(id).is_err() {
+                let _ = self.record_pending_keyring_deletion(id);
+            }
+            anyhow::bail!("提供商不存在：{id}");
+        }
+        // 新密钥取代旧的待清理登记；摘登记失败也安全——清理入口会跳过
+        // 已重新配置密钥的提供商，不会误删新密钥。
+        self.clear_pending_keyring_deletion(id)?;
         self.changed();
         Ok(())
     }
@@ -335,7 +589,8 @@ impl Core {
     pub fn test_provider(&self, id: &str) -> Result<ProviderTestResult> {
         let provider = self.provider(id)?;
         provider.wire().context("提供商协议无效")?;
-        let key = keyring::get_api_key(id)?;
+        // 走 provider_api_key：已清空（待清理登记中）的旧凭据不得再被使用。
+        let key = self.provider_api_key(id)?;
         let started = Instant::now();
         let mut discovered = transport::probe_models(&provider, key.as_deref()).unwrap_or_default();
         let reason = if discovered.is_empty() {

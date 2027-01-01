@@ -808,3 +808,208 @@ fn delete_provider_and_clear_api_key_remove_keyring_credentials() {
     core.delete_provider(&created.id).unwrap();
     assert_eq!(super::keyring::get_api_key(&created.id).unwrap(), None);
 }
+
+fn provider_with_configured_key(core: &crate::Core, name: &str) -> Provider {
+    let created = core
+        .save_provider(ProviderInput {
+            name: name.into(),
+            base_url: "https://api.example.com/v1".into(),
+            wire_api: "openai_chat".into(),
+            preset: None,
+            api_key: None,
+            auth_header: None,
+            extra_headers: Default::default(),
+            extra_query: Default::default(),
+            extra_body: Value::Null,
+            send_reasoning: false,
+            models: vec![],
+        })
+        .unwrap();
+    // 只置 DB 标记模拟已配置密钥，不触碰真实凭据库；失败路径靠注入闭包。
+    core.db()
+        .unwrap()
+        .execute(
+            "UPDATE providers SET api_key_configured=1 WHERE id=?1",
+            [&created.id],
+        )
+        .unwrap();
+    created
+}
+
+#[test]
+fn delete_provider_keyring_failure_is_recorded_and_retryable() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let created = provider_with_configured_key(&core, "DeleteRetry");
+
+    let error = core
+        .delete_provider_with(&created.id, |_| anyhow::bail!("凭据库被锁"))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("待清理"), "{error:#}");
+    assert!(core.provider(&created.id).is_err());
+    assert_eq!(
+        core.pending_provider_keyring_deletions().unwrap(),
+        vec![created.id.clone()]
+    );
+
+    // 再次删除走重试清理，而不是报「提供商不存在」堵死孤儿条目。
+    assert!(core
+        .delete_provider_with(&created.id, |_| anyhow::bail!("凭据库被锁"))
+        .is_err());
+    core.delete_provider_with(&created.id, |_| Ok(())).unwrap();
+    assert!(core
+        .pending_provider_keyring_deletions()
+        .unwrap()
+        .is_empty());
+    // 清理完成后恢复普通语义。
+    assert!(core.delete_provider_with(&created.id, |_| Ok(())).is_err());
+}
+
+#[test]
+fn clear_api_key_keyring_failure_revokes_locally_and_retry_clears() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let created = provider_with_configured_key(&core, "ClearRetry");
+
+    let error = core
+        .set_provider_api_key_with(
+            &created.id,
+            "",
+            |_, _| anyhow::bail!("清空不应写入凭据库"),
+            |_| anyhow::bail!("凭据库被锁"),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("待清理"), "{error:#}");
+    // DB 已落撤销：本地不再读旧密钥，推送快照也会是无密钥。
+    assert!(!core.provider(&created.id).unwrap().api_key_configured);
+    assert_eq!(core.provider_api_key(&created.id).unwrap(), None);
+    assert_eq!(
+        core.pending_provider_keyring_deletions().unwrap(),
+        vec![created.id.clone()]
+    );
+
+    // 再次清空即重试清理。
+    core.set_provider_api_key_with(&created.id, "", |_, _| Ok(()), |_| Ok(()))
+        .unwrap();
+    assert!(core
+        .pending_provider_keyring_deletions()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn cleanup_pending_keeps_failures_and_skips_reconfigured() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let failing = provider_with_configured_key(&core, "CleanupFail");
+    let reconfigured = provider_with_configured_key(&core, "CleanupSkip");
+    for provider in [&failing, &reconfigured] {
+        assert!(core
+            .set_provider_api_key_with(
+                &provider.id,
+                "",
+                |_, _| Ok(()),
+                |_| anyhow::bail!("凭据库被锁"),
+            )
+            .is_err());
+    }
+    // 模拟已重新配置新密钥但登记未摘：清理不得误删新密钥。
+    core.db()
+        .unwrap()
+        .execute(
+            "UPDATE providers SET api_key_configured=1 WHERE id=?1",
+            [&reconfigured.id],
+        )
+        .unwrap();
+
+    let attempted = Arc::new(Mutex::new(Vec::new()));
+    let sink = attempted.clone();
+    assert!(core
+        .cleanup_pending_provider_keyring_deletions_with(move |id| {
+            sink.lock().unwrap().push(id.to_owned());
+            anyhow::bail!("凭据库被锁")
+        })
+        .is_err());
+    assert_eq!(*attempted.lock().unwrap(), vec![failing.id.clone()]);
+    assert_eq!(
+        core.pending_provider_keyring_deletions().unwrap(),
+        vec![failing.id.clone()]
+    );
+
+    core.cleanup_pending_provider_keyring_deletions_with(|_| Ok(()))
+        .unwrap();
+    assert!(core
+        .pending_provider_keyring_deletions()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn set_api_key_after_concurrent_delete_compensates_keyring() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    let created = provider_with_configured_key(&core, "ConcurrentDelete");
+
+    // 注入的写入闭包里并发删行，模拟 UPDATE 命中 0 行。
+    let deleter_core = core.clone();
+    let compensated = Arc::new(Mutex::new(Vec::new()));
+    let sink = compensated.clone();
+    let error = core
+        .set_provider_api_key_with(
+            &created.id,
+            "new-key",
+            move |id, _| {
+                deleter_core
+                    .db()
+                    .unwrap()
+                    .execute("DELETE FROM providers WHERE id=?1", [id])
+                    .unwrap();
+                Ok(())
+            },
+            move |id| {
+                sink.lock().unwrap().push(id.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("提供商不存在"), "{error:#}");
+    assert_eq!(*compensated.lock().unwrap(), vec![created.id.clone()]);
+    assert!(core
+        .pending_provider_keyring_deletions()
+        .unwrap()
+        .is_empty());
+
+    // 补偿删除也失败时登记待清理，不留无记录孤儿。
+    let second = provider_with_configured_key(&core, "ConcurrentDelete2");
+    let deleter_core = core.clone();
+    assert!(core
+        .set_provider_api_key_with(
+            &second.id,
+            "new-key",
+            move |id, _| {
+                deleter_core
+                    .db()
+                    .unwrap()
+                    .execute("DELETE FROM providers WHERE id=?1", [id])
+                    .unwrap();
+                Ok(())
+            },
+            |_| anyhow::bail!("凭据库被锁"),
+        )
+        .is_err());
+    assert_eq!(
+        core.pending_provider_keyring_deletions().unwrap(),
+        vec![second.id.clone()]
+    );
+}
+
+#[test]
+fn provider_sync_pending_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    let core = crate::Core::open(home.path().to_path_buf()).unwrap();
+    assert!(!core.provider_sync_pending().unwrap());
+    core.set_provider_sync_pending(true).unwrap();
+    assert!(core.provider_sync_pending().unwrap());
+    core.set_provider_sync_pending(false).unwrap();
+    assert!(!core.provider_sync_pending().unwrap());
+}
