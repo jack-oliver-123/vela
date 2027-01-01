@@ -1000,12 +1000,8 @@ fn cross_task_read_session_grant_binds_parameters() -> Result<()> {
         for (name, first, second, first_needle, second_needle) in cases {
             let action = first["action"].as_str().unwrap().to_owned();
             let first_action = action.clone();
-            let granted = approve_call_with_choice(
-                turn,
-                name,
-                first.clone(),
-                "allow_session",
-                move |data| {
+            let granted =
+                approve_call_with_choice(turn, name, first.clone(), "allow_session", move |data| {
                     ensure!(data["session"] == true, "{first_action} 应提供会话授权");
                     let preview = data["detail"]["preview"].as_str().unwrap_or_default();
                     ensure!(
@@ -1013,8 +1009,7 @@ fn cross_task_read_session_grant_binds_parameters() -> Result<()> {
                         "{first_action} 审批预览应含参数 {first_needle}：{preview}"
                     );
                     Ok(())
-                },
-            );
+                });
             if let Err(error) = &granted {
                 ensure!(
                     !error.to_string().contains("缺少工具审批"),
