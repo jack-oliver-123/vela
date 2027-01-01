@@ -20779,10 +20779,10 @@ mod tests {
                     .replace(dtolnay_step, "")
                     .replace(job_env, "")
                     .replace(
-                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                    "- run: cargo build --locked; pnpm --dir apps/web build; \
                          node --test x.cjs; npm ci --ignore-scripts\n",
-                        "- run: |\n          echo cargo build --locked | # feed it\n            sh\n",
-                    ),
+                    "- run: |\n          echo cargo build --locked | # feed it\n            sh\n",
+                ),
             ),
             (
                 "echo cargo piped to $SHELL without dtolnay or env",
