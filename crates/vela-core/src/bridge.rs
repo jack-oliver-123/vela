@@ -1633,6 +1633,7 @@ mod tests {
                 None,
                 true,
                 false,
+                true,
             )?;
             if call == "local" {
                 local.decide_builtin_chat(&task, &turn, &request, text)?;

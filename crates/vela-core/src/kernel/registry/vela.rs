@@ -108,7 +108,7 @@ pub(super) const TOOLS: &[ToolEntry] = &[
             };
             let engine = request.engine.unwrap_or(ENGINE_ID);
             let key = serde_json::to_string(&[repo, engine, request.title])?;
-            turn.approve(call, &format!("kernel:vela_create:{key}"), timeout)?;
+            turn.approve_write(call, &format!("kernel:vela_create:{key}"), timeout)?;
             turn.create(repo, engine, request.title)
         }),
     )

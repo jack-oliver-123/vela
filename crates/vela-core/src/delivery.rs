@@ -202,7 +202,9 @@ impl Core {
         let key = &task.id;
         let approve = |target: &str| -> Result<()> {
             let decision = self
-                .request_approval(key, Some(turn), &crate::id(), target)?
+                // 用户本人发起的审查/交付操作，不受 Bot「仅讨论」
+                // 权限限制（issue #475 只约束 agent 自行写操作）。
+                .request_approval(key, Some(turn), &crate::id(), target, false)?
                 .blocking_recv()
                 .context("审批取消")?;
             ensure!(

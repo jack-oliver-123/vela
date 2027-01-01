@@ -2640,7 +2640,25 @@ impl Turn<'_> {
         }
         let result = tool
             .with_context(|| format!("未知内置工具：{name}"))
-            .and_then(|entry| entry.dispatch(self, args, &call, timeout));
+            .and_then(|entry| {
+                // 「仅讨论」Bot 的写类工具在派发层直接拒绝
+                // （issue #475）：覆盖不走审批的写路径（如
+                // memory_suggest 无 Ask 策略时直接执行）与混合
+                // 读写 action 的产品工具（注册表统一标 Write）；
+                // 审批层再兜底 ACP/MCP 等非内核入口。拒绝以
+                // Denied 透传规则名与原因进 tool.result。
+                if entry.risk == ToolRisk::Write {
+                    if let Some((rule, reason)) =
+                        crate::bots::discuss_denial(&*core.db()?, self.task)?
+                    {
+                        bail!(crate::approvals::Denied {
+                            rule: rule.into(),
+                            reason,
+                        });
+                    }
+                }
+                entry.dispatch(self, args, &call, timeout)
+            });
         // `argsPreview` on tool.call is a single target scalar (path/task/
         // title), never truncated, so it needs no truncated flag.
         // `truncated` is result-level only (the result the model received
@@ -2734,8 +2752,16 @@ impl Turn<'_> {
         Ok(result)
     }
 
+    /// 只读披露审批（跨任务读取等）：「仅讨论」Bot 可正常走
+    /// 普通审批（issue #475）。
     fn approve(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
-        self.approve_detailed(call, target, timeout, None, true, false)
+        self.approve_detailed(call, target, timeout, None, true, false, false)
+    }
+
+    /// agent 写操作审批：「仅讨论」Bot 在审批入口直接拒绝，
+    /// 不出卡、会话授权不能绕过（issue #475）。
+    fn approve_write(&self, call: &str, target: &str, timeout: Duration) -> Result<()> {
+        self.approve_detailed(call, target, timeout, None, true, false, true)
     }
 
     fn approve_force(
@@ -2745,7 +2771,7 @@ impl Turn<'_> {
         timeout: Duration,
         detail: Value,
     ) -> Result<()> {
-        self.approve_detailed(call, target, timeout, Some(detail), false, true)
+        self.approve_detailed(call, target, timeout, Some(detail), false, true, true)
     }
 
     fn approve_detailed(
@@ -2756,6 +2782,7 @@ impl Turn<'_> {
         detail: Option<Value>,
         session_allowed: bool,
         force_prompt: bool,
+        agent_mutation: bool,
     ) -> Result<()> {
         use tokio::sync::oneshot::error::TryRecvError;
         let request = format!("kernel-{call}");
@@ -2768,6 +2795,7 @@ impl Turn<'_> {
             detail,
             session_allowed,
             force_prompt,
+            agent_mutation,
         )?;
         let decision = match answer.try_recv() {
             Ok(choice) => choice,

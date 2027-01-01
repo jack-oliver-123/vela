@@ -143,7 +143,9 @@ fn mcp_prompt_always_asks_and_respects_global_policies() -> Result<()> {
             core.decide(&request, "allow_once")?;
             assert!(core.active()?[&task].work.is_none());
             assert!(core.active_turn(&task).is_none());
-            assert!(core.request_approval(&task, None, "other", "test").is_err());
+            assert!(core
+                .request_approval(&task, None, "other", "test", true)
+                .is_err());
         }
         let event = wait_event_after(&core, &task, cursor, "message.delta");
         assert_eq!(event.data["chunk"], text);
@@ -3080,7 +3082,9 @@ fn approvals_match_only_the_active_turn_and_exact_grant_target() {
     core.set_policy("private:*", "Deny", "保护私有目录")
         .unwrap();
     let target = "edit:notes_1%";
-    let answer = core.request_approval(&task, None, "first", target).unwrap();
+    let answer = core
+        .request_approval(&task, None, "first", target, true)
+        .unwrap();
     let first = core
         .events(&task, 0)
         .unwrap()
@@ -3092,17 +3096,21 @@ fn approvals_match_only_the_active_turn_and_exact_grant_target() {
     core.decide("first", "allow_session").unwrap();
     assert_eq!(answer.blocking_recv().unwrap(), "allow_session");
     assert!(core
-        .request_approval(&task, Some("stale"), "old", target)
+        .request_approval(&task, Some("stale"), "old", target, true)
         .is_err());
     for other in ["edit:notesA1%", "edit:notes_1%.txt", "other:edit:notes_1%"] {
         let request = id();
-        let answer = core.request_approval(&task, None, &request, other).unwrap();
+        let answer = core
+            .request_approval(&task, None, &request, other, true)
+            .unwrap();
         core.decide(&request, "deny").unwrap();
         assert_eq!(answer.blocking_recv().unwrap(), "deny");
     }
     let rule = core.set_policy("edit:*", "Ask", "逐次确认").unwrap();
     core.set_policy("*", "Allow", "普通操作").unwrap();
-    let answer = core.request_approval(&task, None, "ask", target).unwrap();
+    let answer = core
+        .request_approval(&task, None, "ask", target, true)
+        .unwrap();
     let request = core
         .events(&task, 0)
         .unwrap()
@@ -3116,7 +3124,9 @@ fn approvals_match_only_the_active_turn_and_exact_grant_target() {
     assert_eq!(answer.blocking_recv().unwrap(), "deny");
     assert_eq!(core.ask(&task, "again", target).unwrap(), "deny");
     core.stop(&task).unwrap();
-    assert!(core.request_approval(&task, None, "late", target).is_err());
+    assert!(core
+        .request_approval(&task, None, "late", target, true)
+        .is_err());
 }
 
 #[test]
@@ -3134,7 +3144,13 @@ fn approval_timeout_settles_non_kernel_pending_as_deny() {
         .unwrap();
     let turn = core.active_turn(&task).unwrap();
     let answer = core
-        .request_approval(&task, Some(&turn), "acp-timeout", "acp:edit:notes.txt")
+        .request_approval(
+            &task,
+            Some(&turn),
+            "acp-timeout",
+            "acp:edit:notes.txt",
+            true,
+        )
         .unwrap();
     core.decide_from(
         "acp-timeout",

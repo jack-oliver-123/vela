@@ -67,7 +67,7 @@ fn read(
         if message["type"] == "approval" {
             let req = crate::id();
             let target = message["target"].as_str().context("审批缺少目标")?;
-            let answer = core.request_approval(task, Some(turn), &req, target)?;
+            let answer = core.request_approval(task, Some(turn), &req, target, true)?;
             let reply = stdin.clone();
             let core = core.clone();
             let task = task.to_owned();

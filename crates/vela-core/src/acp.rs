@@ -402,6 +402,9 @@ struct PermissionApproval {
     target: String,
     detail: Option<Value>,
     session_allowed: bool,
+    /// kind=edit 为 agent 写操作，「仅讨论」Bot 直接拒绝；
+    /// kind=read 只读披露走普通审批（issue #475）。
+    mutation: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -528,6 +531,7 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
                 target: format!("acp:{kind}:{relative}"),
                 detail,
                 session_allowed,
+                mutation: kind == "edit",
             }))
         }
         None => unsupported("ACP 缺少明确文件目标".into()),
@@ -1600,6 +1604,7 @@ fn run(core: &Arc<crate::Core>, task: &str, turn: &str, context: RunContext<'_>)
                 target.detail,
                 target.session_allowed,
                 false,
+                target.mutation,
             )?;
             let decision = match wait_for_approval(&mut answer, cancelled, APPROVAL_TIMEOUT) {
                 ApprovalWait::Decision(decision) => decision,
@@ -1786,6 +1791,7 @@ mod tests {
                 target: "acp:edit:src/a.txt".into(),
                 detail: None,
                 session_allowed: false,
+                mutation: true,
             })
         );
         // Wrong session or unusable id cannot be answered

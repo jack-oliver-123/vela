@@ -766,6 +766,7 @@ mod tests {
                 reply,
                 kernel_call: Some("call-1".into()),
                 requested_at: std::time::Instant::now(),
+                agent_mutation: true,
             },
             answer,
         )
@@ -889,6 +890,7 @@ mod tests {
             reply,
             kernel_call: None,
             requested_at: std::time::Instant::now(),
+            agent_mutation: false,
         };
         {
             let mut active = core.active().unwrap();

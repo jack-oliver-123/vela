@@ -167,6 +167,7 @@ fn approve_read(
         Some(meta_detail(kind, summary)),
         true,
         false,
+        false,
     )
 }
 

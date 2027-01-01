@@ -51,6 +51,37 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
     })
 }
 
+/// 「仅讨论」Bot 的写操作拒绝规则名（issue #475）：透传给模型与
+/// 用户，与 operator_policies 的规则名同口径显式呈现，不静默拦截。
+pub(crate) const DISCUSS_RULE: &str = "BOT_DISCUSS_READONLY";
+
+/// 任务绑定的是「仅讨论」（discuss）Bot 时返回拒绝的规则名与
+/// 原因；ask Bot 与普通任务返回 None。每次调用现查 bots 表，
+/// Bot 权限中途改动（ask→discuss）立即生效，不依赖建任务时快照。
+/// permission 此前只落库不消费，discuss 与 ask 行为一致（#475）。
+pub(crate) fn discuss_denial(
+    db: &Connection,
+    task: &str,
+) -> Result<Option<(&'static str, String)>> {
+    let name: Option<String> = db
+        .query_row(
+            "SELECT b.name FROM bot_tasks bt JOIN bots b ON b.id=bt.bot_id
+             WHERE bt.task_id=?1 AND b.permission='discuss'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(name.map(|name| {
+        (
+            DISCUSS_RULE,
+            format!(
+                "Bot「{name}」权限为仅讨论（discuss），不能执行写操作；\
+                 如需操作请在 Bot 设置中改为「操作前询问」"
+            ),
+        )
+    }))
+}
+
 pub(crate) fn bot_for_task(db: &Connection, task: &str) -> Result<Option<String>> {
     db.query_row(
         "SELECT bot_id FROM bot_tasks WHERE task_id=?1",
