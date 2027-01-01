@@ -14420,7 +14420,7 @@ fn strip_shell_comment(line: &str) -> &str {
 }
 
 /// Split one shell line into `(operator_before, segment)` pairs at
-/// `;`, `|`, `||`, `&&` and a lone `&`, respecting quotes so an
+/// `;`, `|`, `|&`, `||`, `&&` and a lone `&`, respecting quotes so an
 /// operator inside a quoted string does not split.
 fn split_shell_segments(line: &str) -> Vec<(&'static str, &str)> {
     let bytes = line.as_bytes();
@@ -14438,6 +14438,10 @@ fn split_shell_segments(line: &str) -> Vec<(&'static str, &str)> {
             _ if !in_single && !in_double => {
                 let (op, len): (&'static str, usize) = match &bytes[i..] {
                     [b'|', b'|', ..] => ("||", 2),
+                    // Bash `|&` pipes stdout+stderr: a pipeline
+                    // operator, not `|` followed by background `&`
+                    // (PR #560 review round 2).
+                    [b'|', b'&', ..] => ("|", 2),
                     [b'&', b'&', ..] => ("&&", 2),
                     [b';', ..] => (";", 1),
                     [b'|', ..] => ("|", 1),
@@ -16528,7 +16532,8 @@ fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Join `\` (POSIX) and backtick (PowerShell) line continuations:
+/// Join `\` (POSIX) and backtick (PowerShell) line continuations
+/// and trailing-pipe pipeline continuations:
 /// checking physical lines let `cargo \` / `clippy ...` split the
 /// tokens the run-script checks look for across lines (PR #471
 /// review). A comment line never continues, so joining must not
@@ -16541,13 +16546,58 @@ fn check_rustup_assignment(name: &str, line: &str) -> Result<()> {
 /// script itself carries (before the marker or indenting the
 /// next line), exactly as the shell sees it.
 fn logical_run_lines(script: &str) -> Vec<String> {
+    // A trailing unquoted pipeline operator continues the
+    // command on the next line in bash and PowerShell
+    // (`echo cargo build |` / `sh`), optionally with a comment
+    // after the pipe (`| # feed the shell`). Checking the two
+    // physical lines separately disconnected the echo from its
+    // executor (PR #560 review round 2). `||` is not a pipeline
+    // and does not join here. A quoted trailing pipe is text.
+    fn ends_with_pipeline(code: &str) -> bool {
+        let code = code.trim_end();
+        if !(code.ends_with('|') && !code.ends_with("||")) && !code.ends_with("|&") {
+            return false;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        for ch in code.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_double => escaped = true,
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                _ => {}
+            }
+        }
+        !in_single && !in_double
+    }
     let mut logical_lines: Vec<String> = Vec::new();
     let mut pending = String::new();
     for physical in script.lines() {
         let trimmed_end = physical.trim_end();
+        // Comment/blank lines between a trailing pipe and the
+        // next pipeline stage do not end the pipeline.
+        if ends_with_pipeline(&pending)
+            && (trimmed_end.trim().is_empty() || trimmed_end.trim_start().starts_with('#'))
+        {
+            continue;
+        }
+        let code = strip_shell_comment(trimmed_end).trim_end();
+        let pipeline_continues =
+            !trimmed_end.trim_start().starts_with('#') && ends_with_pipeline(code);
         let continues = !trimmed_end.trim_start().starts_with('#')
             && (trimmed_end.ends_with('\\') || trimmed_end.ends_with('`'));
-        if continues {
+        if pipeline_continues {
+            // Push the comment-stripped code: keeping a trailing
+            // `| # comment` would let the comment swallow the
+            // joined next stage when consumers strip comments.
+            pending.push_str(code);
+            pending.push(' ');
+        } else if continues {
             pending.push_str(&trimmed_end[..trimmed_end.len() - 1]);
         } else {
             pending.push_str(physical);
@@ -16621,6 +16671,16 @@ fn segment_invokes_executor(segment: &str) -> bool {
                     | "ash"
                     | "ksh"
                     | "mksh"
+                    | "fish"
+                    | "csh"
+                    | "tcsh"
+                    // Variable spellings of the current shell:
+                    // `$SHELL`, `%ComSpec%`, `$env:ComSpec`
+                    // normalize to these names, exactly as a
+                    // variable-spelled tool name (`$CARGO`)
+                    // counts as tool use (PR #560 review).
+                    | "shell"
+                    | "comspec"
                     | "pwsh"
                     | "powershell"
                     | "cmd"
@@ -16915,6 +16975,11 @@ fn normalized_tool_token(token: &str) -> Vec<String> {
                     | '?'
                     | '*'
                     | '#'
+                    // PowerShell array subexpression
+                    // `@(cargo build)` executes cargo; without
+                    // `@` here the token stayed `@(cargo`
+                    // (PR #560 review round 2).
+                    | '@'
             )
         });
         let mut lower = trimmed.to_ascii_lowercase();
@@ -20682,6 +20747,111 @@ mod tests {
                         "Write-Host (cargo build --locked)",
                     ),
             ),
+            // PR #560 review round 2, same echo-pipeline class:
+            // `|&`, a pipeline continued on the next line, and
+            // variable/other-shell executor spellings still
+            // execute the echoed tool.
+            (
+                "echo cargo piped via |& to sh without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked |& sh",
+                    ),
+            ),
+            (
+                "echo cargo pipeline continued to sh without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          echo cargo build --locked |\n            sh\n",
+                    ),
+            ),
+            (
+                "echo cargo pipeline comment-continued to sh without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts\n",
+                        "- run: |\n          echo cargo build --locked | # feed it\n            sh\n",
+                    ),
+            ),
+            (
+                "echo cargo piped to $SHELL without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked | $SHELL",
+                    ),
+            ),
+            (
+                "echo cargo piped to fish without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked | fish",
+                    ),
+            ),
+            (
+                "echo cargo piped to %ComSpec% without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked | %ComSpec%",
+                    ),
+            ),
+            (
+                "echo cargo piped to $env:ComSpec without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "echo cargo build --locked | $env:ComSpec",
+                    ),
+            ),
+            // PowerShell array subexpression executes its inner
+            // command, in argument and assignment position.
+            (
+                "Write-Host array subexpression cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "Write-Host @(cargo build --locked)",
+                    ),
+            ),
+            (
+                "assigned array subexpression cargo without dtolnay or env",
+                all_tools
+                    .replace(dtolnay_step, "")
+                    .replace(job_env, "")
+                    .replace(
+                        "cargo build --locked; pnpm --dir apps/web build; \
+                         node --test x.cjs; npm ci --ignore-scripts",
+                        "$out = @(cargo build --locked)",
+                    ),
+            ),
             // setup-node cache values are trimmed/case-folded by
             // getInput, and expressions may resolve to pnpm.
             (
@@ -20743,6 +20913,9 @@ mod tests {
                              - run: echo \"(cargo)\" | tee mentions.txt\n      \
                              - run: printf '%s' cargo | sha256sum\n";
         assert!(check_workflow_pins_text("ci.yml", echo_mentions).is_ok());
+        let pipe_mention = "jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      \
+                             - run: |\n          echo cargo build |\n            grep build\n";
+        assert!(check_workflow_pins_text("ci.yml", pipe_mention).is_ok());
         let npm_cache = all_tools
             .replace(pnpm_step, "")
             .replace(
