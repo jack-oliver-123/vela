@@ -347,6 +347,47 @@ fn run_bounded(
     Ok((status, log, code))
 }
 
+/// One step of an expanded verification run: the configured verify steps
+/// with the Pre/PostTaskExec hooks spliced in, exactly as execution runs
+/// them. Approval details must describe this same list (issue #466), so
+/// detail generation and execution share this expansion instead of each
+/// re-deriving what will run.
+pub(crate) struct ExpandedStep {
+    pub step: workspace::Step,
+    pub hook: bool,
+}
+
+pub(crate) fn expanded_verify_steps(
+    config: &workspace::Config,
+    tier: &str,
+) -> Option<Vec<ExpandedStep>> {
+    let steps = config.verify.get(tier)?;
+    let hook = |event: &str| {
+        config.hooks.get(event).map(|command| ExpandedStep {
+            step: workspace::Step {
+                name: event.into(),
+                run: command.clone(),
+                cwd: None,
+                timeout_sec: Some(60),
+                when: vec![],
+                optional: false,
+                artifacts: vec![],
+            },
+            hook: true,
+        })
+    };
+    let mut expanded: Vec<ExpandedStep> = Vec::with_capacity(steps.len() + 2);
+    expanded.extend(hook("PreTaskExec"));
+    expanded.extend(
+        steps
+            .iter()
+            .cloned()
+            .map(|step| ExpandedStep { step, hook: false }),
+    );
+    expanded.extend(hook("PostTaskExec"));
+    Some(expanded)
+}
+
 pub fn verify(core: Arc<Core>, key: String, tier: String) -> Result<()> {
     verify_attempt(core, key, tier, crate::id(), None).map(drop)
 }
@@ -382,33 +423,17 @@ pub(crate) fn verify_attempt(
             core.trusted_config(&task.repo)
         }
     };
-    let mut config = load_config()?;
-    let mut steps = config.verify.remove(&tier).context("未配置验收步骤")?;
-    ensure!(!steps.is_empty(), "未配置验收步骤");
-    let changed = if steps.iter().any(|step| !step.when.is_empty()) {
+    let config = load_config()?;
+    let steps = expanded_verify_steps(&config, &tier).context("未配置验收步骤")?;
+    ensure!(
+        steps.iter().any(|expanded| !expanded.hook),
+        "未配置验收步骤"
+    );
+    let changed = if steps.iter().any(|expanded| !expanded.step.when.is_empty()) {
         workspace::changed_files(&task)?
     } else {
         vec![]
     };
-    let hook = |event: &str| {
-        config.hooks.get(event).map(|command| workspace::Step {
-            name: event.into(),
-            run: command.clone(),
-            cwd: None,
-            timeout_sec: Some(60),
-            when: vec![],
-            optional: false,
-            artifacts: vec![],
-        })
-    };
-    let pre = hook("PreTaskExec");
-    let post = hook("PostTaskExec");
-    let start = usize::from(pre.is_some());
-    let end = start + steps.len();
-    if let Some(pre) = pre {
-        steps.insert(0, pre);
-    }
-    steps.extend(post);
     let (work, cancelled, _ack) = cancel_channel();
     core.begin_turn(&key, Box::new(work), run_id.clone())?;
     let result = (|| -> Result<bool> {
@@ -416,17 +441,18 @@ pub(crate) fn verify_attempt(
         drop(guard);
         let mut passed = true;
         let mut checked = false;
-        for (index, step) in steps.iter().enumerate() {
+        for (index, expanded) in steps.iter().enumerate() {
+            let step = &expanded.step;
             if cancelled.is_cancelled() {
                 return Ok(false);
             }
-            if !passed && index < end {
+            if !passed && !expanded.hook {
                 continue;
             }
             let relative = format!("evidence/{key}/{run_id}/{index}");
             let directory = workspace::safe_path(&core.home, &relative)?;
             let artifacts = directory.join("artifacts");
-            let is_hook = index < start || index >= end;
+            let is_hook = expanded.hook;
             let report =
                 |status: &str, duration: u128, log: &str, code: Option<i32>, paths: Vec<String>| {
                     core.event(

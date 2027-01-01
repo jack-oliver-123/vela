@@ -471,6 +471,40 @@ impl Core {
         .execute(self)
     }
 
+    /// Nodes a retry of `node` may dispatch, in plan order: the retried
+    /// node plus every still-pending node that becomes reachable once it
+    /// succeeds (downstream dependents and any other pending node the
+    /// executor would also pick up). Approval details list exactly these
+    /// nodes' commands so retry approval is not blind to downstream work
+    /// (issue #466). Validates the same run/revision/node state the retry
+    /// itself requires, without persisting anything.
+    pub(crate) fn verification_batch_retry_nodes(
+        &self,
+        run: &str,
+        revision: u64,
+        node: &str,
+    ) -> Result<Vec<String>> {
+        let (mut batch, phase) = Batch::load(self)?.context("找不到验收批次")?;
+        ensure!(
+            (phase == "settled" || phase == "interrupted")
+                && batch.run == run
+                && batch.scheduler.next_seq() == revision,
+            "批次已变化或正在运行，不能重试"
+        );
+        ensure!(
+            batch.scheduler.admission_slots() > 0,
+            "待核对步骤占满了本批次的并发槽位，无法重试；请新建批次重新验收"
+        );
+        batch.apply(Change::Retry {
+            node: node.to_owned(),
+        })?;
+        Ok(batch
+            .dispatchable_nodes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub fn retry_verification_batch(
         self: &Arc<Self>,
         run: &str,
@@ -611,6 +645,30 @@ mod tests {
         let mut running = batch();
         running.apply(Change::Reserve { lease: lease("a") })?;
         assert_eq!(running.dispatchable_nodes(), ["c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_nodes_include_downstream_that_will_dispatch() -> Result<()> {
+        // a -> b plus independent c: a failed, c already succeeded.
+        // Retrying a may dispatch a and then its downstream b, but never
+        // the succeeded c; the approval detail must list exactly a and b
+        // (issue #466).
+        let home = tempfile::tempdir()?;
+        let core = Core::open(home.path().to_owned())?;
+        let mut settled = batch();
+        finish(&mut settled, "a", Outcome::Failed)?;
+        finish(&mut settled, "c", Outcome::Succeeded)?;
+        let revision = settled.scheduler.next_seq();
+        settled.save(&core, "settled", None)?;
+        assert_eq!(
+            core.verification_batch_retry_nodes("run", revision, "a")?,
+            ["a", "b"]
+        );
+        // A stale revision is refused before approval, not after it.
+        assert!(core
+            .verification_batch_retry_nodes("run", revision + 1, "a")
+            .is_err());
         Ok(())
     }
 

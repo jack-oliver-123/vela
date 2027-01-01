@@ -344,19 +344,39 @@ fn mcp_template_detail(turn: &Turn<'_>, preset: &str) -> Result<Value> {
     Ok(detail)
 }
 
-fn verify_steps_detail(turn: &Turn<'_>, task: &str) -> Result<Vec<Value>> {
-    let repo = turn.core.task(task)?.repo;
-    let config = turn.core.trusted_config(&repo)?;
-    Ok(config
-        .verify
-        .get("fast")
-        .map(|steps| {
-            steps
-                .iter()
-                .map(|step| json!({"name":step.name,"run":step.run}))
-                .collect()
+/// Expanded commands one verification run will execute for `task` at
+/// `tier`: configured steps with Pre/PostTaskExec hooks spliced in (the
+/// same expansion execution uses), each with its cwd and the environment
+/// variable names applied to it. Values are never shown. Approval cards
+/// built from anything narrower would let hooks, cwd, and env ride along
+/// unseen (issue #466).
+fn verify_steps_detail(turn: &Turn<'_>, task: &str, tier: &str) -> Result<Vec<Value>> {
+    let task_info = turn.core.task(task)?;
+    let config = turn.core.trusted_config(&task_info.repo)?;
+    let mut env_keys: Vec<String> = config.environment(&task_info).into_keys().collect();
+    for key in ["VELA_ARTIFACTS_DIR", "VELA_VERIFY_STATUS"] {
+        if !env_keys.iter().any(|existing| existing == key) {
+            env_keys.push(key.to_owned());
+        }
+    }
+    env_keys.sort();
+    Ok(crate::jobs::expanded_verify_steps(&config, tier)
+        .unwrap_or_default()
+        .iter()
+        .map(|expanded| {
+            let step = &expanded.step;
+            json!({
+                "name": step.name,
+                "run": step.run,
+                "hook": expanded.hook,
+                "cwd": step.cwd.as_deref().unwrap_or("."),
+                "envKeys": env_keys,
+                "when": step.when,
+                "optional": step.optional,
+                "timeoutSec": step.timeout_sec.unwrap_or(120),
+            })
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 fn batch_start_detail(
@@ -366,7 +386,7 @@ fn batch_start_detail(
 ) -> Result<Value> {
     let mut sections = Vec::new();
     for node in nodes {
-        let commands = verify_steps_detail(turn, &node.id)?;
+        let commands = verify_steps_detail(turn, &node.id, "fast")?;
         sections.push(format!("任务 {} 验收命令：{}", node.id, json!(commands)));
     }
     let mut detail = content_detail(
@@ -379,17 +399,29 @@ fn batch_start_detail(
 }
 
 fn batch_retry_detail(turn: &Turn<'_>, run: &str, revision: u64, node: &str) -> Result<Value> {
-    let commands = verify_steps_detail(turn, node)?;
+    // Retry re-dispatches more than the named node: every pending node
+    // reachable after it succeeds runs too, so the card lists all of
+    // them with their expanded commands (issue #466).
+    let nodes = turn
+        .core
+        .verification_batch_retry_nodes(run, revision, node)?;
+    let mut sections = Vec::new();
+    for dispatchable in &nodes {
+        other_task(turn, dispatchable, "batch_action(retry)")?;
+        let commands = verify_steps_detail(turn, dispatchable, "fast")?;
+        sections.push(format!("任务 {dispatchable} 验收命令：{}", json!(commands)));
+    }
     let mut detail = content_detail(
         "batch_retry",
         &format!(
-            "批次 {run} 修订 {revision} 重跑任务 {node}\n验收命令：{}",
-            json!(commands)
+            "批次 {run} 修订 {revision} 重跑任务 {node}（成功后以下任务将继续验收）\n{}",
+            sections.join("\n")
         ),
     );
     detail["run"] = json!(run);
     detail["revision"] = json!(revision);
     detail["node"] = json!(node);
+    detail["nodes"] = json!(nodes);
     Ok(detail)
 }
 
@@ -779,7 +811,7 @@ fn workspace_ops(
             let config = turn
                 .core
                 .trusted_config(&turn.core.task(&input.task)?.repo)?;
-            let steps = config
+            config
                 .verify
                 .get(&input.tier)
                 .filter(|steps| !steps.is_empty())
@@ -794,19 +826,21 @@ fn workspace_ops(
                 "目标任务正在运行，请先停止后再验收"
             );
             let target = format!("kernel:vela_workspace_ops.verify:{}", input.task);
-            let commands: Vec<Value> = steps
-                .iter()
-                .map(|step| json!({"name":step.name,"run":step.run}))
-                .collect();
-            turn.approve_force(
-                call,
-                &target,
-                timeout,
-                meta_detail(
-                    "verify",
-                    json!({"task":input.task,"tier":input.tier,"steps":commands}),
+            let commands = verify_steps_detail(turn, &input.task, &input.tier)?;
+            let mut detail = content_detail(
+                "verify",
+                &format!(
+                    "任务 {} 验收级别 {} 将执行：{}",
+                    input.task,
+                    input.tier,
+                    json!(commands)
                 ),
-            )?;
+            );
+            detail["task"] = json!(input.task);
+            detail["tier"] = json!(input.tier);
+            // 命令原文（含 hooks）只进不落库的 preview；detail 其余字段会
+            // 原样写入 permission.request 事件，不得再放 steps（#466 审核 P2）。
+            turn.approve_force(call, &target, timeout, detail)?;
             let core = turn.core.clone();
             let task = input.task.clone();
             let tier = input.tier.clone();
