@@ -196,6 +196,19 @@ fn insert_active(core: &Core, task: &str) {
         Active {
             turn: "turn-1".into(),
             work: Some(Box::new(AcceptingWork)),
+            prompt_turn: true,
+            ..Default::default()
+        },
+    );
+}
+
+/// verify/review/merge 系统回合占位（prompt_turn=false）。
+fn insert_system_active(core: &Core, task: &str) {
+    core.active().unwrap().insert(
+        task.into(),
+        Active {
+            turn: "turn-1".into(),
+            work: Some(Box::new(AcceptingWork)),
             ..Default::default()
         },
     );
@@ -373,15 +386,27 @@ fn approval_and_queued_dispatch_recheck_bot_state() -> Result<()> {
         .query_row("SELECT count(*) FROM session_grants", [], |row| row.get(0))?;
     assert_eq!(grants, 0);
 
-    // 停用后新审批请求直接拒绝并透传规则名。
+    // 停用后新 agent 写操作审批直接拒绝并透传规则名。
     let answer = core.request_approval(
         &task,
         Some("turn-1"),
         "req-after",
-        "acp:read:note.txt",
-        false,
+        "acp:edit:note.txt",
+        true,
     )?;
     assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+    // 只读审批（verify/review/merge 口径）豁免停用：入口不
+    // 自动拒绝，裁决层批准照常交付（issue #476）。
+    let answer = core.request_approval(
+        &task,
+        Some("turn-1"),
+        "req-readonly",
+        "review:发送 Diff",
+        false,
+    )?;
+    core.decide("req-readonly", "allow_once")?;
+    assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
 
     // 排队追问结算时复查：取消而非派发，本轮收尾。
     assert_eq!(core.complete(&task, "turn-1")?, None);
@@ -434,5 +459,133 @@ fn stock_deleted_bot_task_backfilled_from_session_event() -> Result<()> {
         .to_string()
         .contains("BOT_DELETED"));
     assert_eq!(core.memory_context(&task, "t1", "共享机密")?, "");
+    Ok(())
+}
+
+#[test]
+fn disable_and_delete_wait_for_workspace_lock_like_prompt_dispatch() -> Result<()> {
+    // P2-1 回归（issue #476）：prompt 派发全程持
+    // workspace_lock 从现查到占位；停用/删除落库必须持同一把
+    // 锁，否则现查通过后、占位前停用落库且 stop 空转，派发
+    // 仍能在已停用/已删除 Bot 上跑完整轮次。持锁期间停用与
+    // 删除都不得落库，放锁后才完成。
+    let home = plain_dir();
+    let work = plain_dir();
+    let core = Core::open(home.path().to_owned())?;
+    let repo = core.register(work.path())?;
+    let bot = core.bot_create("Katsu", "实现", None, "ask")?;
+    let _task = core.bot_chat(&bot.id, &repo)?;
+
+    let guard = core.workspace_lock()?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let updater = {
+        let core = core.clone();
+        let bot = bot.clone();
+        std::thread::spawn(move || {
+            let result = core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", false);
+            let _ = done_tx.send(result.map(|bot| bot.enabled));
+        })
+    };
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "持 workspace_lock 时停用不应落库"
+    );
+    assert!(core.bots()?[0].enabled);
+    drop(guard);
+    assert!(matches!(
+        done_rx.recv_timeout(std::time::Duration::from_secs(10))?,
+        Ok(false)
+    ));
+    updater.join().unwrap();
+
+    let guard = core.workspace_lock()?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let deleter = {
+        let core = core.clone();
+        let id = bot.id.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(core.bot_delete(&id).map_err(|error| error.to_string()));
+        })
+    };
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "持 workspace_lock 时删除不应落库"
+    );
+    assert_eq!(core.bots()?.len(), 1);
+    drop(guard);
+    assert_eq!(
+        done_rx.recv_timeout(std::time::Duration::from_secs(10))?,
+        Ok(())
+    );
+    deleter.join().unwrap();
+    assert!(core.bots()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn system_turn_and_readonly_approval_survive_disable_and_delete() -> Result<()> {
+    // P2-2 回归（issue #476）：verify/review/merge 系统回合
+    // 不被停用/删除 interrupt，其只读审批（agent_mutation=
+    // false）入口与裁决层均可批准，历史分支仍可审查/交付/
+    // 合并；agent 写操作审批仍被拒，prompt 仍被拒。
+    let home = plain_dir();
+    let work = plain_dir();
+    let core = Core::open(home.path().to_owned())?;
+    let repo = core.register(work.path())?;
+    let bot = core.bot_create("Daifuku", "复核", None, "ask")?;
+    let task = core.bot_chat(&bot.id, &repo)?;
+
+    insert_system_active(&core, &task);
+    let answer = core.request_approval(
+        &task,
+        Some("turn-1"),
+        "req-review",
+        "review:发送 Diff",
+        false,
+    )?;
+    core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", false)?;
+    assert!(core.has_active_turn(&task)?, "系统回合不应被停用打断");
+    core.decide("req-review", "allow_once")?;
+    assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
+
+    // 停用后新只读审批仍可批准，写操作审批仍拒绝。
+    let answer = core.request_approval(
+        &task,
+        Some("turn-1"),
+        "req-merge",
+        "merge_queue:合并分支",
+        false,
+    )?;
+    core.decide("req-merge", "allow_once")?;
+    assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
+    let answer = core.request_approval(
+        &task,
+        Some("turn-1"),
+        "req-write",
+        "acp:edit:note.txt",
+        true,
+    )?;
+    assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+    remove_active(&core, &task);
+
+    // 删除同样不打断系统回合，只读审批仍可批准。
+    core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", true)?;
+    insert_system_active(&core, &task);
+    let answer =
+        core.request_approval(&task, Some("turn-1"), "req-verify", "hook:验收钩子", false)?;
+    core.bot_delete(&bot.id)?;
+    assert!(core.has_active_turn(&task)?, "系统回合不应被删除打断");
+    core.decide("req-verify", "allow_once")?;
+    assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
+    remove_active(&core, &task);
+    assert!(core
+        .prompt(&task, "继续")
+        .unwrap_err()
+        .to_string()
+        .contains("BOT_DELETED"));
     Ok(())
 }

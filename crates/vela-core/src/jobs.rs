@@ -435,7 +435,7 @@ pub(crate) fn verify_attempt(
         vec![]
     };
     let (work, cancelled, _ack) = cancel_channel();
-    core.begin_turn(&key, Box::new(work), run_id.clone())?;
+    core.begin_turn(&key, Box::new(work), run_id.clone(), false)?;
     let result = (|| -> Result<bool> {
         core.state(&key, "VERIFYING", "开始验收")?;
         drop(guard);

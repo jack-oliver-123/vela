@@ -265,6 +265,14 @@ impl Core {
         let name = validate_name(name)?;
         validate_permission(permission)?;
         let model = model.map(str::trim).filter(|value| !value.is_empty());
+        // 与 prompt 派发同一把锁落库（issue #476）：prompt/
+        // MCP prompt/repair 全程持 workspace_lock 从
+        // prompt_task 现查到 begin_turn 占位。停用若不持锁，
+        // 现查通过后、占位落下前停用落库且 stop 因无占位空转，
+        // 随后仍能在已停用 Bot 上跑完整轮次。持锁后二选一：
+        // 派发先占位（stop 能停到），或停用先落库（现查拒绝）。
+        // 锁在 stop 前释放，勿持锁 interrupt 防死锁。
+        let guard = self.workspace_lock()?;
         let db = self.db()?;
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1)",
@@ -302,6 +310,7 @@ impl Core {
             bot_task_ids(&db, id)?
         };
         drop(db);
+        drop(guard);
         self.changed();
         // 停用必须真的停（issue #476）：正在运行的轮次、排队
         // 追问与待审批一并结算，不能靠已排队/待审批继续执行。
@@ -315,7 +324,11 @@ impl Core {
 
     pub fn bot_delete(&self, id: &str) -> Result<()> {
         validate_bot_id(id)?;
+        // 同 bot_update：持 workspace_lock 落库墓碑与删除，
+        // 与 prompt 派发现查→占位互斥，关闭 TOCTOU（issue
+        // #476）；释放后再 stop，勿持锁 interrupt。
         let tasks = {
+            let _guard = self.workspace_lock()?;
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let name: Option<String> = tx
@@ -349,14 +362,22 @@ impl Core {
         Ok(())
     }
 
-    /// 停止 Bot 名下所有有回合占位的任务（运行中、审批挂起
-    /// 或 MCP 待派发）：interrupt 事务内拒绝待审批、取消排队
-    /// 追问与未确认插话。逐个尝试，失败汇总响亮返回。
+    /// 停止 Bot 名下 prompt 类回合与 MCP 待派发占位（运行中、
+    /// 审批挂起或待派发）：interrupt 事务内拒绝待审批、取消
+    /// 排队追问与未确认插话。verify/review/merge 系统回合
+    /// 不打断，删除 Bot 后历史分支仍可审查/交付/合并（issue
+    /// #476）。逐个尝试，失败（含占位检查报错）汇总响亮返回，
+    /// 不因单个任务报错中止整轮。
     fn stop_bot_tasks(&self, tasks: &[String], kind: &str, reason: &str) -> Result<()> {
         let mut failures = Vec::new();
         for task in tasks {
-            if !self.has_active_turn(task)? {
-                continue;
+            match self.has_bot_stoppable_turn(task) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => {
+                    failures.push(format!("{task}：{error:#}"));
+                    continue;
+                }
             }
             if let Err(error) = self.interrupt_with_kind(task, None, kind, reason) {
                 failures.push(format!("{task}：{error:#}"));

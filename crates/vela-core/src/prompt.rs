@@ -66,7 +66,7 @@ impl Core {
             "message.delta",
             json!({"role":"user","chunk":text,"turnId":turn}),
         )?;
-        self.begin_turn(task, work, turn.clone())?;
+        self.begin_turn(task, work, turn.clone(), true)?;
         Ok(turn)
     }
 

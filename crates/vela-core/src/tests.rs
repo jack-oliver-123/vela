@@ -2338,6 +2338,7 @@ fn model_roundtrip_streams_tools_queues_and_counts_cached_input() {
         &task,
         Box::new(kernel::KernelWork::fixture("写入", &cwd).unwrap()),
         "first".into(),
+        true,
     )
     .unwrap();
     let request = wait_event(&core, &task, "permission.request");

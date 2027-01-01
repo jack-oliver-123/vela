@@ -809,7 +809,7 @@ fn merge_one(
 
     let (work, cancelled, done) = cancel_channel();
     let turn = crate::id();
-    if let Err(error) = core.begin_turn(&task.id, Box::new(work), turn.clone()) {
+    if let Err(error) = core.begin_turn(&task.id, Box::new(work), turn.clone(), false) {
         drop(done);
         return failure(
             format!("{branch} 无法开始审批回合：{error:#}（不绕过审批）"),
