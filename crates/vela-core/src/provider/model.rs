@@ -939,29 +939,44 @@ mod tests {
         };
         // 存量远程 http + Cookie / 任意 extra：无 api_key 也不能发送。
         assert!(validate_provider_for_send(
-            &provider("http://192.168.1.8:11434/v1/", map_of(&[("Cookie", "session=abc")])),
+            &provider(
+                "http://192.168.1.8:11434/v1/",
+                map_of(&[("Cookie", "session=abc")])
+            ),
             None
         )
         .is_err());
         assert!(validate_provider_for_send(
-            &provider("http://192.168.1.8:11434/v1/", map_of(&[("X-Custom", "plain")])),
+            &provider(
+                "http://192.168.1.8:11434/v1/",
+                map_of(&[("X-Custom", "plain")])
+            ),
             None
         )
         .is_err());
         // 存量 https + Cookie 同样拦截；https + 非密钥 extra 放行。
         assert!(validate_provider_for_send(
-            &provider("https://api.example.com/v1/", map_of(&[("Cookie", "session=abc")])),
+            &provider(
+                "https://api.example.com/v1/",
+                map_of(&[("Cookie", "session=abc")])
+            ),
             Some("key")
         )
         .is_err());
         assert!(validate_provider_for_send(
-            &provider("https://api.example.com/v1/", map_of(&[("x-title", "my-app")])),
+            &provider(
+                "https://api.example.com/v1/",
+                map_of(&[("x-title", "my-app")])
+            ),
             Some("key")
         )
         .is_ok());
         // 回环 http + 非密钥 extra + key 放行。
         assert!(validate_provider_for_send(
-            &provider("http://127.0.0.1:11434/v1/", map_of(&[("X-Custom", "plain")])),
+            &provider(
+                "http://127.0.0.1:11434/v1/",
+                map_of(&[("X-Custom", "plain")])
+            ),
             Some("key")
         )
         .is_ok());
