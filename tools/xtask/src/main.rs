@@ -17048,22 +17048,17 @@ fn normalized_tool_token_inner(token: &str, include_segments: bool) -> Vec<Strin
                     let segment = &token[begin..index];
                     let before = begin.checked_sub(1).map(|at| bytes[at]);
                     let after = bytes.get(index).copied();
-                    let path_component = matches!(before, Some(b'/' | b'\\'))
-                        && matches!(after, Some(b'/' | b'\\'));
+                    let path_component =
+                        matches!(before, Some(b'/' | b'\\')) && matches!(after, Some(b'/' | b'\\'));
                     if !path_component {
                         // Keep the raw segment (`--locked` is
                         // matched as a whole) and its
                         // edge-trimmed form (`-cargo` from
                         // `${CARGO:-cargo}`, `.cargo`, `cargo.`).
+                        push_tool_candidate(&mut candidates, strip_executable_suffix(segment));
                         push_tool_candidate(
                             &mut candidates,
-                            strip_executable_suffix(segment),
-                        );
-                        push_tool_candidate(
-                            &mut candidates,
-                            strip_executable_suffix(
-                                segment.trim_matches(['.', '-']),
-                            ),
+                            strip_executable_suffix(segment.trim_matches(['.', '-'])),
                         );
                     }
                     start = None;
@@ -21005,10 +21000,10 @@ mod tests {
                     .replace(dtolnay_step, "")
                     .replace(job_env, "")
                     .replace(
-                        "- run: cargo build --locked; pnpm --dir apps/web build; \
+                    "- run: cargo build --locked; pnpm --dir apps/web build; \
                          node --test x.cjs; npm ci --ignore-scripts\n",
-                        "- run: |\n          [scriptblock]::Create('cargo build --locked').Invoke()\n",
-                    ),
+                    "- run: |\n          [scriptblock]::Create('cargo build --locked').Invoke()\n",
+                ),
             ),
             (
                 "Get-Command cargo Source without dtolnay or env",
