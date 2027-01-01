@@ -246,10 +246,58 @@ const MAX_EXTRA_FIELD_NAME_LEN: usize = 128;
 /// extra 字段名本身是否疑似凭据：键名同样会明文落库、回前端并随请求发送，
 /// 不能只查值。所有层级的 body 键名与 extra_headers / extra_query 键名
 /// 共用本判定：凭据类名称（secret_key）、可识别密钥形态（secret_value，
-/// 如 sk-…、ghp_…）或超长，一律拒绝。裸随机串作键名无法可靠判定，
+/// 如 sk-…、ghp_…，含加前缀段藏进键名的变体，见 secret_value_in_name）
+/// 或超长，一律拒绝。裸随机串作键名无法可靠判定，
 /// 属残留取舍（远程明文下字符串值已结构性拒绝，键名仍有此残留）。
 fn extra_field_name_is_secret(name: &str) -> bool {
-    name.len() > MAX_EXTRA_FIELD_NAME_LEN || secret_key(name) || secret_value(name)
+    name.len() > MAX_EXTRA_FIELD_NAME_LEN || secret_key(name) || secret_value_in_name(name)
+}
+
+/// 字段名任意位置的可识别密钥形态：secret_value 的前缀判定锚定开头，
+/// 只查整个名字会放过加一个前缀段的变体（x-sk-live-…、my_ghp_…、
+/// a.github_pat_…）。故对每个分隔符（任意非字母数字字符）之后的后缀
+/// 再跑 secret_value，任意分隔位置都覆盖；无分隔符拼接（xsk-live-…）
+/// 只查长特征前缀的 contains，短前缀不做裸 contains，避免误杀
+/// task-force / disk-io（sk-）、task_force（sk_）、chf_rate（hf_）
+/// 一类合法字段名。裸 sk-… 无分隔拼接且不带 live/proj/ant 等长特征
+/// 的形态与 task-force 结构上不可区分，属残留取舍。
+fn secret_value_in_name(name: &str) -> bool {
+    if secret_value(name) {
+        return true;
+    }
+    for (index, ch) in name.char_indices() {
+        if !ch.is_ascii_alphanumeric() && secret_value(&name[index + ch.len_utf8()..]) {
+            return true;
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    const EMBEDDED: &[&str] = &[
+        "sk-live-",
+        "sk_live_",
+        "sk-test-",
+        "sk_test_",
+        "sk-proj-",
+        "sk-ant-",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xapp-",
+        "ya29.",
+        "-----begin",
+    ];
+    EMBEDDED.iter().any(|needle| lower.contains(needle))
 }
 
 /// 错误信息里展示字段名时脱敏：疑似密钥/超长的字段名不回显，
@@ -358,6 +406,17 @@ fn validate_header_token(name: &str) -> bool {
 pub fn validate_auth_header(name: Option<&str>) -> anyhow::Result<()> {
     if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
         anyhow::ensure!(validate_header_token(name), "自定义鉴权头名称无效");
+        // 鉴权头名同样明文落库并回前端，不能把密钥本身填进头名栏：
+        // 限长 + 可识别密钥形态（含加前缀段变体）拒绝。不查 secret_key，
+        // x-api-key / authorization 是合法鉴权头名。错误不回显头名原文。
+        anyhow::ensure!(
+            name.len() <= MAX_EXTRA_FIELD_NAME_LEN,
+            "自定义鉴权头名称过长"
+        );
+        anyhow::ensure!(
+            !secret_value_in_name(name),
+            "自定义鉴权头名称不得包含密钥，密钥请放在 API Key 栏"
+        );
     }
     Ok(())
 }
@@ -790,10 +849,26 @@ mod tests {
     fn validates_auth_header_and_extra_values() {
         assert!(validate_auth_header(Some("x-api-key")).is_ok());
         assert!(validate_auth_header(Some("api-key")).is_ok());
+        assert!(validate_auth_header(Some("authorization")).is_ok());
+        assert!(validate_auth_header(Some("anthropic-beta")).is_ok());
         assert!(validate_auth_header(None).is_ok());
         for name in ["X-Bad: evil", "X-Bad\r\nInjected: 1", "X Bad"] {
             assert!(validate_auth_header(Some(name)).is_err(), "应拒绝 {name:?}");
         }
+        // 头名栏不能填密钥本身（含加前缀段 / 无分隔拼接变体），超长也拒绝；
+        // 错误信息不回显原文。
+        for name in [
+            "sk-live-abc123",
+            "x-sk-live-abc123",
+            "xsk-live-abc123",
+            "ghp_0123456789abcdefghij",
+            "my_ghp_0123456789abcdefghij",
+        ] {
+            let err = validate_auth_header(Some(name)).unwrap_err().to_string();
+            assert!(!err.contains(name), "错误信息不应回显密钥：{err}");
+        }
+        let long_name = "a".repeat(MAX_EXTRA_FIELD_NAME_LEN + 1);
+        assert!(validate_auth_header(Some(&long_name)).is_err());
         let mut headers = serde_json::Map::new();
         headers.insert("X-Org".into(), serde_json::json!("Bearer sk-leaked"));
         assert!(validate_extra_json(&headers, &Default::default(), &Value::Null).is_err());
@@ -1014,13 +1089,64 @@ mod tests {
         assert!(validate_extra_json(&headers, &empty, &Value::Null).is_err());
         let query = map_of(&[("ghp_0123456789abcdefghij", "plain")]);
         assert!(validate_extra_json(&empty, &query, &Value::Null).is_err());
+        // 加一个前缀段藏进字段名（分隔符后后缀判定，任意分隔位置）：
+        // 远程明文 body、HTTPS 头/Query/嵌套键名三路都拒绝。
+        for body in [
+            json!({"x-sk-live-abc123": false}),
+            json!({"a": {"my_ghp_0123456789abcdefghij": 1}}),
+            json!({"a.github_pat_0123456789abcdefghij": false}),
+            json!({"a-b_c.d-sk-live-abc123": false}),
+            // 无分隔符拼接的长特征前缀同样拒绝。
+            json!({"xsk-live-abc123": false}),
+            json!({"xghp_0123456789abcdefghij": false}),
+            json!({"xgithub_pat_0123456789abcdefghij": false}),
+        ] {
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &empty,
+                    &empty,
+                    &body
+                )
+                .is_err(),
+                "远程明文应拒绝加前缀段的密钥字段名 {body}"
+            );
+            assert!(
+                validate_extra_json(&empty, &empty, &body).is_err(),
+                "HTTPS 路径应拒绝加前缀段的密钥字段名 {body}"
+            );
+        }
+        let headers = map_of(&[("x-sk-live-abc123", "plain")]);
+        assert!(validate_extra_json(&headers, &empty, &Value::Null).is_err());
+        for name in [
+            "x-ghp_0123456789abcdefghij",
+            "my_ghp_0123456789abcdefghij",
+            "a.github_pat_0123456789abcdefghij",
+        ] {
+            let query = map_of(&[(name, "plain")]);
+            assert!(
+                validate_extra_json(&empty, &query, &Value::Null).is_err(),
+                "应拒绝加前缀段的密钥 Query 名 {name}"
+            );
+        }
         // 超长字段名拒绝（合法参数名远短于上限）。
         let long_name = "a".repeat(MAX_EXTRA_FIELD_NAME_LEN + 1);
         let mut body = serde_json::Map::new();
         body.insert(long_name, json!(false));
         assert!(validate_extra_json(&empty, &empty, &Value::Object(body)).is_err());
         // 合法字段名不误杀：远程明文非字符串参数与 HTTPS 均放行。
-        let body = json!({"enable_thinking": false, "temperature": 0.7, "num_ctx": 8192});
+        // task-force / disk-io / task_force / chf_rate 含短密钥前缀子串，
+        // 不得被裸 contains 误杀；anthropic-beta 是合法非密钥头。
+        let body = json!({
+            "enable_thinking": false,
+            "temperature": 0.7,
+            "num_ctx": 8192,
+            "task-force": false,
+            "disk-io": 1,
+            "task_force": true,
+            "chf_rate": 1
+        });
         assert!(validate_plain_http_credentials(
             "http://192.168.1.8:11434/v1/",
             false,
@@ -1030,8 +1156,25 @@ mod tests {
         )
         .is_ok());
         assert!(validate_extra_json(&empty, &empty, &body).is_ok());
-        // 错误信息不回显疑似密钥字段名，避免经 test_provider 写入 DB。
-        let err = validate_extra_json(&empty, &empty, &json!({"sk-live-abc123": false}))
+        let headers = map_of(&[("anthropic-beta", "output-128k-2025-02-19")]);
+        assert!(validate_extra_json(&headers, &empty, &Value::Null).is_ok());
+        // 错误信息不回显疑似密钥字段名（含加前缀段变体），
+        // 避免经 test_provider 写入 DB。
+        for body in [
+            json!({"sk-live-abc123": false}),
+            json!({"x-sk-live-abc123": false}),
+            json!({"nested": {"x-sk-live-abc123": false}}),
+        ] {
+            let err = validate_extra_json(&empty, &empty, &body)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("sk-live-abc123"),
+                "错误信息不应回显密钥：{err}"
+            );
+        }
+        let headers = map_of(&[("x-sk-live-abc123", "plain")]);
+        let err = validate_extra_json(&headers, &empty, &Value::Null)
             .unwrap_err()
             .to_string();
         assert!(
