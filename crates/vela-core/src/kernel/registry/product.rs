@@ -177,15 +177,38 @@ fn read_task<'a>(
     call: &str,
     timeout: Duration,
 ) -> Result<&'a str> {
+    read_task_bound(turn, task, action, call, timeout, json!({}))
+}
+
+/// 跨任务读取审批：决定披露对象的参数（evidence 的 run/step/name、
+/// memory 的 project、preview_skill_install 的 name/target 等）必须
+/// 并入 summary（issue #468）。summary 经 meta_detail 进入审批预览供
+/// 用户核对，其 sha256 同时绑定会话授权键，同 task 同 action 换参数
+/// 不再复用「会话允许」；预览落库时被剔除（approvals::strip_preview_fields），
+/// 事件库只留哈希，参数原文不落库。无额外参数的动作走 read_task。
+fn read_task_bound<'a>(
+    turn: &Turn<'_>,
+    task: &'a str,
+    action: &str,
+    call: &str,
+    timeout: Duration,
+    params: Value,
+) -> Result<&'a str> {
     foreign_task(turn, task)?;
     if task != turn.task {
+        let mut summary = json!({"task":task});
+        if let (Some(summary), Some(params)) = (summary.as_object_mut(), params.as_object()) {
+            for (key, value) in params {
+                summary.insert(key.clone(), value.clone());
+            }
+        }
         approve_read(
             turn,
             call,
             &format!("kernel:{action}:task:{task}"),
             timeout,
             action,
-            json!({"task":task}),
+            summary,
         )?;
     }
     Ok(task)
@@ -651,12 +674,13 @@ fn workspace_ops(
                 step: u64,
             }
             let input: Input = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &input.task,
                 "vela_workspace_ops.evidence_index",
                 call,
                 timeout,
+                json!({"run":input.run,"step":input.step}),
             )?;
             return Ok(json!({
                 "entries":turn.core.evidence_index(task, &input.run, input.step)?,
@@ -672,12 +696,13 @@ fn workspace_ops(
                 name: String,
             }
             let input: Input = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &input.task,
                 "vela_workspace_ops.evidence",
                 call,
                 timeout,
+                json!({"run":input.run,"step":input.step,"name":input.name}),
             )?;
             let data = turn
                 .core
@@ -1624,12 +1649,13 @@ fn memory_skills(
                 project: bool,
             }
             let p: P = parse(args)?;
-            read_task(
+            read_task_bound(
                 turn,
                 &p.task,
                 "vela_memory_skills.memory_status",
                 call,
                 timeout,
+                json!({"project":p.project}),
             )?;
             Ok(serde_json::to_value(
                 turn.core.memory_status(&p.task, p.project)?,
@@ -1643,7 +1669,14 @@ fn memory_skills(
                 project: bool,
             }
             let p: P = parse(args)?;
-            read_task(turn, &p.task, "vela_memory_skills.memory", call, timeout)?;
+            read_task_bound(
+                turn,
+                &p.task,
+                "vela_memory_skills.memory",
+                call,
+                timeout,
+                json!({"project":p.project}),
+            )?;
             Ok(cap_string(turn.core.memory(&p.task, p.project)?))
         }
         "skills" => {
@@ -1686,12 +1719,13 @@ fn memory_skills(
                 target: String,
             }
             let p: P = parse(args)?;
-            let task = read_task(
+            let task = read_task_bound(
                 turn,
                 &p.task,
                 "vela_memory_skills.preview_skill_install",
                 call,
                 timeout,
+                json!({"name":p.name,"target":p.target}),
             )?;
             Ok(cap_value(serde_json::to_value(
                 turn.core.preview_skill_install(task, &p.name, &p.target)?,

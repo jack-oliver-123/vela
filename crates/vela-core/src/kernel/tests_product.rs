@@ -78,6 +78,16 @@ fn approve_call(
     args: Value,
     inspect: impl FnOnce(&Value) -> Result<()> + Send,
 ) -> Result<Value> {
+    approve_call_with_choice(turn, name, args, "allow_once", inspect)
+}
+
+fn approve_call_with_choice(
+    turn: &Turn<'_>,
+    name: &str,
+    args: Value,
+    choice: &str,
+    inspect: impl FnOnce(&Value) -> Result<()> + Send,
+) -> Result<Value> {
     let core = turn.core;
     thread::scope(|scope| -> Result<Value> {
         let worker = scope.spawn(|| turn.tool_with_timeout(name, &args, Duration::from_secs(5)));
@@ -93,7 +103,7 @@ fn approve_call(
                     "detail": pending.detail,
                 }));
                 let choice = if inspect_result.is_ok() {
-                    "allow_once"
+                    choice
                 } else {
                     "deny"
                 };
@@ -931,6 +941,132 @@ fn sensitive_reads_require_approval_and_force_writes_ignore_allow() -> Result<()
             .db()?
             .query_row("SELECT COUNT(*) FROM session_grants", [], |r| r.get(0))?;
         assert_eq!(grants, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn cross_task_read_session_grant_binds_parameters() -> Result<()> {
+    with_active_turn(|turn| {
+        let core = turn.core.clone();
+        let other = core
+            .tasks()?
+            .into_iter()
+            .find(|t| t.id != turn.task)
+            .unwrap()
+            .id;
+
+        // 同 task 同 action、决定披露对象的参数不同：先对第一组参数
+        // 选「会话允许」，第二组必须重新弹审批（issue #468）；同参数
+        // 重复调用则命中会话授权、不再弹。审批后核心报错（证据/技能
+        // 不存在）不算绕过，只看审批是否发生。
+        let cases = [
+            (
+                "vela_memory_skills",
+                json!({"action":"memory","task":other,"project":false}),
+                json!({"action":"memory","task":other,"project":true}),
+                "\"project\":false",
+                "\"project\":true",
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"memory_status","task":other,"project":false}),
+                json!({"action":"memory_status","task":other,"project":true}),
+                "\"project\":false",
+                "\"project\":true",
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"evidence_index","task":other,"run":"run-a","step":0}),
+                json!({"action":"evidence_index","task":other,"run":"run-a","step":1}),
+                "\"step\":0",
+                "\"step\":1",
+            ),
+            (
+                "vela_workspace_ops",
+                json!({"action":"evidence","task":other,"run":"run-a","step":0,"name":"SENTINEL_EVIDENCE_A"}),
+                json!({"action":"evidence","task":other,"run":"run-a","step":0,"name":"SENTINEL_EVIDENCE_B"}),
+                "SENTINEL_EVIDENCE_A",
+                "SENTINEL_EVIDENCE_B",
+            ),
+            (
+                "vela_memory_skills",
+                json!({"action":"preview_skill_install","task":other,"name":"demo","target":"agents"}),
+                json!({"action":"preview_skill_install","task":other,"name":"demo","target":"claude"}),
+                "\"target\":\"agents\"",
+                "\"target\":\"claude\"",
+            ),
+        ];
+        for (name, first, second, first_needle, second_needle) in cases {
+            let action = first["action"].as_str().unwrap().to_owned();
+            let first_action = action.clone();
+            let granted = approve_call_with_choice(
+                turn,
+                name,
+                first.clone(),
+                "allow_session",
+                move |data| {
+                    ensure!(data["session"] == true, "{first_action} 应提供会话授权");
+                    let preview = data["detail"]["preview"].as_str().unwrap_or_default();
+                    ensure!(
+                        preview.contains(first_needle),
+                        "{first_action} 审批预览应含参数 {first_needle}：{preview}"
+                    );
+                    Ok(())
+                },
+            );
+            if let Err(error) = &granted {
+                ensure!(
+                    !error.to_string().contains("缺少工具审批"),
+                    "{action} 首次调用应弹审批：{error}"
+                );
+            }
+
+            // 换参数：必须重新弹审批，approve_call 找不到待审项会报错。
+            let second_action = action.clone();
+            let changed = approve_call(turn, name, second, move |data| {
+                let preview = data["detail"]["preview"].as_str().unwrap_or_default();
+                ensure!(
+                    preview.contains(second_needle),
+                    "{second_action} 审批预览应含参数 {second_needle}：{preview}"
+                );
+                Ok(())
+            });
+            if let Err(error) = &changed {
+                let error = error.to_string();
+                ensure!(
+                    !error.contains("缺少工具审批") && !error.contains("审批超时"),
+                    "{action} 换参数应重新弹审批而非复用会话授权：{error}"
+                );
+            }
+
+            // 同参数重复：命中会话授权直接执行（核心报错可以，审批
+            // 超时说明又弹了审批）。
+            if let Err(error) = call_now(turn, name, &first) {
+                ensure!(
+                    !error.to_string().contains("审批超时"),
+                    "{action} 同参数应复用会话授权：{error}"
+                );
+            }
+        }
+
+        // 参数原文只进不落库的预览：落库的 permission.request 只留
+        // 哈希等元数据，不得含证据名原文。
+        let events = core.events(turn.task, 0)?;
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.request")
+            .collect();
+        ensure!(!requests.is_empty(), "缺少 permission.request 事件");
+        for request in requests {
+            let persisted = serde_json::to_string(&request.data)?;
+            for sentinel in ["SENTINEL_EVIDENCE_A", "SENTINEL_EVIDENCE_B"] {
+                ensure!(
+                    !persisted.contains(sentinel),
+                    "参数原文不得进入事件库：{sentinel}"
+                );
+            }
+        }
         Ok(())
     })
 }
