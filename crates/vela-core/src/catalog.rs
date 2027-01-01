@@ -625,7 +625,9 @@ impl Core {
             tool,
             serde_json::to_string(arguments)?
         );
-        let answer = self.request_approval(task, Some(&turn), &request, &target)?;
+        // MCP 工具语义不可判定读写，按 agent 写操作保守处理：
+        // 「仅讨论」Bot 一律拒绝（issue #475）。
+        let answer = self.request_approval(task, Some(&turn), &request, &target, true)?;
         let decision = answer.blocking_recv().unwrap_or_else(|_| "deny".into());
         if !matches!(decision.as_str(), "allow_once" | "allow_session") {
             let denied = crate::approvals::denied(self, task, &request)?;

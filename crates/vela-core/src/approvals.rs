@@ -133,6 +133,12 @@ pub(crate) struct Pending {
     pub(crate) reply: oneshot::Sender<String>,
     pub(crate) kernel_call: Option<String>,
     pub(crate) requested_at: std::time::Instant,
+    /// 放行后由任务的 agent 产生副作用（写文件/产品写工具/MCP/
+    /// ACP edit 等）。「仅讨论」Bot 的这类审批一律拒绝（#475）；
+    /// 只读披露与用户本人发起的操作（合并、交付、验收钩子）为
+    /// false，不受 Bot 权限影响。待审期间 Bot 改成 discuss 时
+    /// decide 据此强制拒绝，故须随待审项保存。
+    pub(crate) agent_mutation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -487,7 +493,9 @@ pub(crate) fn latest_decision_rule_reason(
 
 impl Core {
     pub fn ask(&self, task: &str, request: &str, target: &str) -> Result<String> {
-        let answer = self.request_approval(task, None, request, target)?;
+        // 通用入口无法判定目标是否只读，按 agent 写操作保守处理：
+        // 「仅讨论」Bot 任务一律拒绝（issue #475）。
+        let answer = self.request_approval(task, None, request, target, true)?;
         Ok(answer.blocking_recv().unwrap_or_else(|_| "deny".into()))
     }
 
@@ -542,8 +550,19 @@ impl Core {
         turn: Option<&str>,
         request: &str,
         target: &str,
+        agent_mutation: bool,
     ) -> Result<oneshot::Receiver<String>> {
-        self.request_approval_inner(task, turn, request, target, None, None, true, false)
+        self.request_approval_inner(
+            task,
+            turn,
+            request,
+            target,
+            None,
+            None,
+            true,
+            false,
+            agent_mutation,
+        )
     }
 
     /// 当前待审项（含内容预览），供桌面审批卡展示；无待审返回 None。
@@ -567,6 +586,7 @@ impl Core {
         detail: Option<Value>,
         session_allowed: bool,
         force_prompt: bool,
+        agent_mutation: bool,
     ) -> Result<oneshot::Receiver<String>> {
         ensure!(
             !target.trim().is_empty() && !target.contains('\0'),
@@ -588,6 +608,20 @@ impl Core {
             ensure!(entry.pending.is_none(), "已有待处理审批");
             let mut db = self.db()?;
             let tx = db.transaction()?;
+            // 「仅讨论」Bot 的 agent 写操作在审批入口直接拒绝
+            // （issue #475）：先于全局 Allow 策略与会话授权检查，
+            // allow_session 落的旧授权也不能免审续写；规则名与
+            // 原因经 policy_decision 透传，不出审批卡。
+            if agent_mutation {
+                if let Some((rule, reason)) = crate::bots::discuss_denial(&tx, task)? {
+                    entry.retry = None;
+                    policy_decision(&tx, task, request, "deny", rule, &reason)?;
+                    tx.commit()?;
+                    self.changed();
+                    let _ = reply.send("deny".into());
+                    return Ok(answer);
+                }
+            }
             let policy = evaluate(&tx, target)?;
             // 不允许会话授权的操作（敏感路径等）不查授权表，
             // 旧版裸 target 授权也不能让它免审（issue #95）。
@@ -657,6 +691,7 @@ impl Core {
                 reply,
                 kernel_call: kernel_call.map(str::to_owned),
                 requested_at: std::time::Instant::now(),
+                agent_mutation,
             });
         }
         self.changed();
@@ -766,7 +801,29 @@ impl Core {
             let tx = db.transaction()?;
             let info = &pending.info;
             let policy = evaluate(&tx, &info.target)?;
-            if let Some((rule, _, reason)) = policy
+            // 待审期间 Bot 被改成「仅讨论」时，agent 写操作强制
+            // 拒绝（issue #475）：审批卡已出也不能批准，更不能
+            // 落会话授权；与全局 Deny 同口径透传规则名与原因。
+            let discuss = if pending.agent_mutation {
+                crate::bots::discuss_denial(&tx, task)?
+            } else {
+                None
+            };
+            if let Some((rule, reason)) = discuss {
+                choice = "deny";
+                if !entry.is_live() {
+                    record_decision(
+                        &tx,
+                        task,
+                        request,
+                        choice,
+                        "operator_policy",
+                        json!({"rule":rule,"reason":reason}),
+                    )?;
+                } else {
+                    policy_decision(&tx, task, request, choice, rule, &reason)?;
+                }
+            } else if let Some((rule, _, reason)) = policy
                 .as_ref()
                 .filter(|(_, decision, _)| decision == "Deny")
             {
@@ -936,6 +993,9 @@ impl Core {
                 reply,
                 kernel_call: None,
                 requested_at: std::time::Instant::now(),
+                // 派发 prompt 本身不是 agent 写操作：「仅讨论」Bot
+                // 仍可被派发讨论，写工具在派发/审批层另行拒绝。
+                agent_mutation: false,
             },
         );
         self.changed();

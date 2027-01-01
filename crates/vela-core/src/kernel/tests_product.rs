@@ -308,6 +308,7 @@ fn policy_decide_cannot_decide_current_task_and_audits_agent_decisions() -> Resu
             None,
             true,
             false,
+            true,
         )?;
         let error = call_now(
             turn,
@@ -335,6 +336,7 @@ fn policy_decide_cannot_decide_current_task_and_audits_agent_decisions() -> Resu
             None,
             true,
             false,
+            true,
         )?;
         let result = approve_call(
             turn,
@@ -395,6 +397,7 @@ fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Res
             Some(detail),
             true,
             false,
+            true,
         )?;
         let result = approve_call(
             turn,
@@ -443,6 +446,7 @@ fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Res
             None,
             true,
             false,
+            true,
         )?;
         let error = call_now(
             turn,
@@ -481,6 +485,7 @@ fn policy_decide_forwards_pending_detail_and_gates_session_without_hash() -> Res
             Some(detail),
             true,
             false,
+            true,
         )?;
         let error = call_now(
             turn,

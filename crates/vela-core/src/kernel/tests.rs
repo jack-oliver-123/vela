@@ -423,8 +423,13 @@ fn approval_chat_cannot_claim_an_ordinary_request_by_prefix() -> Result<()> {
     with_turn(|turn| {
         let core = turn.core;
         let id = "kernel-forged";
-        let answer =
-            core.request_approval(turn.task, Some(turn.turn), id, "kernel:write_file:fake")?;
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            id,
+            "kernel:write_file:fake",
+            true,
+        )?;
         let events = core.events(turn.task, 0)?;
         let request = one(&events, "permission.request");
         assert!(request.get("turnId").is_none() && request.get("callId").is_none());
@@ -3127,6 +3132,190 @@ fn kernel_items_rebuilds_structured_round_trip_and_stays_balanced() -> Result<()
         assert!(
             matches!(&items[1], history::KernelItem::Assistant { text, .. } if text.starts_with("compact "))
         );
+        Ok(())
+    })
+}
+
+// issue #475：Bot「仅讨论」权限此前只落库不消费，discuss 与 ask
+// 行为一致。以下三测覆盖派发层、审批层与裁决层的强制拒绝。
+fn with_bot_turn(
+    permission: &str,
+    test: impl FnOnce(&Turn<'_>, &crate::Bot) -> Result<()>,
+) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let work = tempfile::tempdir()?;
+    let core = Core::open(home.path().to_owned())?;
+    let repo = core.register(work.path())?;
+    let bot = core.bot_create("DiscussBot", "讨论", None, permission)?;
+    let task = core.bot_chat(&bot.id, &repo)?;
+    let cwd = core.task(&task)?.path;
+    let turn = crate::id();
+    core.active()?.insert(
+        task.clone(),
+        crate::Active {
+            turn: turn.clone(),
+            ..Default::default()
+        },
+    );
+    test(
+        &Turn {
+            core: &core,
+            task: &task,
+            turn: &turn,
+            cwd: &cwd,
+            control: None,
+        },
+        &bot,
+    )
+}
+
+#[test]
+fn discuss_bot_write_tools_denied_read_tools_allowed() -> Result<()> {
+    with_bot_turn("discuss", |turn, _bot| {
+        let core = turn.core;
+        // 写类工具在派发层直接拒绝：写文件、产品工具、记忆建议、
+        // 建任务、MCP 调用都不出审批卡，规则名与原因透传。
+        for (name, args) in [
+            ("write_file", json!({"path":"note.txt","content":"hello"})),
+            ("vela_create", json!({"title":"新任务"})),
+            ("memory_suggest", json!({"text":"记住这件事"})),
+            ("mcp_call", json!({"server":"s","tool":"t","arguments":{}})),
+            ("vela_policy_ops", json!({"action":"policies"})),
+        ] {
+            let error = turn.tool(name, &args).unwrap_err().to_string();
+            assert!(error.contains("BOT_DISCUSS_READONLY"), "{name}: {error}");
+            assert!(error.contains("仅讨论"), "{name}: {error}");
+        }
+        assert!(!turn.cwd.join("note.txt").exists());
+        let events = core.events(turn.task, 0)?;
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != "permission.request"),
+            "discuss 写工具不应出审批卡"
+        );
+        assert!(events.iter().any(|event| {
+            event.kind == "tool.result" && event.data["denial"]["rule"] == "BOT_DISCUSS_READONLY"
+        }));
+
+        // 只读工具正常：文件读取与跨任务只读披露（走普通审批）。
+        std::fs::write(turn.cwd.join("note.txt"), "hello")?;
+        assert_eq!(
+            turn.tool("read_file", &json!({"path":"note.txt"}))?["text"],
+            "hello"
+        );
+        let listed = pending_call(turn, "vela_tasks", &json!({}), |request, _data| {
+            core.decide(request, "allow_once")
+        })?;
+        assert!(listed["tasks"].is_array());
+
+        // 审批层兜底非内核入口（ACP edit / MCP）：即使有全局
+        // Allow 策略也直接拒绝，规则名落 permission.decision。
+        core.set_policy("acp:edit:*", "Allow", "允许编辑")?;
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            "discuss-edit",
+            "acp:edit:note.txt",
+            true,
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+        let decision = core
+            .events(turn.task, 0)?
+            .into_iter()
+            .find(|event| {
+                event.kind == "permission.decision" && event.data["reqId"] == "discuss-edit"
+            })
+            .expect("缺少 permission.decision");
+        assert_eq!(decision.data["rule"], "BOT_DISCUSS_READONLY");
+        assert!(decision.data["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("仅讨论")));
+
+        // 只读审批（ACP read）不受影响，仍可批准。
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            "discuss-read",
+            "acp:read:note.txt",
+            false,
+        )?;
+        core.decide("discuss-read", "allow_once")?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
+        Ok(())
+    })
+}
+
+#[test]
+fn ask_bot_unaffected_and_session_grant_cannot_bypass_discuss() -> Result<()> {
+    with_bot_turn("ask", |turn, bot| {
+        let core = turn.core;
+        // ask：写文件走普通审批，会话授权后同内容免审续写。
+        let args = json!({"path":"note.txt","content":"hello"});
+        pending_call(turn, "write_file", &args, |request, _data| {
+            core.decide(request, "allow_session")
+        })?;
+        assert_eq!(std::fs::read_to_string(turn.cwd.join("note.txt"))?, "hello");
+        turn.tool("write_file", &args)?;
+        assert_eq!(grants(core)?, 1);
+
+        // 改成仅讨论后，既有会话授权不能绕过：派发层与审批层
+        // 都拒绝同一写操作。
+        core.bot_update(&bot.id, &bot.name, &bot.role, None, "discuss", true)?;
+        let error = turn.tool("write_file", &args).unwrap_err().to_string();
+        assert!(error.contains("BOT_DISCUSS_READONLY"), "{error}");
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            "discuss-grant",
+            "kernel:write_file:note.txt",
+            true,
+        )?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+
+        // 改回 ask 后恢复普通审批/授权行为。
+        core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", true)?;
+        turn.tool("write_file", &args)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_write_approval_denied_after_bot_switches_to_discuss() -> Result<()> {
+    with_bot_turn("ask", |turn, bot| {
+        let core = turn.core;
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            "pending-write",
+            "kernel:write_file:note.txt",
+            true,
+        )?;
+        // 审批卡已出时改成仅讨论：批准与会话授权都强制拒绝，
+        // 不落会话授权。
+        core.bot_update(&bot.id, &bot.name, &bot.role, None, "discuss", true)?;
+        core.decide("pending-write", "allow_session")?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+        assert_eq!(grants(core)?, 0);
+        let decision = core
+            .events(turn.task, 0)?
+            .into_iter()
+            .find(|event| {
+                event.kind == "permission.decision" && event.data["reqId"] == "pending-write"
+            })
+            .expect("缺少 permission.decision");
+        assert_eq!(decision.data["rule"], "BOT_DISCUSS_READONLY");
+
+        // 只读待审不受影响。
+        let answer = core.request_approval(
+            turn.task,
+            Some(turn.turn),
+            "pending-read",
+            "acp:read:note.txt",
+            false,
+        )?;
+        core.decide("pending-read", "allow_once")?;
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("allow_once"));
         Ok(())
     })
 }

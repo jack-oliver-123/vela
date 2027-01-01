@@ -819,7 +819,8 @@ fn merge_one(
     let result = (|| -> Result<String> {
         let target_text = approval_target(branch, &branch_head, target, &current_head, steps);
         let decision = core
-            .request_approval(&task.id, Some(&turn), &crate::id(), &target_text)?
+            // 用户本人发起的合并，不受 Bot「仅讨论」权限限制。
+            .request_approval(&task.id, Some(&turn), &crate::id(), &target_text, false)?
             .blocking_recv()
             .context("审批取消")?;
         ensure!(

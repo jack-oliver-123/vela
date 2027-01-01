@@ -503,6 +503,10 @@ pub(crate) fn verify_attempt(
                         Some(detail),
                         true,
                         false,
+                        // 验收钩子由用户发起验收触发，非 agent 自行
+                        // 写操作，不受 Bot「仅讨论」权限限制；模型
+                        // 触发验收的产品工具已在派发层被拒绝。
+                        false,
                     )?;
                     let decision = reply.blocking_recv().context("钩子审批已取消")?;
                     ensure!(
