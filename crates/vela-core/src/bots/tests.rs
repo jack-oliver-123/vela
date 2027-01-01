@@ -325,7 +325,10 @@ fn disabling_bot_stops_active_turn_queue_steer_and_pending_approval() -> Result<
     core.bot_update(&bot.id, &bot.name, &bot.role, None, "ask", false)?;
 
     assert!(!core.has_active_turn(&task)?);
-    assert_eq!(answer.blocking_recv().as_deref(), Ok("deny"));
+    // interrupt 结算待审批：决定落库为 deny（下方断言），
+    // 等待方通道关闭被释放（与用户 stop 同语义，各等待方
+    // 均把关闭按拒绝/取消处理）。
+    assert!(answer.blocking_recv().is_err());
     assert!(core.decide("req-476", "allow_once").is_err());
     let events = core.events(&task, 0)?;
     assert!(events.iter().any(|event| {
