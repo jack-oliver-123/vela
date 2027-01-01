@@ -253,16 +253,24 @@ fn extra_field_name_is_secret(name: &str) -> bool {
     name.len() > MAX_EXTRA_FIELD_NAME_LEN || secret_key(name) || secret_value_in_name(name)
 }
 
+fn is_base64url_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+fn is_scheme_token_char(byte: u8) -> bool {
+    is_base64url_char(byte) || matches!(byte, b'.' | b'+' | b'/' | b'=')
+}
+
 /// 长特征密钥形态的任意位置扫描：值侧（secret_value）与字段名侧
 /// （secret_value_in_name）共用同一张特征表，避免两侧口径不一致时
 /// 可识别密钥从一侧漏过（如 rk_live_/whsec_/xapp- 只查字段名、
 /// AKIA/AIza/JWT 只查值开头）。字面长特征直接 contains；带结构
-/// 的形态（AWS Access Key ID、JWT）做模式扫描；ghp_ 等短特征
-/// 要求后接足够长的字母数字串，避免误杀 highp_rate 一类合法名。
-/// 短前缀（sk-、hf_ 等）不做裸 contains，避免误杀 task-force /
-/// disk-io / chf_rate，靠分隔符后后缀判定与长特征（sk-live- 等）
-/// 覆盖；裸 sk-… 无分隔拼接且不带长特征的形态与 task-force
-/// 结构上不可区分，属残留取舍。
+/// 的形态（空格鉴权方案、AWS Access Key ID、JWT、SendGrid）做模式
+/// 扫描；ghp_ 等短特征要求后接足够长的字母数字串，避免误杀
+/// highp_rate 一类合法名。短前缀（sk-、hf_ 等）不做裸 contains，
+/// 避免误杀 task-force / disk-io / chf_rate，靠分隔符后后缀判定与
+/// 长特征（sk-live- 等）覆盖；裸 sk-… 无分隔拼接且不带长特征的形态
+/// 与 task-force 结构上不可区分，属残留取舍。
 fn secret_feature_anywhere(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const FEATURES: &[&str] = &[
@@ -286,19 +294,68 @@ fn secret_feature_anywhere(text: &str) -> bool {
         "ya29.",
         "aiza",
         "-----begin",
-        // 鉴权方案串：加前缀段拼接（xbasic:…）同样命中。
+        // 鉴权方案冒号串：加前缀段拼接（xbasic:…）同样命中。
         "basic:",
         "digest:",
         "hmac:",
         "bearer:",
         "token:",
+        // AWS SigV4 签名方案（含 xaws4-hmac-sha256 <签名> 拼接形态）。
+        "aws4-hmac-sha256",
+        // 区分度高的厂商密钥长前缀：一处维护，值侧与字段名侧同时生效。
+        "xai-",
+        "pplx-",
+        "csk-",
+        "gocspx-",
+        "shpat_",
+        "dop_v1_",
+        "dckr_pat_",
+        "lin_api_",
+        "pypi-agei",
     ];
     if FEATURES.iter().any(|needle| lower.contains(needle)) {
         return true;
     }
-    // ghp_ 等 GitHub 短特征：后接至少 8 位字母数字才算密钥形态，
-    // highp_rate（ghp_ 后只有 rate）不误杀。
-    const SHORT_FEATURES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+    // 空格鉴权方案：方案词 + 空格 + ≥16 位 token 字符集串，或 ≥12 位
+    // 混合大小写的 base64 串（basic dXNlcjpwYXNz 为 12 位）。
+    // 覆盖加前缀拼接（xbasic dXNlcjpwYXNz）与值内嵌文本
+    // （foo Bearer <token>）；basic reasoning / token budget 等短描述词
+    // 不误杀。
+    const SPACE_SCHEMES: &[&str] = &[
+        "basic",
+        "bearer",
+        "token",
+        "digest",
+        "hmac",
+        "apikey",
+        "api-key",
+        "aws4-hmac-sha256",
+    ];
+    for scheme in SPACE_SCHEMES {
+        let mut offset = 0;
+        while let Some(index) = lower[offset..].find(scheme) {
+            let pos = offset + index;
+            let after = &text[pos + scheme.len()..];
+            if let Some(spaced) = after.strip_prefix(' ') {
+                let token = spaced.trim_start_matches(' ');
+                let token_len = token
+                    .bytes()
+                    .take_while(|byte| is_scheme_token_char(*byte))
+                    .count();
+                let mixed_case = token.bytes().any(|byte| byte.is_ascii_uppercase())
+                    && token.bytes().any(|byte| byte.is_ascii_lowercase());
+                if token_len >= 16 || (token_len >= 12 && mixed_case && token.len() == token_len) {
+                    return true;
+                }
+            }
+            offset = pos + scheme.len();
+        }
+    }
+    // ghp_ 及短厂商前缀（gsk_/npm_/r8_/sbp_ 等）：后接至少 8 位字母数字
+    // 才算密钥形态，highp_rate / npm_rate / r8_limit 等合法名不误杀。
+    const SHORT_FEATURES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "gsk_", "npm_", "r8_", "sbp_",
+    ];
     for needle in SHORT_FEATURES {
         let mut rest = lower.as_str();
         while let Some(index) = rest.find(needle) {
@@ -313,6 +370,27 @@ fn secret_feature_anywhere(text: &str) -> bool {
             rest = &rest[index + needle.len()..];
         }
     }
+    // SendGrid：SG.<22>.<43> 大小写敏感 + 段长结构，避免误杀 sg. 普通文本。
+    let mut rest = text;
+    while let Some(index) = rest.find("SG.") {
+        let after = &rest[index + 3..];
+        let first_len = after
+            .bytes()
+            .take_while(|byte| is_base64url_char(*byte))
+            .count();
+        if first_len >= 22 {
+            if let Some(second) = after[first_len..].strip_prefix('.') {
+                let second_len = second
+                    .bytes()
+                    .take_while(|byte| is_base64url_char(*byte))
+                    .count();
+                if second_len >= 43 {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[index + 3..];
+    }
     // AWS Access Key ID：任意位置的 AKIA/ASIA + 16 位大写字母数字，
     // 覆盖加前缀拼接（xAKIA…）与带尾缀（x-AKIA…-extra）。
     let bytes = text.as_bytes();
@@ -326,8 +404,8 @@ fn secret_feature_anywhere(text: &str) -> bool {
             return true;
         }
     }
-    // JWT：任意位置的 eyJ 开头三段 base64url，覆盖加前缀拼接
-    // （xeyJ….….…）；每段取连续 base64url 字符判定。
+    // JWT：任意位置的 eyJ 开头三段 base64url（允许末尾 = padding），
+    // 覆盖加前缀拼接（xeyJ….….…）；每段取连续 base64url 字符判定。
     let mut rest = text;
     while let Some(index) = rest.find("eyJ") {
         let candidate = &rest[index..];
@@ -336,10 +414,16 @@ fn secret_feature_anywhere(text: &str) -> bool {
         for _ in 0..3 {
             let segment_len = tail
                 .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                .take_while(|byte| is_base64url_char(*byte))
                 .count();
-            segments.push(segment_len);
-            tail = &tail[segment_len..];
+            let padded_len = segment_len
+                + tail[segment_len..]
+                    .bytes()
+                    .take_while(|byte| *byte == b'=')
+                    .take(2)
+                    .count();
+            segments.push(padded_len);
+            tail = &tail[padded_len..];
             if segments.len() < 3 {
                 if !tail.starts_with('.') {
                     break;
@@ -658,16 +742,16 @@ fn secret_value(value: &str) -> bool {
     {
         return true;
     }
-    // JWT：eyJ 开头的三段 base64url。
+    // JWT：eyJ 开头的三段 base64url（允许末尾 = padding）。
     let segments: Vec<&str> = trimmed.split('.').collect();
     if segments.len() == 3
         && trimmed.len() >= 20
         && segments[0].starts_with("eyJ")
         && segments.iter().all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            let unpadded = segment.trim_end_matches('=');
+            segment.len() - unpadded.len() <= 2
+                && !unpadded.is_empty()
+                && unpadded.bytes().all(is_base64url_char)
         })
     {
         return true;
@@ -1466,5 +1550,169 @@ mod tests {
             Some("key")
         )
         .is_ok());
+    }
+
+    #[test]
+    fn space_auth_schemes_and_aws4_rejected_on_both_sides() {
+        let empty = serde_json::Map::new();
+        let sig = "0123456789abcdef".repeat(4);
+        // 空格鉴权方案与 aws4 签名方案作 HTTPS body 字段名（含加前缀拼接）
+        // 与值内嵌文本；与值侧共用 secret_feature_anywhere，两侧一致。
+        for scheme_value in [
+            "basic dXNlcjpwYXNz".to_string(),
+            "digest 0123456789abcdef0123456789abcdef".to_string(),
+            "hmac 0123456789abcdef0123456789abcdef".to_string(),
+            format!("aws4-hmac-sha256 {sig}"),
+            format!("AWS4-HMAC-SHA256 {sig}"),
+        ] {
+            let key = format!("x{scheme_value}");
+            let body = json!({key.clone(): false});
+            assert!(
+                validate_plain_http_credentials(
+                    "http://192.168.1.8:11434/v1/",
+                    false,
+                    &empty,
+                    &empty,
+                    &body
+                )
+                .is_err(),
+                "远程明文应拒绝空格鉴权方案字段名 {key:?}"
+            );
+            let err = validate_extra_json(&empty, &empty, &body)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains(&key), "错误信息不应回显密钥字段名：{err}");
+            assert_eq!(display_extra_name(&key), "（字段名已隐藏）");
+
+            let text = format!("X-Custom: foo {scheme_value}");
+            let headers = map_of(&[("X-Custom", text.as_str())]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝值内嵌空格鉴权方案 {text:?}"
+            );
+            assert!(
+                validate_extra_json(&empty, &empty, &json!({"note": text})).is_err(),
+                "应拒绝请求体值内嵌空格鉴权方案 {text:?}"
+            );
+        }
+        // aws4-hmac-sha256 是长特征字面串，头名（token 字符集）与鉴权头名同样拒绝。
+        let headers = map_of(&[("xaws4-hmac-sha256", "plain")]);
+        assert!(validate_extra_json(&headers, &empty, &Value::Null).is_err());
+        assert!(validate_auth_header(Some("xaws4-hmac-sha256")).is_err());
+        // 空格方案做模式扫描而非裸 contains，短描述词不误杀。
+        for text in [
+            "basic reasoning",
+            "token budget",
+            "basic authentication",
+            "token expiration",
+        ] {
+            assert!(
+                !secret_feature_anywhere(text),
+                "空格方案模式不应误杀 {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_key_prefixes_rejected_on_both_sides() {
+        let empty = serde_json::Map::new();
+        let vendor_keys = [
+            format!("gsk_{}", "a1b2c3d4".repeat(7)),
+            format!("xai-{}", "a1b2c3d4".repeat(6)),
+            format!("pplx-{}", "a1b2c3d4".repeat(6)),
+            format!("csk-{}", "a1b2c3d4".repeat(6)),
+            format!("r8_{}", "a1b2c3d4".repeat(6)),
+            format!("SG.{}.{}", "A".repeat(22), "B".repeat(43)),
+            format!("GOCSPX-{}", "a1b2c3d4".repeat(4)),
+            format!("shpat_{}", "a1b2c3d4".repeat(4)),
+            format!("npm_{}", "a1b2c3d4".repeat(5)),
+            format!("dop_v1_{}", "a1b2c3d4".repeat(6)),
+            format!("pypi-AgEI{}", "a1b2c3d4".repeat(12)),
+            format!("dckr_pat_{}", "a1b2c3d4".repeat(5)),
+            format!("lin_api_{}", "a1b2c3d4".repeat(6)),
+            format!("sbp_{}", "a1b2c3d4".repeat(6)),
+        ];
+        for key in &vendor_keys {
+            // 值侧：裸值与嵌在普通文本里均拒绝。
+            let headers = map_of(&[("X-Custom", key.as_str())]);
+            assert!(
+                validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                "应拒绝厂商密钥值 {key:?}"
+            );
+            let embedded = format!("prefix {key}");
+            assert!(
+                validate_extra_json(&empty, &empty, &json!({"note": embedded})).is_err(),
+                "应拒绝请求体内嵌厂商密钥 {key:?}"
+            );
+            // 字段名侧：裸字段名与加前缀拼接，远程明文 body 与 HTTPS 全路径拒绝。
+            for name in [key.clone(), format!("x{key}")] {
+                let body = json!({name.clone(): false});
+                assert!(
+                    validate_plain_http_credentials(
+                        "http://192.168.1.8:11434/v1/",
+                        false,
+                        &empty,
+                        &empty,
+                        &body
+                    )
+                    .is_err(),
+                    "远程明文应拒绝厂商密钥字段名 {name:?}"
+                );
+                let err = validate_extra_json(&empty, &empty, &body)
+                    .unwrap_err()
+                    .to_string();
+                assert!(!err.contains(&name), "错误信息不应回显密钥：{err}");
+                assert_eq!(display_extra_name(&name), "（字段名已隐藏）");
+                let headers = map_of(&[(name.as_str(), "plain")]);
+                assert!(
+                    validate_extra_json(&headers, &empty, &Value::Null).is_err(),
+                    "应拒绝厂商密钥请求头名 {name:?}"
+                );
+                let query = map_of(&[(name.as_str(), "plain")]);
+                assert!(
+                    validate_extra_json(&empty, &query, &Value::Null).is_err(),
+                    "应拒绝厂商密钥 Query 名 {name:?}"
+                );
+            }
+        }
+        // 短/易误杀前缀走长度或段长模式，合法名字与小写 sg. 文本不误杀。
+        let benign = [
+            "npm_rate",
+            "r8_limit",
+            "gsk_mode",
+            "sbp_timeout",
+            "pypi-version",
+            &format!("sg.{}.{}", "a".repeat(22), "b".repeat(43)),
+        ];
+        for text in benign {
+            assert!(
+                !secret_feature_anywhere(text),
+                "不应误杀合法名称/文本 {text:?}"
+            );
+        }
+        let body = json!({
+            "npm_rate": 1,
+            "r8_limit": 2,
+            "gsk_mode": true,
+            "sbp_timeout": 30,
+            "pypi-version": 20241
+        });
+        assert!(validate_plain_http_credentials(
+            "http://192.168.1.8:11434/v1/",
+            false,
+            &empty,
+            &empty,
+            &body
+        )
+        .is_ok());
+        assert!(validate_extra_json(&empty, &empty, &body).is_ok());
+    }
+
+    #[test]
+    fn jwt_with_trailing_padding_rejected() {
+        let padded = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0=.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c==";
+        let headers = map_of(&[("X-Custom", padded)]);
+        assert!(validate_extra_json(&headers, &Default::default(), &Value::Null).is_err());
+        assert!(secret_feature_anywhere(&format!("x{padded}")));
     }
 }
