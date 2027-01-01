@@ -1883,9 +1883,9 @@ fn append_and_confirm_steers_skips_teardown_settled_steer() -> Result<()> {
         };
         let user = |text: &str| history::KernelItem::User { text: text.into() };
         let persisted_user = |text: &str| -> Result<bool> {
-            Ok(history::load_items(core, task)?.iter().any(|item| {
-                matches!(item, history::KernelItem::User { text: saved } if saved == text)
-            }))
+            Ok(history::load_items(core, task)?.iter().any(
+                |item| matches!(item, history::KernelItem::User { text: saved } if saved == text),
+            ))
         };
         // teardown 已抢先结算：插话已发 steer_rejected 且仍留在
         // 待结算列表（issue #472 审核 P2）。此时落库+确认不得
