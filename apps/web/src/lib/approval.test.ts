@@ -6,6 +6,7 @@ import {
   approvalDraftBound,
   approvalDraftCardChanged,
   approvalPreviewState,
+  approvalPreviewText,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
@@ -311,6 +312,22 @@ it('escapes bidi and control characters in ordinary targets too (issue #396)', (
   const prefix = 'kernel:vela_create:';
   expect(approvalTarget(prefix + '["a\u202e","b"]')).toBe(prefix + '["a\\u202e","b"]');
   expect(approvalTarget(prefix + 'repo\u202e:engine')).toBe(prefix + 'repo\\u202e:engine');
+});
+
+it('escapes bidi and format characters in the content preview too (issue #506)', () => {
+  // 预览正文是批准主体：bidi 覆盖/隔离、零宽、词连接符、软连字符、
+  // 标签字符与控制符都可见转义，不能重排显示伪造审阅正文。
+  expect(approvalPreviewText('const ok = true; // \u202e} ;nwodtuhs{'))
+    .toBe('const ok = true; // \\u202e} ;nwodtuhs{');
+  expect(approvalPreviewText('a\u2066b\u2069c\u200bd\u2060e\u00adf\u{e0061}g\u0007h'))
+    .toBe('a\\u2066b\\u2069c\\u200bd\\u2060e\\u00adf\\u{e0061}g\\u0007h');
+  // 真实换行保留（多行正文原样分行），\r/\t 与行/段分隔符转义。
+  expect(approvalPreviewText('第一行\r\n\t第二行\u2028第三行\u2029尾'))
+    .toBe('第一行\\r\n\\t第二行\\u2028第三行\\u2029尾');
+  // 正常代码/中文/路径显示不受影响，空预览仍为空。
+  expect(approvalPreviewText('fn main() {\n  println!("你好，世界");\n}'))
+    .toBe('fn main() {\n  println!("你好，世界");\n}');
+  expect(approvalPreviewText('')).toBe('');
 });
 
 describe('approval shortcuts', () => {

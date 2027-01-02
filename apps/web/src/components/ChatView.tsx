@@ -3,6 +3,7 @@ import {
   approvalDetailMeta,
   approvalPreviewMatches,
   approvalPreviewState,
+  approvalPreviewText,
   approvalShortcut,
   approvalTarget,
   approvalTextChoice,
@@ -199,7 +200,7 @@ function ApprovalCard({
 
       {approval.detail?.preview !== undefined && (
         <pre className="scrollbar-thin max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-card/60 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
-          {approval.detail.preview || '（空内容）'}
+          {approval.detail.preview ? approvalPreviewText(approval.detail.preview) : '（空内容）'}
         </pre>
       )}
 
