@@ -1600,25 +1600,33 @@ fn executable_config_neutralizer(name: &str) -> Option<&'static str> {
         ("tar", "command") => Some("false"),
         ("remote", "vcs") => Some(""),
         ("browser", "cmd") | ("man", "cmd") => Some("false"),
-        // Transport/TLS surface (#249, #427): a repository must not turn
-        // off certificate verification, inject request headers (an empty
-        // extraHeader value resets the list), route traffic through its
-        // own proxy, read the user's cookie file (an empty cookieFile
-        // reads nothing) or write response cookies back to it, or follow
-        // redirects past the initial request (`initial` is Git's
-        // default). `http.sslCAInfo`/`sslCAPath`, the client-certificate
-        // pair `http.sslCert`/`sslKey`, the TLS downgrade knobs
-        // `http.sslVersion`/`sslCipherList`, and the
+        // Transport/TLS surface (#249, #427, #518): a repository must
+        // not turn off certificate verification, inject request headers
+        // (an empty extraHeader value resets the list), route traffic
+        // through its own proxy, read the user's cookie file (an empty
+        // cookieFile reads nothing) or write response cookies back to
+        // it, follow redirects past the initial request (`initial` is
+        // Git's default), or pre-resolve the approved host name to an
+        // address of its choosing (an empty curloptResolve value resets
+        // the resolve list). `http.sslCAInfo`/`sslCAPath`, the
+        // client-certificate pair `http.sslCert`/`sslKey`, the TLS
+        // downgrade knobs `http.sslVersion`/`sslCipherList`, the TLS
+        // backend/revocation knobs `http.sslBackend`/
+        // `schannelCheckRevoke`/`schannelUseSSLCAInfo`, the proxy
+        // client-certificate/trust keys `http.proxySSLCert`/
+        // `proxySSLKey`/`proxySSLCAInfo`, `http.pinnedPubkey`, and the
         // `url.*.insteadOf` rewrites cannot be reset this way (an empty
         // CA or client-certificate path breaks TLS instead of restoring
         // the default, no `-c` value restores default TLS version/cipher
-        // negotiation, and an empty insteadOf prefix matches every URL),
-        // so those are refused outright in `local_refused_key` below.
+        // negotiation or the default backend/trust/revocation behavior,
+        // and an empty insteadOf prefix matches every URL), so those are
+        // refused outright in `local_refused_key` below.
         ("http", "sslverify") => Some("true"),
         ("http", "extraheader") | ("http", "proxy") | ("remote", "proxy") => Some(""),
         ("http", "cookiefile") => Some(""),
         ("http", "savecookies") => Some("false"),
         ("http", "followredirects") => Some("initial"),
+        ("http", "curloptresolve") => Some(""),
         _ => None,
     }
 }
@@ -1641,9 +1649,20 @@ fn is_local_include_key(name: &str) -> bool {
 /// repository points at (an empty certificate path breaks TLS instead
 /// of disabling client authentication), and a local
 /// `http.sslVersion`/`sslCipherList` can downgrade TLS negotiation with
-/// no `-c` value that restores the default negotiation. The user's own
-/// such settings belong in global config, which stays trusted and in
-/// effect.
+/// no `-c` value that restores the default negotiation. The same holds
+/// for the remaining transport keys (#518): a local `http.sslBackend`
+/// (for example `schannel`) swaps the trust store,
+/// `http.schannelCheckRevoke=false` disables revocation checking and
+/// `http.schannelUseSSLCAInfo` changes where the CA bundle comes from;
+/// `http.proxySSLCert`/`proxySSLKey`/`proxySSLCAInfo` present a client
+/// certificate to, or replace the trust bundle for, an HTTPS proxy
+/// (which can still come from the whitelisted `HTTPS_PROXY` environment
+/// even though a local `http.proxy` is neutralized); and
+/// `http.pinnedPubkey` pins the server key, possibly from a local file.
+/// The `sslCertPasswordProtected`/`proxySSLCertPasswordProtected`
+/// companions only make sense next to those refused certificate keys,
+/// so they are refused with them. The user's own such settings belong
+/// in global config, which stays trusted and in effect.
 fn local_refused_key(name: &str) -> Option<&'static str> {
     if is_local_include_key(name) {
         return Some("include");
@@ -1656,6 +1675,14 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
         ("http", "sslcainfo" | "sslcapath") => Some("http.sslCAInfo/sslCAPath"),
         ("http", "sslcert" | "sslkey") => Some("http.sslCert/sslKey"),
         ("http", "sslversion" | "sslcipherlist") => Some("http.sslVersion/sslCipherList"),
+        ("http", "sslbackend") => Some("http.sslBackend"),
+        ("http", "schannelcheckrevoke") => Some("http.schannelCheckRevoke"),
+        ("http", "schannelusesslcainfo") => Some("http.schannelUseSSLCAInfo"),
+        ("http", "proxysslcert" | "proxysslkey") => Some("http.proxySSLCert/proxySSLKey"),
+        ("http", "proxysslcainfo") => Some("http.proxySSLCAInfo"),
+        ("http", "pinnedpubkey") => Some("http.pinnedPubkey"),
+        ("http", "sslcertpasswordprotected") => Some("http.sslCertPasswordProtected"),
+        ("http", "proxysslcertpasswordprotected") => Some("http.proxySSLCertPasswordProtected"),
         _ => None,
     }
 }
@@ -1663,10 +1690,11 @@ fn local_refused_key(name: &str) -> Option<&'static str> {
 /// `-c` overrides neutralizing every executable or transport/TLS key in
 /// the repository-local (and per-worktree) config. Listing config names
 /// runs no configured command. Keys that cannot be undone with `-c`
-/// (includes, URL rewrites, a replacement CA bundle, a client
-/// certificate/key, TLS version/cipher downgrades; see
-/// `local_refused_key`) are refused outright, so approval text built from
-/// `remote get-url` cannot diverge from where a push actually goes.
+/// (includes, URL rewrites, a replacement CA bundle, a client or proxy
+/// certificate/key, TLS version/cipher downgrades, TLS backend/
+/// revocation switches, a pinned public key; see `local_refused_key`)
+/// are refused outright, so approval text built from `remote get-url`
+/// cannot diverge from where a push actually goes.
 fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
     let mut scopes = vec!["--local"];
     let local_names = git_raw(
@@ -1725,7 +1753,7 @@ fn local_config_neutralizers(path: &Path) -> Result<Vec<String>> {
         for name in names.split_terminator('\0') {
             if let Some(kind) = local_refused_key(name) {
                 bail!(
-                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端、替换 TLS 信任根或降级 TLS/冒用客户端证书；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
+                    "仓库本地 Git 配置包含 {kind}（{name}），Vela 已拒绝运行 Git，以免仓库配置在审批前执行命令、把 Push 重写到审批未显示的远端、替换 TLS 信任根、关闭证书吊销检查、降级 TLS 或冒用客户端/代理证书；请移除该配置，或把你自己的配置移到全局 Git 配置后重试"
                 );
             }
             if let Some(value) = executable_config_neutralizer(name) {
@@ -5179,6 +5207,10 @@ mod git_config_execution_tests {
             ("http.https://github.com/.saveCookies", Some("false")),
             ("http.followRedirects", Some("initial")),
             ("http.https://github.com/.followRedirects", Some("initial")),
+            // Pre-resolved host addresses (#518): an empty value resets
+            // the resolve list, generic and URL-scoped alike.
+            ("http.curloptResolve", Some("")),
+            ("http.https://github.com/.curloptResolve", Some("")),
             ("user.name", None),
             ("remote.origin.url", None),
             ("alias.st", None),
@@ -5192,6 +5224,15 @@ mod git_config_execution_tests {
             ("http.sslKey", None),
             ("http.sslVersion", None),
             ("http.sslCipherList", None),
+            ("http.sslBackend", None),
+            ("http.schannelCheckRevoke", None),
+            ("http.schannelUseSSLCAInfo", None),
+            ("http.proxySSLCert", None),
+            ("http.proxySSLKey", None),
+            ("http.proxySSLCAInfo", None),
+            ("http.pinnedPubkey", None),
+            ("http.sslCertPasswordProtected", None),
+            ("http.proxySSLCertPasswordProtected", None),
         ] {
             assert_eq!(executable_config_neutralizer(name), expected, "{name}");
         }
@@ -5221,6 +5262,26 @@ mod git_config_execution_tests {
             "http.https://github.com/.sslVersion",
             "http.sslCipherList",
             "http.https://github.com/.sslCipherList",
+            // TLS backend/revocation, proxy certificate/trust and
+            // pinned-key keys (#518), generic and URL-scoped alike.
+            "http.sslBackend",
+            "http.https://github.com/.sslBackend",
+            "http.schannelCheckRevoke",
+            "http.https://github.com/.schannelCheckRevoke",
+            "http.schannelUseSSLCAInfo",
+            "http.https://github.com/.schannelUseSSLCAInfo",
+            "http.proxySSLCert",
+            "http.https://github.com/.proxySSLCert",
+            "http.proxySSLKey",
+            "http.https://github.com/.proxySSLKey",
+            "http.proxySSLCAInfo",
+            "http.https://github.com/.proxySSLCAInfo",
+            "http.pinnedPubkey",
+            "http.https://github.com/.pinnedPubkey",
+            "http.sslCertPasswordProtected",
+            "http.https://github.com/.sslCertPasswordProtected",
+            "http.proxySSLCertPasswordProtected",
+            "http.https://github.com/.proxySSLCertPasswordProtected",
         ] {
             assert!(local_refused_key(name).is_some(), "{name}");
         }
@@ -5231,6 +5292,8 @@ mod git_config_execution_tests {
             "http.cookieFile",
             "http.saveCookies",
             "http.followRedirects",
+            "http.curloptResolve",
+            "http.https://github.com/.curloptResolve",
             "remote.origin.url",
             "remote.origin.pushurl",
             "user.name",
