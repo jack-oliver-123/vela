@@ -212,6 +212,30 @@ fn fast_verification_isolates_failure_retries_and_restart() -> Result<()> {
         [2, 1, 2]
     );
 
+    // Same stale record without a restart: the executor returned but
+    // its settle write failed, leaving phase='running' in this process.
+    // The presented interrupted state must be retryable as shown, not
+    // refused as still running (issue #507).
+    let db = rusqlite::Connection::open(home.path().join("native.db"))?;
+    db.execute(
+        "UPDATE verification_batch SET phase='running',journal=?1",
+        [interrupted_plan.checkpoint()?],
+    )?;
+    drop(db);
+    let stale = core.verification_batch()?.unwrap();
+    assert_eq!(stale.phase, "interrupted");
+    assert_eq!(stale.steps[0].1, Status::Unreconciled);
+    assert_eq!(stale.steps[2].1, Status::Failed);
+    let retried = core.retry_verification_batch(&stale.run_id, stale.revision, ids[2].clone())?;
+    assert_eq!(retried.phase, "settled");
+    assert_eq!(retried.steps[0].1, Status::Unreconciled);
+    assert_eq!(retried.steps[1].1, Status::Blocked);
+    assert_eq!(retried.steps[2].1, Status::Succeeded);
+    assert_eq!(
+        ids.iter().map(|id| count(&core, id)).collect::<Vec<_>>(),
+        [2, 1, 3]
+    );
+
     // Simultaneous pending hooks consume slots and require distinct decisions.
     fs::create_dir_all(root.join(".vela/hooks"))?;
     fs::write(root.join(".vela/hooks/PreTaskExec"), "echo approved")?;

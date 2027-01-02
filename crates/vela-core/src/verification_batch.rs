@@ -83,6 +83,27 @@ impl Batch {
         }
     }
 
+    // A persisted `running` record with no live executor in this process
+    // is stale: the executor returned but its settle write failed, so the
+    // record never landed as settled/interrupted. Present and treat it
+    // exactly as restart recovery would (interrupted, unknown steps
+    // unreconciled) instead of busy. Applying `Restarted` here, in memory
+    // only, keeps the revision every caller validates identical to the
+    // revision the read side presented; the marker reaches disk with the
+    // next save a retry makes. Best effort: if the journal cannot take
+    // the marker, snapshot still maps running to unreconciled and the
+    // revision stays the stored one, consistently on every path.
+    fn normalize_stale_running(&mut self, phase: String, executing: bool) -> String {
+        if phase == "running" && !executing {
+            if self.scheduler.has_running_lease() {
+                let _ = self.apply(Change::Restarted);
+            }
+            "interrupted".to_owned()
+        } else {
+            phase
+        }
+    }
+
     // Persist the lease before side effects and its receipt before releasing successors.
     fn save(&self, core: &Core, phase: &str, event: Option<(&Lease, &str, String)>) -> Result<()> {
         let mut db = core.db()?;
@@ -417,25 +438,15 @@ impl Core {
     pub fn verification_batch(&self) -> Result<Option<VerificationBatch>> {
         Ok(Batch::load(self)?.map(|(mut batch, phase)| {
             // The executor normally settles an abnormal exit as interrupted
-            // before returning. If even that write failed, the record still
-            // says running although nothing is executing: present it exactly
-            // as restart recovery would (interrupted, unknown steps
-            // unreconciled, dependents blocked) instead of busy, so the page
-            // can offer a new batch without a restart. A record left by a
-            // previous process is settled at startup in lib.rs.
-            let phase = if phase == "running"
-                && !self.verification_batch_executing.load(Ordering::SeqCst)
-            {
-                if batch.scheduler.has_running_lease() {
-                    // Best effort presentation only; nothing is persisted
-                    // here, and snapshot still maps running to unreconciled
-                    // if the journal cannot take the restart marker.
-                    let _ = batch.apply(Change::Restarted);
-                }
-                "interrupted".to_owned()
-            } else {
-                phase
-            };
+            // before returning; if even that write failed, the stale
+            // running record is presented as interrupted (see
+            // `normalize_stale_running`) so the page can offer a retry or
+            // a new batch without a restart. A record left by a previous
+            // process is settled at startup in lib.rs.
+            let phase = batch.normalize_stale_running(
+                phase,
+                self.verification_batch_executing.load(Ordering::SeqCst),
+            );
             batch.snapshot(phase)
         }))
     }
@@ -485,6 +496,14 @@ impl Core {
         node: &str,
     ) -> Result<Vec<String>> {
         let (mut batch, phase) = Batch::load(self)?.context("找不到验收批次")?;
+        // Same stale-running normalization as the read side, so the
+        // approval precheck accepts exactly the interrupted state and
+        // revision the user was shown (issue #507). A live executor keeps
+        // phase `running` and is refused below.
+        let phase = batch.normalize_stale_running(
+            phase,
+            self.verification_batch_executing.load(Ordering::SeqCst),
+        );
         ensure!(
             (phase == "settled" || phase == "interrupted")
                 && batch.run == run
@@ -513,6 +532,17 @@ impl Core {
     ) -> Result<VerificationBatch> {
         let _guard = lock_verification_batch(&self.verification_batch)?;
         let (mut batch, phase) = Batch::load(self)?.context("找不到验收批次")?;
+        // Holding the batch lock already excludes a live executor in this
+        // process; normalize a stale running record (settle write failed
+        // after the executor returned) the same way the read side
+        // presented it, so its confirmed failures stay retryable in this
+        // process instead of only after a restart (issue #507). The
+        // `Restarted` marker applied here reaches disk with the retry's
+        // first save.
+        let phase = batch.normalize_stale_running(
+            phase,
+            self.verification_batch_executing.load(Ordering::SeqCst),
+        );
         // A confirmed failed step stays manually retryable even when the
         // batch settled as interrupted because another step's result is
         // unknown: `Change::Retry` only accepts a failed step, the revision
@@ -669,6 +699,55 @@ mod tests {
         assert!(core
             .verification_batch_retry_nodes("run", revision + 1, "a")
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_running_retry_nodes_match_the_presented_interrupted_state() -> Result<()> {
+        // Settle write failed after the executor returned: the record is
+        // still stored as running, c's failure is confirmed, and a's
+        // result is unknown. The read side presents interrupted with the
+        // restart marker counted into the revision; the approval precheck
+        // must accept that exact state instead of refusing it as running
+        // (issue #507).
+        let home = tempfile::tempdir()?;
+        let core = Core::open(home.path().to_owned())?;
+        let mut stale = batch();
+        finish(&mut stale, "c", Outcome::Failed)?;
+        stale.apply(Change::Reserve { lease: lease("a") })?;
+        stale.save(&core, "running", None)?;
+        let presented = core.verification_batch()?.unwrap();
+        assert_eq!(presented.phase, "interrupted");
+        assert_eq!(
+            core.verification_batch_retry_nodes("run", presented.revision, "c")?,
+            ["c"]
+        );
+        // The stored revision without the restart marker is not what the
+        // user saw, and a live executor still refuses the retry.
+        assert!(core
+            .verification_batch_retry_nodes("run", presented.revision - 1, "c")
+            .is_err());
+        core.verification_batch_executing
+            .store(true, Ordering::SeqCst);
+        assert!(core
+            .verification_batch_retry_nodes("run", presented.revision, "c")
+            .is_err());
+        core.verification_batch_executing
+            .store(false, Ordering::SeqCst);
+
+        // No running lease (every result confirmed, only the settled
+        // write failed): the presented revision is the stored one, and
+        // retrying the confirmed failure reaches its downstream step.
+        let mut settled = batch();
+        finish(&mut settled, "a", Outcome::Failed)?;
+        finish(&mut settled, "c", Outcome::Succeeded)?;
+        settled.save(&core, "running", None)?;
+        let presented = core.verification_batch()?.unwrap();
+        assert_eq!(presented.phase, "interrupted");
+        assert_eq!(
+            core.verification_batch_retry_nodes("run", presented.revision, "a")?,
+            ["a", "b"]
+        );
         Ok(())
     }
 
