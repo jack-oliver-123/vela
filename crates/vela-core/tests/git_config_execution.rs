@@ -155,6 +155,34 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
         ),
         ("http.sslVersion", "tlsv1", "sslVersion"),
         ("http.sslCipherList", "LOW", "sslCipherList"),
+        // TLS backend/revocation switches, proxy certificate/trust
+        // keys and a pinned public key (#518) cannot be reset with
+        // `-c` either, so each is refused the same way.
+        ("http.sslBackend", "schannel", "sslBackend"),
+        (
+            "http.https://github.com/.schannelCheckRevoke",
+            "false",
+            "schannelCheckRevoke",
+        ),
+        ("http.schannelUseSSLCAInfo", "true", "schannelUseSSLCAInfo"),
+        ("http.proxySSLCert", "/tmp/proxy-cert.pem", "proxySSLCert"),
+        (
+            "http.https://github.com/.proxySSLKey",
+            "/tmp/proxy-key.pem",
+            "proxySSLKey",
+        ),
+        ("http.proxySSLCAInfo", "/tmp/proxy-ca.pem", "proxySSLCAInfo"),
+        ("http.pinnedPubkey", "/tmp/pinned-key.pem", "pinnedPubkey"),
+        (
+            "http.sslCertPasswordProtected",
+            "true",
+            "sslCertPasswordProtected",
+        ),
+        (
+            "http.proxySSLCertPasswordProtected",
+            "true",
+            "proxySSLCertPasswordProtected",
+        ),
     ] {
         git(&root, &["config", key, value])?;
         let error = git(&root, &["rev-parse", "HEAD"]).unwrap_err().to_string();
@@ -182,6 +210,14 @@ fn local_url_rewrite_and_ca_config_refused_tls_keys_neutralized() -> Result<()> 
         ),
         ("http.saveCookies", "true"),
         ("http.followRedirects", "true"),
+        // Pre-resolved host addresses (#518) are neutralized the same
+        // way: an empty value resets the resolve list, so the approved
+        // host name is resolved normally again.
+        ("http.curloptResolve", "github.com:443:127.0.0.1"),
+        (
+            "http.https://github.com/.curloptResolve",
+            "github.com:443:127.0.0.1",
+        ),
     ] {
         git(&root, &["config", key, value])?;
     }
