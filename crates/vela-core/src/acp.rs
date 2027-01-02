@@ -567,6 +567,78 @@ const RAW_CONTENT_KEYS: &[&str] = &[
     "insertText",
 ];
 
+/// Lexically normalise a path for comparison: unify separators and
+/// drop `.` / empty components. `..` is kept verbatim, so a path
+/// that climbs out lexically never compares equal to the target.
+fn normalize_lexical_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let prefix = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    format!("{prefix}{}", parts.join("/"))
+}
+
+fn lexical_path_eq(left: &str, right: &str) -> bool {
+    let left = normalize_lexical_path(left);
+    let right = normalize_lexical_path(right);
+    // Windows paths are case-insensitive; elsewhere case is part of
+    // the identity and a differently-cased diff is another file.
+    if cfg!(windows) {
+        left.to_lowercase() == right.to_lowercase()
+    } else {
+        left == right
+    }
+}
+
+/// A diff item only describes the approved target when its path is
+/// exactly the target relative path or exactly `cwd` joined with
+/// it (after lexical normalisation). A mere `/{relative}` suffix
+/// (`other/src/a.txt`, `/tmp/src/a.txt`) is a different file
+/// (issue #505).
+fn diff_path_matches(path: &str, relative: &str, cwd: &Path) -> bool {
+    lexical_path_eq(path, relative)
+        || (cwd.is_absolute() && lexical_path_eq(path, &cwd.join(relative).to_string_lossy()))
+}
+
+fn object_keys_within(value: &Value, allowed: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+/// Target-bearing fields must be well-formed, not just present:
+/// a malformed `rawInput.file_path`/`path` (array, object, null,
+/// ...) or a malformed `locations` (non-array, non-object items,
+/// a non-string/missing `path`, or extra keys such as `line` /
+/// `range` that could narrow or widen the real scope) is unknown
+/// semantics, never silently ignored in favour of whichever other
+/// target field happens to parse (issue #505). An absent or null
+/// `locations` and an empty array mean "no locations", as before;
+/// batch locations are rejected by the caller.
+fn target_shape_unknown(call: &Value) -> bool {
+    let locations_unknown = match &call["locations"] {
+        Value::Null => false,
+        Value::Array(items) => items
+            .iter()
+            .any(|item| !object_keys_within(item, &["path"]) || !item["path"].is_string()),
+        _ => true,
+    };
+    let raw_target_unknown = call["rawInput"].as_object().is_some_and(|input| {
+        ["file_path", "path"]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|value| !value.is_string()))
+    });
+    locations_unknown || raw_target_unknown
+}
+
 /// Extract the approval detail for an ACP edit/read.
 ///
 /// Returns `(detail, session_allowed)`. The detail reuses the
@@ -580,7 +652,7 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// are marked `unknownSemantics` in the detail -- never silently
 /// dropped -- and the caller rejects the request outright, since
 /// they could change the target or scope beyond the preview
-/// (issue #411). A target with nothing verifiable at all --
+/// (issues #411 and #505). A target with nothing verifiable at all --
 /// an edit carrying no extractable content, or a read that
 /// cannot be bound to the current file (missing, binary or
 /// oversized, whatever text the adapter carries itself) -- is
@@ -608,7 +680,8 @@ fn permission_detail(
     // are not content: on their own they bind nothing an adapter
     // could not replay with different real content (review P2-1).
     let mut has_content = false;
-    let mut unknown = false;
+    let mut unknown = target_shape_unknown(call);
+    let mut diff_paths: Vec<String> = Vec::new();
     match &call["content"] {
         Value::Null => {}
         Value::String(text) => {
@@ -622,11 +695,20 @@ fn permission_detail(
                         // A diff for a different file than the
                         // approved target is not the content being
                         // approved; refuse to bind a grant to it.
-                        if let Some(path) = item["path"].as_str() {
-                            let path = path.replace('\\', "/");
-                            if path != relative && !path.ends_with(&format!("/{relative}")) {
-                                unknown = true;
+                        // Missing/non-string paths, extra keys and
+                        // mere suffix matches (`other/src/a.txt`)
+                        // are unknown semantics, not "no path"
+                        // (issue #505). Accepted paths join the
+                        // canonical hash below, so a grant cannot
+                        // replay across diff path forms.
+                        if !object_keys_within(item, &["type", "path", "oldText", "newText"]) {
+                            unknown = true;
+                        }
+                        match item["path"].as_str() {
+                            Some(path) if diff_path_matches(path, relative, cwd) => {
+                                diff_paths.push(normalize_lexical_path(path));
                             }
+                            _ => unknown = true,
                         }
                         if let Some(old) = item["oldText"].as_str() {
                             has_content = true;
@@ -643,6 +725,11 @@ fn permission_detail(
                         }
                     }
                     Some("content") if item["content"]["type"] == "text" => {
+                        if !object_keys_within(item, &["type", "content"])
+                            || !object_keys_within(&item["content"], &["type", "text"])
+                        {
+                            unknown = true;
+                        }
                         match item["content"]["text"].as_str() {
                             Some(text) => {
                                 has_content = true;
@@ -661,7 +748,13 @@ fn permission_detail(
         Value::Null => {}
         Value::Object(input) => {
             for (key, value) in input {
-                if value.is_null() || matches!(key.as_str(), "file_path" | "path") {
+                if matches!(key.as_str(), "file_path" | "path") {
+                    // Already flagged by `target_shape_unknown`;
+                    // a present target field must be a string,
+                    // null included (issue #505).
+                    if !value.is_string() {
+                        unknown = true;
+                    }
                     continue;
                 }
                 if RAW_CONTENT_KEYS.contains(&key.as_str()) {
@@ -677,8 +770,19 @@ fn permission_detail(
                     "replace_all" | "replaceAll" | "offset" | "limit"
                 ) {
                     // Flags/ranges change what the same content
-                    // does, so they are part of the bound content.
-                    sections.push((key.clone(), value.to_string()));
+                    // does, so they are part of the bound content
+                    // -- but only in their well-formed shape; a
+                    // stringly-typed flag is unknown semantics.
+                    let well_formed = if matches!(key.as_str(), "replace_all" | "replaceAll") {
+                        value.is_boolean()
+                    } else {
+                        value.as_u64().is_some()
+                    };
+                    if well_formed {
+                        sections.push((key.clone(), value.to_string()));
+                    } else {
+                        unknown = true;
+                    }
                 } else {
                     unknown = true;
                 }
@@ -743,6 +847,7 @@ fn permission_detail(
     let canonical = json!({
         "kind": kind,
         "path": relative,
+        "diffPaths": diff_paths,
         "sections": sections,
     })
     .to_string();
@@ -2011,6 +2116,191 @@ mod tests {
         );
         assert!(!session_allowed);
         assert_eq!(detail.unwrap()["unknownSemantics"], true);
+    }
+
+    #[test]
+    fn malformed_target_fields_and_diff_suffix_paths_are_rejected() {
+        // Issue #505: target-bearing fields in a malformed shape
+        // used to be silently ignored in favour of whichever other
+        // target parsed, and a diff path merely ending in
+        // `/{relative}` counted as the same file. All of these are
+        // unknown semantics and reject outright, like #411.
+        // `/work` is rooted but not absolute on Windows (no drive
+        // prefix), so `cwd.is_absolute()` is false there and the
+        // cwd-joined absolute diff form below could never match;
+        // use a platform-absolute cwd and diff paths throughout.
+        let cwd = Path::new(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let cwd_other_diff = if cfg!(windows) {
+            r"C:\work\other\src\a.txt"
+        } else {
+            "/work/other/src/a.txt"
+        };
+        let located = json!([{"path":"src/a.txt"}]);
+        for (kind, call) in [
+            // Non-string rawInput target next to a valid location.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"file_path":["src/b.txt"],"content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"path":{"nested":"src/b.txt"},"content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"file_path":null,"content":"hi"}}),
+            ),
+            // locations in a non-array shape next to a valid target.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "locations":{"path":"src/a.txt"},
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "locations":"src/a.txt",
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            // Extra location keys that could change the real scope.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "locations":[{"path":"src/a.txt","line":3}],
+                "rawInput":{"content":"hi"}}),
+            ),
+            (
+                "read",
+                json!({"toolCallId":"t","title":"x",
+                "locations":[{"path":"src/a.txt","range":{"start":0,"end":9}}],
+                "rawInput":{}}),
+            ),
+            // Non-object location item / non-string location path.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "locations":["src/a.txt"],
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "locations":[{"path":123}],
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            // Diff path missing, non-string or null.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":123,"oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":null,"oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Diff suffix paths: same tail, different file.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":"other/src/a.txt","oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":"/tmp/src/a.txt","oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":cwd_other_diff,"oldText":"old","newText":"new"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            // Extra keys on content items, a null unknown field and
+            // a stringly-typed semantic flag are unknown too.
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"diff","path":"src/a.txt","oldText":"old","newText":"new","target":"src/b.txt"}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "content":[{"type":"content","content":{"type":"text","text":"hi","path":"src/b.txt"}}],
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi","mode":null}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi","replace_all":"yes"}}),
+            ),
+        ] {
+            let value = permission_value(kind, call);
+            match permission_target(&value, "s1", cwd).unwrap() {
+                PermissionRequest::Unsupported(reason) => {
+                    assert!(reason.contains("未知字段"), "{kind} {reason}");
+                }
+                other => panic!("expected unsupported for {kind}, got {other:?}"),
+            }
+        }
+        // The exact relative path and the exact cwd-joined absolute
+        // path are the same file and stay approvable; the diff
+        // path form joins the hash, so a grant for one form does
+        // not replay for the other.
+        let diff = |path: &str| {
+            permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                    "content":[{"type":"diff","path":path,"oldText":"old","newText":"new"}],
+                    "rawInput":{"file_path":"src/a.txt"}}),
+            )
+        };
+        let relative = approval_of(&diff("src/a.txt"), cwd);
+        assert!(relative.session_allowed);
+        let absolute_path = if cfg!(windows) {
+            r"C:\work\src\a.txt"
+        } else {
+            "/work/src/a.txt"
+        };
+        let absolute = approval_of(&diff(absolute_path), cwd);
+        assert!(absolute.session_allowed);
+        assert_ne!(
+            relative.detail.unwrap()["sha256"],
+            absolute.detail.unwrap()["sha256"]
+        );
+        // Lexically-equal spellings of the relative path are fine.
+        assert!(approval_of(&diff("./src/a.txt"), cwd).session_allowed);
+        assert!(approval_of(&diff("src\\a.txt"), cwd).session_allowed);
+        // A lone well-formed location still supplies the target.
+        let located_only = approval_of(
+            &permission_value(
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":[{"path":"src/a.txt"}],
+                    "rawInput":{"content":"hi"}}),
+            ),
+            cwd,
+        );
+        assert_eq!(located_only.target, "acp:edit:src/a.txt");
     }
 
     #[test]
