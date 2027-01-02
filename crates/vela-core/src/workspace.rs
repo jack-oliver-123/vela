@@ -74,11 +74,28 @@ fn wait_bounded(child: &mut std::process::Child, grace: Duration) -> Option<Exit
     }
 }
 
+/// How long to wait after force-killing a child that outlasted its
+/// termination grace before giving up on reaping it. SIGKILL cannot be
+/// caught, so only a process stuck in uninterruptible sleep can outlast
+/// this; it does not need the full supervisor grace again (issue #514,
+/// mirroring the split in jobs.rs for issue #433).
+const FORCE_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Post-force-kill reap wait for a given termination `grace`: capped at
+/// `FORCE_KILL_WAIT` so a supervisor-length grace does not double the
+/// worst-case Drop/cancel block, and never longer than `grace` itself so
+/// short-grace callers keep their bound.
+fn force_kill_wait(grace: Duration) -> Duration {
+    grace.min(FORCE_KILL_WAIT)
+}
+
 /// Terminate `child`, wait up to `grace` for it to exit, then force-kill
-/// and wait up to `grace` again. Returns whether the child was reaped.
-/// Never waits unboundedly: a process ignoring SIGTERM must not be able to
-/// hang stop/cancel (and, through `workspace_lock`, every other workspace
-/// operation) forever.
+/// and wait up to `force_kill_wait(grace)` again. Returns whether the
+/// child was reaped. Never waits unboundedly: a process ignoring SIGTERM
+/// must not be able to hang stop/cancel (and, through `workspace_lock`,
+/// every other workspace operation) forever. Callers terminating a
+/// possible Linux supervisor child must pass `SUPERVISOR_TERMINATE_GRACE`
+/// so the force-kill cannot land mid descendant-cleanup (issue #514).
 pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duration) -> bool {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return true;
@@ -88,7 +105,7 @@ pub(crate) fn terminate_and_wait(child: &mut std::process::Child, grace: Duratio
         return true;
     }
     let _ = child.kill();
-    wait_bounded(child, grace).is_some()
+    wait_bounded(child, force_kill_wait(grace)).is_some()
 }
 
 /// Bytes of stderr tail kept for failure reporting. The head buffer is
@@ -4775,6 +4792,23 @@ mod bounded_run_tests {
         let started = Instant::now();
         assert!(terminate_and_wait(&mut child, Duration::from_millis(300)));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn supervisor_terminate_grace_outlasts_cleanup_without_doubling_block() {
+        // ACP/MCP teardown passes SUPERVISOR_TERMINATE_GRACE (issue
+        // #514): it must outlast the supervisor's descendant-cleanup
+        // deadline, while the post-force-kill reap wait stays capped so
+        // Drop/cancel cannot block for two full graces.
+        assert!(SUPERVISOR_TERMINATE_GRACE > SUPERVISOR_CLEANUP_DEADLINE);
+        assert_eq!(
+            force_kill_wait(SUPERVISOR_TERMINATE_GRACE),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            force_kill_wait(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
     }
 }
 

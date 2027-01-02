@@ -254,7 +254,12 @@ impl Drop for Process {
         // not hang teardown (and with it the task's `entry.mcp`
         // bookkeeping) forever.
         if let Ok(mut child) = self.child.lock() {
-            crate::workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
+            // The direct child may be the Linux supervisor: wait out
+            // its descendant cleanup before force-killing (issue #514).
+            crate::workspace::terminate_and_wait(
+                &mut child,
+                crate::workspace::SUPERVISOR_TERMINATE_GRACE,
+            );
         }
         // Drop the receiver before joining so a reader blocked sending
         // into the full bounded queue fails its send and exits; then
