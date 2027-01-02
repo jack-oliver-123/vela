@@ -22193,13 +22193,11 @@ mod tests {
         // table below.
         let rust_step = "    - name: \"Rust 工作区检查\"\n      when: [\"Cargo.toml\", \"Cargo.lock\", \"apps/desktop/**\", \"crates/**\", \"tools/**\"]\n      run: \"cargo +nightly check --workspace --all-targets --locked\"\n      timeoutSec: 300\n";
         assert!(REAL_VELA_YAML.contains(rust_step));
-        let reordered = REAL_VELA_YAML
-            .replacen(rust_step, "", 1)
-            .replacen(
-                "    - name: \"仓库与工作流检查\"",
-                &format!("{rust_step}    - name: \"仓库与工作流检查\""),
-                1,
-            );
+        let reordered = REAL_VELA_YAML.replacen(rust_step, "", 1).replacen(
+            "    - name: \"仓库与工作流检查\"",
+            &format!("{rust_step}    - name: \"仓库与工作流检查\""),
+            1,
+        );
         // Issue #491: `isolation.env`/`isolation.ports` are
         // injected into every verify step, so an exact `run`
         // string can still be neutralized by the environment
