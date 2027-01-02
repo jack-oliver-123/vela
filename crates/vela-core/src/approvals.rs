@@ -69,8 +69,10 @@ pub(crate) fn strip_preview_fields(value: &mut Value) {
     }
 }
 
-/// 敏感操作却没有可核对内容预览时，任何 allow 都不可用（issue
-/// #410）；含无法核对的未知语义字段时同样不可用（issue #411，
+/// 没有可核对内容预览时，任何 allow 都不可用，不分敏感与否
+/// （issues #410、#504：非敏感 edit 无内容、read 未绑定当前
+/// 文件同样是盲批）；含无法核对的未知语义字段时同样不可用
+/// （issue #411，
 /// 未知字段可能改变目标/范围，预览与实际执行可不一致）；预览
 /// 被截断时同样不可用（issue #413，哈希覆盖全文但用户只看得
 /// 到前 2000 字符，尾部从未审阅，allow_once 与会话授权都是
@@ -84,7 +86,7 @@ pub(crate) fn approval_allow_blocked(detail: Option<&Value>) -> bool {
     detail.is_some_and(|detail| {
         detail["unknownSemantics"] == true
             || detail["previewTruncated"] == true
-            || detail["sensitive"] == true && detail["previewUnavailable"] == true
+            || detail["previewUnavailable"] == true
     })
 }
 
@@ -1127,13 +1129,18 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_without_preview_blocks_allow() {
+    fn without_preview_blocks_allow_regardless_of_sensitivity() {
         let blocked = json!({"kind":"acp_edit","sensitive":true,"previewUnavailable":true});
         assert!(approval_allow_blocked(Some(&blocked)));
         let shown = json!({"kind":"acp_edit","sensitive":true,"preview":"x"});
         assert!(!approval_allow_blocked(Some(&shown)));
+        // Non-sensitive is no exception (issue #504): a plain
+        // edit with no content / read unbound from its file is
+        // the same blind allow.
         let plain = json!({"kind":"acp_edit","sensitive":false,"previewUnavailable":true});
-        assert!(!approval_allow_blocked(Some(&plain)));
+        assert!(approval_allow_blocked(Some(&plain)));
+        let plain_read = json!({"kind":"acp_read","sensitive":false,"previewUnavailable":true});
+        assert!(approval_allow_blocked(Some(&plain_read)));
         // Unknown semantics block allow even with a preview and a
         // non-sensitive target (issue #411).
         let unknown =
