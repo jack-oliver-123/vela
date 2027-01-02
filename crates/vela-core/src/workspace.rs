@@ -4801,8 +4801,14 @@ mod bounded_run_tests {
         // deadline, while the post-force-kill reap wait stays capped so
         // Drop/cancel cannot block for two full graces.
         assert!(SUPERVISOR_TERMINATE_GRACE > SUPERVISOR_CLEANUP_DEADLINE);
-        assert_eq!(force_kill_wait(SUPERVISOR_TERMINATE_GRACE), Duration::from_secs(5));
-        assert_eq!(force_kill_wait(Duration::from_millis(300)), Duration::from_millis(300));
+        assert_eq!(
+            force_kill_wait(SUPERVISOR_TERMINATE_GRACE),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            force_kill_wait(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
     }
 }
 

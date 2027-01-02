@@ -600,10 +600,7 @@ impl Core {
             if let Ok(mut child) = child.lock() {
                 // MCP child may be the Linux supervisor: wait out
                 // its descendant cleanup first (issue #514).
-                workspace::terminate_and_wait(
-                    &mut child,
-                    workspace::SUPERVISOR_TERMINATE_GRACE,
-                );
+                workspace::terminate_and_wait(&mut child, workspace::SUPERVISOR_TERMINATE_GRACE);
             }
         }
         let closed = self.terminal_close_generation(task, terminal_generation.as_deref(), reason);
