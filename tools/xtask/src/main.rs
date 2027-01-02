@@ -15158,7 +15158,7 @@ fn check_release_workflow() -> Result<()> {
 const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
     (
         "release.yml",
-        "a59a4a326e67b03d0f956a837837afda7a76b9790f9808dc41dc6427d8f67179",
+        "6b9cfdff3f4cd0e80925a6ff9a9652ced432b995cae3d822f0d70e52d2669a46",
     ),
     (
         "ci.yml",
@@ -15576,32 +15576,45 @@ const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
             "fi",
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
-            "echo \"Release $RELEASE_TAG already exists; completing assets and forcing channel markers.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
+            "echo \"Release $RELEASE_TAG already exists; verifying assets against this build and forcing channel markers.\"",
+            "# The zip is not reproducible (Compress-Archive embeds",
+            "# timestamps), so a zip kept from an earlier run never",
+            "# matches a sha256 sidecar uploaded by a later one (#493).",
+            "# Trust an existing asset only when its state, size and",
+            "# GitHub-reported digest all match this build's file; if",
+            "# either half of the pair is missing, unfinished or",
+            "# different, re-upload both together with --clobber so",
+            "# the pair always comes from one build. A missing digest",
+            "# (older asset) counts as different: never trust by name",
+            "# alone.",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, (.digest // \"\"), (.size | tostring)] | @tsv)')\"",
             "existing_lines=\"$assets_json\"",
+            "pair_matches=1",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
-            "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
+            "local_digest=\"sha256:$(sha256sum \"$asset\" | cut -d' ' -f1)\"",
+            "local_size=\"$(stat -c%s \"$asset\")\"",
+            "matched=\"\"",
+            "mismatched=\"\"",
+            "while IFS=\"$(printf '\\t')\" read -r state name digest size; do",
             "[ \"$name\" = \"$base\" ] || continue",
-            "if [ \"$state\" = \"uploaded\" ]; then",
-            "uploaded=1",
+            "if [ \"$state\" = \"uploaded\" ] && [ \"$digest\" = \"$local_digest\" ] && [ \"$size\" = \"$local_size\" ]; then",
+            "matched=1",
             "else",
-            "asset_id=\"${api_url##*/}\"",
-            "asset_id_bad=\"\"",
-            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
-            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
-            "if [ -n \"$asset_id_bad\" ]; then",
-            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
-            "exit 1",
-            "fi",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
+            "mismatched=1",
             "fi",
             "done <<< \"$existing_lines\"",
-            "if [ -z \"$uploaded\" ]; then",
-            "gh release upload \"$RELEASE_TAG\" \"$asset\"",
+            "if [ -z \"$matched\" ]; then",
+            "pair_matches=\"\"",
+            "fi",
+            "if [ -n \"$mismatched\" ]; then",
+            "pair_matches=\"\"",
             "fi",
             "done",
+            "if [ -z \"$pair_matches\" ]; then",
+            "echo \"Existing assets do not match this build as a pair; re-uploading zip and sha256 together.\"",
+            "gh release upload \"$RELEASE_TAG\" \"$zip\" \"$sha_asset\" --clobber",
+            "fi",
             "# An existing release may have been created by hand or",
             "# edited after a previous run, so force the channel",
             "# markers (and title) to match this run instead of",
@@ -16229,32 +16242,45 @@ fn check_release_workflow_docs(
             "fi",
             "view_err=\"$(mktemp)\"",
             "if gh release view \"$RELEASE_TAG\" > /dev/null 2>\"$view_err\"; then",
-            "echo \"Release $RELEASE_TAG already exists; completing assets and forcing channel markers.\"",
-            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, .apiUrl] | @tsv)')\"",
+            "echo \"Release $RELEASE_TAG already exists; verifying assets against this build and forcing channel markers.\"",
+            "# The zip is not reproducible (Compress-Archive embeds",
+            "# timestamps), so a zip kept from an earlier run never",
+            "# matches a sha256 sidecar uploaded by a later one (#493).",
+            "# Trust an existing asset only when its state, size and",
+            "# GitHub-reported digest all match this build's file; if",
+            "# either half of the pair is missing, unfinished or",
+            "# different, re-upload both together with --clobber so",
+            "# the pair always comes from one build. A missing digest",
+            "# (older asset) counts as different: never trust by name",
+            "# alone.",
+            "assets_json=\"$(gh release view \"$RELEASE_TAG\" --json assets --jq '(.assets[] | [.state, .name, (.digest // \"\"), (.size | tostring)] | @tsv)')\"",
             "existing_lines=\"$assets_json\"",
+            "pair_matches=1",
             "for asset in \"$zip\" \"$sha_asset\"; do",
             "base=\"$(basename \"$asset\")\"",
-            "uploaded=\"\"",
-            "while IFS=\"$(printf '\\t')\" read -r state name api_url; do",
+            "local_digest=\"sha256:$(sha256sum \"$asset\" | cut -d' ' -f1)\"",
+            "local_size=\"$(stat -c%s \"$asset\")\"",
+            "matched=\"\"",
+            "mismatched=\"\"",
+            "while IFS=\"$(printf '\\t')\" read -r state name digest size; do",
             "[ \"$name\" = \"$base\" ] || continue",
-            "if [ \"$state\" = \"uploaded\" ]; then",
-            "uploaded=1",
+            "if [ \"$state\" = \"uploaded\" ] && [ \"$digest\" = \"$local_digest\" ] && [ \"$size\" = \"$local_size\" ]; then",
+            "matched=1",
             "else",
-            "asset_id=\"${api_url##*/}\"",
-            "asset_id_bad=\"\"",
-            "if [ -z \"$asset_id\" ]; then asset_id_bad=1; fi",
-            "if [ -n \"${asset_id//[0-9]/}\" ]; then asset_id_bad=1; fi",
-            "if [ -n \"$asset_id_bad\" ]; then",
-            "echo \"Refusing to delete asset $name: apiUrl does not end in a numeric id: $api_url\" >&2",
-            "exit 1",
-            "fi",
-            "gh api -X DELETE \"repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}\"",
+            "mismatched=1",
             "fi",
             "done <<< \"$existing_lines\"",
-            "if [ -z \"$uploaded\" ]; then",
-            "gh release upload \"$RELEASE_TAG\" \"$asset\"",
+            "if [ -z \"$matched\" ]; then",
+            "pair_matches=\"\"",
+            "fi",
+            "if [ -n \"$mismatched\" ]; then",
+            "pair_matches=\"\"",
             "fi",
             "done",
+            "if [ -z \"$pair_matches\" ]; then",
+            "echo \"Existing assets do not match this build as a pair; re-uploading zip and sha256 together.\"",
+            "gh release upload \"$RELEASE_TAG\" \"$zip\" \"$sha_asset\" --clobber",
+            "fi",
             "# An existing release may have been created by hand or",
             "# edited after a previous run, so force the channel",
             "# markers (and title) to match this run instead of",
@@ -22486,31 +22512,47 @@ mod tests {
     }
 
     #[test]
-    fn publish_asset_recovery_keeps_first_asset_and_deletes_by_api_id() {
-        // #359: the asset list must not drop its first entry
-        // (the old isDraft-prefixed form lost it to an
-        // off-by-one tail), and .url is the browser download
-        // URL (last segment is the file name), so deleting by
-        // it 404s. The recovery path must read .apiUrl and
-        // keep every asset line (#360 removed the isDraft
-        // prefix, so the list is used whole).
+    fn publish_asset_recovery_reuploads_pair_on_digest_mismatch() {
+        // #493: the zip is not reproducible, so trusting an
+        // existing asset by name + state alone can pair a zip
+        // from an earlier run with this run's sha256 sidecar
+        // (or bless a hand-placed asset). Recovery must compare
+        // state, size and GitHub-reported digest against this
+        // build for both halves and, on any mismatch, missing
+        // or unfinished half, re-upload zip + sha256 together
+        // with --clobber; a single-asset top-up must not return.
         for required in [
-            "[.state, .name, .apiUrl] | @tsv",
+            "[.state, .name, (.digest // \"\"), (.size | tostring)] | @tsv",
             "existing_lines=\"$assets_json\"",
-            "read -r state name api_url",
-            "releases/assets/${asset_id}",
+            "read -r state name digest size",
+            "local_digest=\"sha256:$(sha256sum \"$asset\" | cut -d' ' -f1)\"",
+            "local_size=\"$(stat -c%s \"$asset\")\"",
+            "[ \"$digest\" = \"$local_digest\" ] && [ \"$size\" = \"$local_size\" ]",
+            "gh release upload \"$RELEASE_TAG\" \"$zip\" \"$sha_asset\" --clobber",
         ] {
             assert!(
                 REAL_RELEASE_YML.contains(required),
                 "release.yml publish recovery must contain `{required}`"
             );
         }
+        assert!(
+            !REAL_RELEASE_YML.contains("gh release upload \"$RELEASE_TAG\" \"$asset\""),
+            "publish recovery must not top up a single asset"
+        );
         for mutated in [
             REAL_RELEASE_YML.replace(
                 "existing_lines=\"$assets_json\"",
                 "existing_lines=\"$(printf '%s\\n' \"$assets_json\" | tail -n +2)\"",
             ),
-            REAL_RELEASE_YML.replace(".apiUrl", ".url"),
+            REAL_RELEASE_YML.replace(
+                "gh release upload \"$RELEASE_TAG\" \"$zip\" \"$sha_asset\" --clobber",
+                "gh release upload \"$RELEASE_TAG\" \"$sha_asset\"",
+            ),
+            REAL_RELEASE_YML.replace(
+                "[ \"$digest\" = \"$local_digest\" ] && [ \"$size\" = \"$local_size\" ]",
+                "[ \"$size\" = \"$local_size\" ]",
+            ),
+            REAL_RELEASE_YML.replace("(.digest // \"\")", "\"\""),
         ] {
             assert_ne!(mutated, REAL_RELEASE_YML);
             assert!(
