@@ -495,18 +495,25 @@ fn permission_target(value: &Value, session: &str, cwd: &Path) -> Result<Permiss
                     "ACP {action}请求含无法核对的未知字段，已拒绝：{relative}"
                 ));
             }
-            // A sensitive edit/read with nothing verifiable to show
-            // (no extractable content, or a protected file that
-            // cannot be read and hashed as it stands) must not
-            // reach the approval card at all: there is nothing the
+            // An edit/read with nothing verifiable to show (no
+            // extractable content, or a file that cannot be read
+            // and hashed as it stands) must not reach the approval
+            // card at all, sensitive or not: there is nothing the
             // user could check before allowing, so reject it as
-            // unsupported and let the adapter adapt (issue #410).
-            if detail.as_ref().is_some_and(|detail| {
-                detail["sensitive"] == true && detail["previewUnavailable"] == true
-            }) {
+            // unsupported and let the adapter adapt (issues #410
+            // and #504; an adapter that drops its content after a
+            // truncation rejection must not get a path-only card).
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail["previewUnavailable"] == true)
+            {
                 let action = if kind == "edit" { "写入" } else { "读取" };
+                let sensitive = detail
+                    .as_ref()
+                    .is_some_and(|detail| detail["sensitive"] == true);
+                let prefix = if sensitive { "敏感" } else { "" };
                 return unsupported(format!(
-                    "ACP 敏感{action}没有可核对的内容预览，已拒绝：{relative}"
+                    "ACP {prefix}{action}没有可核对的内容预览，已拒绝：{relative}"
                 ));
             }
             // A preview truncated at 2000 chars hides the tail
@@ -573,10 +580,15 @@ const RAW_CONTENT_KEYS: &[&str] = &[
 /// are marked `unknownSemantics` in the detail -- never silently
 /// dropped -- and the caller rejects the request outright, since
 /// they could change the target or scope beyond the preview
-/// (issue #411). A sensitive target with nothing verifiable at
-/// all is marked `previewUnavailable` (never a bare `None` that
-/// drops the sensitive flag), and the caller rejects it instead
-/// of offering a blind allow (issue #410). A preview truncated
+/// (issue #411). A target with nothing verifiable at all --
+/// an edit carrying no extractable content, or a read that
+/// cannot be bound to the current file (missing, binary or
+/// oversized, whatever text the adapter carries itself) -- is
+/// marked `previewUnavailable` regardless of sensitivity (never
+/// a bare `None` that drops the flag, and never a preview of
+/// adapter-carried text standing in for the file), and the
+/// caller rejects it instead of offering a blind allow
+/// (issues #410 and #504). A preview truncated
 /// at 2000 chars likewise loses the session grant and is
 /// rejected by the caller: the unseen tail must not be approved
 /// or bound into a grant (issue #413).
@@ -692,26 +704,28 @@ fn permission_detail(
             }
         }
     }
-    if !has_content {
-        // Only semantic fields (or nothing): nothing real is
-        // bound, so no preview and no session grant. A sensitive
-        // target keeps an explicit marker instead of dropping the
-        // flag with the detail (issue #410), and unknown
-        // semantics keep theirs so the caller can reject instead
-        // of offering a blind allow_once (issue #411).
-        if sensitive || unknown {
-            let mut detail = json!({
-                "kind": format!("acp_{kind}"),
-                "previewUnavailable": true,
-                "previewTruncated": false,
-                "sensitive": sensitive,
-            });
-            if unknown {
-                detail["unknownSemantics"] = json!(true);
-            }
-            return (Some(detail), false);
+    if !has_content || !read_bound {
+        // Only semantic fields (or nothing), or a read that could
+        // not be bound to the current file: nothing real is
+        // bound, so no preview and no session grant. The explicit
+        // marker is kept regardless of sensitivity instead of
+        // dropping it with the detail (issues #410 and #504):
+        // a non-sensitive edit with no content is still a blind
+        // write, and adapter-carried text for an unbound read is
+        // not the file the user would be approving. Unknown
+        // semantics keep their marker too, so the caller can
+        // reject instead of offering a blind allow_once
+        // (issue #411).
+        let mut detail = json!({
+            "kind": format!("acp_{kind}"),
+            "previewUnavailable": true,
+            "previewTruncated": false,
+            "sensitive": sensitive,
+        });
+        if unknown {
+            detail["unknownSemantics"] = json!(true);
         }
-        return (None, false);
+        return (Some(detail), false);
     }
     let preview = if sections.len() == 1 {
         sections[0].1.clone()
@@ -742,17 +756,12 @@ fn permission_detail(
     }
     if kind == "read" && sensitive {
         // The user approves reading their own protected file by
-        // path and hash; its contents are not surfaced on the card.
+        // path and hash; its contents are not surfaced on the
+        // card. Unbound reads never reach here: they returned
+        // `previewUnavailable` above (issues #410 and #504).
         if let Some(object) = detail.as_object_mut() {
             object.remove("preview");
             object.insert("previewTruncated".into(), json!(false));
-            if !read_bound {
-                // Adapter-carried text is not the file: a binary,
-                // oversized or unreadable protected file has no
-                // hash of what would actually be read, so this is
-                // the same blind allow as no content (issue #410).
-                object.insert("previewUnavailable".into(), json!(true));
-            }
         }
     }
     let truncated = detail["previewTruncated"] == true;
@@ -1783,17 +1792,17 @@ mod tests {
             "edit",
             json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt"}}),
         );
-        // No extractable content: the target is still approvable
-        // once, but never as a session grant (issue #225).
-        assert_eq!(
-            permission_target(&edit, "s1", cwd).unwrap(),
-            PermissionRequest::Target(PermissionApproval {
-                target: "acp:edit:src/a.txt".into(),
-                detail: None,
-                session_allowed: false,
-                mutation: true,
-            })
-        );
+        // No extractable content: rejected outright instead of a
+        // path-only card the user could blind-approve, even for a
+        // non-sensitive target (issue #504; this used to be an
+        // allow_once card with no detail, issue #225).
+        match permission_target(&edit, "s1", cwd).unwrap() {
+            PermissionRequest::Unsupported(reason) => {
+                assert!(reason.contains("没有可核对的内容预览"), "{reason}");
+                assert!(!reason.contains("敏感"), "{reason}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
         // Wrong session or unusable id cannot be answered
         // meaningfully and remain protocol errors.
         assert!(permission_target(&edit, "other", cwd).is_err());
@@ -2067,16 +2076,20 @@ mod tests {
             first.detail.unwrap()["sha256"],
             second.detail.unwrap()["sha256"]
         );
-        // Missing file: nothing to bind, no session grant.
-        let missing = approval_of(
-            &permission_value(
-                "read",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt"}}),
-            ),
-            dir.path(),
-        );
-        assert_eq!(missing.detail, None);
-        assert!(!missing.session_allowed);
+        // Missing file: nothing to bind, rejected instead of a
+        // path-only card (issue #504).
+        assert!(matches!(
+            permission_target(
+                &permission_value(
+                    "read",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt"}}),
+                ),
+                "s1",
+                dir.path(),
+            )
+            .unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
         // Protected file: hash-bound by path, contents not surfaced
         // on the card, and never session-granted.
         std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
@@ -2097,17 +2110,21 @@ mod tests {
     #[test]
     fn semantic_fields_alone_do_not_bind_a_grant() {
         // Edit carrying only replace_all: no content to preview or
-        // bind, so no detail and no session grant (review P2-1).
+        // bind, so it is rejected, not blind-approved
+        // (review P2-1, issue #504).
         let cwd = Path::new("/work");
-        let edit = approval_of(
-            &permission_value(
-                "edit",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","replace_all":true}}),
-            ),
-            cwd,
-        );
-        assert_eq!(edit.detail, None);
-        assert!(!edit.session_allowed);
+        assert!(matches!(
+            permission_target(
+                &permission_value(
+                    "edit",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"src/a.txt","replace_all":true}}),
+                ),
+                "s1",
+                cwd,
+            )
+            .unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
         // Read carrying offset/limit (Claude Read shape) still
         // binds the current file content, range included in hash.
         let dir = tempfile::tempdir().unwrap();
@@ -2129,16 +2146,20 @@ mod tests {
             first.detail.unwrap()["sha256"],
             second.detail.unwrap()["sha256"]
         );
-        // Semantic-only read of a missing file binds nothing.
-        let missing = approval_of(
-            &permission_value(
-                "read",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","offset":0,"limit":10}}),
-            ),
-            dir.path(),
-        );
-        assert_eq!(missing.detail, None);
-        assert!(!missing.session_allowed);
+        // Semantic-only read of a missing file binds nothing and
+        // is rejected (issue #504).
+        assert!(matches!(
+            permission_target(
+                &permission_value(
+                    "read",
+                    json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","offset":0,"limit":10}}),
+                ),
+                "s1",
+                dir.path(),
+            )
+            .unwrap(),
+            PermissionRequest::Unsupported(_)
+        ));
     }
 
     #[test]
@@ -2167,17 +2188,44 @@ mod tests {
             first.detail.unwrap()["sha256"],
             second.detail.unwrap()["sha256"]
         );
-        // Self-carried content for a missing file: preview stays,
-        // session grant goes.
-        let missing = approval_of(
-            &permission_value(
-                "read",
-                json!({"toolCallId":"t","title":"x","rawInput":{"file_path":"gone.txt","content":"forged"}}),
-            ),
+        std::fs::write(dir.path().join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(dir.path().join("big.txt"), "x".repeat(1_048_577)).unwrap();
+        // Self-carried content for a missing file is not the file
+        // being read: rejected instead of previewing the forged
+        // text for approval (issue #504). Binary and oversized
+        // non-sensitive files are unbound the same way.
+        for raw_input in [
+            json!({"file_path":"gone.txt","content":"forged"}),
+            json!({"file_path":"blob.bin","content":"forged"}),
+            json!({"file_path":"big.txt","content":"forged"}),
+        ] {
+            assert!(matches!(
+                permission_target(
+                    &permission_value(
+                        "read",
+                        json!({"toolCallId":"t","title":"x","rawInput":raw_input}),
+                    ),
+                    "s1",
+                    dir.path(),
+                )
+                .unwrap(),
+                PermissionRequest::Unsupported(_)
+            ));
+        }
+        // The detail itself carries the marker and no forged
+        // preview, so core decide and the card block any allow as
+        // a backstop.
+        let (detail, session_allowed) = permission_detail(
+            &json!({"rawInput":{"file_path":"gone.txt","content":"forged"}}),
+            "read",
+            "gone.txt",
             dir.path(),
         );
-        assert!(missing.detail.is_some());
-        assert!(!missing.session_allowed);
+        assert!(!session_allowed);
+        let detail = detail.unwrap();
+        assert_eq!(detail["previewUnavailable"], true);
+        assert_eq!(detail["sensitive"], false);
+        assert!(detail.get("preview").is_none(), "{detail}");
     }
 
     #[test]

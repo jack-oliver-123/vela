@@ -28,9 +28,9 @@ export type ApprovalPreviewFetch = 'loading' | 'failed' | 'settled';
  * 不匹配（unavailable）时不得盲批 allow_once/allow_session，拒绝保留。
  * 例外：受保护文件的 read 审批预览故意不上卡（只以路径+哈希审批，
  * 见 core acp 审批详情），detail 本就不存在的审批同样不门控。但
- * 敏感操作被标记 previewUnavailable（无可核对内容，issue #410）
- * 时不是这个例外：allow 一律不可用，只能拒绝。含未知语义字段
- * （unknownSemantics，issue #411）同理：预览可能与实际执行范围
+ * 被标记 previewUnavailable（无可核对内容，issues #410、#504，
+ * 不分敏感与否）时不是这个例外：allow 一律不可用，只能拒绝。
+ * 含未知语义字段（unknownSemantics，issue #411）同理：预览可能与实际执行范围
  * 不一致，有预览也不能允许。预览被截断（previewTruncated，
  * issue #413）同理：哈希覆盖全文但尾部从未展示，allow_once
  * 与会话授权都是盲批，只能拒绝、拆小后重新请求。受保护文件
@@ -73,7 +73,7 @@ export function approvalPreviewState(
   if (!approval.detail) return 'not-needed';
   if (approval.detail.unknownSemantics) return 'unavailable';
   if (approval.detail.previewTruncated) return 'unavailable';
-  if (approval.detail.previewUnavailable && approval.detail.sensitive) return 'unavailable';
+  if (approval.detail.previewUnavailable) return 'unavailable';
   if (approval.detail.kind === 'acp_read' && approval.detail.sensitive) return 'not-needed';
   if (approval.detail.preview !== undefined) return 'ready';
   // refetch 期间旧预览不算就绪（issue #412）：同 id 新卡可能已换内容，

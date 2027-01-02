@@ -73,14 +73,16 @@ describe('approval preview gating (issue #227)', () => {
     expect(approvalAllowBlocked('not-needed')).toBe(false);
   });
 
-  it('blocks allow for sensitive approvals without a verifiable preview (issue #410)', () => {
+  it('blocks allow for approvals without a verifiable preview, sensitive or not (issues #410, #504)', () => {
     for (const kind of ['acp_edit', 'acp_read']) {
-      const card = {
-        task: 't1', request: 'req-1',
-        detail: { kind, sensitive: true, previewUnavailable: true, sha256: 'abc' },
-      };
-      expect(approvalPreviewState(card, null, 'settled')).toBe('unavailable');
-      expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
+      for (const sensitive of [true, false]) {
+        const card = {
+          task: 't1', request: 'req-1',
+          detail: { kind, sensitive, previewUnavailable: true, sha256: 'abc' },
+        };
+        expect(approvalPreviewState(card, null, 'settled')).toBe('unavailable');
+        expect(approvalPreviewState(card, preview, 'settled')).toBe('unavailable');
+      }
     }
     expect(approvalDetailMeta(
       { sensitive: true, previewUnavailable: true }, false,

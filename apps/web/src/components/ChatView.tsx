@@ -217,7 +217,7 @@ function ApprovalCard({
           ) : approval.detail?.previewTruncated ? (
             <span>内容过长，预览已截断，尾部无法核对，不能允许。请拒绝，让它拆小后重新请求。</span>
           ) : approval.detail?.previewUnavailable ? (
-            <span>敏感操作没有可核对的内容预览，不能允许。请拒绝，让它带上内容再请求。</span>
+            <span>这个操作没有可核对的内容预览，不能允许。请拒绝，让它带上内容再请求。</span>
           ) : (
             <>
               <span>内容预览没取到，暂时不能允许。可以重试，或先拒绝。</span>
