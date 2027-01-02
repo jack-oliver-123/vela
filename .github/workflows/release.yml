@@ -298,7 +298,10 @@ jobs:
                   mismatched=1
                 fi
               done <<< "$existing_lines"
-              if [ -z "$matched" ] || [ -n "$mismatched" ]; then
+              if [ -z "$matched" ]; then
+                pair_matches=""
+              fi
+              if [ -n "$mismatched" ]; then
                 pair_matches=""
               fi
             done

@@ -15158,7 +15158,7 @@ fn check_release_workflow() -> Result<()> {
 const PINNED_WORKFLOW_SHA256: &[(&str, &str)] = &[
     (
         "release.yml",
-        "9d9e75693ba99faeeba7c28098945fff344668f1547d5af9514858e2fd3c2b8a",
+        "6b9cfdff3f4cd0e80925a6ff9a9652ced432b995cae3d822f0d70e52d2669a46",
     ),
     (
         "ci.yml",
@@ -15604,7 +15604,10 @@ const PINNED_RELEASE_RUN_SCRIPTS: &[(&str, &[&[&str]])] = &[
             "mismatched=1",
             "fi",
             "done <<< \"$existing_lines\"",
-            "if [ -z \"$matched\" ] || [ -n \"$mismatched\" ]; then",
+            "if [ -z \"$matched\" ]; then",
+            "pair_matches=\"\"",
+            "fi",
+            "if [ -n \"$mismatched\" ]; then",
             "pair_matches=\"\"",
             "fi",
             "done",
@@ -16267,7 +16270,10 @@ fn check_release_workflow_docs(
             "mismatched=1",
             "fi",
             "done <<< \"$existing_lines\"",
-            "if [ -z \"$matched\" ] || [ -n \"$mismatched\" ]; then",
+            "if [ -z \"$matched\" ]; then",
+            "pair_matches=\"\"",
+            "fi",
+            "if [ -n \"$mismatched\" ]; then",
             "pair_matches=\"\"",
             "fi",
             "done",
