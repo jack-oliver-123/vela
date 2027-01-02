@@ -297,6 +297,18 @@ function escapeApprovalField(value: string, preserveNewline = false): string {
   });
 }
 
+/**
+ * 审批内容预览的可见转义（issue #506）：预览正文与 target 同为模型/
+ * 适配器可控文本，且是用户据以批准的主体。原样渲染时 bidi 控制、
+ * 零宽等格式字符能重排显示顺序（Trojan Source 式伪造），所见与所批
+ * 不一致。与 target 同口径转义 Cc/Cf/Zl/Zp，保留真实换行，\\r/\\t
+ * 同样转义；正常代码与中文不受影响。只改卡面显示，批准绑定的仍是
+ * 原内容哈希。
+ */
+export function approvalPreviewText(preview: string): string {
+  return escapeApprovalField(preview, true);
+}
+
 export function approvalTarget(target: string): string {
   const prefix = 'kernel:vela_create:';
   if (target.startsWith(prefix)) {
