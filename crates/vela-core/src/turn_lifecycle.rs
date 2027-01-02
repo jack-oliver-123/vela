@@ -385,7 +385,12 @@ impl Core {
             };
             if let Some(child) = taken.1 {
                 if let Ok(mut child) = child.lock() {
-                    workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
+                    // MCP child may be the Linux supervisor: wait out
+                    // its descendant cleanup first (issue #514).
+                    workspace::terminate_and_wait(
+                        &mut child,
+                        workspace::SUPERVISOR_TERMINATE_GRACE,
+                    );
                 }
             }
             if let Some(mut work) = taken.0 {
@@ -593,7 +598,12 @@ impl Core {
         }
         if let Some(child) = mcp {
             if let Ok(mut child) = child.lock() {
-                workspace::terminate_and_wait(&mut child, Duration::from_secs(5));
+                // MCP child may be the Linux supervisor: wait out
+                // its descendant cleanup first (issue #514).
+                workspace::terminate_and_wait(
+                    &mut child,
+                    workspace::SUPERVISOR_TERMINATE_GRACE,
+                );
             }
         }
         let closed = self.terminal_close_generation(task, terminal_generation.as_deref(), reason);

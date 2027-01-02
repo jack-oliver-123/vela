@@ -198,7 +198,12 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            crate::workspace::terminate_and_wait(&mut child, std::time::Duration::from_secs(5));
+            // The direct child may be the Linux supervisor: wait out
+            // its descendant cleanup before force-killing (issue #514).
+            crate::workspace::terminate_and_wait(
+                &mut child,
+                crate::workspace::SUPERVISOR_TERMINATE_GRACE,
+            );
         }
         // Drop the receiver before joining so a reader blocked sending
         // into the full bounded queue fails its send and exits; then
@@ -230,7 +235,12 @@ impl Handle {
             );
         }
         if let Ok(mut child) = self.child.lock() {
-            crate::workspace::terminate_and_wait(&mut child, std::time::Duration::from_secs(5));
+            // The direct child may be the Linux supervisor: wait out
+            // its descendant cleanup before force-killing (issue #514).
+            crate::workspace::terminate_and_wait(
+                &mut child,
+                crate::workspace::SUPERVISOR_TERMINATE_GRACE,
+            );
         }
     }
 }
