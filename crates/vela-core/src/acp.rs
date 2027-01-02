@@ -605,14 +605,13 @@ fn lexical_path_eq(left: &str, right: &str) -> bool {
 /// (issue #505).
 fn diff_path_matches(path: &str, relative: &str, cwd: &Path) -> bool {
     lexical_path_eq(path, relative)
-        || (cwd.is_absolute()
-            && lexical_path_eq(path, &cwd.join(relative).to_string_lossy()))
+        || (cwd.is_absolute() && lexical_path_eq(path, &cwd.join(relative).to_string_lossy()))
 }
 
 fn object_keys_within(value: &Value, allowed: &[&str]) -> bool {
-    value.as_object().is_some_and(|object| {
-        object.keys().all(|key| allowed.contains(&key.as_str()))
-    })
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
 }
 
 /// Target-bearing fields must be well-formed, not just present:
@@ -627,15 +626,15 @@ fn object_keys_within(value: &Value, allowed: &[&str]) -> bool {
 fn target_shape_unknown(call: &Value) -> bool {
     let locations_unknown = match &call["locations"] {
         Value::Null => false,
-        Value::Array(items) => items.iter().any(|item| {
-            !object_keys_within(item, &["path"]) || !item["path"].is_string()
-        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| !object_keys_within(item, &["path"]) || !item["path"].is_string()),
         _ => true,
     };
     let raw_target_unknown = call["rawInput"].as_object().is_some_and(|input| {
-        ["file_path", "path"].iter().any(|key| {
-            input.get(*key).is_some_and(|value| !value.is_string())
-        })
+        ["file_path", "path"]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|value| !value.is_string()))
     });
     locations_unknown || raw_target_unknown
 }
@@ -2130,65 +2129,122 @@ mod tests {
         let located = json!([{"path":"src/a.txt"}]);
         for (kind, call) in [
             // Non-string rawInput target next to a valid location.
-            ("edit", json!({"toolCallId":"t","title":"x","locations":located.clone(),
-                "rawInput":{"file_path":["src/b.txt"],"content":"hi"}})),
-            ("edit", json!({"toolCallId":"t","title":"x","locations":located.clone(),
-                "rawInput":{"path":{"nested":"src/b.txt"},"content":"hi"}})),
-            ("edit", json!({"toolCallId":"t","title":"x","locations":located.clone(),
-                "rawInput":{"file_path":null,"content":"hi"}})),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"file_path":["src/b.txt"],"content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"path":{"nested":"src/b.txt"},"content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x","locations":located.clone(),
+                "rawInput":{"file_path":null,"content":"hi"}}),
+            ),
             // locations in a non-array shape next to a valid target.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "locations":{"path":"src/a.txt"},
-                "rawInput":{"file_path":"src/a.txt","content":"hi"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "locations":"src/a.txt",
-                "rawInput":{"file_path":"src/a.txt","content":"hi"}})),
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
             // Extra location keys that could change the real scope.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "locations":[{"path":"src/a.txt","line":3}],
-                "rawInput":{"content":"hi"}})),
-            ("read", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"content":"hi"}}),
+            ),
+            (
+                "read",
+                json!({"toolCallId":"t","title":"x",
                 "locations":[{"path":"src/a.txt","range":{"start":0,"end":9}}],
-                "rawInput":{}})),
+                "rawInput":{}}),
+            ),
             // Non-object location item / non-string location path.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "locations":["src/a.txt"],
-                "rawInput":{"file_path":"src/a.txt","content":"hi"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "locations":[{"path":123}],
-                "rawInput":{"file_path":"src/a.txt","content":"hi"}})),
+                "rawInput":{"file_path":"src/a.txt","content":"hi"}}),
+            ),
             // Diff path missing, non-string or null.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":123,"oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":null,"oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
             // Diff suffix paths: same tail, different file.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":"other/src/a.txt","oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":"/tmp/src/a.txt","oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":"/work/other/src/a.txt","oldText":"old","newText":"new"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
             // Extra keys on content items, a null unknown field and
             // a stringly-typed semantic flag are unknown too.
-            ("edit", json!({"toolCallId":"t","title":"x",
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"diff","path":"src/a.txt","oldText":"old","newText":"new","target":"src/b.txt"}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
                 "content":[{"type":"content","content":{"type":"text","text":"hi","path":"src/b.txt"}}],
-                "rawInput":{"file_path":"src/a.txt"}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
-                "rawInput":{"file_path":"src/a.txt","content":"hi","mode":null}})),
-            ("edit", json!({"toolCallId":"t","title":"x",
-                "rawInput":{"file_path":"src/a.txt","content":"hi","replace_all":"yes"}})),
+                "rawInput":{"file_path":"src/a.txt"}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi","mode":null}}),
+            ),
+            (
+                "edit",
+                json!({"toolCallId":"t","title":"x",
+                "rawInput":{"file_path":"src/a.txt","content":"hi","replace_all":"yes"}}),
+            ),
         ] {
             let value = permission_value(kind, call);
             match permission_target(&value, "s1", cwd).unwrap() {
