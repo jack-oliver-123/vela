@@ -2447,7 +2447,10 @@ mod tests {
         assert_eq!(race.close(), vec![2]);
         assert!(matches!(race.expire(1), ExpireOutcome::NotQueued));
         assert!(matches!(race.expire(2), ExpireOutcome::NotQueued));
-        assert!(matches!(writing_events.try_recv(), Ok(CallEvent::PickedUp(_))));
+        assert!(matches!(
+            writing_events.try_recv(),
+            Ok(CallEvent::PickedUp(_))
+        ));
     }
 
     #[test]
