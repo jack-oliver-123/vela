@@ -392,6 +392,14 @@ struct RequestQueueState {
     closed: bool,
 }
 
+impl RequestQueueState {
+    /// Both lanes, bypass first. A method so the two field borrows
+    /// are disjoint; through the mutex guard they would not be.
+    fn lanes_mut(&mut self) -> [&mut VecDeque<QueuedRequest>; 2] {
+        [&mut self.priority, &mut self.ordinary]
+    }
+}
+
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl RequestQueue {
     fn new() -> Arc<Self> {
@@ -433,12 +441,10 @@ impl RequestQueue {
     fn close(&self) -> Vec<u64> {
         let mut state = self.lock();
         state.closed = true;
-        let unsent = state
-            .priority
-            .drain(..)
-            .chain(state.ordinary.drain(..))
-            .map(|entry| entry.id)
-            .collect();
+        let mut unsent = Vec::new();
+        for lane in state.lanes_mut() {
+            unsent.extend(lane.drain(..).map(|entry| entry.id));
+        }
         self.changed.notify_all();
         unsent
     }
@@ -449,7 +455,7 @@ impl RequestQueue {
     /// the wire and the caller must treat the outcome as unknown.
     fn expire(&self, id: u64) -> ExpireOutcome {
         let mut state = self.lock();
-        for lane in [&mut state.priority, &mut state.ordinary] {
+        for lane in state.lanes_mut() {
             if let Some(index) = lane.iter().position(|entry| entry.id == id) {
                 lane.remove(index);
                 return ExpireOutcome::Unsent;
@@ -476,7 +482,7 @@ impl RequestQueue {
                 return None;
             }
             let now = std::time::Instant::now();
-            for lane in [&mut state.priority, &mut state.ordinary] {
+            for lane in state.lanes_mut() {
                 let mut index = 0;
                 while index < lane.len() {
                     if lane[index].queue_deadline <= now {
