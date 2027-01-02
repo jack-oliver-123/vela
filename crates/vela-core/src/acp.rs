@@ -2125,7 +2125,16 @@ mod tests {
         // target parsed, and a diff path merely ending in
         // `/{relative}` counted as the same file. All of these are
         // unknown semantics and reject outright, like #411.
-        let cwd = Path::new("/work");
+        // `/work` is rooted but not absolute on Windows (no drive
+        // prefix), so `cwd.is_absolute()` is false there and the
+        // cwd-joined absolute diff form below could never match;
+        // use a platform-absolute cwd and diff paths throughout.
+        let cwd = Path::new(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let cwd_other_diff = if cfg!(windows) {
+            r"C:\work\other\src\a.txt"
+        } else {
+            "/work/other/src/a.txt"
+        };
         let located = json!([{"path":"src/a.txt"}]);
         for (kind, call) in [
             // Non-string rawInput target next to a valid location.
@@ -2218,7 +2227,7 @@ mod tests {
             (
                 "edit",
                 json!({"toolCallId":"t","title":"x",
-                "content":[{"type":"diff","path":"/work/other/src/a.txt","oldText":"old","newText":"new"}],
+                "content":[{"type":"diff","path":cwd_other_diff,"oldText":"old","newText":"new"}],
                 "rawInput":{"file_path":"src/a.txt"}}),
             ),
             // Extra keys on content items, a null unknown field and
@@ -2268,7 +2277,8 @@ mod tests {
         };
         let relative = approval_of(&diff("src/a.txt"), cwd);
         assert!(relative.session_allowed);
-        let absolute = approval_of(&diff("/work/src/a.txt"), cwd);
+        let absolute_path = if cfg!(windows) { r"C:\work\src\a.txt" } else { "/work/src/a.txt" };
+        let absolute = approval_of(&diff(absolute_path), cwd);
         assert!(absolute.session_allowed);
         assert_ne!(
             relative.detail.unwrap()["sha256"],
