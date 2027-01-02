@@ -8417,6 +8417,30 @@ fn check_verify_config_text(text: &str) -> Result<()> {
     ];
 
     let doc = parse_yaml(text, ".vela.yaml")?;
+    // Exact steps are not enough on their own (issue #491): the
+    // core injects `isolation.ports`/`isolation.env` into every
+    // verify step's environment, after the Build tier, so
+    // `isolation: {env: {CARGO_BUILD_RUNNER: "true"}}` (or a
+    // swapped `RUSTC`/`RUSTC_WRAPPER`/`CARGO_HOME`/`RUSTFLAGS`)
+    // neutralizes the pinned commands while every `run` string
+    // still matches exactly and this check stays green. The
+    // shipped config declares no `isolation`, and enumerating
+    // dangerous names would keep missing same-class spellings,
+    // so the section itself is forbidden here; adding one
+    // deliberately means updating this check in the same PR,
+    // like the step table above. A top-level YAML merge key is
+    // rejected for the same reason: it can smuggle a section
+    // past exact key lookup in consumers that apply merges.
+    // (This guards only this repository's shipped config; the
+    // core `isolation.env` feature itself is unchanged.)
+    if yget(&doc, "isolation").is_some() {
+        bail!(
+            ".vela.yaml must not declare isolation: isolation.env/isolation.ports are injected into every verify step and can neutralize the pinned gate commands"
+        );
+    }
+    if yget(&doc, "<<").is_some() {
+        bail!(".vela.yaml must not use a top-level YAML merge key (<<)");
+    }
     let verify = yget(&doc, "verify").context(".vela.yaml missing verify")?;
     for (tier, expected_steps) in tiers {
         let list = yget(verify, tier)
@@ -22149,6 +22173,19 @@ mod tests {
             "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n      optional: true\n"
         );
         check_verify_config_text(&extra_step).unwrap();
+        // Issue #491: `isolation.env`/`isolation.ports` are
+        // injected into every verify step, so an exact `run`
+        // string can still be neutralized by the environment
+        // (`CARGO_BUILD_RUNNER=true` makes `cargo test` report
+        // success without running a test). The shipped config
+        // declares no `isolation` section at all.
+        let isolation_env =
+            format!("{REAL_VELA_YAML}\nisolation:\n  env:\n    CARGO_BUILD_RUNNER: \"true\"\n");
+        let error = check_verify_config_text(&isolation_env).unwrap_err();
+        assert!(
+            error.to_string().contains("isolation"),
+            "isolation.env must be rejected as isolation, got: {error}"
+        );
         for mutated in [
             REAL_VELA_YAML.replace("pnpm --dir apps/web typecheck", "echo skip"),
             REAL_VELA_YAML.replace("pnpm --dir apps/web build", "echo skip"),
@@ -22235,6 +22272,31 @@ mod tests {
             // one, and non-string patterns do not count.
             REAL_VELA_YAML.replace("\".vela.yaml\"", "\".github/**\""),
             REAL_VELA_YAML.replace("\"apps/web/**\"", "123"),
+            // Issue #491: no `isolation` spelling may slip past:
+            // ports names become env vars too, env names are
+            // case-insensitive on Windows, flow style and quoted
+            // or escaped keys still name the same section, an
+            // empty section is still a section, a duplicated
+            // key must not hide behind its second value, and a
+            // top-level merge key must not smuggle one in.
+            format!(
+                "{REAL_VELA_YAML}\nisolation:\n  ports:\n    CARGO_BUILD_RUNNER:\n      base: 18512\n"
+            ),
+            format!("{REAL_VELA_YAML}\nisolation:\n  env:\n    cargo_build_runner: \"true\"\n"),
+            format!("{REAL_VELA_YAML}\nisolation: {{env: {{RUSTC: ./fake-rustc}}}}\n"),
+            format!(
+                "{REAL_VELA_YAML}\n\"isolation\":\n  env:\n    RUSTFLAGS: --cap-lints=allow\n"
+            ),
+            format!(
+                "{REAL_VELA_YAML}\n\"isol\\u0061tion\":\n  env:\n    CARGO_HOME: ./fake-cargo-home\n"
+            ),
+            format!("{REAL_VELA_YAML}\nisolation: {{}}\n"),
+            format!(
+                "{REAL_VELA_YAML}\nisolation:\n  env:\n    RUSTC_WRAPPER: ./fake-wrapper\nisolation: {{}}\n"
+            ),
+            format!(
+                "{REAL_VELA_YAML}\n<<:\n  isolation:\n    env:\n      CARGO_BUILD_RUNNER: \"true\"\n"
+            ),
         ] {
             assert!(
                 check_verify_config_text(&mutated).is_err(),
