@@ -8328,9 +8328,17 @@ fn check_verify_config_text(text: &str) -> Result<()> {
     // `&&` into exactly the shipped command segments (so `||`, `;`,
     // echo/comment mentions and extra or missing flags all fail),
     // and it must not be weakened by `optional` or redirected by
-    // `cwd`. Extra steps are allowed: they cannot weaken a required
-    // step that is present in this exact form. Changing a shipped
-    // gate deliberately means updating this table in the same PR.
+    // `cwd`. Presence alone is not enough (issue #492): steps run
+    // in order in one shared worktree, so an extra step before a
+    // gate could rewrite the files the gate reads (a typecheck
+    // script, `.cargo/config.toml`, a failing test) and a second
+    // extra step after it could restore them, leaving the exact
+    // command a no-op and the tree clean. Each tier must therefore
+    // hold exactly the shipped steps in the shipped order: no
+    // extra, duplicated or reordered steps anywhere, before,
+    // between or after the gates. Changing a shipped gate (or
+    // adding a step) deliberately means updating this table in
+    // the same PR.
     const RUST_WHEN: &[&str] = &[
         "Cargo.toml",
         "Cargo.lock",
@@ -8446,8 +8454,17 @@ fn check_verify_config_text(text: &str) -> Result<()> {
         let list = yget(verify, tier)
             .and_then(YamlValue::as_sequence)
             .with_context(|| format!(".vela.yaml verify.{tier} must be a step sequence"))?;
-        for (label, expected_when, expected_segments) in expected_steps {
-            let present = list.iter().any(|step| {
+        if list.len() != expected_steps.len() {
+            bail!(
+                "verify.{tier} must hold exactly {} steps in the shipped order, with no extra steps before, between or after the gates (found {})",
+                expected_steps.len(),
+                list.len()
+            );
+        }
+        for (step, &(label, expected_when, expected_segments)) in
+            list.iter().zip(expected_steps.iter())
+        {
+            let matches = |step: &YamlValue| {
                 // `optional: true` steps do not fail acceptance
                 // (jobs.rs), and a `cwd` redirect runs the gate
                 // somewhere other than the repository root; either
@@ -8493,8 +8510,8 @@ fn check_verify_config_text(text: &str) -> Result<()> {
                 };
                 let segments: Vec<&str> = run.split("&&").map(str::trim).collect();
                 segments == *expected_segments
-            });
-            if !present {
+            };
+            if !matches(step) {
                 bail!(
                     "verify.{tier} must keep the {label} step exactly: when {expected_when:?}, run segments {expected_segments:?}, not optional, no cwd"
                 );
@@ -22167,12 +22184,22 @@ mod tests {
     #[test]
     fn shipped_verify_config_covers_frontend_workflows_and_docs() {
         check_verify_config_text(REAL_VELA_YAML).unwrap();
-        // An extra step cannot weaken a required step present in
-        // exact form, so it stays allowed.
-        let extra_step = format!(
-            "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n      optional: true\n"
-        );
-        check_verify_config_text(&extra_step).unwrap();
+        // Issue #492: steps run in order in one shared worktree,
+        // so an extra step can tamper with what a gate reads and
+        // a later extra step can restore it. Extra steps are
+        // rejected at every position (before, between and after
+        // the gates, optional or not), as are duplicated and
+        // reordered required steps; the mutations are in the
+        // table below.
+        let rust_step = "    - name: \"Rust 工作区检查\"\n      when: [\"Cargo.toml\", \"Cargo.lock\", \"apps/desktop/**\", \"crates/**\", \"tools/**\"]\n      run: \"cargo +nightly check --workspace --all-targets --locked\"\n      timeoutSec: 300\n";
+        assert!(REAL_VELA_YAML.contains(rust_step));
+        let reordered = REAL_VELA_YAML
+            .replacen(rust_step, "", 1)
+            .replacen(
+                "    - name: \"仓库与工作流检查\"",
+                &format!("{rust_step}    - name: \"仓库与工作流检查\""),
+                1,
+            );
         // Issue #491: `isolation.env`/`isolation.ports` are
         // injected into every verify step, so an exact `run`
         // string can still be neutralized by the environment
@@ -22297,6 +22324,53 @@ mod tests {
             format!(
                 "{REAL_VELA_YAML}\n<<:\n  isolation:\n    env:\n      CARGO_BUILD_RUNNER: \"true\"\n"
             ),
+            // Issue #492: an extra step before the first gate, in
+            // either tier, can rewrite what the gate reads.
+            REAL_VELA_YAML.replacen(
+                "  fast:\n",
+                "  fast:\n    - name: \"tamper\"\n      when: [\"apps/web/**\"]\n      run: \"echo tamper\"\n",
+                1,
+            ),
+            REAL_VELA_YAML.replacen(
+                "  full:\n",
+                "  full:\n    - name: \"tamper\"\n      run: \"echo tamper\"\n",
+                1,
+            ),
+            // An extra step between gates, and the sandwich pair:
+            // tamper before the frontend gate, restore after it.
+            REAL_VELA_YAML.replacen(
+                "    - name: \"前端类型检查\"",
+                "    - name: \"tamper\"\n      run: \"echo tamper\"\n    - name: \"前端类型检查\"",
+                1,
+            ),
+            REAL_VELA_YAML
+                .replacen(
+                    "    - name: \"前端类型检查\"",
+                    "    - name: \"tamper\"\n      run: \"echo tamper\"\n    - name: \"前端类型检查\"",
+                    1,
+                )
+                .replacen(
+                    "    - name: \"仓库与工作流检查\"",
+                    "    - name: \"restore\"\n      run: \"echo restore\"\n    - name: \"仓库与工作流检查\"",
+                    1,
+                ),
+            // An extra step after every gate is still an extra
+            // step, optional or not: the tier is exactly the
+            // shipped steps, so a deliberate addition updates
+            // the checker table in the same PR.
+            format!(
+                "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n      optional: true\n"
+            ),
+            format!(
+                "{REAL_VELA_YAML}    - name: \"extra\"\n      run: \"echo extra\"\n"
+            ),
+            // A duplicated required step and a reordered tier
+            // break the exact sequence just as an extra step
+            // does.
+            format!(
+                "{REAL_VELA_YAML}    - name: \"xtask 检查器测试\"\n      when: [\"tools/xtask/**\"]\n      run: \"cargo +nightly test --locked -p xtask\"\n      timeoutSec: 600\n"
+            ),
+            reordered,
         ] {
             assert!(
                 check_verify_config_text(&mutated).is_err(),
