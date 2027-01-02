@@ -54,8 +54,11 @@ const DISPATCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the server waits for already-accepted dispatch to finish
 /// after the read side disconnects before exiting anyway (issue #311).
 /// It covers the longest per-call client budget (`probe_mcp`: 30s queue
-/// allowance + 210s execution, issue #312) plus margin, so any single
-/// operation that would have completed inside its budget is not killed
+/// allowance + 210s execution, issue #312; the budget runs from
+/// the completed write, issue #508, so accepted dispatch has at
+/// most that long left when a client disconnects) plus margin, so
+/// any single operation that would have completed inside its budget
+/// is not killed
 /// mid-write by one call's timeout disconnecting the socket; a hung
 /// dispatch still cannot hold the process forever.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(270);
@@ -68,15 +71,31 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(270);
 /// legitimate loopback/WSL write stall — fails the write, and the
 /// failure is then treated as desync (broken writer, socket shutdown).
 /// The primary bound remains the client's per-call deadline, which
-/// covers queueing, sending and waiting for the reply and disconnects
-/// the endpoint on expiry; this stall bound additionally lets the
-/// server recover from a peer that stops reading and never disconnects.
+/// covers sending and waiting for the reply once the writer picks a
+/// frame up and disconnects the endpoint on expiry (waiting in the
+/// write queue is bounded separately, see `WRITE_QUEUE_TIMEOUT`);
+/// this stall bound additionally lets the server recover from a peer
+/// that stops reading and never disconnects.
 const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Queued request frames waiting for the client's writer thread. A full
 /// queue means the writer is stalled on a peer that stopped reading, so
 /// the call fails and the endpoint disconnects instead of queueing
 /// unbounded frames behind a dead send (issue #394).
 const REQUEST_QUEUE: usize = 256;
+/// How long a request frame may wait in the client's write queue
+/// before the writer picks it up (issue #508). This wait is bounded
+/// separately and does not eat the call's execution budget: the
+/// budget (server dispatch-queue allowance plus execution, issue
+/// #312) only starts once the frame is actually written, so write
+/// queueing and server queueing cannot double-charge one call and
+/// kill it mid-execution. A frame that expires here provably never
+/// reached the wire, so the call fails as unsent and safely
+/// retryable without disconnecting the endpoint. The bound matches
+/// the server dispatch-queue allowance; a writer that cannot drain
+/// even bypass frames (which jump the queue) in this long is stalled
+/// on the frame it is writing, whose own budget disconnects the
+/// endpoint when it expires.
+const WRITE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Queued replies waiting for the server's writer thread. Overflow
 /// shuts the connection down: dropping replies silently would leave
 /// callers hanging until their budgets expire (issue #394).
@@ -236,9 +255,10 @@ impl Channel {
 /// progressing large write is never cut off, a peer that stops
 /// reading eventually fails the write and the stream is treated as
 /// desynced. Session liveness is primarily bounded by the client's
-/// per-call deadline covering queueing, sending and waiting for the
-/// reply; on expiry it disconnects explicitly, and that shutdown
-/// unblocks any writer still parked in a stalled write.
+/// per-call deadline covering sending and waiting for the reply once
+/// the writer picks a frame up (write-queue waiting is bounded
+/// separately, issue #508); on expiry it disconnects explicitly, and
+/// that shutdown unblocks any writer still parked in a stalled write.
 fn enter_session(stream: &TcpStream) -> Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(SESSION_WRITE_TIMEOUT))?;
@@ -280,16 +300,52 @@ pub enum Endpoint {
     Wsl(Remote),
 }
 
-type PendingReply = mpsc::Sender<std::result::Result<Value, String>>;
+/// Events one in-flight call waits on. The queue and the reply
+/// reader report through the same channel so the caller can tell a
+/// frame that provably never reached the wire (`Unsent`, safely
+/// retryable) from one that was picked up for writing (`PickedUp`,
+/// after which a timeout means the result is unknown) and from the
+/// reply itself (issue #508).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+enum CallEvent {
+    /// The writer thread took the frame out of the queue at this
+    /// instant and is about to write it; the write itself is bounded
+    /// from here. Sent under the queue lock as the frame leaves the
+    /// queue, so a caller whose queue wait expires concurrently can
+    /// rely on this event already being in its channel whenever the
+    /// frame is no longer queued.
+    PickedUp(std::time::Instant),
+    /// The frame was fully written at this instant; the call's
+    /// budget (server dispatch-queue allowance plus execution) runs
+    /// from here, aligned with when the server can start queueing
+    /// it, so neither write queueing nor the write itself eats the
+    /// budget.
+    Sent(std::time::Instant),
+    /// The frame expired in the write queue and was dropped without
+    /// ever being written.
+    Unsent,
+    /// The reply frame, or a disconnect failure message.
+    Reply(std::result::Result<Value, String>),
+}
 
-/// One request frame waiting for the client's writer thread, with the
-/// call's total deadline. A frame picked up after its deadline is
-/// never sent: the call has already timed out and is disconnecting
-/// the endpoint, so executing it late would be a resend in disguise.
+type PendingReply = mpsc::Sender<CallEvent>;
+
+/// One request frame waiting for the client's writer thread, with
+/// the deadline for its write-queue wait (`WRITE_QUEUE_TIMEOUT`).
+/// A frame still queued at that deadline is dropped unsent and the
+/// caller is told so explicitly; it is never sent late, which would
+/// be a resend in disguise.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct QueuedRequest {
+    id: u64,
     frame: Value,
-    deadline: std::time::Instant,
+    queue_deadline: std::time::Instant,
+    /// Bypass methods (stop/decide/decide_builtin_chat/revision, the
+    /// same set that bypasses the server dispatch pool) jump ahead
+    /// of unsent ordinary frames, so cancelling or approving never
+    /// waits behind ordinary backlog on the client either (#508).
+    priority: bool,
+    events: PendingReply,
 }
 
 enum EnqueueRequestError {
@@ -299,21 +355,38 @@ enum EnqueueRequestError {
     Closed,
 }
 
-/// Bounded FIFO feeding the client's single writer thread. Calls only
-/// enqueue here and then wait for their reply with the remaining
-/// budget, so no call ever blocks on the writer lock or inside a
-/// stalled send: the per-call deadline covers queueing for the
-/// writer, the send itself and waiting for the reply (issue #394).
-/// Previously the budget only started after the send completed, so a
-/// writer parked in send — and every call queued behind its lock —
-/// hung forever and disconnect never triggered.
+/// Outcome of a caller claiming its frame back after the write-queue
+/// wait expired; the queue lock arbitrates against the writer.
+enum ExpireOutcome {
+    /// The frame was still queued and has been removed: it provably
+    /// never reached the wire.
+    Unsent,
+    /// The frame is no longer queued because the writer picked it
+    /// up or already dropped it as expired; either way the matching
+    /// `CallEvent` is already in the caller's channel.
+    NotQueued,
+    /// The queue was closed (endpoint disconnecting) and the frame
+    /// was cleared unsent.
+    Closed,
+}
+
+/// Bounded queue feeding the client's single writer thread. Calls
+/// only enqueue here and then wait on their event channel, so no
+/// call ever blocks on the writer lock or inside a stalled send
+/// (issue #394). Two FIFO lanes: bypass frames are taken before
+/// unsent ordinary frames, FIFO within each lane (issue #508).
+/// Ordinary frames cannot be starved without bound by a stream of
+/// bypass frames: their write-queue wait is capped and expiry is an
+/// explicit unsent error, and bypass frames are tiny, so a working
+/// writer drains them between ordinary frames.
 struct RequestQueue {
     state: Mutex<RequestQueueState>,
     changed: Condvar,
 }
 
 struct RequestQueueState {
-    pending: VecDeque<QueuedRequest>,
+    priority: VecDeque<QueuedRequest>,
+    ordinary: VecDeque<QueuedRequest>,
     /// A frame is being written by the writer thread.
     writing: bool,
     closed: bool,
@@ -324,7 +397,8 @@ impl RequestQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(RequestQueueState {
-                pending: VecDeque::new(),
+                priority: VecDeque::new(),
+                ordinary: VecDeque::new(),
                 writing: false,
                 closed: false,
             }),
@@ -341,25 +415,59 @@ impl RequestQueue {
         if state.closed {
             return Err(EnqueueRequestError::Closed);
         }
-        if state.pending.len() >= REQUEST_QUEUE {
+        if state.priority.len() + state.ordinary.len() >= REQUEST_QUEUE {
             return Err(EnqueueRequestError::Full);
         }
-        state.pending.push_back(entry);
+        if entry.priority {
+            state.priority.push_back(entry);
+        } else {
+            state.ordinary.push_back(entry);
+        }
         self.changed.notify_all();
         Ok(())
     }
 
-    fn close(&self) {
+    /// Close the queue and return the ids of the frames cleared
+    /// unsent, so disconnect can tell those callers their operation
+    /// never executed instead of reporting an unknown result.
+    fn close(&self) -> Vec<u64> {
         let mut state = self.lock();
         state.closed = true;
-        state.pending.clear();
+        let unsent = state
+            .priority
+            .drain(..)
+            .chain(state.ordinary.drain(..))
+            .map(|entry| entry.id)
+            .collect();
         self.changed.notify_all();
+        unsent
     }
 
-    /// Next frame for the writer thread; `None` once closed. Expired
-    /// frames are dropped unsent (see `QueuedRequest`). Only the
-    /// writer thread spawned for a live Remote calls this, which is
-    /// Windows/test-only; other builds still compile the queue.
+    /// Claim a frame back after its write-queue wait expired. Only
+    /// a frame still in a lane can be claimed unsent; once the
+    /// writer has taken it, writing may already have put bytes on
+    /// the wire and the caller must treat the outcome as unknown.
+    fn expire(&self, id: u64) -> ExpireOutcome {
+        let mut state = self.lock();
+        for lane in [&mut state.priority, &mut state.ordinary] {
+            if let Some(index) = lane.iter().position(|entry| entry.id == id) {
+                lane.remove(index);
+                return ExpireOutcome::Unsent;
+            }
+        }
+        if state.closed {
+            ExpireOutcome::Closed
+        } else {
+            ExpireOutcome::NotQueued
+        }
+    }
+
+    /// Next frame for the writer thread; `None` once closed.
+    /// Expired frames in both lanes are dropped unsent and their
+    /// callers notified, then the oldest bypass frame wins over
+    /// unsent ordinary frames. Only the writer thread spawned for a
+    /// live Remote calls this, which is Windows/test-only; other
+    /// builds still compile the queue.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn next(&self) -> Option<QueuedRequest> {
         let mut state = self.lock();
@@ -367,12 +475,29 @@ impl RequestQueue {
             if state.closed {
                 return None;
             }
-            if let Some(entry) = state.pending.pop_front() {
-                if entry.deadline > std::time::Instant::now() {
-                    state.writing = true;
-                    return Some(entry);
+            let now = std::time::Instant::now();
+            for lane in [&mut state.priority, &mut state.ordinary] {
+                let mut index = 0;
+                while index < lane.len() {
+                    if lane[index].queue_deadline <= now {
+                        let expired = lane.remove(index).expect("index checked");
+                        // Unbounded channel: never blocks under the lock.
+                        let _ = expired.events.send(CallEvent::Unsent);
+                    } else {
+                        index += 1;
+                    }
                 }
-                continue;
+            }
+            let entry = state
+                .priority
+                .pop_front()
+                .or_else(|| state.ordinary.pop_front());
+            if let Some(entry) = entry {
+                state.writing = true;
+                // Report pickup under the lock, before the frame can
+                // be observed as gone from the queue (see CallEvent).
+                let _ = entry.events.send(CallEvent::PickedUp(now));
+                return Some(entry);
             }
             state = self
                 .changed
@@ -400,8 +525,11 @@ struct RemoteInner {
 
 impl RemoteInner {
     /// Mark the endpoint disconnected, close the socket and fail every
-    /// in-flight call. Nothing is resent: an interrupted operation may or
-    /// may not have executed, so callers must reconnect and confirm state.
+    /// in-flight call. Nothing is resent: an operation that reached
+    /// the wire may or may not have executed, so its caller must
+    /// reconnect and confirm state. A frame still in the write queue
+    /// provably never executed and is reported as unsent instead
+    /// (issue #508).
     fn disconnect(&self) {
         if self.disconnected.swap(true, Ordering::SeqCst) {
             return;
@@ -409,13 +537,18 @@ impl RemoteInner {
         // Shut the socket down first: this is what unblocks a send
         // stalled on a peer that stopped reading. Even if the shutdown
         // does not unblock it (unverified on Windows), no caller is
-        // parked in that send any more — calls wait on their reply
+        // parked in that send any more — calls wait on their event
         // channel with the remaining budget and return by deadline.
         let _ = self.socket.shutdown(Shutdown::Both);
-        self.requests.close();
+        let unsent = self.requests.close();
         if let Ok(mut pending) = self.pending.lock() {
-            for (_, sender) in pending.drain() {
-                let _ = sender.send(Err("WSL 连接中断，操作结果未知，请重新连接".to_string()));
+            for (id, sender) in pending.drain() {
+                let message = if unsent.contains(&id) {
+                    "WSL 连接中断，操作未发送、未执行，请重新连接后重试"
+                } else {
+                    "WSL 连接中断，操作结果未知，请重新连接"
+                };
+                let _ = sender.send(CallEvent::Reply(Err(message.to_string())));
             }
         }
     }
@@ -453,7 +586,13 @@ impl Remote {
         args: Value,
         execution_timeout: Duration,
     ) -> Result<T> {
-        self.call_with_budgets(method, args, execution_timeout, DISPATCH_QUEUE_TIMEOUT)
+        self.call_with_budgets(
+            method,
+            args,
+            execution_timeout,
+            DISPATCH_QUEUE_TIMEOUT,
+            WRITE_QUEUE_TIMEOUT,
+        )
     }
 
     fn call_with_budgets<T: serde::de::DeserializeOwned>(
@@ -461,17 +600,14 @@ impl Remote {
         method: &str,
         args: Value,
         execution_timeout: Duration,
-        queue_timeout: Duration,
+        dispatch_queue_timeout: Duration,
+        write_queue_timeout: Duration,
     ) -> Result<T> {
-        // Ordinary calls may spend up to the queue allowance waiting for
-        // a worker before their execution budget starts (issue #312);
-        // bypass calls never queue, so they get no allowance.
-        let timeout = client_budget(method, execution_timeout, queue_timeout);
-        // The deadline covers the whole call — queueing for the writer,
-        // the send itself and waiting for the reply (issue #394). It
-        // used to start only once the frame was written, so a stalled
-        // send never triggered it.
-        let deadline = std::time::Instant::now() + timeout;
+        // Ordinary calls may spend up to the dispatch queue allowance
+        // waiting for a worker before their execution budget starts
+        // (issue #312); bypass calls never queue on the server, so
+        // they get no allowance.
+        let timeout = client_budget(method, execution_timeout, dispatch_queue_timeout);
         let inner = &self.inner;
         ensure!(
             !inner.disconnected.load(Ordering::SeqCst),
@@ -483,7 +619,7 @@ impl Remote {
             .pending
             .lock()
             .map_err(|_| anyhow::anyhow!("WSL 连接锁异常"))?
-            .insert(id, sender);
+            .insert(id, sender.clone());
         if inner.disconnected.load(Ordering::SeqCst) {
             if let Ok(mut pending) = inner.pending.lock() {
                 pending.remove(&id);
@@ -491,12 +627,24 @@ impl Remote {
             bail!("WSL 已断开，请重新连接");
         }
         // Hand the frame to the writer thread instead of sending under
-        // a lock here: this call then waits only on its reply channel,
-        // bounded by the deadline above, even if the writer is parked
-        // in a stalled send or this frame queues behind one.
+        // a lock here: this call then waits only on its event channel,
+        // even if the writer is parked in a stalled send or this
+        // frame queues behind one (issue #394). The wait has three
+        // separately bounded phases (issue #508): queueing for the
+        // writer, capped by the write-queue timeout and failing as
+        // unsent/retryable without disconnecting; the write itself,
+        // bounded by the call budget from pickup so a stalled send
+        // still disconnects as unknown (issue #394); then waiting
+        // for the reply within the call budget from the completed
+        // write, so neither write queueing nor the write can eat
+        // the server queue allowance or the execution budget.
+        let queue_deadline = std::time::Instant::now() + write_queue_timeout;
         if let Err(error) = inner.requests.enqueue(QueuedRequest {
+            id,
             frame: json!([id, method, args]),
-            deadline,
+            queue_deadline,
+            priority: bypasses_dispatch_pool(method),
+            events: sender,
         }) {
             if let Ok(mut pending) = inner.pending.lock() {
                 pending.remove(&id);
@@ -509,30 +657,102 @@ impl Remote {
                 EnqueueRequestError::Closed => bail!("WSL 已断开，请重新连接"),
             }
         }
-        let reply = match receiver
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(message)) => bail!("{message}"),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(mut pending) = inner.pending.lock() {
-                    pending.remove(&id);
+        // `awaiting_event` covers the race where the queue wait
+        // expired just as the writer took or dropped the frame: the
+        // matching event is already in the channel (see CallEvent),
+        // so this wait is short and only guards against hanging.
+        enum Phase {
+            Queued,
+            Writing(std::time::Instant),
+            WaitingReply(std::time::Instant),
+        }
+        let mut phase = Phase::Queued;
+        let mut awaiting_event = false;
+        let reply = loop {
+            let wait_deadline = if awaiting_event {
+                std::time::Instant::now() + Duration::from_secs(5)
+            } else {
+                match phase {
+                    Phase::Queued => queue_deadline,
+                    Phase::Writing(deadline) | Phase::WaitingReply(deadline) => deadline,
                 }
-                // A reply arriving after its budget (queue allowance
-                // plus execution budget for pooled calls) means the
-                // core is stuck or desynced; keep the established
-                // semantics: disconnect explicitly and never resend.
-                // A merely saturated pool no longer lands here: queued
-                // calls are answered busy-unexecuted at the queue
-                // deadline instead (issue #312).
-                inner.disconnect();
-                bail!(
-                    "WSL 操作 {method} 超过 {} 秒未完成（排队、发送或等待回复），连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
-                    timeout.as_secs()
-                );
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                bail!("WSL 连接中断，操作结果未知，请重新连接")
+            };
+            match receiver
+                .recv_timeout(wait_deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(CallEvent::PickedUp(picked_up)) => {
+                    phase = Phase::Writing(picked_up + timeout);
+                    awaiting_event = false;
+                }
+                Ok(CallEvent::Sent(sent)) => {
+                    phase = Phase::WaitingReply(sent + timeout);
+                    awaiting_event = false;
+                }
+                Ok(CallEvent::Unsent) => {
+                    if let Ok(mut pending) = inner.pending.lock() {
+                        pending.remove(&id);
+                    }
+                    bail!("WSL 操作 {method} 在发送队列等待超时，操作未发送、未执行，可安全重试");
+                }
+                Ok(CallEvent::Reply(Ok(reply))) => break reply,
+                Ok(CallEvent::Reply(Err(message))) => bail!("{message}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if awaiting_event {
+                        // The queue said the frame left it but no event
+                        // arrived: treat it as possibly on the wire.
+                        if let Ok(mut pending) = inner.pending.lock() {
+                            pending.remove(&id);
+                        }
+                        inner.disconnect();
+                        bail!("WSL 连接中断，操作结果未知，请重新连接");
+                    }
+                    match phase {
+                        Phase::Queued => match inner.requests.expire(id) {
+                            ExpireOutcome::Unsent => {
+                                if let Ok(mut pending) = inner.pending.lock() {
+                                    pending.remove(&id);
+                                }
+                                // Provably never sent: no disconnect,
+                                // other in-flight calls are unaffected.
+                                bail!(
+                                    "WSL 操作 {method} 在发送队列等待超时，操作未发送、未执行，可安全重试"
+                                );
+                            }
+                            ExpireOutcome::Closed => {
+                                if let Ok(mut pending) = inner.pending.lock() {
+                                    pending.remove(&id);
+                                }
+                                bail!("WSL 连接中断，操作未发送、未执行，请重新连接后重试");
+                            }
+                            ExpireOutcome::NotQueued => awaiting_event = true,
+                        },
+                        Phase::Writing(_) | Phase::WaitingReply(_) => {
+                            if let Ok(mut pending) = inner.pending.lock() {
+                                pending.remove(&id);
+                            }
+                            // The frame was picked up for writing and
+                            // either the write stalled or no reply
+                            // arrived within the budget (dispatch
+                            // queue allowance plus execution for
+                            // pooled calls): the core is stuck or
+                            // desynced, or the send itself stalled.
+                            // Keep the established semantics:
+                            // disconnect explicitly and never resend.
+                            // A merely saturated pool no longer lands
+                            // here: queued calls are answered
+                            // busy-unexecuted at the queue deadline
+                            // instead (issue #312).
+                            inner.disconnect();
+                            bail!(
+                                "WSL 操作 {method} 超过 {} 秒未完成（发送或等待回复），连接已断开、操作结果未知，请重新连接后确认状态，不要直接重发",
+                                timeout.as_secs()
+                            );
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("WSL 连接中断，操作结果未知，请重新连接")
+                }
             }
         };
         if let Some(error) = reply["error"].as_str() {
@@ -593,6 +813,13 @@ fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
                     break;
                 }
                 let sent = writer.send(&entry.frame);
+                if sent.is_ok() {
+                    // Anchor the caller's budget at the completed
+                    // write (issue #508).
+                    let _ = entry
+                        .events
+                        .send(CallEvent::Sent(std::time::Instant::now()));
+                }
                 worker.requests.write_finished();
                 if sent.is_err() {
                     worker.disconnect();
@@ -615,7 +842,7 @@ fn spawn_reply_reader(channel: Channel) -> Result<Arc<RemoteInner>> {
                     .ok()
                     .and_then(|mut pending| pending.remove(&id));
                 if let Some(sender) = sender {
-                    let _ = sender.send(Ok(reply));
+                    let _ = sender.send(CallEvent::Reply(Ok(reply)));
                 }
                 // A reply with no waiter belongs to a call that already
                 // timed out and disconnected; drop it.
@@ -1868,15 +2095,19 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn read_timeout_disconnects_explicitly_without_resending() -> Result<()> {
+        // Issue #508 keeps this semantics for a frame that was sent:
+        // only a frame that expired unsent in the write queue may
+        // fail as retryable without disconnecting.
         let remote = remote_with_delayed_reply(Duration::from_millis(500))?;
-        // Zero queue allowance: this exercises the execution budget
-        // alone, without waiting out the production queue deadline.
+        // Zero dispatch queue allowance: this exercises the execution
+        // budget alone, without waiting out the production deadline.
         let error = remote
             .call_with_budgets::<String>(
                 "probe_engine",
                 Value::Null,
                 Duration::from_millis(50),
                 Duration::ZERO,
+                Duration::from_secs(5),
             )
             .unwrap_err();
         let message = format!("{error:#}");
@@ -1956,8 +2187,10 @@ mod tests {
         // Issue #394: the per-call budget used to start only after the
         // frame was written, so a send stalled on a peer that stopped
         // reading never triggered it and the call hung forever. The
-        // deadline now covers queueing, sending and waiting for the
-        // reply, so the call fails explicitly and disconnects.
+        // write is bounded from pickup (issue #508), so a frame
+        // stuck mid-write — possibly partly on the wire — still
+        // fails explicitly as unknown and disconnects, unlike a
+        // frame that expired unsent.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let _peer = listener.accept()?.0;
@@ -1969,6 +2202,7 @@ mod tests {
                 json!("x".repeat(30 * 1024 * 1024)),
                 Duration::from_millis(300),
                 Duration::ZERO,
+                Duration::from_secs(5),
             )
             .unwrap_err();
         assert!(
@@ -1985,12 +2219,14 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn call_queued_behind_a_stalled_send_is_bounded_by_its_own_deadline() -> Result<()> {
-        // Issue #394: calls queued behind a stalled writer used to
-        // wait on the writer lock with no deadline at all, taking
-        // stop/decide down with the stalled send. A queued call now
-        // returns by its own deadline and disconnects the endpoint,
-        // which also fails the stalled call.
+    fn call_queued_behind_a_stalled_send_expires_unsent_without_disconnecting() -> Result<()> {
+        // Issues #394/#508: a stop queued behind a stalled writer
+        // used to wait out its whole budget and then disconnect the
+        // endpoint reporting an unknown result, even though its
+        // frame provably never reached the wire. Its write-queue
+        // wait is now bounded separately and expiry fails as unsent
+        // and safely retryable, leaving the endpoint — and the
+        // stalled call's own budget — untouched.
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
         let _peer = listener.accept()?.0;
@@ -2002,18 +2238,30 @@ mod tests {
                 json!("x".repeat(30 * 1024 * 1024)),
                 Duration::from_secs(30),
                 Duration::ZERO,
+                Duration::from_secs(5),
             )
         });
-        // Let the writer thread pick the large frame up and stall in
-        // send before queueing the second call behind it.
-        std::thread::sleep(Duration::from_millis(300));
+        // Wait until the writer is actually writing the large frame
+        // before queueing stop behind it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if remote.inner.requests.lock().writing {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never picked up the stalled frame"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let started = std::time::Instant::now();
         let error = remote
             .call_with_budgets::<String>(
                 "stop",
                 Value::Null,
-                Duration::from_millis(300),
+                Duration::from_secs(30),
                 Duration::ZERO,
+                Duration::from_millis(300),
             )
             .unwrap_err();
         assert!(
@@ -2022,61 +2270,299 @@ mod tests {
             started.elapsed()
         );
         let message = format!("{error:#}");
-        assert!(message.contains("连接已断开"), "{message}");
-        assert!(remote.inner.disconnected.load(Ordering::SeqCst));
-        // The stalled call is failed by the disconnect, not left
-        // waiting out its own 30-second budget.
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done_tx.send(stalled.join().map(|result| result.is_err()));
-        });
-        assert!(
-            matches!(done_rx.recv_timeout(Duration::from_secs(5))?, Ok(true)),
-            "stalled call did not fail after the queued call disconnected"
-        );
+        assert!(message.contains("未发送"), "{message}");
+        assert!(message.contains("可安全重试"), "{message}");
+        assert!(!message.contains("结果未知"), "{message}");
+        assert!(!remote.inner.disconnected.load(Ordering::SeqCst));
+        // Clean up: disconnecting now fails the stalled call as
+        // unknown, since its frame may be partly on the wire.
+        remote.inner.disconnect();
+        let error = stalled.join().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("连接中断"), "{error:#}");
         Ok(())
+    }
+
+    fn queued_request(
+        id: u64,
+        frame: Value,
+        queue_deadline: std::time::Instant,
+        priority: bool,
+    ) -> (QueuedRequest, mpsc::Receiver<CallEvent>) {
+        let (events, receiver) = mpsc::channel();
+        (
+            QueuedRequest {
+                id,
+                frame,
+                queue_deadline,
+                priority,
+                events,
+            },
+            receiver,
+        )
     }
 
     #[test]
     fn request_queue_is_bounded_and_expired_frames_are_never_sent() {
         // Issue #394: the writer queue must not grow without bound
-        // behind a stalled send, and a frame whose deadline passed
-        // while queued must be dropped unsent.
+        // behind a stalled send, and a frame whose write-queue
+        // deadline passed while queued must be dropped unsent with
+        // its caller notified (issue #508).
         let queue = RequestQueue::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        for _ in 0..REQUEST_QUEUE {
-            assert!(queue
-                .enqueue(QueuedRequest {
-                    frame: Value::Null,
-                    deadline,
-                })
-                .is_ok());
+        for id in 0..REQUEST_QUEUE as u64 {
+            let (entry, _events) = queued_request(id, Value::Null, deadline, false);
+            assert!(queue.enqueue(entry).is_ok());
         }
+        let (entry, _events) = queued_request(9999, Value::Null, deadline, true);
         assert!(matches!(
-            queue.enqueue(QueuedRequest {
-                frame: Value::Null,
-                deadline,
-            }),
+            queue.enqueue(entry),
             Err(EnqueueRequestError::Full)
         ));
-        // The expired frame must be skipped by next() itself, not
+        // The expired frame must be dropped by next() itself, not
         // merely cleared by close(): queue an expired frame ahead of
-        // a live one and require next() to hand back the live frame.
+        // a live one and require next() to hand back the live frame
+        // and report the expired one as unsent.
         let expired = RequestQueue::new();
-        assert!(expired
-            .enqueue(QueuedRequest {
-                frame: Value::String("expired".into()),
-                deadline: std::time::Instant::now() - Duration::from_secs(1),
-            })
-            .is_ok());
-        assert!(expired
-            .enqueue(QueuedRequest {
-                frame: Value::String("live".into()),
-                deadline,
-            })
-            .is_ok());
+        let (entry, expired_events) = queued_request(
+            1,
+            Value::String("expired".into()),
+            std::time::Instant::now() - Duration::from_secs(1),
+            false,
+        );
+        assert!(expired.enqueue(entry).is_ok());
+        let (entry, live_events) = queued_request(2, Value::String("live".into()), deadline, false);
+        assert!(expired.enqueue(entry).is_ok());
         let handed_back = expired.next().expect("live frame must be handed back");
         assert_eq!(handed_back.frame, Value::String("live".into()));
+        assert!(matches!(expired_events.try_recv(), Ok(CallEvent::Unsent)));
+        assert!(matches!(live_events.try_recv(), Ok(CallEvent::PickedUp(_))));
+        // A caller claiming its frame back after the queue wait
+        // expires removes it unsent; claiming a frame the writer
+        // already took reports it as no longer queued.
+        let claimed = RequestQueue::new();
+        let (entry, _events) = queued_request(1, Value::Null, deadline, false);
+        assert!(claimed.enqueue(entry).is_ok());
+        assert!(matches!(claimed.expire(1), ExpireOutcome::Unsent));
+        assert!(matches!(claimed.expire(1), ExpireOutcome::NotQueued));
+        let (entry, _events) = queued_request(2, Value::Null, deadline, false);
+        assert!(claimed.enqueue(entry).is_ok());
+        assert!(claimed.next().is_some());
+        assert!(matches!(claimed.expire(2), ExpireOutcome::NotQueued));
+        claimed.close();
+        assert!(matches!(claimed.expire(3), ExpireOutcome::Closed));
+    }
+
+    #[test]
+    fn request_queue_gives_bypass_frames_priority_over_unsent_ordinary_frames() {
+        // Issue #508: stop/decide queued behind unsent ordinary
+        // frames in pure FIFO order and could expire there. Bypass
+        // frames now jump unsent ordinary frames, FIFO within each
+        // lane.
+        let queue = RequestQueue::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for (id, name, priority) in [
+            (1, "ordinary-1", false),
+            (2, "ordinary-2", false),
+            (3, "stop", true),
+            (4, "decide", true),
+            (5, "ordinary-3", false),
+        ] {
+            let (entry, _events) =
+                queued_request(id, Value::String(name.into()), deadline, priority);
+            assert!(queue.enqueue(entry).is_ok());
+        }
+        let order: Vec<Value> = (0..5)
+            .map(|_| queue.next().expect("queued frame").frame)
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                Value::String("stop".into()),
+                Value::String("decide".into()),
+                Value::String("ordinary-1".into()),
+                Value::String("ordinary-2".into()),
+                Value::String("ordinary-3".into()),
+            ]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsent_queue_expiry_keeps_the_endpoint_usable() -> Result<()> {
+        // Issue #508: an ordinary frame that expires in the write
+        // queue behind a stalled send must fail as unsent/retryable
+        // without disconnecting, and once the writer drains, later
+        // calls on the same endpoint must still work.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server_stream = listener.accept()?.0;
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // Do not read until released, so the large frame stalls
+            // the client's writer in send.
+            let _ = release_rx.recv();
+            if let Ok(mut server) = Channel::new(server_stream, [7; 32]) {
+                while let Ok(request) = server.read() {
+                    if server
+                        .send(&json!({"id": request[0], "result": "ok"}))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        let remote = Arc::new(Remote::new(client)?);
+        let stalled_remote = remote.clone();
+        let stalled = std::thread::spawn(move || {
+            stalled_remote.call_with_budgets::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(30),
+                Duration::ZERO,
+                Duration::from_secs(5),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if remote.inner.requests.lock().writing {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never picked up the stalled frame"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = remote
+            .call_with_budgets::<String>(
+                "tasks",
+                Value::Null,
+                Duration::from_secs(30),
+                Duration::ZERO,
+                Duration::from_millis(300),
+            )
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("未发送"), "{message}");
+        assert!(message.contains("可安全重试"), "{message}");
+        assert!(!remote.inner.disconnected.load(Ordering::SeqCst));
+        // Let the peer drain: the stalled call completes and the
+        // endpoint keeps serving new calls.
+        release_tx.send(())?;
+        assert_eq!(stalled.join().unwrap()?, "ok");
+        let reply: String =
+            remote.call_with_timeout("revision", Value::Null, Duration::from_secs(5))?;
+        assert_eq!(reply, "ok");
+        assert!(!remote.inner.disconnected.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn bypass_frame_jumps_queued_ordinary_and_queue_wait_spares_the_budget() -> Result<()> {
+        // Issue #508: with the writer stalled on a large frame, an
+        // ordinary frame queues first and a stop second; once the
+        // writer drains, stop must be sent before the ordinary
+        // frame. The ordinary call also waits in the write queue
+        // longer than its whole execution budget and must still
+        // succeed, because that budget only starts once the frame
+        // is written.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let server_stream = listener.accept()?.0;
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            if let Ok(mut server) = Channel::new(server_stream, [7; 32]) {
+                while let Ok(request) = server.read() {
+                    let _ = seen_tx.send(request[1].as_str().unwrap_or_default().to_string());
+                    if server
+                        .send(&json!({"id": request[0], "result": "ok"}))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        let remote = Arc::new(Remote::new(client)?);
+        let large_remote = remote.clone();
+        let large = std::thread::spawn(move || {
+            large_remote.call_with_budgets::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(30),
+                Duration::ZERO,
+                Duration::from_secs(5),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if remote.inner.requests.lock().writing {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never picked up the large frame"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ordinary_remote = remote.clone();
+        let ordinary = std::thread::spawn(move || {
+            ordinary_remote.call_with_budgets::<String>(
+                "tasks",
+                Value::Null,
+                Duration::from_secs(2),
+                Duration::ZERO,
+                Duration::from_secs(15),
+            )
+        });
+        // Queue the ordinary frame first, then stop behind it.
+        loop {
+            if remote.inner.requests.lock().ordinary.len() == 1 {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "ordinary frame never queued"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stop_remote = remote.clone();
+        let stop = std::thread::spawn(move || {
+            stop_remote.call_with_budgets::<String>(
+                "stop",
+                Value::Null,
+                Duration::from_secs(10),
+                Duration::ZERO,
+                Duration::from_secs(15),
+            )
+        });
+        loop {
+            if remote.inner.requests.lock().priority.len() == 1 {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "stop frame never queued"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Hold the writer long enough that the ordinary call's queue
+        // wait exceeds its 2-second execution budget.
+        std::thread::sleep(Duration::from_secs(3));
+        release_tx.send(())?;
+        assert_eq!(large.join().unwrap()?, "ok");
+        assert_eq!(stop.join().unwrap()?, "ok");
+        assert_eq!(ordinary.join().unwrap()?, "ok");
+        let seen: Vec<String> = (0..3)
+            .map(|_| seen_rx.recv_timeout(Duration::from_secs(10)))
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(seen, vec!["events", "stop", "tasks"]);
+        assert!(!remote.inner.disconnected.load(Ordering::SeqCst));
+        Ok(())
     }
 
     #[cfg(not(windows))]
