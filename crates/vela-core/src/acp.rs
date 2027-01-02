@@ -2277,7 +2277,11 @@ mod tests {
         };
         let relative = approval_of(&diff("src/a.txt"), cwd);
         assert!(relative.session_allowed);
-        let absolute_path = if cfg!(windows) { r"C:\work\src\a.txt" } else { "/work/src/a.txt" };
+        let absolute_path = if cfg!(windows) {
+            r"C:\work\src\a.txt"
+        } else {
+            "/work/src/a.txt"
+        };
         let absolute = approval_of(&diff(absolute_path), cwd);
         assert!(absolute.session_allowed);
         assert_ne!(
