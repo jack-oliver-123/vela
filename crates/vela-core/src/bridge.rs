@@ -361,13 +361,17 @@ enum ExpireOutcome {
     /// The frame was still queued and has been removed: it provably
     /// never reached the wire.
     Unsent,
-    /// The frame is no longer queued because the writer picked it
-    /// up or already dropped it as expired; either way the matching
-    /// `CallEvent` is already in the caller's channel.
+    /// The frame is no longer in a lane. That alone does not prove
+    /// it never reached the wire: the writer may have picked it up
+    /// and be writing it right now, the writer may have dropped it
+    /// as expired, or `close` may have cleared it unsent while the
+    /// endpoint disconnects. The caller must drain its event
+    /// channel to learn which: pickup and expiry events are queued
+    /// under the lock before the frame can be observed as gone, a
+    /// frame cleared by `close` gets disconnect's unsent `Reply`,
+    /// and a picked-up frame gets `PickedUp` followed by
+    /// disconnect's unknown-result `Reply`.
     NotQueued,
-    /// The queue was closed (endpoint disconnecting) and the frame
-    /// was cleared unsent.
-    Closed,
 }
 
 /// Bounded queue feeding the client's single writer thread. Calls
@@ -450,9 +454,14 @@ impl RequestQueue {
     }
 
     /// Claim a frame back after its write-queue wait expired. Only
-    /// a frame still in a lane can be claimed unsent; once the
-    /// writer has taken it, writing may already have put bytes on
-    /// the wire and the caller must treat the outcome as unknown.
+    /// a frame still in a lane can be claimed unsent. A frame gone
+    /// from the lanes is never reported unsent from here, not even
+    /// when the queue is closed: it may have been cleared by
+    /// `close`, but it may equally have been picked up by the
+    /// writer just before the close and already be partly on the
+    /// wire, and calling that safely retryable would invite a
+    /// duplicate execution. The caller's event channel tells the
+    /// two apart (see `ExpireOutcome::NotQueued`).
     fn expire(&self, id: u64) -> ExpireOutcome {
         let mut state = self.lock();
         for lane in state.lanes_mut() {
@@ -461,11 +470,7 @@ impl RequestQueue {
                 return ExpireOutcome::Unsent;
             }
         }
-        if state.closed {
-            ExpireOutcome::Closed
-        } else {
-            ExpireOutcome::NotQueued
-        }
+        ExpireOutcome::NotQueued
     }
 
     /// Next frame for the writer thread; `None` once closed.
@@ -664,9 +669,11 @@ impl Remote {
             }
         }
         // `awaiting_event` covers the race where the queue wait
-        // expired just as the writer took or dropped the frame: the
-        // matching event is already in the channel (see CallEvent),
-        // so this wait is short and only guards against hanging.
+        // expired just as the writer took or dropped the frame, or
+        // disconnect closed the queue: the matching event is
+        // already in the channel or on its way from disconnect
+        // (see ExpireOutcome::NotQueued), so this wait is short
+        // and only guards against hanging.
         enum Phase {
             Queued,
             Writing(std::time::Instant),
@@ -724,12 +731,13 @@ impl Remote {
                                     "WSL 操作 {method} 在发送队列等待超时，操作未发送、未执行，可安全重试"
                                 );
                             }
-                            ExpireOutcome::Closed => {
-                                if let Ok(mut pending) = inner.pending.lock() {
-                                    pending.remove(&id);
-                                }
-                                bail!("WSL 连接中断，操作未发送、未执行，请重新连接后重试");
-                            }
+                            // Gone from the lanes, possibly picked
+                            // up and already writing while a
+                            // disconnect closed the queue: drain
+                            // the channel instead of guessing
+                            // unsent. PickedUp leads to the
+                            // unknown-result Reply, a frame
+                            // cleared by close to the unsent one.
                             ExpireOutcome::NotQueued => awaiting_event = true,
                         },
                         Phase::Writing(_) | Phase::WaitingReply(_) => {
@@ -2288,6 +2296,70 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn disconnect_reports_queued_frame_unsent_and_writing_frame_unknown() -> Result<()> {
+        // Issue #508: when disconnect lands with one frame being
+        // written and another still queued behind it, the queued
+        // caller must hear unsent/unexecuted (safe to retry after
+        // reconnecting) while the writing caller — whose frame may
+        // already be partly on the wire — must hear unknown, never
+        // unsent.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = Channel::new(TcpStream::connect(listener.local_addr()?)?, [7; 32])?;
+        let _peer = listener.accept()?.0;
+        let remote = Arc::new(Remote::new(client)?);
+        let writing_remote = remote.clone();
+        let writing = std::thread::spawn(move || {
+            writing_remote.call_with_budgets::<String>(
+                "events",
+                json!("x".repeat(30 * 1024 * 1024)),
+                Duration::from_secs(30),
+                Duration::ZERO,
+                Duration::from_secs(5),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if remote.inner.requests.lock().writing {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "writer never picked up the stalled frame"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let queued_remote = remote.clone();
+        let queued = std::thread::spawn(move || {
+            queued_remote.call_with_budgets::<String>(
+                "tasks",
+                Value::Null,
+                Duration::from_secs(30),
+                Duration::ZERO,
+                Duration::from_secs(30),
+            )
+        });
+        loop {
+            if remote.inner.requests.lock().ordinary.len() == 1 {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "second frame never queued behind the stalled write"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        remote.inner.disconnect();
+        let message = format!("{:#}", queued.join().unwrap().unwrap_err());
+        assert!(message.contains("未发送、未执行"), "{message}");
+        assert!(!message.contains("结果未知"), "{message}");
+        let message = format!("{:#}", writing.join().unwrap().unwrap_err());
+        assert!(message.contains("结果未知"), "{message}");
+        assert!(!message.contains("未发送"), "{message}");
+        Ok(())
+    }
+
     fn queued_request(
         id: u64,
         frame: Value,
@@ -2355,7 +2427,27 @@ mod tests {
         assert!(claimed.next().is_some());
         assert!(matches!(claimed.expire(2), ExpireOutcome::NotQueued));
         claimed.close();
-        assert!(matches!(claimed.expire(3), ExpireOutcome::Closed));
+        // Gone from the lanes on a closed queue proves nothing on
+        // its own — not even for an id that was never queued. The
+        // caller drains its event channel instead of being told
+        // the frame was cleared unsent.
+        assert!(matches!(claimed.expire(3), ExpireOutcome::NotQueued));
+        // The disconnect race: the writer picks one frame up and
+        // starts writing it, then close clears the frame still
+        // queued behind it. Expiring the writing frame afterwards
+        // must not report it unsent — it may already be on the
+        // wire — while close names only the queued frame unsent.
+        let race = RequestQueue::new();
+        let (entry, writing_events) = queued_request(1, Value::Null, deadline, false);
+        assert!(race.enqueue(entry).is_ok());
+        let (entry, _queued_events) = queued_request(2, Value::Null, deadline, false);
+        assert!(race.enqueue(entry).is_ok());
+        let writing = race.next().expect("writer picks up the first frame");
+        assert_eq!(writing.id, 1);
+        assert_eq!(race.close(), vec![2]);
+        assert!(matches!(race.expire(1), ExpireOutcome::NotQueued));
+        assert!(matches!(race.expire(2), ExpireOutcome::NotQueued));
+        assert!(matches!(writing_events.try_recv(), Ok(CallEvent::PickedUp(_))));
     }
 
     #[test]
